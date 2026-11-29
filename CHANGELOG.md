@@ -61,6 +61,59 @@ annotated part read back as a bare solid.
   2.x, sync tools run in a worker thread, so calls to different workspaces now
   execute at the same time instead of one after another
   ([#516](https://github.com/gchen19/AnkusDrive/issues/516)).
+- **A plain plate is no longer refused by `sheet_unfold`.** A constant-thickness solid
+  the sheet tools did not build is developed from its solid and labelled
+  `source: "recovered_from_solid"`; only a solid with no planar face is still
+  "not a sheet-metal part" ([#497](https://github.com/gchen19/AnkusDrive/issues/497)).
+
+### Added
+
+- **`open_document` imports STEP, IGES and BREP.** It used to open FreeCAD documents
+  only; a STEP file died inside FreeCAD with "Invalid project file ... iostream
+  error". An import keeps the assembly structure (one `App::Part` per level, one
+  named leaf per part) and the reply gains an `imported` summary; the object listing
+  is capped at `max_objects`, because a real assembly holds thousands. STL is
+  refused by name ([#498](https://github.com/gchen19/AnkusDrive/issues/498)).
+- **The sheet tools work on parts they did not build.** `sheet_unfold`,
+  `sheet_flat_export` and `sheet_check` used to refuse any handle that did not come
+  from `sheet_base`. A FreeCAD SheetMetal-addon body or an imported bracket is now
+  developed from its solid: one skin is walked plane-bend-plane and unbent by rigid
+  motions, so mitres, reliefs, slots and holes survive, and non-circular cut-outs
+  reach the DXF. The addon's stored thickness and K-factor are read off the document
+  without importing the addon. Each result carries `volume_gate` — at K = 0.5
+  unfolding conserves volume, so the flat must hold the solid's material — and a
+  part that fails it is reported, not developed quietly. All 12 sheet-metal parts of
+  the OCP Discovery enclosure develop with a volume error under 0.06 %
+  ([#497](https://github.com/gchen19/AnkusDrive/issues/497)).
+- **A2plus assemblies open as assemblies.** A2plus keeps loose parts and constraint
+  objects with no container, so no assembly tool could take one. `open_document`
+  now groups the placed parts under a view container (in the open document only),
+  reports it as `a2plus`, names the parts whose cached shape is invalid, and
+  `bom_extract` identifies each part by the file it was imported from
+  ([#497](https://github.com/gchen19/AnkusDrive/issues/497)).
+- **Opt-in third-party fixtures.** `scripts/fetch-ocp-fixtures.sh` fetches two pinned,
+  MIT-licensed Open Compute Project designs into a cache outside the repo; the tests
+  that use them skip when it is absent. See
+  [`docs/OCP_FIXTURES.md`](docs/OCP_FIXTURES.md)
+  ([#497](https://github.com/gchen19/AnkusDrive/issues/497),
+  [#498](https://github.com/gchen19/AnkusDrive/issues/498)).
+
+### Fixed
+
+- **`interference_check` moved directly placed parts twice.** A part held directly by
+  an assembly (not through a Link) had its placement applied on top of a shape that
+  already carried it. Every instance of an imported assembly is placed that way: four
+  identical packages rotated 180° all landed on one spot and were reported as
+  clashing, and real clashes were missed. The same double placement is fixed in the
+  requirements gate's mass and centre-of-gravity roll-up
+  ([#498](https://github.com/gchen19/AnkusDrive/issues/498)).
+- **`interference_check` ran one boolean per pair of parts.** On a 3,773-part board
+  that is 7.1 million booleans and never finished. Pairs whose bounding boxes do not
+  overlap are now skipped, and the same board takes about a second. Each hit also
+  carries the parts' labels ([#498](https://github.com/gchen19/AnkusDrive/issues/498)).
+- **`bom_extract` gave an imported assembly one row per instance.** An importer makes
+  an object per placement; congruent instances now share a row
+  ([#498](https://github.com/gchen19/AnkusDrive/issues/498)).
 
 ### Kept
 

@@ -447,8 +447,17 @@ def new_document(name: str = "part") -> dict:
 
 
 @mcp.tool()
-def open_document(path: str) -> dict:
-    """Open an existing .FCStd file, make it active. Returns doc name and object list."""
+def open_document(path: str, max_objects: int = 200) -> dict:
+    """Open a .FCStd, or IMPORT a STEP/IGES/BREP file as a new document; make it
+    active. Returns {doc, objects}. An import keeps the assembly tree, adds
+    `imported` {counts, parts, solids, roots} and caps `objects` at max_objects;
+    register_handle a root to use the assembly tools."""
+    if os.path.splitext(path)[1].lower() in (".step", ".stp", ".iges", ".igs",
+                                             ".brep", ".brp"):
+        # OCC's STEP translator is single-threaded and superlinear: 4 MB reads in
+        # seconds, the 200 MB Evenstar assembly took 40 minutes (#498).
+        return _call("open_document", _timeout=7200.0, path=path,
+                     max_objects=max_objects)
     return _call("open_document", path=path)
 
 
@@ -8313,13 +8322,26 @@ def sheet_hem(handle: str, edge: str, length_mm: float, kind: str = "closed",
 @mcp.tool()
 def sheet_unfold(handle: str, k_factor: float | None = None,
                  bend_table: list | None = None, build: bool = True,
-                 origin: list | None = None, name: str = "SheetFlat") -> dict:
+                 origin: list | None = None, name: str = "SheetFlat",
+                 material: str | None = None,
+                 thickness_mm: float | None = None) -> dict:
     """Develop a sheet part into its flat pattern — the blank the part is cut from —
     and report every bend.
 
-    The flat pattern is derived from the bend tree, not reverse-engineered out of
-    the fused solid, so it is exact rather than fitted: each bend contributes its
+    For a part built with sheet_base and friends the flat pattern is derived from
+    the bend tree, so it is exact rather than fitted: each bend contributes its
     bend allowance BA = angle·(R + K·t), the arc length of the neutral fibre.
+
+    ANY OTHER single solid — an opened FreeCAD SheetMetal-addon body, an imported
+    STEP bracket — is developed from the solid itself (source=
+    'recovered_from_solid'): one skin is walked plane-bend-plane and unbent by rigid
+    motions, so real cut-outs, slots and mitres survive (non-circular ones in
+    `cutouts`). The addon's stored thickness / K-factor are read off the document
+    without the addon and compared in `declared`. `volume_gate` is the independent
+    check: at K=0.5 unfolding conserves volume, so the flat must hold the solid's
+    material — a missed flange or a formed feature fails it and ok=False.
+    material / thickness_mm apply to such parts only (thickness is measured when
+    omitted); bend_table and sheet_refold do not.
 
     k_factor: pins K for every bend.
     bend_table: a shop's own measured rows [{thickness_mm, inner_radius_mm,
@@ -8349,7 +8371,8 @@ def sheet_unfold(handle: str, k_factor: float | None = None,
     footprints overlap — with `warnings` naming which."""
     params: dict = {"handle": handle, "build": build, "name": name}
     for key, value in (("k_factor", k_factor), ("bend_table", bend_table),
-                       ("origin", origin)):
+                       ("origin", origin), ("material", material),
+                       ("thickness_mm", thickness_mm)):
         if value is not None:
             params[key] = value
     return _call("sheet_unfold", **params)
@@ -8395,7 +8418,9 @@ def sheet_refold(handle: str | None = None, flat: dict | None = None,
 
 @mcp.tool()
 def sheet_flat_export(handle: str, path: str, k_factor: float | None = None,
-                      bend_table: list | None = None) -> dict:
+                      bend_table: list | None = None,
+                      material: str | None = None,
+                      thickness_mm: float | None = None) -> dict:
     """Write the flat pattern as a LAYERED DXF — the file a laser, punch or
     press-brake shop actually quotes and cuts from. This is the deliverable the
     whole sheet-metal family exists to produce.
@@ -8407,14 +8432,16 @@ def sheet_flat_export(handle: str, path: str, k_factor: float | None = None,
     than through TechDraw — a flat pattern is not a drawing view and does not want a
     sheet frame, a scale or a title block around it. `path` must end in .dxf.
 
-    Takes the same k_factor / bend_table arguments as sheet_unfold, since the
-    outline it writes IS the development.
+    Takes the same arguments as sheet_unfold, since the outline it writes IS the
+    development — including a part recovered from its solid (an addon-built or
+    imported one), whose non-circular cut-outs go on CUT as closed polylines.
 
-    Returns {ok, path, size, layers, entities, flat_size, blank_area_mm2, bends
-    (with bend_allowance_mm, bend_deduction_mm, k_factor and k_source per bend),
-    fidelity, band_pct, warnings}."""
+    Returns {ok, path, size, layers, entities, source, flat_size, blank_area_mm2,
+    bends (with bend_allowance_mm, bend_deduction_mm, k_factor and k_source per
+    bend), fidelity, band_pct, warnings}."""
     params: dict = {"handle": handle, "path": path}
-    for key, value in (("k_factor", k_factor), ("bend_table", bend_table)):
+    for key, value in (("k_factor", k_factor), ("bend_table", bend_table),
+                       ("material", material), ("thickness_mm", thickness_mm)):
         if value is not None:
             params[key] = value
     return _call("sheet_flat_export", **params)
@@ -8423,7 +8450,9 @@ def sheet_flat_export(handle: str, path: str, k_factor: float | None = None,
 @mcp.tool()
 def sheet_check(handle: str, k_factor: float | None = None,
                 bend_table: list | None = None, min_flange_t: float | None = None,
-                hole_to_bend_t: float | None = None) -> dict:
+                hole_to_bend_t: float | None = None,
+                material: str | None = None,
+                thickness_mm: float | None = None) -> dict:
     """Press-brake manufacturability screen for a sheet part — four rules, each with
     the number it came from:
 
@@ -8445,6 +8474,10 @@ def sheet_check(handle: str, k_factor: float | None = None,
     fallback WITH an info finding saying so, rather than skipping the rule silently.
 
     min_flange_t / hole_to_bend_t: override the thresholds (multiples of thickness).
+    material / thickness_mm: for a part NOT built by the sheet tools (addon-built or
+        imported — see sheet_unfold), which is screened off its recovered bends; it
+        has no feature model to refold, so refold_collision does not apply and the
+        result carries `source` and `volume_gate` instead.
 
     fidelity='correlation' with band_pct=None — these are press-brake rules of
     thumb, thresholds for ranking and gating rather than measured predictions.
@@ -8456,7 +8489,8 @@ def sheet_check(handle: str, k_factor: float | None = None,
     params: dict = {"handle": handle}
     for key, value in (("k_factor", k_factor), ("bend_table", bend_table),
                        ("min_flange_t", min_flange_t),
-                       ("hole_to_bend_t", hole_to_bend_t)):
+                       ("hole_to_bend_t", hole_to_bend_t),
+                       ("material", material), ("thickness_mm", thickness_mm)):
         if value is not None:
             params[key] = value
     return _call("sheet_check", **params)

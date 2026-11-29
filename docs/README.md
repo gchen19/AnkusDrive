@@ -27,6 +27,7 @@ Docs fall into two kinds:
 | [`SIMULATION_NEXT.md`](SIMULATION_NEXT.md) | The normative `fidelity`/`band_pct` + escalation contract (asserted by `tests/test_cost.py`, `test_dfx.py`, `test_convection.py`), plus the Tier A/B record of why each family was built. Its own sequence is fully executed. |
 | [`CONTAINER_SUBSTRATE.md`](CONTAINER_SUBSTRATE.md) | Running the OpenFOAM-backed families (CFD, FSI, molding fill, meshbridge) inside the prebuilt solver container: `ANKUSDRIVE_SUBSTRATE=container`, the same-path scratch mount, in-container paths. |
 | [`REVIEWER_GUIDE.md`](REVIEWER_GUIDE.md) | For anyone evaluating the Claude Desktop extension, including directory reviewers: install, a `setup_status` check, three example prompts with expected results (each run as `tests/test_reviewer_scenarios.py`), the default configuration, troubleshooting. |
+| [`OCP_FIXTURES.md`](OCP_FIXTURES.md) | The two pinned Open Compute Project designs used as third-party fixtures (Discovery enclosure, Evenstar radio unit): how to fetch them, what they found, measured import scaling, and open follow-ups. |
 | [`MOLDING_FILL_SOLVER.md`](MOLDING_FILL_SOLVER.md) | Injection-molding fill/pack/cool/warp solver reference + gotchas. |
 | [`RENDERING.md`](RENDERING.md) | Render support matrix, install, limitations. |
 | [`RENDER_WORKBENCH.md`](RENDER_WORKBENCH.md) | Photoreal rendering architecture + operator guide. |

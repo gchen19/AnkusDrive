@@ -141,10 +141,19 @@ def test_a_bad_pick_is_refused_at_the_pick():
             _check("a bend on an arc is refused", False)
         except Exception as e:
             _check("a bend on an arc is refused", "straight" in str(e), str(e))
-        # a plain box is not a sheet part, however much it looks like one
+        # A plain 2 mm plate that the sheet tools did not build has no feature
+        # model, so it is developed from its SOLID (#497) and says so: a flat blank
+        # congruent to itself, no bends. It is not mistaken for a modelled part.
         box = w.call("add_primitive", kind="box", w=60, d=40, h=2)
+        flat = w.call("sheet_unfold", handle=box["handle"], build=False)
+        _check("a foreign plate is developed from its solid, and labelled so",
+               flat["source"] == "recovered_from_solid" and not flat["bends"]
+               and abs(flat["blank_area_mm2"] - 2400.0) < 1e-6
+               and flat["volume_gate"]["ok"], str(flat)[:200])
+        # a lump that is not a sheet at all is still refused
+        ball = w.call("add_primitive", kind="sphere", r=10)
         try:
-            w.call("sheet_unfold", handle=box["handle"])
+            w.call("sheet_unfold", handle=ball["handle"])
             _check("a non-sheet handle is refused", False)
         except Exception as e:
             _check("a non-sheet handle is refused", "not a sheet-metal part"
@@ -551,6 +560,73 @@ def test_dfm_check_and_sheet_check_cannot_disagree():
                                      process="cnc"))
 
 
+def test_recovery_from_the_solid_agrees_with_the_feature_model():
+    """Two unfolders, written independently, on the same part (#497).
+
+    `sheet_unfold` develops a part the sheet tools built from its bend TREE. Copy
+    that part's solid and the copy has no tree, so it is developed by walking the
+    SOLID instead. They share no geometry code — one replays features, the other
+    reads faces — so agreement between them is evidence about both."""
+    print("test_recovery_from_the_solid_agrees_with_the_feature_model")
+    with Worker() as w:
+        w.call("new_document", name="sheet_two_ways")
+        base = w.call("sheet_base", profile=[[0, 0], [80, 0], [80, 50], [0, 50]],
+                      thickness_mm=T, material="Steel-A36")
+        up = w.call("sheet_flange", handle=base["handle"],
+                    edge=_edge(w, base["handle"], x=80.0, z=0.0),
+                    length_mm=25.0, angle_deg=90.0, inner_radius_mm=R)
+        down = w.call("sheet_flange", handle=up["handle"],
+                      edge=_edge(w, up["handle"], x=0.0, z=0.0),
+                      length_mm=18.0, angle_deg=60.0, inner_radius_mm=3.0,
+                      direction="down")
+        cyl = w.call("add_primitive", kind="cylinder", r=4, h=10,
+                     placement=[30, 25, -2])
+        part = w.call("boolean_op", op="cut", base=down["handle"],
+                      tool=cyl["handle"])
+        copy = w.call("copy_shape", handle=part["handle"], placement=[0, 0, 200])
+
+        for k in (0.5, 0.33):
+            model = w.call("sheet_unfold", handle=part["handle"], k_factor=k,
+                           build=False)
+            solid = w.call("sheet_unfold", handle=copy["handle"], k_factor=k,
+                           build=False)
+            _eq(f"K={k}: one came from the model, one from the solid",
+                (model.get("source", "feature_model"), solid["source"]),
+                ("feature_model", "recovered_from_solid"))
+            _check(f"K={k}: the solid development is clean",
+                   solid["ok"] and solid["fidelity"] == "exact",
+                   str(solid["warnings"]))
+            _close(f"K={k}: same blank area", solid["blank_area_mm2"],
+                   model["blank_area_mm2"], 1e-4)
+            _close(f"K={k}: same blank length",
+                   max(solid["flat_size"]), max(model["flat_size"]), 1e-6)
+            _close(f"K={k}: same blank width",
+                   min(solid["flat_size"]), min(model["flat_size"]), 1e-6)
+            got = sorted((b["angle_deg"], b["inner_radius_mm"],
+                          round(b["bend_allowance_mm"], 6), b["span_mm"])
+                         for b in solid["bends"])
+            want = sorted((b["angle_deg"], b["inner_radius_mm"],
+                           round(b["bend_allowance_mm"], 6), b["span_mm"])
+                          for b in model["bends"])
+            _check(f"K={k}: same bends (angle, radius, allowance, span)",
+                   len(got) == len(want) == 2 and all(
+                       all(abs(x - y) < 1e-5 for x, y in zip(g, m))
+                       for g, m in zip(got, want)), f"{got} vs {want}")
+            _eq(f"K={k}: the hole comes through as one 8 mm circle",
+                [h["diameter_mm"] for h in solid["holes"]], [8.0])
+        _eq("one bend up, one down", sorted(b["direction"] for b in solid["bends"]),
+            ["down", "up"])
+        # the independent gate: at K = 0.5 the flat holds the solid's material
+        gate = solid["volume_gate"]
+        _check("volume is conserved at K = 0.5", gate["ok"]
+               and gate["error_pct"] < 1e-3, str(gate))
+        res = w.call("sheet_check", handle=copy["handle"], material="Steel-A36")
+        want = w.call("sheet_check", handle=part["handle"])
+        _eq("the press-brake screen reaches the same verdict either way",
+            (res["ok"], sorted(f["code"] for f in res["findings"])),
+            (want["ok"], sorted(f["code"] for f in want["findings"])))
+
+
 def main():
     for fn in (
         test_the_folded_solid_is_the_closed_form_solid,
@@ -567,6 +643,7 @@ def main():
         test_a_refold_collision_is_found_by_intersecting_real_solids,
         test_min_bend_radius_and_flange_are_two_sided_on_real_parts,
         test_dfm_check_and_sheet_check_cannot_disagree,
+        test_recovery_from_the_solid_agrees_with_the_feature_model,
     ):
         fn()
     print(f"\n{_PASS} passed, {_FAIL} failed")

@@ -1086,7 +1086,8 @@ def to_dxf(flat, layers=None):
     re-parsed without a library.
 
     Three layers, because a flat pattern without them is not a shop deliverable:
-    ``CUT`` carries the closed outer profile and every hole; ``BEND_UP`` and
+    ``CUT`` carries the closed outer profile, every hole and every non-circular
+    cut-out (``flat["cutouts"]``, which a part recovered from a solid has); ``BEND_UP`` and
     ``BEND_DOWN`` carry one centreline per bend, so an operator can read the fold
     direction off the print instead of inferring it. The outline is emitted with the
     R12 closed-polyline flag set, so an importer closes the profile itself rather
@@ -1112,6 +1113,8 @@ def to_dxf(flat, layers=None):
                    + _g(10, f"{hole['x']:.6f}") + _g(20, f"{hole['y']:.6f}")
                    + _g(30, "0.0")
                    + _g(40, f"{hole['diameter_mm'] / 2.0:.6f}"))
+    for loop in flat.get("cutouts", []):
+        out.append(_polyline(loop, LAYER_CUT))
     for line in flat.get("bend_lines", []):
         (x0, y0), (x1, y1) = line["points"]
         out.append(_g(0, "LINE") + _g(8, line["layer"])
