@@ -6697,15 +6697,15 @@ def dfm_check(
     pull_axis (0 = a vertical wall needing draft; <0 = a re-entrant undercut) — OR
     a live `handle`, whose per-face descriptors are read off the solid (draft vs
     the pull axis + a ray-cast undercut test + inward-chord wall sampling) and
-    scored identically (v2 Shape wiring). draft_violations are 0≤draft<min_draft_deg,
+    scored identically. One part only: an assembly handle is refused, naming its
+    parts. draft_violations are 0≤draft<min_draft_deg,
     undercut_faces are draft<0, min_wall_violations are wall_mm<min_wall_mm
     (defaults by process: injection 1.0, cnc 0.5, sheet/fdm 0.8).
 
     Sheet metal: a `handle` built by sheet_base/sheet_flange/sheet_tab/sheet_hem is
     ALSO screened against the press-brake rules (minimum bend radius by material,
-    minimum flange length, hole-to-bend distance, refold collision) with no extra
-    argument — those rules are DELEGATED to the same implementation sheet_check
-    calls, so the two tools cannot return different verdicts on one part. Pass an
+    minimum flange length, hole-to-bend distance, refold collision) — DELEGATED to
+    the implementation sheet_check calls, so the two cannot disagree. Pass an
     explicit `sheet` block {thickness_mm, material?, bends, holes?, interferences?}
     to screen bends on a part AnkusDrive did not model.
 

@@ -15299,6 +15299,10 @@ def _h_dfm_check(p):
     implementation of those rules, so dfm_check and sheet_check cannot disagree
     about the same part.
 
+    An ASSEMBLY handle is refused by name (#529, `_dfm_part_shape`): the screen is
+    one part against one pull axis and one process, and it costs three booleans per
+    face against the whole shape it is given.
+
     Args: faces OR handle/model; pull_axis ('+z'/… or [x,y,z]), process, min_wall_mm,
     min_draft_deg, sheet. Returns the dfx.dfm_check verdict (with wall_thickness_stats
     and n_faces added on the handle path, and `sheet` on the sheet-metal path)."""
@@ -15313,7 +15317,7 @@ def _h_dfm_check(p):
             "interferences": _sheet_interferences(model),
         }
     if handle and not p.get("faces"):
-        _, shape = _shape_of(handle)
+        shape = _dfm_part_shape(handle)
         pull_axis = p.get("pull_axis", "+z")
         pull = _pull_vector(pull_axis)
         min_draft = float(p.get("min_draft_deg", 1.0))
@@ -15962,6 +15966,40 @@ def _ray_hits_solid(shape, start, direction, reach):
     except Exception:
         return False
     return common.Length > 1e-6
+
+
+def _dfm_part_shape(handle):
+    """The ONE part a `dfm_check` handle names, or a refusal that says what to pass.
+
+    An assembly is not a part (#529). Its Shape is a compound of every placed part,
+    and the screen runs three OCC booleans per face against the whole shape it is
+    given: on the OCP Discovery enclosure (52 parts, 11,123 faces) that measured
+    23 s per FACE, about three days for the call, so it never answered. Screening
+    each part in turn is not the answer either: draft and undercut are relative to
+    ONE pull axis and scored for ONE process, and an enclosure's parts share
+    neither. So an assembly holding more than one part is refused, naming its parts;
+    a container holding exactly one part is that part."""
+    obj = _resolve(handle)
+    target = obj
+    if obj.isDerivedFrom("App::Link") and obj.LinkedObject is not None:
+        target = obj.LinkedObject
+    if not target.isDerivedFrom("App::Part"):
+        return _shape_of(handle)[1]
+    leaves = []
+    _leaf_world_shapes(target.Group, App.Matrix(), leaves)
+    if len(leaves) == 1:
+        return leaves[0][1]
+    label = obj.Label or obj.Name
+    if not leaves:
+        raise ValueError(f"dfm_check: assembly {label!r} holds no part to screen")
+    names = [n for n, _ in leaves]
+    shown = ", ".join(names[:12]) + (f", … (+{len(names) - 12} more)"
+                                     if len(names) > 12 else "")
+    raise ValueError(
+        f"dfm_check screens ONE part against one pull axis and process; {label!r} is "
+        f"an assembly of {len(names)} parts. Pass a part instead: register_handle("
+        f"object=<part>) then dfm_check(handle=...), once per part with that part's "
+        f"own pull_axis and process. Parts: {shown}. list_assembly_parts names them all.")
 
 
 def _dfm_face_descriptors(shape, pull, min_draft_deg=1.0):
