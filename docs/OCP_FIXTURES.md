@@ -247,9 +247,10 @@ needs the full assembly.
 - `interference_check` swallows a failed boolean as "no overlap". On the ten invalid
   A2plus shapes that can hide a clash. It should report the pairs it could not test.
 - `dfm_check` on one very large part is still slow: the screen is quadratic in face
-  count, so the 2,534-face busbar takes about 50 minutes. `optics_moldability_check`
-  and `moldability_check` share the per-face machinery and do not yet refuse an
-  assembly.
+  count, so the 2,534-face busbar takes about 50 minutes (extrapolated from 10
+  faces). `optics_moldability_check` and `moldability_check` share the per-face
+  machinery and the same limit on a large part; they refuse an assembly as
+  `dfm_check` does.
 - Solving A2plus constraints is out of scope; cached placements are used.
 - A conjugate heat-transfer run of the Evenstar heatsink housing, once component
   powers are available from a source other than the Icepak archives.

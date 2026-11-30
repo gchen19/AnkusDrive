@@ -106,7 +106,8 @@ annotated part read back as a bare solid.
   Discovery enclosure, so the call never returned. The handle is now refused at
   once, naming the assembly and the parts to pass one at a time, each with its own
   `pull_axis` and `process`. A container holding exactly one part is screened as that
-  part ([#529](https://github.com/gchen19/AnkusDrive/issues/529)).
+  part. `moldability_check` and `optics_moldability_check` share the per-face
+  routine and refuse the same way ([#529](https://github.com/gchen19/AnkusDrive/issues/529)).
 - **`interference_check` moved directly placed parts twice.** A part held directly by
   an assembly (not through a Link) had its placement applied on top of a shape that
   already carried it. Every instance of an imported assembly is placed that way: four

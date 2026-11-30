@@ -2866,6 +2866,15 @@ def test_dfm_check_refuses_an_assembly_by_name():
             assert "assembly of 3 parts" in msg and "Rack" in msg, msg
             assert all(n in msg for n in names), (names, msg)
             assert "register_handle" in msg, msg
+        # the moldability checks share the per-face routine: same refusal, own name
+        for tool, key, extra in (("moldability_check", "handle", {"alpha_per_k": 7e-5, "t_solidify_c": 100.0}),
+                                 ("optics_moldability_check", "model", {})):
+            try:
+                w.call(tool, **{key: asm["handle"]}, **extra)
+                assert False, f"{tool}: an assembly handle must be refused"
+            except Exception as e:
+                assert f"{tool} screens ONE part" in str(e) and "Rack" in str(e), str(e)
+            w.call(tool, **{key: boxes[0]["handle"]}, **extra)  # a part still answers
         # the part it was told to pass is screened as before
         one = w.call("dfm_check", handle=boxes[0]["handle"])
         assert one["n_faces"] == 6 and len(one["draft_violations"]) == 4, one

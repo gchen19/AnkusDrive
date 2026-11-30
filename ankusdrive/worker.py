@@ -15968,8 +15968,10 @@ def _ray_hits_solid(shape, start, direction, reach):
     return common.Length > 1e-6
 
 
-def _dfm_part_shape(handle):
+def _dfm_part_shape(handle, tool="dfm_check"):
     """The ONE part a `dfm_check` handle names, or a refusal that says what to pass.
+    `tool` names the caller in the message: the moldability checks share the
+    per-face routine and the same exposure.
 
     An assembly is not a part (#529). Its Shape is a compound of every placed part,
     and the screen runs three OCC booleans per face against the whole shape it is
@@ -15991,14 +15993,14 @@ def _dfm_part_shape(handle):
         return leaves[0][1]
     label = obj.Label or obj.Name
     if not leaves:
-        raise ValueError(f"dfm_check: assembly {label!r} holds no part to screen")
+        raise ValueError(f"{tool}: assembly {label!r} holds no part to screen")
     names = [n for n, _ in leaves]
     shown = ", ".join(names[:12]) + (f", … (+{len(names) - 12} more)"
                                      if len(names) > 12 else "")
     raise ValueError(
-        f"dfm_check screens ONE part against one pull axis and process; {label!r} is "
+        f"{tool} screens ONE part against one pull axis and process; {label!r} is "
         f"an assembly of {len(names)} parts. Pass a part instead: register_handle("
-        f"object=<part>) then dfm_check(handle=...), once per part with that part's "
+        f"object=<part>) then {tool}(...), once per part with that part's "
         f"own pull_axis and process. Parts: {shown}. list_assembly_parts names them all.")
 
 
@@ -16076,7 +16078,7 @@ def _h_optics_moldability_check(p):
     handle = p.get("model") or p.get("handle")
     if not handle:
         raise ValueError("optics_moldability_check needs a `model` handle")
-    _, shape = _shape_of(handle)
+    shape = _dfm_part_shape(handle, "optics_moldability_check")
     pull = _pull_vector(p.get("pull_axis", "+z"))
     min_draft = float(p.get("min_draft_deg", 1.0))
 
@@ -16118,7 +16120,7 @@ def _h_moldability_check(p):
     handle = p.get("model") or p.get("handle")
     if not handle:
         raise ValueError("moldability_check needs a `model` handle")
-    _, shape = _shape_of(handle)
+    shape = _dfm_part_shape(handle, "moldability_check")
 
     bbox = shape.BoundBox
     reach = bbox.DiagonalLength * 2.0 + 1.0
