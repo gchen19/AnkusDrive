@@ -276,6 +276,10 @@ def loop_fingerprint(loading: str) -> dict | None:
     if loading == "client_search":
         fp["client_search"] = _code_fingerprint(client_search)
         fp["search_limit"] = _code_fingerprint(search_limit)
+        # the fingerprint sees these names, not their values (#534 review). The limit and
+        # the tool name are also in the request, but the scoring regex is not.
+        fp["word"] = _WORD.pattern
+        fp["default_limit"] = CLIENT_SEARCH_LIMIT
     return fp
 
 
@@ -856,7 +860,7 @@ def test_deferred_cache_key_covers_the_loop():
     keys = {m: request_key(req, m) for m in LOADING_MODES}
     assert len(set(keys.values())) == 3 and keys["search_bm25"] == keys["search_regex"] != plain
 
-    saved = {n: g[n] for n in ("MAX_TURNS", "client_search")}
+    saved = {n: g[n] for n in ("MAX_TURNS", "client_search", "_WORD")}
     try:
         g["MAX_TURNS"] = saved["MAX_TURNS"] + 1
         assert all(request_key(req, m) != keys[m] for m in LOADING_MODES if m != "eager")
@@ -864,6 +868,9 @@ def test_deferred_cache_key_covers_the_loop():
 
         def reweighted(query, catalog, limit=None):
             return [t["name"] for t in catalog][:search_limit(limit)]
+        g["_WORD"] = re.compile(r"[a-z]+")
+        assert request_key(req, "client_search") != keys["client_search"], "the scoring regex is in the key"
+        g["_WORD"] = saved["_WORD"]
         g["client_search"] = reweighted
         assert request_key(req, "client_search") != keys["client_search"]
         assert request_key(req, "search_bm25") == keys["search_bm25"], \
