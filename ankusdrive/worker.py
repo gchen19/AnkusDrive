@@ -3440,13 +3440,203 @@ def _set_provenance_meta(doc, record):
     doc.Meta = meta
 
 
+# What open_document can IMPORT (as opposed to _INTERCHANGE_EXT, which is what the
+# save/export side can write). STL is deliberately absent: it is a triangle soup with
+# no faces, edges or solids, so nothing downstream of a handle would work on it.
+_IMPORT_EXT = {".step", ".stp", ".iges", ".igs", ".brep", ".brp"}
+# The datum clutter every imported App::Part drags in — never something a caller
+# wants listed, and on a real assembly it is most of the object count.
+_IMPORT_DATUM_TYPES = {"App::Origin", "App::Line", "App::Plane", "App::Point"}
+_IMPORT_MAX_OBJECTS = 200
+# Documents that came from an interchange file. An importer makes one object per
+# INSTANCE, so identity-by-object (right for parts AnkusDrive built) would give a
+# BOM with a row per instance; bom_extract groups these by geometry instead.
+_imported_docs = set()
+# ...and the mark that survives a save: importing 200 MB of STEP takes 40 minutes,
+# reopening the saved .FCStd takes 5 seconds, so "import once, save, reopen" is the
+# real workflow and the reopened document must still read as imported.
+_IMPORTED_META_KEY = "AnkusDriveImportedFrom"
+_INSTANCE_SUFFIX = re.compile(r"(_\d+|(?<=\D)\d{3})$")
+
+
+def _congruence_key(shape):
+    """Cheap congruence key for an imported instance: equal for copies of one
+    part, different for different parts. Placement-invariant. A mirror-image pair
+    shares it — a BOM that merges a left and a right bracket is the known cost."""
+    return (round(shape.Volume, 3), round(shape.Area, 3), len(shape.Faces),
+            len(shape.Edges), len(shape.Vertexes))
+
+
+def _import_interchange(path, ext, p):
+    """Import a STEP / IGES / BREP file into a NEW document (#498).
+
+    STEP and IGES go through FreeCAD's OCAF reader (`Import.insert`), which keeps
+    the product structure: every assembly level becomes an App::Part and every leaf
+    a Part::Feature carrying its STEP name, so the assembly tools
+    (list_assembly_parts, interference_check, bom_extract) see a real tree rather
+    than one fused lump. It runs headless — no FreeCADGui.
+
+    A real assembly holds thousands of objects, so the listing is capped at
+    `max_objects` (leaf parts and assemblies first, datum clutter never) and the
+    rest is summarised in `imported`: counts by type, the root objects to register
+    a handle on, and how long the read took."""
+    import time
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"open_document: no such file {path!r}")
+    stem = re.sub(r"\W", "_", os.path.splitext(os.path.basename(path))[0]) or "Imported"
+    if stem[0].isdigit():
+        stem = "_" + stem
+    doc = App.newDocument(stem[:60])
+    started = time.time()
+    try:
+        if ext in (".brep", ".brp"):
+            shape = Part.Shape()
+            shape.read(path)
+            obj = doc.addObject("Part::Feature", stem[:60])
+            obj.Shape = shape
+        else:
+            import Import
+            Import.insert(path, doc.Name)
+    except Exception:
+        App.closeDocument(doc.Name)
+        raise
+    doc.recompute()
+    seconds = time.time() - started
+    App.setActiveDocument(doc.Name)
+    _imported_docs.add(doc.Name)
+    meta = dict(doc.Meta)
+    meta[_IMPORTED_META_KEY] = os.path.basename(path)
+    doc.Meta = meta
+
+    objs = [o for o in doc.Objects if o.TypeId not in _IMPORT_DATUM_TYPES]
+    shaped = [o for o in objs if o.TypeId != "App::Part" and _has_part_shape(o)]
+    if not shaped:
+        App.closeDocument(doc.Name)
+        raise RuntimeError(
+            f"open_document: {path!r} imported no geometry (0 shaped objects) — "
+            "the file is empty, or holds only entities this reader skips")
+    roots = [o for o in objs if not any(
+        u.TypeId not in _IMPORT_DATUM_TYPES for u in o.InList)]
+    counts = {}
+    for o in objs:
+        counts[o.TypeId] = counts.get(o.TypeId, 0) + 1
+    limit = int(p.get("max_objects", _IMPORT_MAX_OBJECTS))
+    # assemblies first, then leaves: a truncated listing still shows the structure
+    ordered = [o for o in objs if o.TypeId == "App::Part"] + \
+        [o for o in objs if o.TypeId != "App::Part"]
+    out = {
+        "doc": doc.Name,
+        "objects": [{"name": o.Name, "type": o.TypeId, "label": o.Label}
+                    for o in ordered[:limit]],
+        "imported": {
+            "format": ext, "size": os.path.getsize(path),
+            "seconds": round(seconds, 2),
+            "object_count": len(objs), "counts": counts,
+            "parts": len(shaped),
+            "solids": sum(len(o.Shape.Solids) for o in shaped),
+            "assemblies": counts.get("App::Part", 0),
+            "roots": [{"name": o.Name, "type": o.TypeId, "label": o.Label}
+                      for o in roots[:limit]],
+        },
+    }
+    if len(ordered) > limit:
+        out["objects_truncated"] = True
+    return out
+
+
 @handler("open_document")
 def _h_open_document(p):
-    doc = App.openDocument(p["path"])
+    """Open a FreeCAD document, or IMPORT a STEP / IGES / BREP file into a new one.
+
+    A .FCStd opens natively. An interchange file is imported with its assembly
+    structure kept (see _import_interchange) and the reply gains an `imported`
+    block; register_handle on a root (or any listed object) brings it into the
+    tool surface. Anything else is refused by name rather than left to FreeCAD's
+    bare "Invalid project file ... iostream error"."""
+    path = p["path"]
+    ext = os.path.splitext(path)[1].lower()
+    if ext in _IMPORT_EXT:
+        return _import_interchange(path, ext, p)
+    if ext not in ("", ".fcstd", ".fcstd1", ".fcbak"):
+        raise ValueError(
+            f"open_document: unsupported extension {ext!r}; open a .FCStd document "
+            f"or import one of {sorted(_IMPORT_EXT)}"
+            + (" (STL is a triangle mesh with no faces or solids — convert it to "
+               "STEP in the tool that made it)" if ext == ".stl" else ""))
+    doc = App.openDocument(path)
     App.setActiveDocument(doc.Name)
-    return {
+    out = {
         "doc": doc.Name,
         "objects": [{"name": o.Name, "type": o.TypeId} for o in doc.Objects],
+    }
+    source = dict(doc.Meta).get(_IMPORTED_META_KEY)
+    if source:
+        _imported_docs.add(doc.Name)
+        out["imported_from"] = source
+    a2p = _a2plus_adopt(doc)
+    if a2p:
+        out["a2plus"] = a2p
+    return out
+
+
+_A2PLUS_VIEW = "AnkusDriveA2plusView"
+
+
+def _a2plus_source(obj):
+    """The part file an A2plus-imported object came from, as a bare stem — or None
+    when `obj` is not one. A2plus (an unbundled FreeCAD assembly addon) stores each
+    placed part as a Part::FeaturePython holding a CACHED shape and `sourceFile`,
+    the path it was imported from (as its author's OS wrote it, so both separators
+    are split on). Read off the properties; the addon is never imported."""
+    try:
+        props = obj.PropertiesList
+        if "sourceFile" not in props or "a2p_Version" not in props:
+            return None
+        src = str(obj.sourceFile or "")
+    except Exception:
+        return None
+    stem = os.path.splitext(re.split(r"[\\/]", src)[-1])[0]
+    return stem or None
+
+
+def _a2plus_adopt(doc):
+    """Make an A2plus assembly usable by the assembly tools (#497).
+
+    A2plus keeps no container: its parts sit loose in the document beside the
+    constraint objects, so there is nothing to hand list_assembly_parts,
+    bom_extract or interference_check. This groups the placed parts under one
+    App::Part (identity placement, so nothing moves) and reports it. The container
+    exists in the open document only — it is a view, and is not written back
+    unless the caller saves.
+
+    Returns None for a document with no A2plus parts, else {assembly, parts,
+    constraints, sources, invalid_shapes}. `invalid_shapes` names the parts whose
+    CACHED shape fails isValid(): A2plus fuses a multi-solid source part into one
+    solid with several shells, which OCC rejects — booleans on those are
+    unreliable, so interference results involving them should not be trusted."""
+    parts = [o for o in doc.Objects if _a2plus_source(o) and _has_part_shape(o)]
+    if not parts:
+        return None
+    view = doc.getObject(_A2PLUS_VIEW)
+    if view is None:
+        view = doc.addObject("App::Part", _A2PLUS_VIEW)
+        view.Label = "A2plus assembly (AnkusDrive view)"
+        for o in parts:
+            if not any(u.TypeId == "App::Part" for u in o.InList):
+                view.addObject(o)
+    sources = {}
+    for o in parts:
+        stem = _a2plus_source(o)
+        sources[stem] = sources.get(stem, 0) + 1
+    constraints = [o for o in doc.Objects
+                   if o.TypeId == "App::FeaturePython" and "Type" in o.PropertiesList
+                   and "Object1" in o.PropertiesList]
+    return {
+        "assembly": view.Name,
+        "parts": len(parts),
+        "constraints": len(constraints),
+        "sources": dict(sorted(sources.items())),
+        "invalid_shapes": sorted(o.Label for o in parts if not o.Shape.isValid()),
     }
 
 
@@ -7268,7 +7458,10 @@ def _world_shape(obj):
         if _has_part_shape(base):
             return base.Shape.transformed(obj.Placement.Matrix)
     if _has_part_shape(obj):
-        return obj.Shape.transformed(obj.Placement.Matrix)
+        # obj.Shape already carries obj.Placement. Applying the placement again
+        # moves the part a second time (#498) — invisible while every placed part
+        # was a Link, wrong for any directly placed feature, e.g. an imported one.
+        return obj.Shape.copy()
     return None
 
 
@@ -7278,14 +7471,22 @@ def _leaf_world_shapes(group, parent_matrix, acc, prefix=""):
     subassembly is checked leaf-by-leaf — intra-subassembly clashes count too,
     not just the merged compound."""
     for o in group:
-        m = parent_matrix.multiply(o.Placement.Matrix)
-        base = (o.LinkedObject if (o.isDerivedFrom("App::Link")
-                                   and o.LinkedObject is not None) else o)
+        is_link = o.isDerivedFrom("App::Link") and o.LinkedObject is not None
+        base = o.LinkedObject if is_link else o
         label = prefix + o.Name
+        # Each placement applies exactly ONCE (#498). A Link places its target, so
+        # link placement and target placement both count. A directly held object is
+        # its own target: an App::Part contributes its placement to its children,
+        # and a shaped feature's Shape already carries its placement — applying it
+        # again sent every instance of an imported STEP part to the wrong place.
         if base.isDerivedFrom("App::Part"):
-            _leaf_world_shapes(base.Group, m.multiply(base.Placement.Matrix),
-                               acc, prefix=label + "/")
+            m = parent_matrix.multiply(o.Placement.Matrix)
+            if is_link:
+                m = m.multiply(base.Placement.Matrix)
+            _leaf_world_shapes(base.Group, m, acc, prefix=label + "/")
         elif _has_part_shape(base):
+            m = parent_matrix.multiply(o.Placement.Matrix) if is_link \
+                else parent_matrix
             acc.append((label, base.Shape.transformed(m)))
 
 
@@ -7298,23 +7499,42 @@ def _h_interference_check(p):
     shapes = []
     _leaf_world_shapes(asm.Group, App.Matrix(), shapes)
 
+    # Broad phase (#498): two parts whose bounding boxes do not overlap cannot
+    # intersect, so only box-overlapping pairs reach the OCC boolean. Without it
+    # this is one boolean per PAIR — 7 million of them for a 3,773-part board,
+    # which never finishes. The sweep along X keeps the pairing itself near-linear.
+    # OCC's analytic box is an upper bound on the shape, so nothing is missed.
+    boxes = [s.BoundBox for _, s in shapes]
+    order = sorted(range(len(shapes)), key=lambda i: boxes[i].XMin)
     overlaps = []
-    for i in range(len(shapes)):
-        for j in range(i + 1, len(shapes)):
-            name_a, sa = shapes[i]
-            name_b, sb = shapes[j]
+    active = []
+    for i in order:
+        bi = boxes[i]
+        active = [j for j in active if boxes[j].XMax >= bi.XMin]
+        for j in active:
+            bj = boxes[j]
+            if (bj.YMax < bi.YMin or bi.YMax < bj.YMin
+                    or bj.ZMax < bi.ZMin or bi.ZMax < bj.ZMin):
+                continue
+            a, c = (i, j) if i < j else (j, i)
+            name_a, sa = shapes[a]
+            name_b, sb = shapes[c]
             try:
                 common = sa.common(sb)
                 vol = common.Volume
             except Exception:
                 vol = 0.0
             if vol > 1e-6:
-                overlaps.append({
-                    "a": name_a,
-                    "b": name_b,
-                    "interference_mm3": vol,
-                })
-    overlaps.sort(key=lambda x: -x["interference_mm3"])
+                hit = {"a": name_a, "b": name_b, "interference_mm3": vol}
+                # an imported part's Name is "Part__Feature121"; its Label is the
+                # name the designer gave it
+                for side, name in (("a_label", name_a), ("b_label", name_b)):
+                    obj = asm.Document.getObject(name.rsplit("/", 1)[-1])
+                    if obj is not None and obj.Label != obj.Name:
+                        hit[side] = obj.Label
+                overlaps.append(hit)
+        active.append(i)
+    overlaps.sort(key=lambda x: (-x["interference_mm3"], x["a"], x["b"]))
     return overlaps
 
 
@@ -7419,6 +7639,10 @@ def _h_bom_extract(p):
     consumables = {}
 
     def _add(base):
+        # A shapeless FeaturePython is bookkeeping, never a part: A2plus constraint
+        # objects ride into the group with the parts they constrain (#497).
+        if base.TypeId == "App::FeaturePython" and not _has_part_shape(base):
+            return
         fname = getattr(getattr(base, "Document", None), "FileName", "") or ""
         if fname:
             key = (fname, base.Name)
@@ -7426,8 +7650,21 @@ def _h_bom_extract(p):
         else:
             key = (None, base.Name)
             part = base.Label or base.Name
+        a2p = _a2plus_source(base)
+        if a2p:
+            # an A2plus-placed part (#497): its identity is the file it was
+            # imported from, not the assembly document it now sits in
+            key = ("a2plus", a2p.lower())
+            part = a2p
         # volume is invariant under the placement chain, so the local shape is fine
         s = base.Shape if (_has_part_shape(base)) else None
+        if (not a2p and s is not None
+                and getattr(base.Document, "Name", None) in _imported_docs):
+            # an imported instance (#498): one object per placement, so the object
+            # is not the part. Congruent geometry is.
+            key = ("geometry", _congruence_key(s))
+            part = base.Label or base.Name
+            part = _INSTANCE_SUFFIX.sub("", part) or part
         v = s.Volume if s is not None else 0.0
         row = counts.get(key)
         if row is None:
@@ -14360,6 +14597,7 @@ def _h_close_document(p):
     doc = App.getDocument(name)
     closed_object_names = {o.Name for o in doc.Objects}
     App.closeDocument(name)
+    _imported_docs.discard(name)
     # Drop any handles that pointed into the closed doc.
     invalidated = []
     for hname in list(_handles.keys()):
@@ -21623,9 +21861,44 @@ def _point_in_polygon(q, poly):
     return inside
 
 
+def _sheet_recovered(handle, p):
+    """Develop a sheet part AnkusDrive did not author (#497) from its solid.
+
+    A handle that is not in the feature-model registry — an opened .FCStd body
+    built with FreeCAD's SheetMetal addon, an imported STEP bracket — has no bend
+    tree to replay, so its flat pattern is recovered by walking one skin of the
+    solid (`ankusdrive.sheet_recover`). The addon's stored thickness / radius /
+    K-factor are read off the document WITHOUT importing the addon and held against
+    what the solid shows."""
+    from ankusdrive import sheet_recover as sr
+    obj, shape = _shape_of(handle)
+    if len(shape.Solids) != 1:
+        raise ValueError(
+            f"{handle!r} is not a sheet-metal part: it holds {len(shape.Solids)} "
+            "solids, and a flat pattern is developed from exactly one")
+    declared = sr.addon_declared(obj)
+    try:
+        flat = sr.recover(shape, thickness=p.get("thickness_mm"),
+                          k=p.get("k_factor"), material=p.get("material"),
+                          declared=declared)
+    except ValueError as exc:
+        raise ValueError(
+            f"{handle!r} is not a sheet-metal part AnkusDrive can develop: {exc}")
+    if p.get("bend_table"):
+        flat["warnings"].append(
+            "bend_table was ignored: a part recovered from its solid is developed "
+            "with one K per bend (pass k_factor)")
+        flat["ok"] = False
+    model = {"thickness": flat["thickness"], "material": flat["material"],
+             "recovered": True}
+    return model, flat
+
+
 def _sheet_flat(handle, p):
     """Develop a sheet part, folding in any holes read off its solid."""
     from ankusdrive import sheetmetal as sm
+    if handle not in _sheet_models:
+        return _sheet_recovered(handle, p)
     model = _sheet_model(handle)
     _, shape = _shape_of(handle)
     model = json.loads(json.dumps(model))
@@ -21695,6 +21968,13 @@ def _sheet_flat_solid(flat, origin=(0.0, 0.0, 0.0)):
             App.Vector(hole["x"] + ox, hole["y"] + oy, oz - flat["thickness"]),
             App.Vector(0, 0, 1))
         solid = solid.cut(drill)
+    punches = []
+    for loop in flat.get("cutouts", []):
+        ring = [App.Vector(x + ox, y + oy, oz - flat["thickness"]) for x, y in loop]
+        punches.append(Part.Face(Part.makePolygon(ring + [ring[0]])).extrude(
+            App.Vector(0, 0, flat["thickness"] * 3.0)))
+    if punches:
+        solid = solid.cut(punches)
     if not solid.isValid() or solid.Volume <= 0:
         raise RuntimeError("flat pattern did not produce a valid solid")
     return solid.removeSplitter()
@@ -21728,6 +22008,11 @@ def _h_sheet_refold(p):
         if handle is None:
             raise ValueError("sheet_refold needs `handle` or `flat`")
         model, flat = _sheet_flat(handle, p)
+        if model.get("recovered"):
+            raise ValueError(
+                f"{handle!r} was developed from its solid, not from a feature "
+                "model, so there is no bend tree to refold. Its round-trip check "
+                "is `volume_gate` in the sheet_unfold report")
         base = model["regions"][0]
         base_placement = {"origin3": base["origin3"], "e1_3": base["e1_3"],
                           "e2_3": base["e2_3"]}
@@ -21800,8 +22085,10 @@ def _h_sheet_flat_export(p):
             # write — the caller checksums and ships the file, not our intent.
             "size": os.path.getsize(path),
             "layers": list(sm.DXF_LAYERS),
-            "entities": {"polylines": 1, "circles": len(flat["holes"]),
+            "entities": {"polylines": 1 + len(flat.get("cutouts", [])),
+                         "circles": len(flat["holes"]),
                          "bend_lines": len(flat["bend_lines"])},
+            "source": flat.get("source", "feature_model"),
             "flat_size": flat["flat_size"],
             "blank_area_mm2": flat["blank_area_mm2"],
             "bends": [{"name": b["name"], "angle_deg": b["angle_deg"],
@@ -21873,6 +22160,13 @@ def _h_sheet_check(p):
     for key in ("min_flange_t", "hole_to_bend_t"):
         if p.get(key) is not None:
             kw[key] = float(p[key])
+    if model.get("recovered"):
+        # No feature model to refold, and the solid is already the folded part: a
+        # real self-collision would have failed to build it.
+        result = sm.check(model, flat=flat, interferences=[], **kw)
+        result["source"] = flat["source"]
+        result["volume_gate"] = flat["volume_gate"]
+        return result
     return sm.check(model, flat=flat, interferences=_sheet_interferences(model), **kw)
 
 

@@ -433,6 +433,15 @@ python3 tests/test_sheetmetal.py
 python3 tests/test_sheetmetal_worker.py
 
 echo
+echo "== Interchange import + assembly scaling (issue #498 — STEP/IGES/BREP import, placements, broad phase) =="
+python3 tests/test_step_import.py
+
+echo
+echo "== OCP third-party fixtures (issues #497/#498 — opt-in: scripts/fetch-ocp-fixtures.sh; skip when absent) =="
+python3 tests/test_ocp_discovery.py
+python3 tests/test_ocp_evenstar.py
+
+echo
 echo "== Inspection artifacts (issue #232 — balloons, inspection plan, AS9102-shaped FAI report) =="
 python3 tests/test_inspection.py
 python3 tests/test_inspection_worker.py
