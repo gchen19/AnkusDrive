@@ -1,5 +1,43 @@
 {
   "_doc": "Pass-rate baselines for the scheduled paid evals (.github/workflows/paid-evals.yml, #517). scripts/paid_eval_report.py fails a run when a suite's rate falls below its entry here by more than max(margin, 2 x the baseline's binomial standard error). Entries are keyed by suite, then by the full model ID that ran, so a new model generation starts with no baseline instead of being compared to the old one. Each run's job summary ends with a block built from that run: paste it under suites once its numbers look right. An entry may set its own margin. The m2 entry also records the panel (toys, conditions, trials) and only compares against a run of the same panel.",
   "margin": 0.15,
-  "suites": {}
+  "suites": {
+    "layer_a": {
+      "claude-haiku-5-5": {
+        "rate": 0.7,
+        "n": 10
+      }
+    },
+    "layer_b": {
+      "claude-haiku-5-5": {
+        "rate": 0.7143,
+        "n": 7
+      }
+    },
+    "layer_c": {
+      "claude-haiku-5-5": {
+        "rate": 0.9,
+        "n": 10
+      }
+    },
+    "layer_d": {
+      "claude-haiku-5-5": {
+        "rate": 1.0,
+        "n": 20
+      }
+    },
+    "tool_selection": {
+      "claude-haiku-5-5": {
+        "rate": 0.9683,
+        "n": 63
+      }
+    },
+    "m2": {
+      "claude-haiku-5-5": {
+        "rate": 0.9,
+        "n": 90,
+        "panel": "trials=5;bracket/partition,bracket/single,flange/partition,flange/single,kin_gearbox3/partition,kin_gearbox3/single,nslot4/partition,nslot4/single,nslot6/partition,nslot6/single,peg/partition,peg/single,tchain6/partition,tchain6/single,tchainu_r/partition,tchainu_r/single,twopin/partition,twopin/single"
+      }
+    }
+  }
 }
