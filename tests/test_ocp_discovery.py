@@ -16,7 +16,8 @@ work on the parts people actually make, not only on the ones they built themselv
   * `sheet_check` screens the same parts; `sheet_refold` refuses them plainly;
   * the enclosure's A2plus ASSEMBLY — loose parts and constraint objects, no
     container — is adopted on open, so bom_extract / interference_check /
-    bounding_box run on it, and the BOM is held against the shipped spreadsheet.
+    bounding_box run on it, and the BOM is held against the shipped spreadsheet;
+    dfm_check, a one-part screen, refuses it by name instead of never answering.
 
 Opt-in: needs `scripts/fetch-ocp-fixtures.sh discovery`. Skips (exit 0) otherwise.
 
@@ -25,6 +26,7 @@ Run: python3 tests/test_ocp_discovery.py
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -290,6 +292,28 @@ def test_a2plus_assembly(w, root):
     _check("the duplicated hinge leaf is found as a full-volume clash",
            len(dup) == 1 and abs(dup[0]["interference_mm3"] - 7456.3) < 1.0,
            str(dup))
+
+    # dfm_check (#529): the assembly's compound is 11,123 faces and the screen costs
+    # three booleans per face against all of it, so it used to outlive the 120 s
+    # call. It is a one-part, one-pull-axis screen: the assembly is refused at once,
+    # by name, and the part it says to pass is screened.
+    t0 = time.time()
+    try:
+        w.call("dfm_check", handle=asm, process="sheet")
+        _check("dfm_check refuses the assembly", False, "no error")
+    except Exception as e:
+        msg = str(e)
+        _check("dfm_check refuses the assembly, naming it and its 52 parts",
+               "assembly of 52 parts" in msg and "A2plus assembly" in msg
+               and "b_PSU_Support_001_" in msg and "register_handle" in msg, msg)
+    took = time.time() - t0
+    _check(f"...and answers at once ({took:.1f} s, was > 120 s)", took < 10.0, str(took))
+    part = w.call("register_handle", object="b_PSU_Support_001_")["handle"]
+    t0 = time.time()
+    one = w.call("dfm_check", handle=part, process="sheet")
+    _check(f"a part it names is screened: PSU_Support, 88 faces ({time.time() - t0:.1f} s)",
+           one["n_faces"] == 88 and one["wall_thickness_stats"]["n"] > 0
+           and "pass" in one, str(one)[:300])
     w.call("close_document")
 
 

@@ -2843,6 +2843,53 @@ def test_dfm_check_handle_matches_hand_built_descriptor():
         assert abs(live["wall_thickness_stats"]["mean_mm"] - 20.0) < 0.01, live
 
 
+def test_dfm_check_refuses_an_assembly_by_name():
+    # issue #529: an assembly's Shape is a compound of every placed part, and the
+    # screen costs three booleans per face against the whole of it — on a real
+    # enclosure it never answered. One pull axis and one process do not describe an
+    # assembly's parts either, so the handle is refused, naming the parts to pass.
+    with Worker() as w:
+        w.call("new_document", name="dfm_asm")
+        boxes = [w.call("add_primitive", kind="box", w=10, d=10, h=10 + i)
+                 for i in range(3)]
+        asm = w.call("make_assembly", name="Rack")
+        for i, b in enumerate(boxes):
+            w.call("add_part", assembly=asm["handle"], source={"handle": b["handle"]},
+                   placement=[30 * i, 0, 0])
+        names = [o["name"] for o in w.call("list_assembly_parts",
+                                           assembly=asm["handle"])]
+        try:
+            w.call("dfm_check", handle=asm["handle"])
+            assert False, "an assembly handle must be refused"
+        except Exception as e:
+            msg = str(e)
+            assert "assembly of 3 parts" in msg and "Rack" in msg, msg
+            assert all(n in msg for n in names), (names, msg)
+            assert "register_handle" in msg, msg
+        # the moldability checks share the per-face routine: same refusal, own name
+        for tool, key, extra in (("moldability_check", "handle", {"alpha_per_k": 7e-5, "t_solidify_c": 100.0}),
+                                 ("optics_moldability_check", "model", {})):
+            try:
+                w.call(tool, **{key: asm["handle"]}, **extra)
+                assert False, f"{tool}: an assembly handle must be refused"
+            except Exception as e:
+                assert f"{tool} screens ONE part" in str(e) and "Rack" in str(e), str(e)
+            w.call(tool, **{key: boxes[0]["handle"]}, **extra)  # a part still answers
+        # the part it was told to pass is screened as before
+        one = w.call("dfm_check", handle=boxes[0]["handle"])
+        assert one["n_faces"] == 6 and len(one["draft_violations"]) == 4, one
+        # hand-built descriptors never touch the handle, assembly or not
+        hand = w.call("dfm_check", handle=asm["handle"],
+                      faces=[{"name": "top", "draft_deg": 90.0, "wall_mm": 2.0}])
+        assert hand["pass"] is True, hand
+        # a container holding exactly one part IS that part
+        solo = w.call("make_assembly", name="Solo")
+        w.call("add_part", assembly=solo["handle"], source={"handle": boxes[1]["handle"]},
+               placement=[0, 0, 50])
+        got = w.call("dfm_check", handle=solo["handle"])
+        assert got["n_faces"] == 6 and len(got["draft_violations"]) == 4, got
+
+
 def test_tolerance_stackup_handle_matches_hand_built_chain():
     # issue #175 tolerance v2 Shape wiring: tolerance_stackup reading a LIVE
     # handle must produce the same stack a hand-built chain produces today. A

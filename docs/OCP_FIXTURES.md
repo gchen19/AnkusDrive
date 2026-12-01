@@ -122,8 +122,17 @@ involve these ten should not be trusted, and `open_document` names them.
 *Other tools on the assembly:* `bounding_box` gives 1036 × 248 × 712 mm in 0.8 s;
 `mass_properties` 12 s; `interference_check` 61 s for 52 parts and 40 hits, most of
 them the expected press-fit overlaps of clinch nuts (12.2 mm³ each) and casters.
-`dfm_check` on the whole assembly does not finish within the 120 s worker timeout;
-it is a per-part screen and should be run per part.
+
+*`dfm_check` never answered on the assembly* ([#529](https://github.com/gchen19/AnkusDrive/issues/529)).
+The handle's shape is one compound of all 52 parts, 11,123 faces, and the screen
+runs three OCC booleans per face against the whole shape it is given. That measured
+23 s per face, roughly three days for the call. It is now refused at once, naming
+the assembly and its parts. Fanning out per part was rejected: draft and undercut
+are relative to one pull axis and scored for one process, and the enclosure's parts
+share neither. It would also not have finished, because the cost of one part grows
+with the square of its face count (0.03 s per face at 104 faces, 1.2 s per face on
+the 2,534-face busbar, about 50 minutes for that part alone). A part of a few
+hundred faces is the practical size for a `dfm_check` handle.
 
 ### Evenstar (#498)
 
@@ -237,8 +246,11 @@ needs the full assembly.
 - Formed features (louvres, dimples, embosses) are reported as not developable.
 - `interference_check` swallows a failed boolean as "no overlap". On the ten invalid
   A2plus shapes that can hide a clash. It should report the pairs it could not test.
-- `dfm_check` on an assembly handle should refuse or fan out per part, instead of
-  timing out.
+- `dfm_check` on one very large part is still slow: the screen is quadratic in face
+  count, so the 2,534-face busbar takes about 50 minutes (extrapolated from 10
+  faces). `optics_moldability_check` and `moldability_check` share the per-face
+  machinery and the same limit on a large part; they refuse an assembly as
+  `dfm_check` does.
 - Solving A2plus constraints is out of scope; cached placements are used.
 - A conjugate heat-transfer run of the Evenstar heatsink housing, once component
   powers are available from a source other than the Icepak archives.
