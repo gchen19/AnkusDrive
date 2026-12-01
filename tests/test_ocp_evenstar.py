@@ -14,7 +14,8 @@ live in tests/test_step_import.py; this file runs the real designs.
   * the BOM groups an imported assembly's instances by congruent geometry;
   * a first thermal screen runs on the real RFSoC package, with every assumption
     stated — and says plainly that the bare package cannot shed its power;
-  * with ANKUSDRIVE_OCP_HEAVY=1, the full 200 MB radio-unit assembly.
+  * with ANKUSDRIVE_OCP_HEAVY=1, the full 200 MB radio-unit assembly; =2 adds its
+    hour-long interference_check.
 
 Opt-in: needs `scripts/fetch-ocp-fixtures.sh evenstar`. Skips (exit 0) otherwise.
 
@@ -162,10 +163,9 @@ def test_full_assembly(w, base):
 
     The STEP translation is about 40 minutes on one core, so it is done ONCE: the
     imported document is saved as a .FCStd beside the fixture cache and every later
-    run reopens that in seconds. `interference_check` is deliberately not run here:
-    the machined chassis encloses nearly every part, so the bounding-box broad phase
-    still leaves 29,600 candidate pairs and it does not finish in 3 hours
-    (docs/OCP_FIXTURES.md).
+    run reopens that in seconds. `interference_check` takes 54 minutes on this
+    assembly (#528; it used not to finish at all), so it has its own switch:
+    ANKUSDRIVE_OCP_HEAVY=2.
     """
     print("\n[4] the full radio unit: 200 MB of STEP")
     converted = _ocp_fixtures.root() / "converted" / "EvenStar_8T8R_ASM_OFTI.FCStd"
@@ -204,6 +204,22 @@ def test_full_assembly(w, base):
            total == 7060 and len(bom) < 1000, f"{total} in {len(bom)} rows")
     _check("BOM: the commonest part is the 0402 resistor, 2,028 of them",
            bom[0]["count"] == 2028 and "0402" in bom[0]["part"], str(bom[:2]))
+    if os.environ.get("ANKUSDRIVE_OCP_HEAVY") == "2":
+        clash = w.call("interference_check", assembly=asm, budget_s=3 * 3600.0,
+                       _timeout=8 * 3600.0)
+        summary = {k: v for k, v in clash.items() if k != "hits"}
+        _check(f"interference_check completes on 7,060 parts in "
+               f"{clash['seconds'] / 60:.0f} min (was: never), every pair tested",
+               clash["complete"] and clash["pairs_remaining"] == 0
+               and clash["untested"] == [] and clash["candidate_pairs"] > 29000,
+               str(summary))
+        top = clash["hits"][0]
+        _check(f"{len(clash['hits'])} overlaps; the largest is the chassis-top gasket, "
+               "drawn uncompressed (41,499 mm^3)",
+               800 < len(clash["hits"]) < 900
+               and abs(top["interference_mm3"] - 41499.05) < 1.0
+               and "Gasket" in top.get("a_label", "") + top.get("b_label", ""),
+               str(top))
     w.call("close_document")
 
 
@@ -217,7 +233,7 @@ def main():
         test_rfsoc_thermal_screen(w, soc)
         w.call("close_document")
         test_detailed_model(w, base, thermal_bb)
-        if os.environ.get("ANKUSDRIVE_OCP_HEAVY") == "1":
+        if os.environ.get("ANKUSDRIVE_OCP_HEAVY") in ("1", "2"):
             if _ocp_fixtures.evenstar(ASSEMBLY) is None:
                 print("\nSKIP [4]: the 200 MB assembly STEP is not materialised")
             else:
