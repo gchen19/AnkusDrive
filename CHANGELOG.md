@@ -119,6 +119,14 @@ annotated part read back as a bare solid.
   that is 7.1 million booleans and never finished. Pairs whose bounding boxes do not
   overlap are now skipped, and the same board takes about a second. Each hit also
   carries the parts' labels ([#498](https://github.com/gchen19/AnkusDrive/issues/498)).
+- **`interference_check` never finished inside a housing.** A housing's box encloses
+  every part in it, so the box filter kept 29,600 pairs on the 7,060-part Evenstar
+  unit and the call was stopped at 3 hours. A pair whose surfaces cannot meet now
+  costs no boolean, and a large part takes its small neighbours a group at a time:
+  the same assembly completes in 54 minutes with the same volumes. New `budget_s`
+  stops after about that many seconds and returns `{hits, complete, pairs_checked,
+  pairs_remaining, untested, ...}`, where `untested` names the pairs whose boolean
+  failed ([#528](https://github.com/gchen19/AnkusDrive/issues/528)).
 - **`bom_extract` gave an imported assembly one row per instance.** An importer makes
   an object per placement; congruent instances now share a row
   ([#498](https://github.com/gchen19/AnkusDrive/issues/498)).

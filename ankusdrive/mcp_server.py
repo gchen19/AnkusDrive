@@ -466,12 +466,10 @@ def save_document(path: str, visibility_hygiene: bool = True,
                   attach_provenance: bool = False) -> dict:
     """Save the active document to the given .FCStd path.
 
-    visibility_hygiene (default True): before saving, hide any object that has
-    been consumed as a producer-input (the Base/Tool of a Cut, the BaseFeature
-    of a Body, every feature inside a Body's Group, etc.). Without this the
-    re-opened doc double-renders intermediates on top of the final shape — a
-    failure mode that looks identical to broken geometry. Pass False to keep
-    explicit set_visibility overrides intact.
+    visibility_hygiene (default True): first hide objects consumed as producer
+    inputs (a Cut's Base/Tool, a Body's features); otherwise the reopened doc
+    double-renders them, which looks like broken geometry. False keeps explicit
+    set_visibility overrides.
     attach_provenance: embed this document's journal_export record (PRIVACY.md)."""
     if not attach_provenance:
         return _call("save_document", path=path, visibility_hygiene=visibility_hygiene)
@@ -1204,19 +1202,17 @@ def bounding_box(handle: str, oriented: bool = False, tight: bool = False,
     """Axis-aligned bounding box (AABB) of a shaped object, mm, world coordinates.
     A measurement: returns numbers, creates nothing.
 
-    QUIRK (#284): min/max/size are OCC's ANALYTIC box, an UPPER bound. A trimmed
+    QUIRK: min/max/size are OCC's ANALYTIC box, an UPPER bound. A trimmed
     face is boxed by its untrimmed carrier surface, so cuts through fillets,
-    chamfers, lofts or spheres can report mm of material that isn't there (a real
-    trim at X=-32.0 read -36.7). Before calling a part wrong-sized, check
-    `verified` and pass tight=True.
+    chamfers, lofts or spheres can report mm of material that isn't there. Before
+    calling a part wrong-sized, check `verified` and pass tight=True.
 
-    oriented:   also return the minimum-volume box at any orientation (OBB) under
-                "oriented" (null if unsupported). Same analytic over-estimate.
-    tight:      also tessellate and return the mesh-derived box under "tight" —
-                the trustworthy numbers. Opt-in: ~1.4s on a 200mm plate with 60
-                filleted holes.
+    oriented: also return the minimum-volume box at any orientation (OBB) under
+    "oriented" (null if unsupported). Same analytic over-estimate.
+    tight: also tessellate and return the mesh-derived box under "tight" — the
+    trustworthy numbers. Opt-in: ~1.4s on a plate with 60 filleted holes.
     deflection: mesh chord tolerance mm for tight (default diagonal/2000, floor
-                0.001).
+    0.001).
 
     Returns {min, max, size, center ([x,y,z] mm, analytic), diagonal (mm),
     oriented (null | {size, center, diagonal}), verified, tight (null |
@@ -2162,12 +2158,15 @@ def list_assembly_parts(assembly: str) -> list:
 
 
 @mcp.tool()
-def interference_check(assembly: str) -> list:
-    """Pairwise interference: compute volume of intersection between every pair
-    of parts. Returns [{a, b, interference_mm3}, ...] descending by volume.
-    Empty list = no interference.
-    """
-    return _call("interference_check", assembly=assembly)
+def interference_check(assembly: str, budget_s: float | None = None) -> list | dict:
+    """Volume of intersection between every pair of parts. Returns
+    [{a, b, interference_mm3}, ...] descending; [] = no interference.
+    budget_s: stop after ~that many seconds, returning
+    {hits, complete, pairs_remaining, untested, ...} instead."""
+    if budget_s is None:
+        return _call("interference_check", assembly=assembly)
+    return _call("interference_check", assembly=assembly, budget_s=budget_s,
+                 _timeout=2.0 * budget_s + 1800.0)
 
 
 @mcp.tool()
@@ -3290,21 +3289,20 @@ def render_capabilities() -> dict:
 def solve_capabilities() -> dict:
     """Report which P2 external solvers (CFD/MBD/topology/transient-thermal/optics)
     are usable right now — so you can pick a working solver for a *_submit family
-    instead of discovering availability by trial and error. The solver twin of
-    render_capabilities.
+    instead of finding out by trial and error. The solver twin of render_capabilities.
 
-    Takes no arguments. Resolves each solver side-effect-free: a binary by
-    ANKUSDRIVE_<SOLVER>_PATH env -> PATH -> per-OS install dirs; a pip-wheel solver by
-    importability. It executes nothing and installs nothing.
+    Resolves each solver side-effect-free: a binary by ANKUSDRIVE_<SOLVER>_PATH env
+    -> PATH -> per-OS install dirs; a pip-wheel solver by importability. Executes
+    and installs nothing.
 
-    `families[*].any_available` is the gate to trust: it means AnkusDrive can actually
-    DRIVE that family here, not just that a binary resolved. A solver that resolves
+    `families[*].any_available` is the gate to trust: AnkusDrive can actually DRIVE that
+    family here, not just resolve a binary. A solver that resolves
     but that no AnkusDrive tool can build a case for is listed under the family's
     `prepared_case_only` (with the reason on the solver entry) and does NOT set
-    `any_available` — today that is SU2, which only ever runs a `case_dir` you
-    prepared yourself (*.cfg + *.su2); every built-in CFD case mode is OpenFOAM-only.
+    `any_available` — today SU2, which only runs a `case_dir` you prepared
+    (*.cfg + *.su2); every built-in CFD case mode is OpenFOAM-only.
 
-    Returns {platform, available (sorted ready solver names), unwired,
+    Returns {platform, available (sorted ready names), unwired,
     prepared_case_only, solvers: {name: {available, kind ('binary'|'wheel'), family,
     extra, and either path/module (when available) or install_hint, plus
     prepared_case_only when nothing can build it a case}}, families: {family:
@@ -3318,7 +3316,7 @@ def solve_capabilities() -> dict:
     `cases` is where every generated solver deck is written (one managed root) and the
     retention it is held to: at most `keep` directories and `max_gb` GB, reaped
     oldest-first, never touching one younger than `grace_s` seconds. Point a user at
-    `cases.root` when they ask where a solve's files went (issue #437)."""
+    `cases.root` when they ask where a solve's files went."""
     out = _call("solve_capabilities")
     if isinstance(out, dict):
         out["toolsets"] = TOOLSETS

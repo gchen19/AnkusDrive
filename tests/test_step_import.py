@@ -16,6 +16,9 @@ exercised by tests/test_ocp_evenstar.py (opt-in).
     with a row per placement);
   * `interference_check` has a bounding-box broad phase: its cost follows the
     number of NEIGHBOURING pairs, not the square of the part count;
+  * inside a housing (#528) a pair whose surfaces cannot meet costs no boolean, a
+    large part takes its small neighbours a group at a time, and a time budget
+    returns what was checked instead of hanging;
   * what cannot be imported is refused by name.
 
 Run: python3 tests/test_step_import.py
@@ -167,6 +170,71 @@ doc.recompute()
     _check(f"401 parts checked in {elapsed:.1f}s (< 10s)", elapsed < 10.0)
 
 
+def test_housing(w):
+    print("\n[3b] parts inside a housing: no boolean unless surfaces can meet (#528)")
+    # A closed housing boxes in everything it holds, so the broad phase keeps every
+    # pair. Inside: a drilled board carrying 30 components (3 of them sunk 0.5 mm
+    # into it), one loose part floating in the cavity, and one part buried whole in
+    # the housing wall.
+    w.call("run_script", code=r"""
+import FreeCAD as App, Part
+doc = App.newDocument("Housing")
+asm = doc.addObject("App::Part", "Unit")
+def add(name, shape):
+    o = doc.addObject("Part::Feature", name)
+    o.Label = name
+    o.Shape = shape
+    asm.addObject(o)
+V = App.Vector
+add("Shell", Part.makeBox(200, 200, 40).cut(Part.makeBox(190, 190, 30, V(5, 5, 5))))
+board = Part.makeBox(180, 180, 2, V(10, 10, 8))
+for i in range(6):
+    board = board.cut(Part.makeCylinder(1.5, 2, V(20 + 30 * i, 185, 8)))
+add("Board", board)
+n = 0
+for i in range(6):
+    for j in range(5):
+        sunk = 0.5 if (i, j) in ((0, 0), (3, 2), (5, 4)) else 0.0
+        add("C%02d" % n, Part.makeBox(4, 4, 2, V(20 + 28 * i, 20 + 30 * j, 10 - sunk)))
+        n += 1
+add("Loose", Part.makeBox(3, 3, 3, V(100, 100, 25)))
+add("Buried", Part.makeBox(2, 2, 2, V(1.5, 100, 20)))
+doc.recompute()
+""")
+    root = w.call("register_handle", object="Unit")["handle"]
+    hits = w.call("interference_check", assembly=root)
+    got = sorted((h["a"], h["b"], round(h["interference_mm3"], 6)) for h in hits)
+    _check("the 3 sunk components clash with the board by 4 x 4 x 0.5 = 8 mm^3 each",
+           [g for g in got if "Board" in g[:2]]
+           == [("Board", "C00", 8.0), ("Board", "C17", 8.0), ("Board", "C29", 8.0)],
+           str(got))
+    _check("a part buried whole in the wall is its whole volume, found without a boolean",
+           ("Buried", "Shell", 8.0) in [(min(g[0], g[1]), max(g[0], g[1]), g[2])
+                                        for g in got], str(got))
+    _check("nothing else: 27 seated components, the board and a loose part are clear",
+           len(got) == 4, str(got))
+    # the same answer with one boolean per pair (batching switched off)
+    w.call("run_script", code="import sys\n"
+           "sys.modules['worker']._CLASH_BATCH_MIN_CANDIDATES = 10 ** 9\n")
+    plain = w.call("interference_check", assembly=root)
+    w.call("run_script", code="import sys\n"
+           "sys.modules['worker']._CLASH_BATCH_MIN_CANDIDATES = 16\n")
+    _check("grouped booleans give the per-pair volumes",
+           [(h["a"], h["b"]) for h in hits] == [(h["a"], h["b"]) for h in plain]
+           and all(abs(a["interference_mm3"] - b["interference_mm3"]) < 1e-6
+                   for a, b in zip(hits, plain)), f"{hits} vs {plain}"[:300])
+    full = w.call("interference_check", assembly=root, budget_s=600)
+    _check("with a budget the reply says it is complete, and how much it checked",
+           full["complete"] and full["hits"] == hits and full["pairs_remaining"] == 0
+           and full["pairs_checked"] == full["candidate_pairs"] > 30
+           and full["untested"] == [], str({k: v for k, v in full.items() if k != "hits"}))
+    cut = w.call("interference_check", assembly=root, budget_s=0)
+    _check("out of budget it says so: complete False, the pairs left, no silent hang",
+           cut["complete"] is False and cut["pairs_checked"] == 0
+           and cut["pairs_remaining"] == cut["candidate_pairs"] and cut["hits"] == [],
+           str({k: v for k, v in cut.items() if k != "hits"}))
+
+
 def test_refusals(w, tmp):
     print("\n[4] what cannot be imported is refused by name")
     stl = os.path.join(tmp, "mesh.stl")
@@ -194,6 +262,7 @@ def main():
         doc, path = test_import_keeps_structure(w, tmp)
         test_placements_apply_once(w, doc, path)
         test_broad_phase(w)
+        test_housing(w)
         test_refusals(w, tmp)
     print(f"\n{_PASS} passed, {_FAIL} failed")
     return 1 if _FAIL else 0

@@ -30,6 +30,7 @@ the pin on every run.
 python3 tests/test_ocp_discovery.py           # ~1 min
 python3 tests/test_ocp_evenstar.py            # ~20 s
 ANKUSDRIVE_OCP_HEAVY=1 python3 tests/test_ocp_evenstar.py   # + the 200 MB assembly
+ANKUSDRIVE_OCP_HEAVY=2 python3 tests/test_ocp_evenstar.py   # + its interference_check, ~1 h
 python3 tests/test_step_import.py             # no fixture needed: the regressions
 ```
 
@@ -163,7 +164,7 @@ Measured on FreeCAD 1.1.0, one core, 2026-11-27:
 | RFSoC thermal model | 188 kB | 67 | 0.2 s | 133 MB | < 0.1 s, 0 hits | 13 |
 | RFSoC detailed model | 3.6 MB | 3,773 | 6–8 s | 510 MB | 1.0 s (was: never) | 92 |
 | PAM board | 5.0 MB | 0 (4,284 surface bodies) | 2.7 s | 339 MB | — | — |
-| Full radio unit | 200 MB | 7,050 (7,060 parts, 103 assemblies, 119,466 faces) | 36–40 min | 1.1 GB at import, 4.0 GB during the BOM | **did not finish in 3 h** | 236 |
+| Full radio unit | 200 MB | 7,050 (7,060 parts, 103 assemblies, 119,466 faces) | 36–40 min | 1.1 GB at import, 4.0 GB during the BOM | 54 min, 859 hits (was: never) | 236 |
 
 **The 200 MB assembly imports, slowly, and should be imported once.** The time is
 OpenCASCADE's STEP translator, not AnkusDrive: a bare `Part.read` of the same file
@@ -178,15 +179,33 @@ On the open assembly: `list_assembly_parts` 57 s, `bounding_box` 9 s
 (459.6 × 668.3 × 300.0 mm), `mass_properties` 163 s (7,434,044 mm³ of solid),
 `bom_extract` 145 s. The commonest part is an 0402 resistor, 2,028 of them.
 
-**`interference_check` does not finish on the full unit.** Stopped at 3 hours with
-no result. The broad phase is not the problem any more; what it leaves is. The
-machined chassis bottom encloses nearly everything, so its box overlaps 6,960 of the
-7,060 parts; the two RF shields overlap about 3,360 each. In all 29,600 candidate
-pairs survive, most of them one small component against one large machined housing,
-and each is still a full OCC boolean. A box test cannot separate a part from the
-housing it sits inside. This needs a second filter (a distance or face-level test
-before the boolean), a time budget that returns the pairs checked so far, or both.
-It is an open defect, not fixed here.
+**`interference_check` on the full unit: 54 minutes, was never.** With only the
+bounding-box broad phase it was stopped at 3 hours with no result
+([#528](https://github.com/gchen19/AnkusDrive/issues/528)). The machined chassis
+bottom encloses nearly everything, so its box overlaps 6,960 of the 7,060 parts and
+29,600 candidate pairs survive. A box test cannot separate a part from the housing
+it sits inside. Two further steps make it finish:
+
+- *A middle phase.* If no face of the larger part comes near the smaller part's box,
+  their surfaces cannot cross, so the small part is either clear or buried whole,
+  and one point decides which. That settles 16,100 of the pairs with no boolean at
+  all, including every part that merely sits inside the chassis.
+- *Grouped booleans.* The 13,500 pairs left are mostly components seated on a board.
+  The main board is one solid with 24,514 faces, and a boolean against it costs
+  about 6 s however small the other part is. A large part now takes its small
+  neighbours a group at a time, one boolean against parts whose boxes are disjoint:
+  1,762 components against that board in about 11 minutes instead of about 3 hours.
+
+The result is complete: 29,599 pairs checked, none failed, 859 overlaps. 414 are
+under 1 mm³ (footprints touching), 372 are 1 to 100 mm³, and 73 are larger. The
+largest are gaskets drawn uncompressed (41,499 mm³ between the chassis top and its
+gasket) and thermal pads drawn through the components they sit on. The volumes match
+one-boolean-per-pair runs on every case compared, and the hit lists on the RFSoC
+board and the Discovery enclosure are unchanged.
+
+`budget_s` bounds the call: it stops starting booleans after that many seconds and
+returns the hits so far with `complete`, the pairs remaining, and the pairs whose
+boolean failed. A boolean already running is not interrupted.
 
 **The detailed / thermal pair.** The two RFSoC files are the same board at two levels
 of detail: 3,773 solids against 67. The simplification sits inside the detailed
@@ -244,8 +263,10 @@ needs the full assembly.
   a crease on one side only. The volume gate reports the other case; it does not
   solve it.
 - Formed features (louvres, dimples, embosses) are reported as not developable.
-- `interference_check` swallows a failed boolean as "no overlap". On the ten invalid
-  A2plus shapes that can hide a clash. It should report the pairs it could not test.
+- `interference_check` reports a failed boolean only when called with `budget_s`
+  (under `untested`); the bare list still cannot say a pair was not tested.
+- `interference_check` on the full radio unit still takes 54 minutes on one core.
+  The time is now a few dozen grouped booleans against very large parts.
 - `dfm_check` on one very large part is still slow: the screen is quadratic in face
   count, so the 2,534-face busbar takes about 50 minutes (extrapolated from 10
   faces). `optics_moldability_check` and `moldability_check` share the per-face

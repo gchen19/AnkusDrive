@@ -21,6 +21,7 @@ import math
 import os
 import re
 import sys
+import time
 import traceback
 
 # This file is launched as a bare script (`freecadcmd worker.py`), so the repo
@@ -7490,23 +7491,89 @@ def _leaf_world_shapes(group, parent_matrix, acc, prefix=""):
             acc.append((label, base.Shape.transformed(m)))
 
 
+# interference_check narrow-phase tuning (#528). A BATCH is one boolean of a large
+# part against a compound of small parts whose boxes are pairwise disjoint.
+_CLASH_BATCH_MIN_CANDIDATES = 16   # a part with fewer candidates is tested pair by pair
+_CLASH_BATCH_MIN_GROUP = 4         # a smaller group is not worth a batch
+_CLASH_BATCH_MAX_FACES = 200       # a "small" part with more faces is tested on its own
+_CLASH_BOX_EPS = 1e-4              # mm; boxes this close count as overlapping
+_CLASH_MIN_MM3 = 1e-6
+
+
+def _clash_face_boxes(shape):
+    """(n, 6) array of a shape's per-face boxes: xmin ymin zmin xmax ymax zmax."""
+    import numpy as np
+    return np.array([[b.XMin, b.YMin, b.ZMin, b.XMax, b.YMax, b.ZMax]
+                     for b in (f.BoundBox for f in shape.Faces)], dtype=float
+                    ).reshape(-1, 6)
+
+
+def _clash_faces_near(fb, box):
+    """Does any face box in `fb` overlap `box`?"""
+    e = _CLASH_BOX_EPS
+    return bool(((fb[:, 0] <= box.XMax + e) & (fb[:, 3] >= box.XMin - e)
+                 & (fb[:, 1] <= box.YMax + e) & (fb[:, 4] >= box.YMin - e)
+                 & (fb[:, 2] <= box.ZMax + e) & (fb[:, 5] >= box.ZMin - e)).any())
+
+
+def _clash_point_inside(shape, fb, pt):
+    """Is `pt` inside the material of `shape`? Exact, and cheap in the common case:
+    a point that can see out of the shape along any axis without passing a face box
+    is outside it, which settles a part sitting in an open housing half without
+    asking OCC. Only a point boxed in on all six sides reaches the classifier."""
+    e = _CLASH_BOX_EPS
+    x, y, z = pt.x, pt.y, pt.z
+    in_x = (fb[:, 0] - e <= x) & (x <= fb[:, 3] + e)
+    in_y = (fb[:, 1] - e <= y) & (y <= fb[:, 4] + e)
+    in_z = (fb[:, 2] - e <= z) & (z <= fb[:, 5] + e)
+    for blocked in ((in_y & in_z & (fb[:, 3] >= x)), (in_y & in_z & (fb[:, 0] <= x)),
+                    (in_x & in_z & (fb[:, 4] >= y)), (in_x & in_z & (fb[:, 1] <= y)),
+                    (in_x & in_y & (fb[:, 5] >= z)), (in_x & in_y & (fb[:, 2] <= z))):
+        if not blocked.any():
+            return False
+    return any(sol.isInside(pt, 1e-7, False) for sol in shape.Solids)
+
+
+def _clash_boxes_disjoint(a, b):
+    m = 10 * _CLASH_BOX_EPS
+    return (a.XMax + m < b.XMin or b.XMax + m < a.XMin
+            or a.YMax + m < b.YMin or b.YMax + m < a.YMin
+            or a.ZMax + m < b.ZMin or b.ZMax + m < a.ZMin)
+
+
+def _clash_box_within(inner, outer):
+    e = _CLASH_BOX_EPS
+    return (outer.XMin - e <= inner.XMin and inner.XMax <= outer.XMax + e
+            and outer.YMin - e <= inner.YMin and inner.YMax <= outer.YMax + e
+            and outer.ZMin - e <= inner.ZMin and inner.ZMax <= outer.ZMax + e)
+
+
 @handler("interference_check")
 def _h_interference_check(p):
     """Pairwise interference: compute volume of intersection between every pair of
     parts in the assembly (flattened to leaves through any subassemblies). Returns
-    overlapping pairs ordered by descending interference volume."""
+    overlapping pairs ordered by descending interference volume.
+
+    budget_s (optional): stop starting new booleans after this many seconds and
+    return {hits, complete, candidate_pairs, pairs_checked, pairs_remaining,
+    untested, seconds} instead of the bare list. `untested` names the pairs whose
+    boolean FAILED, which the bare list cannot say. A boolean already running is not
+    interrupted, so the call can overrun the budget by one boolean."""
     asm = _resolve(p["assembly"])
+    budget = p.get("budget_s")
+    budget = float(budget) if budget is not None else None
+    started = time.time()
     shapes = []
     _leaf_world_shapes(asm.Group, App.Matrix(), shapes)
 
     # Broad phase (#498): two parts whose bounding boxes do not overlap cannot
-    # intersect, so only box-overlapping pairs reach the OCC boolean. Without it
-    # this is one boolean per PAIR — 7 million of them for a 3,773-part board,
-    # which never finishes. The sweep along X keeps the pairing itself near-linear.
-    # OCC's analytic box is an upper bound on the shape, so nothing is missed.
+    # intersect, so only box-overlapping pairs go further. Without it this is one
+    # boolean per PAIR — 7 million of them for a 3,773-part board, which never
+    # finishes. The sweep along X keeps the pairing itself near-linear. OCC's
+    # analytic box is an upper bound on the shape, so nothing is missed.
     boxes = [s.BoundBox for _, s in shapes]
     order = sorted(range(len(shapes)), key=lambda i: boxes[i].XMin)
-    overlaps = []
+    candidates = []
     active = []
     for i in order:
         bi = boxes[i]
@@ -7516,26 +7583,148 @@ def _h_interference_check(p):
             if (bj.YMax < bi.YMin or bi.YMax < bj.YMin
                     or bj.ZMax < bi.ZMin or bi.ZMax < bj.ZMin):
                 continue
-            a, c = (i, j) if i < j else (j, i)
-            name_a, sa = shapes[a]
-            name_b, sb = shapes[c]
-            try:
-                common = sa.common(sb)
-                vol = common.Volume
-            except Exception:
-                vol = 0.0
-            if vol > 1e-6:
-                hit = {"a": name_a, "b": name_b, "interference_mm3": vol}
-                # an imported part's Name is "Part__Feature121"; its Label is the
-                # name the designer gave it
-                for side, name in (("a_label", name_a), ("b_label", name_b)):
-                    obj = asm.Document.getObject(name.rsplit("/", 1)[-1])
-                    if obj is not None and obj.Label != obj.Name:
-                        hit[side] = obj.Label
-                overlaps.append(hit)
+            candidates.append((i, j) if i < j else (j, i))
         active.append(i)
+
+    overlaps = []
+    untested = []
+    checked = 0
+
+    def _out_of_time():
+        return budget is not None and time.time() - started > budget
+
+    def _record(a, c, vol):
+        if vol <= _CLASH_MIN_MM3:
+            return
+        if a > c:
+            a, c = c, a
+        name_a, name_b = shapes[a][0], shapes[c][0]
+        hit = {"a": name_a, "b": name_b, "interference_mm3": vol}
+        # an imported part's Name is "Part__Feature121"; its Label is the name the
+        # designer gave it
+        for side, name in (("a_label", name_a), ("b_label", name_b)):
+            obj = asm.Document.getObject(name.rsplit("/", 1)[-1])
+            if obj is not None and obj.Label != obj.Name:
+                hit[side] = obj.Label
+        overlaps.append(hit)
+
+    def _pair(a, c):
+        try:
+            _record(a, c, shapes[a][1].common(shapes[c][1]).Volume)
+        except Exception as e:
+            lo, hi = (a, c) if a < c else (c, a)
+            untested.append({"a": shapes[lo][0], "b": shapes[hi][0],
+                             "error": str(e)[:200]})
+
+    # Middle phase (#528). A housing's box encloses everything inside it, so the
+    # broad phase cannot separate a part from the housing it sits in: 29,600 pairs
+    # survive on the 7,060-part Evenstar unit, most of them one small component
+    # against one large machined part. But if NO FACE of the larger part comes near
+    # the smaller part's box, their surfaces cannot cross, and the smaller part is
+    # then either wholly outside the larger one's material (no interference) or
+    # wholly inside it (its whole volume). One point decides which, exactly.
+    try:
+        import numpy  # noqa: F401
+        have_numpy = True
+    except Exception:
+        have_numpy = False
+    n_faces = {}
+    face_boxes = {}
+
+    def _faces(i):
+        if i not in n_faces:
+            n_faces[i] = len(shapes[i][1].Faces)
+        return n_faces[i]
+
+    by_big = {}
+    remaining = len(candidates)
+    for a, c in candidates:
+        if _out_of_time():
+            break
+        big, small = (a, c) if _faces(a) >= _faces(c) else (c, a)
+        if not have_numpy:
+            by_big.setdefault(big, []).append(small)
+            continue
+        if big not in face_boxes:
+            face_boxes[big] = _clash_face_boxes(shapes[big][1])
+        fb = face_boxes[big]
+        if _clash_faces_near(fb, boxes[small]):
+            by_big.setdefault(big, []).append(small)
+            continue
+        try:
+            vol = 0.0
+            if shapes[big][1].Solids:
+                for sol in shapes[small][1].Solids:
+                    if _clash_point_inside(shapes[big][1], fb, sol.Vertexes[0].Point):
+                        vol += sol.Volume
+            _record(big, small, vol)
+        except Exception as e:
+            lo, hi = (big, small) if big < small else (small, big)
+            untested.append({"a": shapes[lo][0], "b": shapes[hi][0],
+                             "error": str(e)[:200]})
+        checked += 1
+        remaining -= 1
+
+    # Narrow phase. What is left really does need a boolean, and a boolean against
+    # a 24,514-face circuit board costs seconds however small the other part is.
+    # So a large part with many small candidates takes them a GROUP at a time: one
+    # boolean against a compound of parts whose boxes are pairwise disjoint, each
+    # resulting piece then belonging to the one part whose box holds it. Same
+    # volumes, one pass over the large part instead of hundreds.
+    for big in sorted(by_big):
+        smalls = by_big[big]
+        groups = []
+        if len(smalls) >= _CLASH_BATCH_MIN_CANDIDATES:
+            for sm in sorted(smalls, key=lambda q: (boxes[q].XMin, q)):
+                if _faces(sm) > _CLASH_BATCH_MAX_FACES or not shapes[sm][1].Solids:
+                    continue
+                for g in groups:
+                    if all(_clash_boxes_disjoint(boxes[sm], boxes[o]) for o in g):
+                        g.append(sm)
+                        break
+                else:
+                    groups.append([sm])
+            groups = [g for g in groups if len(g) >= _CLASH_BATCH_MIN_GROUP]
+        grouped = {sm for g in groups for sm in g}
+        for g in groups:
+            if _out_of_time():
+                break
+            try:
+                common = shapes[big][1].common(
+                    Part.makeCompound([shapes[sm][1] for sm in g]))
+                vols = {}
+                for piece in common.Solids:
+                    if piece.Volume <= _CLASH_MIN_MM3:
+                        continue
+                    owners = [sm for sm in g
+                              if _clash_box_within(piece.BoundBox, boxes[sm])]
+                    if len(owners) != 1:
+                        raise RuntimeError("piece not attributable")
+                    vols[owners[0]] = vols.get(owners[0], 0.0) + piece.Volume
+                for sm, vol in vols.items():
+                    _record(big, sm, vol)
+            except Exception:
+                # never guess: fall back to one boolean per pair for this group
+                for sm in g:
+                    _pair(big, sm)
+            checked += len(g)
+            remaining -= len(g)
+        for sm in smalls:
+            if sm in grouped:
+                continue
+            if _out_of_time():
+                break
+            _pair(big, sm)
+            checked += 1
+            remaining -= 1
+
     overlaps.sort(key=lambda x: (-x["interference_mm3"], x["a"], x["b"]))
-    return overlaps
+    if budget is None:
+        return overlaps
+    return {"hits": overlaps, "complete": remaining == 0,
+            "candidate_pairs": len(candidates), "pairs_checked": checked,
+            "pairs_remaining": remaining, "untested": untested,
+            "seconds": round(time.time() - started, 1)}
 
 
 # --- orderable standard parts (issue #234) ------------------------------------
