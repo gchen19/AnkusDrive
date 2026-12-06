@@ -20,6 +20,10 @@ What it proves that a pure-core test cannot:
     the manifest AND into the title block that renders on the sheet;
   * the RFQ flavour adds quantity breaks and drops the internal-only inspection
     package;
+  * `ok` is the verification's verdict, not a constant: a package whose bytes do
+    not match its manifest returns ok=False, and the write is staged so that
+    failure leaves out_dir exactly as it was; a file in out_dir the manifest would
+    not list is flagged; the ECO stamp on the live document is reported, unsaved;
   * two worker processes (two workspaces) calling items_new at once get distinct
     part numbers and leave items.json valid.
 
@@ -344,6 +348,124 @@ def test_an_obsolete_item_refuses_even_as_a_draft():
                     ["not_releasable"])
 
 
+# --- writing: verification decides ok; out_dir only ever holds a whole package -
+
+# Runs inside the worker (run_script): make every STEP the release writes reach the
+# disk with one bit flipped — a write that went wrong, which verification must
+# catch. Tolerant of the pre-fix code, where there is no _write_synced to wrap: the
+# patch is then inert, and the test fails on what it is about — that code returned
+# a constant ok=True and wrote straight into out_dir, with no `committed` at all.
+_CORRUPT_STEP_WRITES = """
+import ankusdrive.release as _r
+_real = getattr(_r, "_write_synced", None)
+_r._test_real_write_synced = _real
+if _real is not None:
+    def _corrupt(path, data, _real=_real):
+        if path.endswith(".step"):
+            data = data[:-1] + bytes([data[-1] ^ 1])
+        _real(path, data)
+    _r._write_synced = _corrupt
+__result__ = _real is not None
+"""
+
+_RESTORE_WRITES = """
+import ankusdrive.release as _r
+if getattr(_r, "_test_real_write_synced", None) is not None:
+    _r._write_synced = _r._test_real_write_synced
+__result__ = True
+"""
+
+
+def _snapshot(d):
+    if not os.path.isdir(d):
+        return None
+    return {n: Path(d, n).read_bytes() for n in sorted(os.listdir(d))}
+
+
+def test_a_release_whose_verification_fails_is_not_ok():
+    print("test_a_release_whose_verification_fails_is_not_ok")
+    with tempfile.TemporaryDirectory() as td:
+        with Worker() as w:
+            registry, _pn, page = _fixture(w, "rel_badwrite", td)
+            existing = os.path.join(td, "pkg")
+            good = w.call("release_package", registry=registry, item="plate",
+                          out_dir=existing, kinds=KINDS, process="prismatic")
+            _check("a good package first", good["ok"], good["problems"])
+            before = _snapshot(existing)
+
+            fresh = os.path.join(td, "fresh")
+            w.call("run_script", code=_CORRUPT_STEP_WRITES)
+            try:
+                over = w.call("release_package", registry=registry, item="plate",
+                              out_dir=existing, kinds=KINDS, process="prismatic")
+                new = w.call("release_package", registry=registry, item="plate",
+                             out_dir=fresh, kinds=KINDS, process="prismatic")
+            finally:
+                w.call("run_script", code=_RESTORE_WRITES)
+
+            for label, res in (("over an existing package", over),
+                               ("into a new directory", new)):
+                # used to be a hard-coded ok=True next to a verify that said False
+                _eq(f"ok is False when verification fails ({label})",
+                    res["ok"], False)
+                _eq(f"the problem says why ({label})",
+                    [p["code"] for p in res.get("problems", [])], ["verify_failed"])
+                _eq(f"nothing was committed ({label})", res.get("committed"), False)
+                _eq(f"and no files are claimed ({label})", res["files"], [])
+            # the interrupted write left out_dir exactly as it was
+            _eq("the earlier package is byte-for-byte untouched",
+                _snapshot(existing), before)
+            _eq("the new directory was never created", _snapshot(fresh), None)
+            _eq("no staging directory is left beside them",
+                sorted(n for n in os.listdir(td) if n.startswith(".")), [])
+
+            # with the writes healthy again the same call goes through
+            ok = w.call("release_package", registry=registry, item="plate",
+                        out_dir=fresh, kinds=KINDS, process="prismatic")
+            _check("a healthy write publishes", ok["ok"] and ok["committed"],
+                   ok["problems"])
+
+
+def test_a_stale_file_in_out_dir_is_flagged():
+    print("test_a_stale_file_in_out_dir_is_flagged")
+    with tempfile.TemporaryDirectory() as td:
+        with Worker() as w:
+            registry, pn, page = _fixture(w, "rel_stale", td)
+            out = os.path.join(td, "pkg")
+            first = w.call("release_package", registry=registry, item="plate",
+                           out_dir=out, kinds=KINDS, process="prismatic")
+            _check("the first package is cut", first["ok"], first["problems"])
+
+            # re-releasing the same thing into its own directory is fine ...
+            same = w.call("release_package", registry=registry, item="plate",
+                          out_dir=out, kinds=KINDS, process="prismatic")
+            _check("a re-release over itself is accepted", same["ok"],
+                   same["problems"])
+
+            # ... but a file the new manifest will not list is not: here, the
+            # same revision re-cut WITHOUT the DXF, which leaves the old DXF behind
+            # looking like part of the package
+            dxf = next(f["name"] for f in first["files"]
+                       if f["kind"] == "drawing_dxf")
+            before = _snapshot(out)
+            narrower = [k for k in KINDS if k != "drawing_dxf"]
+            res = w.call("release_package", registry=registry, item="plate",
+                         out_dir=out, kinds=narrower, process="prismatic")
+            _eq("refused", res["ok"], False)
+            _eq("for the stale file", [p["code"] for p in res["problems"]],
+                ["unlisted_files"])
+            _eq("naming it", res["problems"][0]["actual"], [dxf])
+            _eq("and out_dir was not touched", _snapshot(out), before)
+
+            # and verify_package itself flags a stray file in a shipped package
+            Path(out, f"{pn}_X_notes.txt").write_text("stray", encoding="utf-8")
+            manifest = json.loads(Path(first["manifest_path"]).read_text(
+                encoding="utf-8"))
+            ver = rel.verify_package(manifest, out)
+            _eq("verification fails on an unlisted file", ver["ok"], False)
+            _eq("and names it", ver["unlisted"], [f"{pn}_X_notes.txt"])
+
+
 # --- the registry under two workspaces ----------------------------------------
 
 def test_two_workers_allocating_at_once_get_distinct_part_numbers():
@@ -497,6 +619,29 @@ def test_releasing_after_apply_change_stamps_the_eco():
             _check("every file is now named for rev B",
                    all("_B" in f["name"] for f in res["files"]),
                    [f["name"] for f in res["files"]])
+
+            # The stamp changed the LIVE document and nothing saved it: the result
+            # has to say so, or the caller cannot know the document is now dirty
+            # (it used to be a silent, unrecorded in-memory edit).
+            changes = res["document_changes"]
+            _eq("the title-block stamp is reported",
+                [(c["page"], c["field"], c["before"], c["after"], c["saved"])
+                 for c in changes],
+                [("Page", "eco", None, "ECO-0007", False)])
+            _check("naming the document it changed",
+                   all(c["document"] for c in changes), changes)
+            # ... and the stamp is NOT a manifest field, so re-releasing (block
+            # already stamped, nothing to change) stays byte-identical
+            again_dir = os.path.join(td, "pkg_again")
+            again = w.call("release_package", registry=registry, item="plate",
+                           out_dir=again_dir, kinds=KINDS, eco="ECO-0007",
+                           process="prismatic")
+            _check("the re-release passes", again["ok"], again["problems"])
+            _eq("and changes nothing in the document this time",
+                again["document_changes"], [])
+            for name in sorted(os.listdir(out)):
+                _eq(f"still byte-identical: {name}", _read(out, name),
+                    _read(again_dir, name))
 
 
 def test_the_eco_defaults_to_the_items_metadata():
@@ -661,6 +806,8 @@ def main():
         test_a_material_disagreement_refuses,
         test_an_unballooned_print_refuses_an_inspection_package,
         test_an_obsolete_item_refuses_even_as_a_draft,
+        test_a_release_whose_verification_fails_is_not_ok,
+        test_a_stale_file_in_out_dir_is_flagged,
         test_two_workers_allocating_at_once_get_distinct_part_numbers,
         test_draft_marks_every_artifact_not_just_the_drawing,
         test_a_real_release_carries_no_mark_anywhere,

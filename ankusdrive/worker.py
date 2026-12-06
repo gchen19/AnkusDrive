@@ -21450,9 +21450,13 @@ def _h_baseline_verify(p):
 # Two structural rules the code below enforces literally:
 #   * NOTHING is written until release_gate passes. A refused release must not
 #     leave a half-populated directory a build script could mistake for a package.
-#   * Every artifact is produced into a scratch directory first and only moved into
-#     out_dir once the whole set exists, so an exporter that blows up half way
-#     through does not leave a partial bundle either.
+#   * Every artifact is produced in memory (via a scratch directory for the
+#     exporters that only write files), then the whole set is STAGED beside out_dir,
+#     verified against its manifest, and only then published into out_dir
+#     (release.write_package). An exporter that blows up half way, a staged file
+#     that fails verification, or a crash mid-write never leaves a partial bundle
+#     in out_dir — and an out_dir already holding files the new manifest would not
+#     list is refused, because verify_package now treats those as a failure too.
 
 
 def _release_pages(doc, refs):
@@ -21567,11 +21571,23 @@ def _h_release_package(p):
     all) are scrubbed to a fixed epoch, so a re-released package is diffable by
     checksum.
 
+    Writing: the package is staged in a directory beside out_dir, verified there,
+    and only then published (a new out_dir is one atomic rename; an existing one
+    has its files replaced, manifest last). An out_dir that already holds files the
+    new manifest does not list is refused before anything is written
+    (`unlisted_files`) — a stale artifact from an earlier revision would otherwise
+    sit in the package looking like part of it.
+
     Returns {ok, dir, item, part_number, rev, lifecycle, eco, draft, flavor, kinds,
     dropped_kinds, implied_kinds, pages, files:[{name,kind,bytes,blake2b}],
-    manifest, manifest_path, verify, problems}. ok=False means the gate refused and
-    NOTHING was written — `problems` carries a code, a reason, and expected/actual
-    for every disagreement."""
+    manifest, manifest_path, committed, verify, document_changes, problems}.
+    ok=False means the gate refused, or verification failed, and `problems`
+    carries a code, a reason, and expected/actual for every disagreement; unless
+    `committed` is True, NOTHING in out_dir was changed. ok is True only when the
+    gate passed AND verify_package passed on the published directory.
+    `document_changes` lists the ECO title-block stamps made in the live document
+    ({document, page, field, before, after, saved: False}) — unsaved;
+    save_document persists them."""
     import shutil
     import tempfile
 
@@ -21615,7 +21631,8 @@ def _h_release_package(p):
                 "item": item_id, "part_number": ident["part_number"],
                 "rev": ident["rev"], "lifecycle": ident["lifecycle"],
                 "eco": ident["eco"], "draft": draft,
-                "flavor": "rfq" if p.get("rfq") else "release"}
+                "flavor": "rfq" if p.get("rfq") else "release",
+                "committed": False, "document_changes": []}
 
     watermark = verdict["watermark"]
     pn, rev = ident["part_number"], ident["rev"]
@@ -21624,10 +21641,27 @@ def _h_release_package(p):
     # into the title block, so the print names the same change order the manifest
     # does. Only onto a block that already exists — an absent title block is a gate
     # failure above, never something we quietly invent.
+    #
+    # The stamp lands in the LIVE document and is deliberately kept there rather
+    # than applied to a throwaway copy: the shipped print names the ECO, so a
+    # source drawing that did not would disagree with what the vendor holds, and
+    # the next release would have to stamp it all over again. But it is NOT saved
+    # — a release writes its package, never the user's .FCStd behind their back —
+    # so the result says so in `document_changes` (document, page, field,
+    # before, after, saved=False): the caller knows the document is now modified
+    # and that save_document is what persists the stamp. It is reported in the
+    # result only, not in the manifest: a second release of the same revision
+    # finds the block already stamped and changes nothing, and a manifest that
+    # recorded the difference would break the byte-identical re-release.
+    document_changes = []
     if ident["eco"]:
         for pg in pages:
             fields = _page_title_fields(pg)
             if fields is not None and fields.get("eco") != ident["eco"]:
+                document_changes.append({
+                    "document": doc.Name, "page": pg.Name, "field": "eco",
+                    "before": fields.get("eco"), "after": ident["eco"],
+                    "saved": False})
                 fields = dict(fields)
                 fields["eco"] = ident["eco"]
                 _stamp_title_block(pg, fields)
@@ -21732,27 +21766,30 @@ def _h_release_package(p):
         ident, [_rel.describe_file(n, k, d) for n, k, d in blobs],
         kinds=kinds, draft=draft, rfq=rfq_block, pages=[pg.Name for pg in pages],
         dropped=resolved["dropped"], implied=resolved["implied"])
-    man_name = _rel.artifact_name(pn, rev, _rel.MANIFEST_JSON)
-
-    os.makedirs(out_dir, exist_ok=True)
-    for name, _kind, data in blobs:
-        with open(os.path.join(out_dir, name), "wb") as f:
-            f.write(data)
-    man_path = os.path.join(out_dir, man_name)
-    with open(man_path, "w", encoding="utf-8") as f:
-        f.write(_rel.serialize_manifest(manifest))
+    # Stage beside out_dir, verify the stage, publish (atomically where the
+    # platform allows), then verify what landed — release.write_package. ok is the
+    # verification's verdict, not a constant: a package whose bytes do not match
+    # its own manifest, or whose directory also holds files the manifest does not
+    # list, is not a release, and it says so in `problems`.
+    written = _rel.write_package(out_dir, blobs, manifest)
 
     return {
-        "ok": True, "problems": [], "dir": out_dir, "item": item_id,
+        "ok": written["ok"], "problems": written["problems"], "dir": out_dir,
+        "item": item_id,
         "part_number": pn, "rev": rev, "lifecycle": ident["lifecycle"],
         "eco": ident["eco"], "material": ident["material"], "draft": draft,
         "watermark": watermark, "flavor": manifest["flavor"], "kinds": kinds,
         "dropped_kinds": resolved["dropped"], "implied_kinds": resolved["implied"],
-        "pages": [pg.Name for pg in pages], "files": manifest["files"],
-        "manifest": manifest, "manifest_path": man_path,
-        # self-check: re-read what we just wrote so the manifest can never claim a
+        "pages": [pg.Name for pg in pages],
+        # files are claimed only once they are really in out_dir, exactly like
+        # the gate refusal above
+        "files": manifest["files"] if written["committed"] else [],
+        "manifest": manifest, "manifest_path": written["manifest_path"],
+        "committed": written["committed"],
+        # self-check: re-read what was written so the manifest can never claim a
         # checksum the bytes on disk don't have
-        "verify": _rel.verify_package(manifest, out_dir),
+        "verify": written["verify"],
+        "document_changes": document_changes,
     }
 # --- sheet metal (issue #230) -------------------------------------------------
 #

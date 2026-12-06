@@ -202,6 +202,29 @@ annotated part read back as a bare solid.
 - **`bom_extract` gave an imported assembly one row per instance.** An importer makes
   an object per placement; congruent instances now share a row
   ([#498](https://github.com/gchen19/AnkusDrive/issues/498)).
+- **`release_package` returned `ok: true` even when its own verification failed.**
+  `ok` was a constant next to a `verify` block that could say the opposite. It is
+  now true only when the gate passes AND the written package verifies, with the
+  failure in `problems`. The package is also staged in a directory beside `out_dir`,
+  verified there, and only then published: a new `out_dir` is one rename, an existing
+  one has its files replaced with the manifest last, and a failure rolls back, so a
+  crash or a failed check no longer leaves a half-written release in `out_dir`. New
+  result keys: `committed` (whether `out_dir` now holds the new package) and
+  `document_changes`.
+- **A release into a directory holding an earlier release's files passed.**
+  `verify_package` checked only the files the manifest lists, so last revision's
+  drawing, or a kind this release no longer ships, sat in the package looking like
+  part of it. `verify_package` now reports such files as `unlisted` and fails, and
+  `release_package` refuses an `out_dir` that already holds any, writing nothing
+  (`unlisted_files`). Re-releasing the same item and revision into its own directory
+  still works; otherwise release into a new or empty directory.
+- **The ECO title-block stamp was an unrecorded edit to the open document.**
+  `release_package` stamps the ECO into the live title block, so the source print
+  agrees with the one shipped, but it neither saved nor reported the edit. The stamp
+  stays, still unsaved, and `document_changes` now lists each one (`document`,
+  `page`, `field`, `before`, `after`, `saved: false`); `save_document` persists it.
+  It is kept out of the manifest, so a re-release stays byte-identical. The manifest
+  is now written with `\n` line endings on every platform (Windows wrote `\r\n`).
 - **Two workspaces could hand out the same part number, and a crash could empty
   `items.json`.** `items_new`, `lifecycle_transition`, `lifecycle_apply_change`,
   `family_materialize` and `scaffold_project` rewrote the registry with a plain

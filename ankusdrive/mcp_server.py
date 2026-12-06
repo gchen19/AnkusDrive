@@ -8189,7 +8189,11 @@ def release_package(registry: str, item: str, out_dir: str,
         check that it and the model describe the same thing.
 
     A refused release writes NOTHING — no half-populated directory a build script
-    could mistake for a package.
+    could mistake for a package. A passing one is staged beside out_dir, verified
+    against its manifest there, and only then published (manifest last), so a
+    failed verification or a crash leaves out_dir as it was. An out_dir that already
+    holds files the new manifest would not list (an earlier revision's, a dropped
+    kind's) is refused with `unlisted_files`: release into a new or empty directory.
 
     registry / item: the items.json sidecar and the item id being released.
     out_dir: where the bundle is written (created if absent).
@@ -8203,7 +8207,9 @@ def release_package(registry: str, item: str, out_dir: str,
         ratios, not the dollars) and drops internal-only artifacts (the inspection
         package, which states your acceptance criteria).
     eco: the change order this release is cut under; defaults to the item's
-        metadata.eco. Stamped into the manifest AND the title block's REV cell.
+        metadata.eco. Stamped into the manifest AND the title block's REV cell —
+        in the live document, unsaved; `document_changes` lists each stamp, and
+        save_document persists them.
     pages: page handles/names/labels (default: every page in the document).
     handle / object: the geometry to export (default: the first page's main view
         source — literally the solid the drawing dimensions).
@@ -8219,9 +8225,12 @@ def release_package(registry: str, item: str, out_dir: str,
 
     Returns {ok, dir, item, part_number, rev, lifecycle, eco, material, draft,
     watermark, flavor, kinds, dropped_kinds, implied_kinds, pages,
-    files:[{name, kind, bytes, blake2b}], manifest, manifest_path, verify,
-    problems}. ok=False means the gate refused and nothing was written; each
-    problem carries {code, where, field, expected, actual, reason}."""
+    files:[{name, kind, bytes, blake2b}], manifest, manifest_path, committed,
+    verify:{ok, checked, missing, mismatched, unlisted},
+    document_changes:[{document, page, field, before, after, saved}], problems}.
+    ok is True only when the gate passed AND the written package verified;
+    ok=False with committed=False means out_dir was not touched. Each problem
+    carries {code, where, field, expected, actual, reason}."""
     params: dict = {"registry": registry, "item": item, "out_dir": out_dir,
                     "draft": draft, "rfq": rfq, "process": process,
                     "recursive": recursive, "cost_process": cost_process}
