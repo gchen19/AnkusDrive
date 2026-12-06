@@ -384,7 +384,8 @@ def worker_test_a_changed_shape_fails_replay_an_identical_one_passes():
         assert "geometry" not in box and "geometry" not in cut, "tool results are unchanged"
 
         out = replay.export(entries)
-        assert out["script"].count("s.geometry(") == 3, out["script"]   # box, cylinder, cut
+        body = out["script"].split("with Session() as s:", 1)[1]
+        assert body.count("s.geometry({") == 3, out["script"]   # box, cylinder, cut
         rc, log = _replay(out["script"], out_dir, "same")
         assert rc == 0, f"an identical replay must pass:\n{log}\n--- script ---\n{out['script']}"
 
