@@ -391,12 +391,12 @@ def session_transcript(workspace: str | None = None, include_read_only: bool = F
                        provenance: bool = True) -> dict:
     """Export this session as a Python script that regenerates it (model, drawings,
     simulations) by calling these same tools in a fresh worker — and, with it, the
-    record of what computed each number. Read-only: returns the script as text.
+    record of what computed each number. Read-only, writes nothing: returns the script.
 
     Covers one workspace (default: the current one). In the script, handles are
     variables, job polls are one s.wait(job), and inspection calls are dropped unless
     a later call used their result. Absolute paths become WORKDIR-relative. The header
-    lists failed calls, run_script use, input files and GAPs (lost-worker calls).
+    lists failed calls, run_script use, input files and lost-worker GAPs.
 
     THE AUDIT SURFACE. Analysis calls are never dropped — every hand-calc, FEM read
     and *_submit is in the script, because they are the derivation, not inspection.
