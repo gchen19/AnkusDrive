@@ -428,6 +428,12 @@ echo "== Worker / FreeCAD-side tests =="
 python3 tests/test_worker.py
 
 echo
+echo "== CLI: python3 -m ankusdrive ping/version/box/export/run/fem/setup (spawns the worker) =="
+# Each command is a subprocess of the same interpreter, so it runs where test_worker
+# does; the `setup` tests need no FreeCAD, the rest SKIP only where freecadcmd is absent.
+python3 tests/test_cli.py
+
+echo
 echo "== Drawing-is-manufacturable gates (issue #85/#108 — completeness, legibility, curved/periodic) =="
 python3 tests/test_drawing_gate.py
 python3 tests/test_drawing_gate_worker.py
@@ -471,6 +477,13 @@ python3 tests/test_orderable_worker.py
 echo
 echo "== Nonlinear structural FEM (plastic/elastica/Hertz oracles always; ccx gate when present) =="
 python3 tests/test_fem_nonlinear.py
+
+echo
+echo "== Injection-molding warpage (#113: free-plate bow / deck / .frd parser / gate always; live ccx thermo-elastic solve under RUN_HEAVY_SOLVES=1) =="
+# The live half builds its own hex mesh in pure Python (no FreeCAD) and runs ccx; it
+# is gated like the other live solves, so heavy-solves.yml (whose paths filter already
+# names this file) runs it and the per-push suite runs the oracle half.
+python3 tests/test_warpage.py
 
 echo
 echo "== fem_run_submit — CalculiX off the MCP channel (#308; slow-ccx wrapper proves the channel stays free) =="
