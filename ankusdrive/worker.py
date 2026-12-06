@@ -7307,8 +7307,8 @@ def _h_assembly_lock(p):
     lock = {"manifest": _os.path.basename(manifest_path),
             "schema": man.get("schema", _MANIFEST_SCHEMA),
             "manifest_hash": _manifest_content_hash(man), "components": state}
-    with open(lockfile, "w", encoding="utf-8") as f:
-        _json.dump(lock, f, indent=2, sort_keys=True)
+    from ankusdrive import atomic_io as _aio
+    _aio.atomic_write_json(lockfile, lock, indent=2, sort_keys=True)  # no torn baseline
     return {"lockfile": lockfile, "components": state,
             "schema": lock["schema"], "manifest_hash": lock["manifest_hash"]}
 
@@ -20939,21 +20939,21 @@ def _h_items_resolve(p):
 def _h_items_new(p):
     """Allocate a non-significant sequential part number and register a new item in
     an items.json sidecar (created if absent), writing it back. params: registry
-    (path), item (id), files?, metadata?. Returns {part_number, item, registry}."""
-    import json as _json
-    import os as _os
+    (path), item (id), files?, metadata?. Returns {part_number, item, registry}.
+
+    The read-allocate-write runs under the registry's cross-process lock and is
+    written back atomically (items.update_registry): two workspaces allocating at
+    once get distinct numbers, and a crash mid-write cannot truncate items.json."""
     from ankusdrive import items as _items
     path = p["registry"]
-    if _os.path.exists(path):
-        reg = _items.load_registry(path)
-    else:
-        reg = _items.empty_registry()
-    _items.new_item(reg, p["item"], files=p.get("files"),
-                    metadata=p.get("metadata"))
-    with open(path, "w", encoding="utf-8") as f:
-        _json.dump(reg, f, indent=2, sort_keys=True)
-    return {"part_number": reg["items"][p["item"]]["part_number"],
-            "item": p["item"], "registry": path}
+
+    def _allocate(reg):
+        _items.new_item(reg, p["item"], files=p.get("files"),
+                        metadata=p.get("metadata"))
+        return reg["items"][p["item"]]["part_number"]
+
+    pn = _items.update_registry(path, _allocate, create=True)
+    return {"part_number": pn, "item": p["item"], "registry": path}
 
 
 @handler("items_check_manifest")
@@ -21048,8 +21048,8 @@ def _h_project_resolve_manifest(p):
     reg = _items.load_registry(_os.path.join(base_dir, proj.get("registry", "items.json")))
     lowered = _proj.lower_item_refs(manifest, reg)
     out = p.get("out") or (_os.path.splitext(mpath)[0] + ".resolved.json")
-    with open(out, "w", encoding="utf-8") as f:
-        _json.dump(lowered, f, indent=2)
+    from ankusdrive import atomic_io as _aio
+    _aio.atomic_write_json(out, lowered, indent=2)      # never a half-written manifest
     return {"path": out, "lowered": lowered}
 # --- design tables / variant families (issue #138, B1, append-only) -----------
 # A FAMILY is a row x column design table (row = a variant, column = a parameter /
@@ -21079,26 +21079,27 @@ def _h_family_materialize(p):
     one sequential part number. params: table (path), registry? (path, created if
     absent and written back), mode? (instances|configurations override). Builds into
     the active document. Returns {schema, family, recipe, mode, key, count, rows,
-    registry}."""
-    import json as _json
-    import os as _os
+    registry}.
+
+    With a registry path, the whole materialize runs under the registry's
+    cross-process lock (items.update_registry): the rows' part numbers are allocated
+    as the parts are built, so releasing the lock between the read and the write
+    would let another workspace hand out the same numbers. A failed build writes
+    nothing, as before."""
     from ankusdrive import families as _fam
     from ankusdrive import items as _items
     table = _fam.load_table(p["table"])
     reg_path = p.get("registry")
-    if reg_path and _os.path.exists(reg_path):
-        registry = _items.load_registry(reg_path)
-    else:
-        registry = _items.empty_registry()
 
     def _call(_tool, **kw):
         return HANDLERS[_tool](kw)
 
-    result = _fam.materialize(table, _call, registry=registry, mode=p.get("mode"))
+    def _run(registry):
+        return _fam.materialize(table, _call, registry=registry, mode=p.get("mode"))
+
     if reg_path:
-        with open(reg_path, "w", encoding="utf-8") as f:
-            _json.dump(registry, f, indent=2, sort_keys=True)
-    return result
+        return _items.update_registry(reg_path, _run, create=True)
+    return _run(_items.empty_registry())
 # --- Liskov-substitutability gate (issue #147, T1; DESIGN_HIERARCHY §7.1) -----
 # Append-only registration of the Form/Fit/Function-as-code swap gate. All logic
 # lives in the owned, FreeCAD-free module ankusdrive/gates/substitutability.py; this
@@ -21140,6 +21141,31 @@ def _h_substitutability_check(p):
 # (C1) handlers above. Read-only handlers (editable / classify) do not write back;
 # mutating handlers (transition / apply_change) persist the registry.
 
+class _RegistryRefused(Exception):
+    """A lifecycle rule refused the change: abort the registry write, report it."""
+
+
+def _registry_change(path, change, refusals):
+    """Apply ``change(registry)`` through items.update_registry (cross-process lock,
+    atomic write-back) and turn a REFUSAL — one of the exception types in
+    ``refusals``, raised by the change itself — into {ok: False, problems}, with
+    nothing written. Only the change's own exceptions are translated: an unreadable
+    or corrupt registry (a JSONDecodeError is a ValueError) still fails loudly, as
+    it did when load_registry ran outside the try."""
+    from ankusdrive import items as _items
+
+    def _guarded(reg):
+        try:
+            return change(reg)
+        except refusals as e:
+            raise _RegistryRefused(str(e)) from e
+
+    try:
+        return _items.update_registry(path, _guarded)
+    except _RegistryRefused as e:
+        return {"ok": False, "problems": [str(e)]}
+
+
 @handler("lifecycle_editable")
 def _h_lifecycle_editable(p):
     """The cheap "is this editable?" check a builder runs before writing (issue
@@ -21159,21 +21185,17 @@ def _h_lifecycle_transition(p):
     (issue #141 / C2): an illegal edge (e.g. skip review in_work->released) is
     rejected loudly; releasing stamps the first revision and freezes the item.
     params: registry (path), item (id), to (state), actor?, note?. Persists the
-    registry. Returns {ok, state, rev} or {ok:false, problems}."""
-    import json as _json
-    from ankusdrive import items as _items
+    registry (locked + atomic, items.update_registry). Returns {ok, state, rev} or
+    {ok:false, problems}."""
     from ankusdrive import lifecycle as _lc
-    path = p["registry"]
-    reg = _items.load_registry(path)
-    try:
+
+    def _move(reg):
         _lc.transition(reg, p["item"], p["to"], actor=p.get("actor"),
                        note=p.get("note"))
-    except (_lc.LifecycleError, KeyError) as e:
-        return {"ok": False, "problems": [str(e)]}
-    with open(path, "w", encoding="utf-8") as f:
-        _json.dump(reg, f, indent=2, sort_keys=True)
-    rec = reg["items"][p["item"]]
-    return {"ok": True, "state": rec["lifecycle"], "rev": rec.get("rev", "-")}
+        rec = reg["items"][p["item"]]
+        return {"ok": True, "state": rec["lifecycle"], "rev": rec.get("rev", "-")}
+
+    return _registry_change(p["registry"], _move, (_lc.LifecycleError, KeyError))
 
 
 @handler("lifecycle_classify_change")
@@ -21197,23 +21219,21 @@ def _h_lifecycle_apply_change(p):
     original released item is never silently mutated. params: registry (path),
     item (id), after (metadata object), new_item? (id), extra_f3?, actor?, note?.
     Persists the registry. Returns {ok, disposition, item, part_number, rev, ...}
-    or {ok:false, problems}."""
-    import json as _json
-    from ankusdrive import items as _items
+    or {ok:false, problems}. The registry is persisted locked + atomically
+    (items.update_registry) — an F3-breaking change allocates a part number, so it
+    must not race another workspace's allocation."""
     from ankusdrive import lifecycle as _lc
-    path = p["registry"]
-    reg = _items.load_registry(path)
-    try:
+
+    def _apply(reg):
         res = _lc.apply_change(reg, p["item"], p["after"],
                                new_item_id=p.get("new_item"),
                                extra_f3=p.get("extra_f3"),
                                actor=p.get("actor"), note=p.get("note"))
-    except (_lc.LifecycleError, KeyError, ValueError) as e:
-        return {"ok": False, "problems": [str(e)]}
-    with open(path, "w", encoding="utf-8") as f:
-        _json.dump(reg, f, indent=2, sort_keys=True)
-    res["ok"] = True
-    return res
+        res["ok"] = True
+        return res
+
+    return _registry_change(p["registry"], _apply,
+                            (_lc.LifecycleError, KeyError, ValueError))
 
 
 # --- feature templates (issue #139, B2 — append-only registration) ------------
@@ -21372,8 +21392,8 @@ def _h_eco_create(p):
     if p.get("lockfile"):
         eco = _chg.eco_with_impact(eco, _chg.load_lockfile(p["lockfile"]))
     if p.get("out"):
-        with open(p["out"], "w", encoding="utf-8") as f:
-            f.write(_chg.serialize_eco(eco))
+        from ankusdrive import atomic_io as _aio
+        _aio.atomic_write_text(p["out"], _chg.serialize_eco(eco))   # never a torn record
     return eco
 
 
@@ -21394,8 +21414,8 @@ def _h_baseline_create(p):
     baseline = _chg.create_baseline(p["label"], reg, base_dir=base_dir,
                                     items=p.get("items"), note=p.get("note"))
     if p.get("out"):
-        with open(p["out"], "w", encoding="utf-8") as f:
-            f.write(_chg.serialize_baseline(baseline))
+        from ankusdrive import atomic_io as _aio
+        _aio.atomic_write_text(p["out"], _chg.serialize_baseline(baseline))
     return baseline
 
 

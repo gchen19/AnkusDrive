@@ -202,6 +202,20 @@ annotated part read back as a bare solid.
 - **`bom_extract` gave an imported assembly one row per instance.** An importer makes
   an object per placement; congruent instances now share a row
   ([#498](https://github.com/gchen19/AnkusDrive/issues/498)).
+- **Two workspaces could hand out the same part number, and a crash could empty
+  `items.json`.** `items_new`, `lifecycle_transition`, `lifecycle_apply_change`,
+  `family_materialize` and `scaffold_project` rewrote the registry with a plain
+  read-modify-write: two worker processes allocating at once both read the same
+  counter, and a write cut short left a truncated file. Every registry write now runs
+  under an advisory cross-process lock (`items.json.lock` beside the registry,
+  released by the OS if its holder dies; waits up to 30 s, then fails naming the
+  lock) and is written atomically (temp file in the same directory, fsync,
+  `os.replace`), through the new FreeCAD-free `ankusdrive/atomic_io.py`.
+  `family_materialize` holds the lock for the whole family build. `assembly_lock`,
+  `project_resolve_manifest`, and the `out` files of `eco_create` and
+  `baseline_create` are written atomically too. The lock file is left in place, so
+  add `*.json.lock` to a project's `.gitignore`. Registries written on Windows now
+  use `\n` line endings, like everywhere else.
 
 ### Kept
 

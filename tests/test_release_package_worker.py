@@ -19,7 +19,9 @@ What it proves that a pure-core test cannot:
   * ECO integration: releasing after lifecycle_apply_change stamps the ECO id into
     the manifest AND into the title block that renders on the sheet;
   * the RFQ flavour adds quantity breaks and drops the internal-only inspection
-    package.
+    package;
+  * two worker processes (two workspaces) calling items_new at once get distinct
+    part numbers and leave items.json valid.
 
 svglib/reportlab are optional, so `drawing_pdf` is requested only where the host can
 render it; the tests assert on the STEP/SVG/DXF/CSV paths that always work and probe
@@ -342,6 +344,51 @@ def test_an_obsolete_item_refuses_even_as_a_draft():
                     ["not_releasable"])
 
 
+# --- the registry under two workspaces ----------------------------------------
+
+def test_two_workers_allocating_at_once_get_distinct_part_numbers():
+    print("test_two_workers_allocating_at_once_get_distinct_part_numbers")
+    import threading
+    n = 25
+    with tempfile.TemporaryDirectory() as td:
+        registry = os.path.join(td, "items.json")
+        # two real worker processes — what two MCP workspaces are
+        with Worker() as w1, Worker() as w2:
+            barrier = threading.Barrier(2)
+            got, errors = {}, []
+
+            def run(w, tag):
+                try:
+                    barrier.wait(60)
+                    for i in range(n):
+                        r = w.call("items_new", registry=registry,
+                                   item=f"{tag}_{i}")
+                        got[f"{tag}_{i}"] = r["part_number"]
+                except Exception as e:      # surfaced below, never swallowed
+                    errors.append(f"{tag}: {e}")
+
+            threads = [threading.Thread(target=run, args=(w, tag))
+                       for w, tag in ((w1, "ws1"), (w2, "ws2"))]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(300)
+        # before the fix: one side read a half-written items.json and died, or
+        # both read the same counter and handed out the same number
+        _eq("neither workspace errored", errors, [])
+        _eq("every call returned a part number", len(got), 2 * n)
+        _eq("all of them distinct", len(set(got.values())), 2 * n)
+        text = Path(registry).read_text(encoding="utf-8")
+        try:
+            reg = json.loads(text)
+        except ValueError as e:
+            reg = {}
+            _check("items.json is valid JSON", False, e)
+        _eq("items.json holds every item", len(reg.get("items", {})), 2 * n)
+        _eq("with the part number each caller was told",
+            {k: v["part_number"] for k, v in reg.get("items", {}).items()}, got)
+
+
 # --- the PRELIMINARY watermark ------------------------------------------------
 
 def test_draft_marks_every_artifact_not_just_the_drawing():
@@ -614,6 +661,7 @@ def main():
         test_a_material_disagreement_refuses,
         test_an_unballooned_print_refuses_an_inspection_package,
         test_an_obsolete_item_refuses_even_as_a_draft,
+        test_two_workers_allocating_at_once_get_distinct_part_numbers,
         test_draft_marks_every_artifact_not_just_the_drawing,
         test_a_real_release_carries_no_mark_anywhere,
         test_releasing_after_apply_change_stamps_the_eco,

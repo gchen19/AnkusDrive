@@ -249,6 +249,7 @@ Test-Module 'Requirements gates (mass / CG)'             'test_requirements_gate
 Test-Module 'Merge-time physics gate (FEM modal, live ccx.exe)' 'test_merge_modal_gate.py'
 Test-Module 'Manifest schema + validation'               'test_manifest_schema.py'
 Test-Module 'Item model + part numbering'                'test_items.py'
+Test-Module 'Atomic sidecar writes + registry lock'      'test_atomic_io.py'
 Test-Module 'Part recipes'                               'test_recipes.py'
 Test-Module 'Interface-type registry + conformance'      'test_iface_registry.py'
 Test-Module 'Project / workspace container'              'test_project_container.py'

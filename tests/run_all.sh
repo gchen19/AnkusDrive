@@ -585,6 +585,10 @@ echo "== Item model + part numbering (C1, #140 — items.json identity, no key, 
 python3 tests/test_items.py
 
 echo
+echo "== Atomic sidecar writes + cross-process registry lock (items.json can't tear or race; no key, no FreeCAD) =="
+python3 tests/test_atomic_io.py
+
+echo
 echo "== Part recipes (issue #136 — declared-input build templates: contract + door + determinism, no key) =="
 $VENV_PY tests/test_recipes.py
 

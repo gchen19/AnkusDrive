@@ -90,6 +90,32 @@ def load_registry(path):
         return json.load(f)
 
 
+def update_registry(path, mutate, *, create=False, timeout=None):
+    """Read-modify-write an items.json sidecar safely: under a cross-process lock,
+    written back atomically (ankusdrive/atomic_io.py).
+
+    This is the ONLY way a registry should be changed on disk. Part numbers come
+    from the `part_number_format.next` counter in this file, so a write that drops
+    a concurrent writer's change hands out that writer's part number a second time,
+    and a write that a crash cuts short loses every number at once. Each MCP
+    workspace is its own worker process, so both happen in ordinary use.
+
+    ``mutate(registry)`` changes the dict in place and returns what the caller
+    wants back; if it raises, nothing is written. ``create`` starts from
+    :func:`empty_registry` when the file does not exist (otherwise a missing file
+    raises, as :func:`load_registry` does). ``timeout`` (seconds) bounds the wait
+    for another process's update — atomic_io.LockTimeout past it. The bytes written
+    are the historical ones: ``json.dumps(indent=2, sort_keys=True)``.
+
+    Returns ``mutate``'s return value."""
+    from ankusdrive import atomic_io
+    return atomic_io.locked_update_json(
+        path, mutate, load=load_registry,
+        default=empty_registry if create else None,
+        timeout=atomic_io.DEFAULT_LOCK_TIMEOUT if timeout is None else timeout,
+        indent=2, sort_keys=True)
+
+
 def empty_registry(part_number_format=None):
     """A well-formed, empty registry — the initial state a fresh project scaffolds
     (the on-disk home for item identity lands in #143/D1)."""
