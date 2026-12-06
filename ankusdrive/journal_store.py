@@ -10,7 +10,9 @@ module is the on-disk half: **off by default, one setting turns it on.**
 **Enabling.** ``ANKUSDRIVE_JOURNAL_DIR`` (env), or ``journal_dir`` in config.toml
 (``[journal] dir`` is read too, the spelling #433 proposed). Unset means nothing is
 ever written and :func:`append` returns at its first line. A relative or ``~`` path is
-expanded against the user's home; nothing per-OS is assumed.
+expanded against the user's home; nothing per-OS is assumed. ``ANKUSDRIVE_JOURNAL_FORMAL``
+(``journal_formal`` / ``[journal] formal``) turns the same journal into a formal
+record (below) and needs the directory too.
 
 **Layout.** One file per server process — a *session* —
 ``<dir>/session-<UTC start>-<pid>-<rand>.jsonl``, append-only, one JSON object per
@@ -40,16 +42,38 @@ Lines are written as calls *finish*, so two overlapping calls can land out of ``
 order; every line carries its ``seq`` and :func:`load` sorts. A missing ``seq`` is a
 gap in the record, and the export says so.
 
-**Best-effort, always.** A journal write happens after the tool has produced its
+**Best-effort, by default.** A journal write happens after the tool has produced its
 result, under a lock, as one ``write`` of one line (tens of microseconds; the digest
 adds a JSON encode, ~milliseconds for a multi-megabyte render). Any failure — a
 read-only directory, a full disk, an unencodable value — is logged on the
 ``ankusdrive.journal`` logger (the first time, then every 100th) and swallowed. It
 never changes what the tool returns or raises.
 
+**Formal mode** (``ANKUSDRIVE_JOURNAL_FORMAL=1``, or ``journal_formal = true`` /
+``[journal] formal = true`` in config.toml; needs the directory too). The default
+journal is a convenience record: retention deletes old sessions (every MCP client
+restart is a session, so ~50 restarts erase the history) and a write that fails is
+only logged. A record a formal design review cites cannot have either property, so
+formal mode changes exactly three things:
+
+* **retention never deletes** — :func:`reap` removes nothing, whatever the caps say;
+  the per-session size cap still elides result *bodies* past
+  :data:`FILE_MAX_MB` (arguments and digests always stay, so nothing a review relies
+  on is lost);
+* **every write is durable** — flushed and ``fsync``'d before the call returns (and
+  the directory is ``fsync``'d when a session file is created, so the file itself
+  survives a power cut on POSIX);
+* **failure is loud** — :func:`preflight` runs before every tool call and refuses the
+  call when this session's file cannot be opened (no directory set, unwritable,
+  vanished and not re-creatable); a write that fails *after* a call ran is reported
+  in that call's result (``journal.wrap``), and the unwritten line is kept in memory
+  and written first by the next successful :func:`preflight`, so a transient failure
+  leaves no gap in the file.
+
 **Retention** (#433's open question; the policy is ``cases.py``'s, #437). Checked when
 a session opens its file:
 
+* never in formal mode (above): nothing is deleted;
 * at most :data:`KEEP` session files (``ANKUSDRIVE_JOURNAL_KEEP``, default 50),
 * at most :data:`MAX_MB` megabytes in total (``ANKUSDRIVE_JOURNAL_MAX_MB``, default 512),
 * oldest first by mtime, but never this session's own file, and never a file written
@@ -99,6 +123,13 @@ GRACE_S = 3600.0
 
 ENV_DIR = "ANKUSDRIVE_JOURNAL_DIR"
 ENV_REDACT = "ANKUSDRIVE_JOURNAL_REDACT"
+ENV_FORMAL = "ANKUSDRIVE_JOURNAL_FORMAL"
+# Lines a formal-mode write failed to land, kept for the next preflight to write. A
+# bound, so a journal that stays broken while calls keep being refused cannot grow
+# memory without limit; past it the oldest wait is dropped and shows as a seq gap.
+PENDING_MAX = 1000
+NO_DIR = (f"{ENV_FORMAL} is on but no journal directory is set: set {ENV_DIR} "
+          f"(or journal_dir in config.toml)")
 
 _NAME = re.compile(r"^session-(\d{8}T\d{6}Z-\d+-[0-9a-f]{6})\.jsonl$")
 _SESSION_ID = re.compile(r"^\d{8}T\d{6}Z-\d+-[0-9a-f]{6}$")
@@ -107,7 +138,8 @@ log = logging.getLogger("ankusdrive.journal")
 
 _lock = threading.Lock()
 _state: dict = {"session": None, "path": None, "bytes": 0, "headers": 0,
-                "workers": set(), "errors": 0}
+                "workers": set(), "errors": 0, "pending": [], "lost": 0,
+                "last_error": None}
 
 
 # --- settings ------------------------------------------------------------------------
@@ -145,9 +177,25 @@ def redacting() -> bool:
     return _cfg(ENV_REDACT, False)
 
 
+def formal() -> bool:
+    """Formal mode (module docstring): no retention, fsync'd writes, loud failure."""
+    return _cfg(ENV_FORMAL, False)
+
+
+def mode() -> str:
+    """``"off"`` (memory only, the default), ``"durable"`` or ``"formal"``. Formal
+    with no directory is still ``"formal"`` — :func:`preflight` then refuses calls."""
+    if formal():
+        return "formal"
+    return "durable" if journal_dir() is not None else "off"
+
+
 def caps() -> dict:
-    return {"keep": _cfg("ANKUSDRIVE_JOURNAL_KEEP", KEEP),
-            "max_mb": _cfg("ANKUSDRIVE_JOURNAL_MAX_MB", MAX_MB),
+    """The retention caps. In formal mode ``keep`` / ``max_mb`` are ``None``: there
+    is no count or size past which a session is deleted."""
+    on = not formal()
+    return {"keep": _cfg("ANKUSDRIVE_JOURNAL_KEEP", KEEP) if on else None,
+            "max_mb": _cfg("ANKUSDRIVE_JOURNAL_MAX_MB", MAX_MB) if on else None,
             "file_max_mb": _cfg("ANKUSDRIVE_JOURNAL_FILE_MAX_MB", FILE_MAX_MB),
             "grace_s": _cfg("ANKUSDRIVE_JOURNAL_GRACE_S", GRACE_S)}
 
@@ -228,6 +276,8 @@ def redact_entry(entry: dict) -> dict:
     out["args"] = args
     if "result" in out:
         out["result"] = _redact(out["result"])
+    if out.get("input_files"):
+        out["input_files"] = _redact(out["input_files"])    # the path; the hash stays
     if isinstance(out.get("error"), str):
         out["error"] = _redact_text(out["error"])
     if out.get("solvers"):
@@ -263,17 +313,45 @@ def _line(obj: dict) -> str:
     return json.dumps(obj, ensure_ascii=False, default=str, separators=(",", ":")) + "\n"
 
 
-def _write_locked(path: str, text: str) -> None:
+def _write_locked(path: str, text: str, *, durable: bool | None = None) -> None:
+    """Append ``text`` to ``path`` in one write. ``durable`` (default: formal mode)
+    flushes and fsyncs it before returning, and fsyncs the directory when the file is
+    new — without that, a file whose every line was fsync'd can still vanish in a
+    crash on POSIX, because its directory entry was never made durable."""
     data = text.encode("utf-8", "surrogatepass")
     fresh = not os.path.exists(path)
+    if durable is None:
+        durable = formal()
     with open(path, "ab") as fh:            # binary append: "\n" on every OS, one write
         fh.write(data)
+        if durable:
+            fh.flush()
+            os.fsync(fh.fileno())
     if fresh:
         try:
             os.chmod(path, 0o600)           # it holds arguments and results: owner only
         except OSError:
             pass
+        if durable:
+            _fsync_dir(os.path.dirname(path))
     _state["bytes"] += len(data)
+
+
+def _fsync_dir(where: str) -> None:
+    """fsync a directory so a new entry in it survives a crash. POSIX only: Windows
+    cannot open a directory for this, and NTFS journals the entry itself."""
+    if os.name == "nt":
+        return
+    try:
+        fd = os.open(where, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def _open_locked(where: str, sid: str) -> str:
@@ -288,8 +366,8 @@ def _open_locked(where: str, sid: str) -> str:
         _state["bytes"] = 0
         _state["workers"] = set()
         header = {"type": "header", "format": FORMAT, "session": sid, "ts": _now_iso(),
-                  "pid": os.getpid(), "env": _env(), "journal": {"redact": redacting(),
-                                                                 **caps()}}
+                  "pid": os.getpid(), "env": _env(),
+                  "journal": {"mode": mode(), "redact": redacting(), **caps()}}
         if reopened:
             header["reopened"] = True
         _write_locked(path, _line(header))
@@ -316,11 +394,17 @@ def _env() -> dict:
 
 def _complain(e: BaseException) -> None:
     _state["errors"] += 1
+    _state["last_error"] = f"{type(e).__name__}: {e}"
     n = _state["errors"]
     if n == 1 or n % 100 == 0:
-        log.warning("AnkusDrive journal: could not write to %s (%s: %s); the tool call "
-                    "is unaffected [%d failure(s) so far]",
-                    _state.get("path") or journal_dir(), type(e).__name__, e, n)
+        try:
+            effect = ("formal mode: the call is refused or flagged" if formal() else
+                      "the tool call is unaffected")
+        except Exception:
+            effect = "the tool call is unaffected"
+        log.warning("AnkusDrive journal: could not write to %s (%s: %s); %s "
+                    "[%d failure(s) so far]",
+                    _state.get("path") or journal_dir(), type(e).__name__, e, effect, n)
 
 
 def append(entry: dict, result: Any = None, *, freecad: Any = None) -> bool:
@@ -328,10 +412,20 @@ def append(entry: dict, result: Any = None, *, freecad: Any = None) -> bool:
     is on. ``entry`` is :func:`journal.record`'s entry (compacted result); ``result``
     the full value the tool returned (digested, never stored); ``freecad`` the
     worker's booted FreeCAD version when known. Returns whether a line was written.
-    Never raises."""
+    Never raises.
+
+    In formal mode a line that fails to land is kept (:data:`PENDING_MAX`) for the
+    next :func:`preflight` or successful append to write first, and the reason is in
+    :func:`last_error`; ``journal.record`` turns a ``False`` into a warning on the
+    call's result."""
+    text = ""
+    strict = False
     try:
+        strict = formal()
         where = journal_dir()
         if where is None:
+            if strict:
+                _state["last_error"] = NO_DIR
             return False
         rec = dict(entry)
         if entry.get("ok") and not rec.get("result_digest"):
@@ -340,12 +434,21 @@ def append(entry: dict, result: Any = None, *, freecad: Any = None) -> bool:
             rec = redact_entry(rec)
         sid = session_id()
         with _lock:
-            path = _open_locked(where, sid)
+            # Open first (a new file resets which worker lines it holds), but build the
+            # line even when that fails: in formal mode it is kept for the next
+            # preflight to write, so a briefly unwritable directory leaves no gap.
+            try:
+                path, failed = _open_locked(where, sid), None
+            except Exception as e:
+                if not strict:
+                    raise
+                path, failed = None, e
             wkey = (entry.get("workspace"), entry.get("worker_pid"))
             text = ""
             if entry.get("worker_pid") is not None and wkey not in _state["workers"] \
                     and freecad:
-                _state["workers"].add(wkey)
+                if path is not None:
+                    _state["workers"].add(wkey)
                 text += _line({"type": "worker", "ts": _now_iso(), "session": sid,
                                "workspace": wkey[0], "worker_pid": wkey[1],
                                "freecad": freecad})
@@ -355,25 +458,106 @@ def append(entry: dict, result: Any = None, *, freecad: Any = None) -> bool:
                 rec.pop("result")
                 rec["result_elided"] = "journal file cap (ANKUSDRIVE_JOURNAL_FILE_MAX_MB)"
                 line = _line({"type": "call", "ts": _now_iso(), "session": sid, **rec})
-            _write_locked(path, text + line)
+            text += line
+            if failed is not None:
+                raise failed
+            pending = "".join(_state["pending"]) if strict else ""
+            _write_locked(path, pending + text)
+            _state["pending"].clear()
+            _state["last_error"] = None
         return True
     except Exception as e:
         with _lock:
             _complain(e)
+            if strict and text:
+                _keep_pending_locked(text)
         return False
 
 
+def _keep_pending_locked(text: str) -> None:
+    _state["pending"].append(text)
+    if len(_state["pending"]) > PENDING_MAX:
+        _state["pending"].pop(0)
+        _state["lost"] += 1
+
+
+def last_error() -> str | None:
+    """Why the most recent write (or :func:`preflight`) failed, or ``None`` after a
+    success."""
+    return _state["last_error"]
+
+
+def preflight() -> str | None:
+    """Formal mode only, run before a tool call: make sure this session's journal file
+    is open (creating it with its header if need be) and every line a failed write
+    left pending is on disk. Returns ``None`` when the call may run — always, outside
+    formal mode — else the reason it must not. Never raises.
+
+    One ``stat`` when the file is already open and nothing is pending, so a tool call
+    pays nothing measurable for it."""
+    try:
+        if not formal():
+            return None
+        where = journal_dir()
+        if where is None:
+            _state["last_error"] = NO_DIR
+            return NO_DIR
+        sid = session_id()
+        with _lock:
+            path = _open_locked(where, sid)
+            if _state["pending"]:
+                _write_locked(path, "".join(_state["pending"]))
+                _state["pending"].clear()
+            elif not os.access(path, os.W_OK):
+                raise PermissionError(f"{path} is not writable")
+            _state["last_error"] = None
+        return None
+    except Exception as e:
+        with _lock:
+            _complain(e)
+            where = _state.get("path") or journal_dir()
+        return f"cannot write the journal at {where}: {type(e).__name__}: {e}"
+
+
+def _writable(where: str | None) -> bool | None:
+    """Whether ``where`` could be written: the directory, or (not created yet) its
+    nearest existing ancestor. Not a write — doctor must not create the directory."""
+    if not where:
+        return None
+    probe = where
+    while probe and not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            return False
+        probe = parent
+    return os.path.isdir(probe) and os.access(probe, os.W_OK | os.X_OK)
+
+
 def status() -> dict:
-    """``{enabled, dir, session, file, redact, errors, caps}`` — for diagnostics."""
+    """``{enabled, mode, formal, dir, writable, session, file, redact, errors,
+    last_error, pending, retention, fsync, error?, keep, max_mb, file_max_mb,
+    grace_s}`` — for diagnostics (doctor / ``setup_status``)."""
     where = journal_dir()
-    return {"enabled": where is not None, "dir": where, "session": _state["session"],
-            "file": _state["path"], "redact": redacting(), "errors": _state["errors"],
-            **caps()}
+    strict = formal()
+    out = {"enabled": where is not None, "mode": mode(), "formal": strict, "dir": where,
+           "writable": _writable(where), "session": _state["session"],
+           "file": _state["path"], "redact": redacting(), "errors": _state["errors"],
+           "last_error": _state["last_error"], "pending": len(_state["pending"]),
+           "fsync": strict,
+           "retention": ("never deletes (formal)" if strict else
+                         "deletes the oldest sessions past keep / max_mb" if where else
+                         None), **caps()}
+    if strict and where is None:
+        out["error"] = NO_DIR
+    elif strict and out["writable"] is False:
+        out["error"] = f"the journal directory {where} is not writable"
+    return out
 
 
 def _reset_for_tests() -> None:
     with _lock:
-        _state.update(session=None, path=None, bytes=0, headers=0, workers=set(), errors=0)
+        _state.update(session=None, path=None, bytes=0, headers=0, workers=set(), errors=0,
+                      pending=[], lost=0, last_error=None)
 
 
 # --- retention -----------------------------------------------------------------------
@@ -407,8 +591,16 @@ def reap(where: str | None = None, *, live: str | None = None, keep: int | None 
 
     Returns ``{removed, freed_bytes, kept, bytes, dir, skipped_in_grace}``. As in
     ``cases.reap``, the caps are what the directory settles back to, not a ceiling
-    that would license deleting another live server's journal."""
+    that would license deleting another live server's journal.
+
+    In formal mode nothing is ever removed, explicit caps included (``formal: True``
+    in the result): a formal record is deleted by a person, not by a cap."""
     where = where or journal_dir()
+    if formal():
+        files = _files(where) if where else []
+        return {"removed": 0, "freed_bytes": 0, "kept": len(files),
+                "bytes": sum(f[1] for f in files), "dir": where, "skipped_in_grace": 0,
+                "formal": True}
     c = caps()
     keep = c["keep"] if keep is None else keep
     max_mb = c["max_mb"] if max_mb is None else max_mb
@@ -527,7 +719,8 @@ def load(path: str) -> dict:
                "workspace": r.get("workspace"), "ok": r.get("ok")}
         # outcome: "unknown" (journal.record) rides along so the ledger never shows such
         # a call as a plain ok: None row that reads like a failure
-        for k in ("outcome", "result_digest", "code_sha256", "error", "result_elided"):
+        for k in ("outcome", "result_digest", "code_sha256", "input_files", "error",
+                  "result_elided"):
             if r.get(k) is not None:
                 row[k] = r[k]
         ledger.append(row)

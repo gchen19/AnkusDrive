@@ -102,6 +102,20 @@ annotated part read back as a bare solid.
   [`docs/OCP_FIXTURES.md`](docs/OCP_FIXTURES.md)
   ([#497](https://github.com/gchen19/AnkusDrive/issues/497),
   [#498](https://github.com/gchen19/AnkusDrive/issues/498)).
+- **Formal journal mode for design reviews.** `ANKUSDRIVE_JOURNAL_FORMAL=1` (or
+  `journal_formal = true`), with `ANKUSDRIVE_JOURNAL_DIR`, makes the durable journal a
+  record a review can cite: retention never deletes a session (by default ~50 MCP
+  client restarts erased the history), every line is fsync'd, and a call the journal
+  cannot record is refused before it runs — or, if the write fails after it ran, its
+  result carries `journal_error` and the entry is written first once the journal
+  recovers. `setup_status` / `ankusdrive doctor` report the journal's mode. The
+  default journal behaves as before.
+- **More reproducibility inputs in the record.** Each file a call opens
+  (`open_document`, an `add_part` part file, an `stl_path`, …) is journaled with the
+  SHA-256 of its content and listed with it under the transcript's Prerequisites; the
+  environment header names the AnkusDrive git commit and a dirty flag when running
+  from a clone; the worker's `version` (and its ready line, so the journal's worker
+  line) reports the OCCT kernel FreeCAD links, which provenance drift now compares.
 
 ### Fixed
 
@@ -153,6 +167,11 @@ annotated part read back as a bare solid.
   FreeCAD's message (`failed_objects` on `WorkerError`), and is rolled back. Sketches
   are exempt (a conflicting constraint is reported by `close_sketch`), as is
   `run_script`.
+- **The provenance header recorded `run_script_allowed` backwards.** It read
+  `bool(ANKUSDRIVE_ALLOW_RUN_SCRIPT)`, so a default install (code execution on)
+  recorded `False` and `ANKUSDRIVE_ALLOW_RUN_SCRIPT=false` recorded `True`, and
+  `allow_run_script` in config.toml was ignored. It now uses the same resolution as
+  the server's switch; an invalid value records `null` plus `run_script_error`.
 - **`dfm_check` on an assembly answers instead of timing out.** An assembly handle's
   shape is a compound of every placed part, and the screen runs three booleans per
   face against the whole of it: 23 s per face on the 52-part, 11,123-face OCP

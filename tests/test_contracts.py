@@ -683,8 +683,10 @@ def _encodingless_text_opens():
                     if fn.attr in ("read_text", "write_text"):
                         hit = not has_enc
                     elif fn.attr == "open":
+                        # os.open() returns a raw fd and never decodes: not a text open
+                        is_os = isinstance(fn.value, ast.Name) and fn.value.id == "os"
                         hit = (not has_enc and not _binary_mode(node)
-                               and not _is_pil_open(node))
+                               and not _is_pil_open(node) and not is_os)
                 if hit:
                     rel = f.relative_to(REPO).as_posix()
                     snippet = lines[node.lineno - 1].strip()

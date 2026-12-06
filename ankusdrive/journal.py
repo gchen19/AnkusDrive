@@ -59,6 +59,13 @@ Each entry:
   pins the real value (#433, #462).
 * ``code_sha256`` — for ``run_script``, the content hash of the submitted code. The
   code itself is in ``args`` verbatim; the digest is what a report cites (#433).
+* ``input_files`` — for a call that reads a file the user supplied (``open_document``
+  of a .FCStd / STEP / IGES / BREP, ``add_part`` linking a part file, an ``stl_path``,
+  a prepared ``sif`` / manifest …; :data:`INPUT_ARGS`): ``[{arg, path, sha256,
+  bytes}]``, hashed **before** the tool runs, streamed (``provenance.file_digest``).
+  A path says which file was opened; the hash says what was in it, so a review can
+  show the model came from *this* revision of a supplier's STEP. A directory
+  (``case_dir``) is not hashed here — a solve records its deck manifest (#437).
 * ``rejected`` — ``True`` on a call refused **before the tool ran**: its arguments
   failed FastMCP/pydantic validation, or it named no registered tool (#457). Such a
   call never reaches the wrapped ``fn``, so :func:`apply` also wraps the tool
@@ -84,7 +91,13 @@ best-effort in exactly the way the memory path is, and it is not subject to
 :data:`MAX_ENTRIES`: a call past the memory cap is still written.
 
 Journaling never changes what a tool returns or raises. A failure inside the journal
-itself is swallowed, never the tool's.
+itself is swallowed, never the tool's — **except in formal mode**
+(``ANKUSDRIVE_JOURNAL_FORMAL``, ``journal_store``), where an unrecorded call is the
+failure that matters: a call is refused before it runs (:class:`JournalUnavailable`)
+when the session's journal file cannot be opened, and a call that ran but could not be
+written returns its result with a ``journal_error`` key added (a non-dict result:
+:class:`JournalWriteError` is raised instead, saying the call ran). ``setup_status``
+is exempt from the refusal, so an agent can still diagnose why.
 """
 from __future__ import annotations
 
@@ -102,6 +115,25 @@ MAX_LIST = 256         # longer result lists keep this many items
 MAX_DEPTH = 16
 
 _OPEN, _CLOSE = "transaction_open", ("transaction_commit", "transaction_abort")
+
+# Arguments naming a file the call READS, whose content is hashed into the entry.
+# ``open_document``'s ``path`` is its input; for every other tool ``path`` is where it
+# writes, so only these keys count (the same read-side names replay.py lists under
+# Prerequisites). ``add_part``'s ``source`` is a dict whose ``path`` is the part file.
+INPUT_ARGS = {"open_document": ("path",), "add_part": ("source.path",)}
+INPUT_KEYS = ("stl_path", "sif", "manifest", "manifest_path", "registry", "lockfile",
+              "input", "src", "file")
+# Diagnostics a formal-mode refusal must not block: how else would an agent find out
+# why the journal is down and relay the fix?
+FORMAL_EXEMPT = frozenset({"setup_status"})
+
+
+class JournalUnavailable(RuntimeError):
+    """Formal mode: the journal cannot be written, so the call was not run."""
+
+
+class JournalWriteError(RuntimeError):
+    """Formal mode: the call ran, but its journal entry could not be written."""
 
 _lock = threading.Lock()
 _entries: list[dict] = []
@@ -205,6 +237,40 @@ def _solvers_named(result: Any) -> list:
     return out
 
 
+def _inputs_of(tool: str, kwargs: dict) -> list:
+    """``[(arg, path)]`` the call reads (:data:`INPUT_ARGS`, :data:`INPUT_KEYS`)."""
+    out = []
+    for spec in INPUT_ARGS.get(tool, ()):
+        value: Any = kwargs
+        for part in spec.split("."):
+            value = value.get(part) if isinstance(value, dict) else None
+        if isinstance(value, str) and value:
+            out.append((spec, value))
+    for key in INPUT_KEYS:
+        value = kwargs.get(key)
+        if isinstance(value, str) and value:
+            out.append((key, value))
+    return out
+
+
+def input_files(tool: str, kwargs: dict) -> list:
+    """The ``input_files`` record for a call about to run: each existing regular file
+    it reads, with its content hash. A path that is not a file (yet) is left out — the
+    tool reports that itself. Never raises."""
+    out = []
+    try:
+        import os
+        from ankusdrive import provenance
+        for arg, path in _inputs_of(tool, kwargs):
+            full = os.path.abspath(os.path.expanduser(path))
+            if not os.path.isfile(full):
+                continue
+            out.append({"arg": arg, "path": path, **provenance.file_digest(full)})
+    except Exception:
+        pass
+    return out
+
+
 def _digest(result: Any):
     """``sha256:`` over the full result's canonical JSON (``journal_store.digest``) —
     the value the durable journal and an attached .FCStd record (#462) cite."""
@@ -218,11 +284,13 @@ def _digest(result: Any):
 def record(tool: str, args: dict, started: float, *, ok: bool | None,
            result: Any = None, error: BaseException | None = None, workspace: str,
            worker_pid, seq: int, txn_depth: int, freecad: Any = None,
-           rejected: bool = False) -> None:
+           rejected: bool = False, inputs: list | None = None) -> str | None:
     """Store one finished call. Called by the wrapper; public for tests. ``freecad`` is
     the worker's FreeCAD identity, used only by the durable journal. ``rejected`` marks
     a call refused before the tool ran (#457). ``ok=None`` records a call whose outcome
-    is unknown (module docstring); it carries ``error`` like a failure."""
+    is unknown (module docstring); it carries ``error`` like a failure. ``inputs`` is
+    :func:`input_files`, taken before the call ran. Returns ``None``, or — formal mode
+    only — why the entry could not be written to disk."""
     entry = {"seq": seq, "tool": tool, "args": args, "ok": ok,
              "workspace": workspace, "worker_pid": worker_pid, "txn_depth": txn_depth,
              "elapsed_s": round(time.monotonic() - started, 3)}
@@ -230,6 +298,8 @@ def record(tool: str, args: dict, started: float, *, ok: bool | None,
         entry["outcome"] = "unknown"
     if rejected:
         entry["rejected"] = True
+    if inputs:
+        entry["input_files"] = inputs
     if ok:
         entry["result"] = compact(result)
         entry["result_digest"] = _digest(result)
@@ -247,21 +317,84 @@ def record(tool: str, args: dict, started: float, *, ok: bool | None,
             _state["dropped"] += 1
         else:
             _entries.append(entry)
-    _persist(entry, result if ok else None, freecad)
+    return _persist(entry, result if ok else None, freecad)
 
 
-def _persist(entry: dict, result: Any, freecad: Any) -> None:
+def _persist(entry: dict, result: Any, freecad: Any) -> str | None:
     """Hand the entry to the durable journal (#433) when it is on. The check is one
-    env/config lookup; the module is imported only once a directory is set. Never
-    raises — ``journal_store.append`` logs its own failures."""
+    env/config lookup; the module is imported only once a directory (or formal mode)
+    is set. Never raises — ``journal_store.append`` logs its own failures. Returns
+    ``None``, or in formal mode the reason the entry is not on disk."""
     try:
         from ankusdrive import config
-        if not config.get("ANKUSDRIVE_JOURNAL_DIR"):
-            return
+        if not (config.get("ANKUSDRIVE_JOURNAL_DIR")
+                or config.get("ANKUSDRIVE_JOURNAL_FORMAL")):
+            return None
         from ankusdrive import journal_store
-        journal_store.append(entry, result, freecad=freecad)
+        if journal_store.append(entry, result, freecad=freecad):
+            return None
+        if journal_store.formal():
+            return journal_store.last_error() or "the journal line was not written"
+        return None
+    except Exception as e:
+        return _formal_failure(e)
+
+
+def _formal_failure(e: BaseException) -> str | None:
+    """``"Type: message"`` when formal mode is on (so the failure is surfaced), else
+    ``None`` (the default journal swallows its own failures)."""
+    try:
+        from ankusdrive import journal_store
+        return f"{type(e).__name__}: {e}" if journal_store.formal() else None
     except Exception:
-        pass
+        return None
+
+
+def _preflight(name: str) -> str | None:
+    """Formal mode: why ``name`` must not run (the journal cannot be written), else
+    ``None``. Outside formal mode this is one env/config lookup. Never raises."""
+    if name in FORMAL_EXEMPT:
+        return None
+    try:
+        from ankusdrive import config
+        if not config.get("ANKUSDRIVE_JOURNAL_FORMAL"):
+            return None
+        from ankusdrive import journal_store
+        return journal_store.preflight()
+    except Exception as e:
+        return _formal_failure(e)
+
+
+def _refusal(name: str, reason: str) -> str:
+    return (f"{name} was NOT run: the formal design journal (ANKUSDRIVE_JOURNAL_FORMAL) "
+            f"cannot record it — {reason}. Fix the journal directory (setup_status "
+            f"reports it) and retry; nothing changed in the model.")
+
+
+def _unrecorded(name: str, reason: str) -> str:
+    return (f"{name} RAN and its effect is in the model, but it is NOT in the formal "
+            f"design journal: {reason}. The entry is held in memory and written first "
+            f"once the journal is writable again; until then every further call is "
+            f"refused. Do not repeat this call.")
+
+
+def start_session() -> dict:
+    """At server start: ``{journal_mode}``, and in formal mode open this session's
+    journal file now (header written, fsync'd) so a misconfigured directory is found
+    before the first tool call, not by it — ``{journal_mode, journal_error}`` when it
+    cannot be opened (logged too; tool calls are then refused until it can)."""
+    try:
+        from ankusdrive import journal_store
+        out: dict = {"journal_mode": journal_store.mode()}
+        if journal_store.formal():
+            err = journal_store.preflight()
+            if err:
+                out["journal_error"] = err
+                journal_store.log.error("AnkusDrive formal journal: %s — every tool call "
+                                        "will be refused until it can be written", err)
+        return out
+    except Exception as e:
+        return {"journal_mode": "unknown", "journal_error": f"{type(e).__name__}: {e}"}
 
 
 def outcome_unknown(error: BaseException) -> bool:
@@ -310,7 +443,9 @@ def wrap(name: str, fn: Callable, workspace_of: Callable[[], str],
                 reached[0] = True
         except Exception:
             pass
+        refused = _preflight(name)
         try:
+            inputs = [] if refused else input_files(name, kwargs)
             started = time.monotonic()
             workspace = workspace_of()
             args = _copy_args(kwargs)
@@ -334,7 +469,18 @@ def wrap(name: str, fn: Callable, workspace_of: Callable[[], str],
 
             token = hook_var.set(on_execute) if hook_var is not None else None
         except Exception:                      # the journal must never break a tool
+            if refused:
+                raise JournalUnavailable(_refusal(name, refused)) from None
             return fn(*a, **kwargs)
+        if refused:
+            # in memory as a call refused before it ran; its line waits with the rest
+            # and lands once the journal can be written again
+            _reset(hook_var, token)
+            err = JournalUnavailable(_refusal(name, refused))
+            _safe_record(name, args, started, ok=False, error=err, workspace=workspace,
+                         worker_pid_of=worker_pid_of, freecad_of=freecad_of,
+                         txn_depth=depth, rejected=True)
+            raise err
         try:
             result = fn(*a, **kwargs)
         except BaseException as e:
@@ -343,12 +489,18 @@ def wrap(name: str, fn: Callable, workspace_of: Callable[[], str],
             _safe_record(name, args, started, ok=None if unknown else False, error=e,
                          workspace=workspace, worker_pid_of=worker_pid_of,
                          freecad_of=freecad_of, ran=ran, txn_depth=depth,
-                         ran_on=ran.get("pid") if unknown else None)
+                         ran_on=ran.get("pid") if unknown else None, inputs=inputs)
             raise
         _reset(hook_var, token)
-        _safe_record(name, args, started, ok=True, result=result, workspace=workspace,
-                     worker_pid_of=worker_pid_of, freecad_of=freecad_of, ran=ran,
-                     txn_depth=depth)
+        unwritten = _safe_record(name, args, started, ok=True, result=result,
+                                 workspace=workspace, worker_pid_of=worker_pid_of,
+                                 freecad_of=freecad_of, ran=ran, txn_depth=depth,
+                                 inputs=inputs)
+        if unwritten:                          # formal mode only (_persist)
+            msg = _unrecorded(name, unwritten)
+            if isinstance(result, dict):
+                return {**result, "journal_error": msg}
+            raise JournalWriteError(msg)
         return result
 
     journaled.__ankusdrive_journaled__ = True
@@ -364,9 +516,10 @@ def _reset(var, token) -> None:
 
 
 def _safe_record(name, args, started, *, worker_pid_of, workspace, freecad_of=None,
-                 ran: dict | None = None, ran_on=None, **kw) -> None:
-    """Record a finished call. ``ran`` is the execution hook's record: its ``seq`` and
-    transaction depth (taken under the worker's call lock) win; a call that never
+                 ran: dict | None = None, ran_on=None, **kw) -> str | None:
+    """:func:`record`, never raising; returns its formal-mode write failure. ``ran``
+    is the execution hook's record: its ``seq`` and transaction depth (taken under the
+    worker's call lock) win; a call that never
     reached a worker is numbered now. ``ran_on`` overrides the worker pid (an
     outcome-unknown call keeps the pid of the worker it killed)."""
     try:
@@ -383,10 +536,10 @@ def _safe_record(name, args, started, *, worker_pid_of, workspace, freecad_of=No
             except Exception:
                 freecad = None
         pid = ran_on if ran_on is not None else worker_pid_of(workspace)
-        record(name, args, started, workspace=workspace, worker_pid=pid,
-               freecad=freecad, **kw)
-    except Exception:
-        pass
+        return record(name, args, started, workspace=workspace, worker_pid=pid,
+                      freecad=freecad, **kw)
+    except Exception as e:
+        return _formal_failure(e)
 
 
 def _record_rejected(name, arguments, started, error, *, workspace_of, worker_pid_of,

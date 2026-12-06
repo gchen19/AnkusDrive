@@ -480,7 +480,8 @@ def _session_provenance(ws: str, entries: list) -> dict | None:
 
 @mcp.tool()
 def version() -> dict:
-    """Return FreeCAD and bundled Python versions from the worker."""
+    """Return FreeCAD, its OpenCASCADE kernel and the bundled Python versions from the
+    worker. Returns {freecad: App.Version() list, python, occt}."""
     return _call("version")
 
 
@@ -3401,7 +3402,10 @@ def setup_status(verify_freecad_boot: bool = False, verify_image: bool = False) 
     the install every fix string is written for), toolsets: {enabled, disabled:
     {family: {label, tools, enable}}} (tool families switched off in this install and
     exactly how to switch each on), run_script: {allowed, enable?} (whether the
-    run_script tool may execute agent-written code here), solvers: {available, unwired, prepared_case_only, solvers:
+    run_script tool may execute agent-written code here), journal: {mode (off |
+    durable | formal), dir, writable, formal, fsync, retention, session, errors,
+    last_error, error?} (where tool calls are recorded; in formal mode an `error`
+    means tool calls are being refused until it is fixed), solvers: {available, unwired, prepared_case_only, solvers:
     {name: {..., install_hint | wire_hint}}, families: {family: {solvers, available,
     unwired, prepared_case_only, any_available}}, extras}} —
     `families[*].any_available` is what gates each *_submit family, and every
@@ -8559,7 +8563,8 @@ RUN_SCRIPT = _script_policy.apply(mcp)
 # Last, journal every tool still registered, so a session can be exported as a script
 # that regenerates it (#407, epic #309). Memory only unless ANKUSDRIVE_JOURNAL_DIR is
 # set, which also appends each call to a per-session JSONL file (#433). Never changes
-# a result.
+# a result — except in formal mode, where a call that cannot be journaled is refused
+# or flagged (journal.py).
 from ankusdrive import journal as _journal  # noqa: E402
 
 
@@ -8587,6 +8592,12 @@ _pin_call_workspace(mcp._tool_manager)
 
 
 def run():
+    # Formal mode (ANKUSDRIVE_JOURNAL_FORMAL) opens this session's journal file before
+    # serving, so an unwritable directory is logged at startup instead of being found
+    # by the first tool call (which is refused either way, as is every call until the
+    # journal can be written). Here, not at import: `ankusdrive doctor` imports this
+    # module to probe it and must not leave a session file behind.
+    JOURNAL.update(_journal.start_session())
     mcp.run()
 
 
