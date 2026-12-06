@@ -66,6 +66,10 @@ Each entry:
   A path says which file was opened; the hash says what was in it, so a review can
   show the model came from *this* revision of a supplier's STEP. A directory
   (``case_dir``) is not hashed here — a solve records its deck manifest (#437).
+* ``rationale`` — why the call was made and which requirements it serves, from the
+  agent's ``note_rationale`` (``ankusdrive.rationale``): on the note's own entry
+  ``{text, req_ids[, handle]}``, and on the next successful model change in that
+  workspace ``{text, req_ids, noted_at}``.
 * ``rejected`` — ``True`` on a call refused **before the tool ran**: its arguments
   failed FastMCP/pydantic validation, or it named no registered tool (#457). Such a
   call never reaches the wrapped ``fn``, so :func:`apply` also wraps the tool
@@ -139,6 +143,7 @@ _lock = threading.Lock()
 _entries: list[dict] = []
 _state = {"seq": 0, "dropped": 0}
 _txn: dict[str, list] = {}         # workspace -> [worker_pid, depth]
+_pending: dict[str, dict] = {}     # workspace -> note_rationale waiting for a change
 # Set by the tool-manager wrapper around each call: a one-item list the journaled fn
 # flips to True, so the manager knows whether a failure happened before the tool ran
 # (#457). A mutable holder, so a sync tool run in a worker thread (a copied context)
@@ -317,11 +322,45 @@ def record(tool: str, args: dict, started: float, *, ok: bool | None,
         entry["solvers"] = used
     with _lock:
         _after_locked(entry)
+        _rationale_locked(entry, result if ok else None)
         if len(_entries) >= MAX_ENTRIES:
             _state["dropped"] += 1
         else:
             _entries.append(entry)
     return _persist(entry, result if ok else None, freecad)
+
+
+def _rationale_locked(entry: dict, result: Any) -> None:
+    """``note_rationale`` (``ankusdrive.rationale``): a successful note is kept on its
+    own entry and, unless it names a handle, becomes the workspace's pending note; the
+    next successful model change in that workspace takes it as its ``rationale``,
+    ``{text, req_ids, noted_at}``. Failures, reads and plumbing leave it waiting.
+    Never raises."""
+    try:
+        if not entry["ok"]:
+            return
+        from ankusdrive import rationale
+        ws = entry["workspace"]
+        if entry["tool"] == rationale.TOOL:
+            if not isinstance(result, dict) or not isinstance(result.get("rationale"), str):
+                return
+            note = {"text": result["rationale"], "req_ids": list(result.get("req_ids") or [])}
+            if result.get("handle"):
+                note["handle"] = result["handle"]
+            else:
+                _pending[ws] = {**note, "noted_at": entry["seq"]}
+            entry["rationale"] = note
+        elif rationale.explains(entry["tool"]) and ws in _pending:
+            entry["rationale"] = _pending.pop(ws)
+    except Exception:
+        pass
+
+
+def pending(workspace: str) -> dict | None:
+    """The note waiting for ``workspace``'s next model change, or ``None`` (a copy)."""
+    with _lock:
+        note = _pending.get(workspace)
+        return dict(note) if note else None
 
 
 def _persist(entry: dict, result: Any, freecad: Any) -> str | None:
@@ -652,5 +691,6 @@ def clear() -> None:
     with _lock:
         _entries.clear()
         _txn.clear()
+        _pending.clear()
         _state["seq"] = 0
         _state["dropped"] = 0

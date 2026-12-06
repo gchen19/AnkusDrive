@@ -155,6 +155,14 @@ echo "== Geometry fingerprints: a replay that builds another shape fails (review
 if [ -x "$VENV_PY" ]; then "$VENV_PY" tests/test_geometry_fp.py; else python3 tests/test_geometry_fp.py; fi
 
 echo
+echo "== Rationale and requirement ids on model changes (review item 8) =="
+# Static tier (validation, what a note explains, the journal's attachment rules, the
+# script comments, both ledgers, redaction, registration); the worker tier records a
+# real session with the on-disk journal on, replays the annotated script, and reads the
+# notes back from the journal file's ledger and from the saved .FCStd.
+if [ -x "$VENV_PY" ]; then "$VENV_PY" tests/test_rationale.py; else python3 tests/test_rationale.py; fi
+
+echo
 echo "== session_transcript tool: read-only, writes nothing, no replay-as-tool (#409) =="
 if [ -x "$VENV_PY" ]; then "$VENV_PY" tests/test_session_transcript.py; else python3 tests/test_session_transcript.py; fi
 

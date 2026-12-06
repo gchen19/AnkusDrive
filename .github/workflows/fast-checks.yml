@@ -173,6 +173,12 @@ jobs:
         # mcp + FreeCAD and runs in run_all.sh / run_all.ps1.
         run: python tests/test_geometry_fp.py
 
+      - name: Rationale and requirement ids on model changes
+        # Static tier here (validation, the journal's attachment rules, the script
+        # comments, both ledgers, redaction, registration). The real-FreeCAD tier SKIPs
+        # without mcp + FreeCAD and runs in run_all.sh / run_all.ps1.
+        run: python tests/test_rationale.py
+
       - name: session_transcript — read-only, writes nothing, no replay-as-tool (#409)
         # The directory-policy constraints on the export tool, statically. The stdio and
         # worker tiers SKIP without mcp / FreeCAD and run in run_all.

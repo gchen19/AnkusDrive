@@ -530,7 +530,7 @@ every day.
 | Parametric components | `add_gear`, `add_rack`, `add_sprocket`, `add_pulley`, `add_spring`, `add_fastener`, `add_bearing`, `add_thread`, `list_thread_options` |
 | Metrology & inspection | `measure_distance`, `measure_angle`, `bounding_box`, `check_shape`, `section_view`, `min_clearance`, `envelope_check`, `interference_check` |
 | Generic property access | `get_object`, `set_property` |
-| Functional intent & invariants | `annotate_face`, `list_face_roles`, `classify_face_sides`, `check_airtight_path`, `declare_intent`, `verify_intent` |
+| Functional intent & invariants | `annotate_face`, `list_face_roles`, `classify_face_sides`, `check_airtight_path`, `declare_intent`, `verify_intent`, `note_rationale` (why the next change is made and which requirements it serves, carried into the transcript and ledgers) |
 | Performance contracts | `declare_performance`, `verify_performance` — a quantitative spec ("Cd ≤ 0.30 at 30 m/s", "Δp ≤ 50 Pa", "first mode ≥ 200 Hz") persisted on the part and re-proved after every edit, with a three-state verdict: a measurement whose uncertainty band straddles the limit is `indeterminate` (escalate), never a pass. The contract is consulted at the gates (#261): `merge_assembly`, `substitutability_check` and `component_contract_check` read the last recorded verdict, so an unmet spec blocks a merge and an *unverified* one is reported as its own outcome rather than passing silently |
 | Design-space studies (DOE) | `study_submit` — sweep recipe/tool parameters over a full grid or a Latin hypercube and keep the WHOLE search as a table, not just the last point. A response is any AnkusDrive tool + a metric path (including a whole `verify_performance` verdict, so points stay comparable across fidelity tiers); screening responses evaluate inline, solver responses fan out concurrently behind one collector job. Sampling is deterministic from `seed`, so re-submitting a crashed or widened study re-runs only the new points and reports the rest as cache hits |
 | Optimize to a spec | `optimize_submit` — vary bounded parameters until every constraint passes, then report whether it was **proven**. A bounded Nelder-Mead (derivative-free; there is no adjoint through a CFD solve) over the same objective/constraint mapping the contract layer uses, with a screen→solver fidelity ladder. Two rules come from the contract layer: an `indeterminate` constraint is a measurement problem, not a failed step (it neither attracts nor repels the search), and convergence is not proof — a margin narrower than its own uncertainty band is reported unproven, however tidily the simplex converged |
@@ -645,6 +645,23 @@ somewhere else stops the run even when every returned volume still matches
 (`ANKUSDRIVE_GEOMETRY_FINGERPRINT=0` records without these checks). The script's header
 lists what it can't reproduce: failed calls, `run_script` code, and files the session
 read, which you copy into `WORKDIR` first.
+
+The script can also say *why* a step was made. An agent that calls `note_rationale`
+(in the `intent` family) right before a change records its reason and the
+requirements it serves, and the note lands on the next change that succeeds:
+
+```python
+    # Why: Clear the M6 head; the wall stays at least 2 mm
+    # Requirements: REQ-12, REQ-7
+    s.step = 7
+    r7 = s.add_primitive(kind='cylinder', r=3.3, h=10.0, placement=[10.0, 10.0, 0.0])
+```
+
+A failed or read-only call leaves the note waiting, so it never explains an attempt
+that rolled back. The note also reaches the call ledger in the on-disk journal and in a
+`.FCStd` saved with `attach_provenance=True`. It is one tool rather than an argument on
+every mutating tool: those arguments would cost every session about 4k to 9k tokens of tool
+definitions, whether or not it ever records a reason.
 
 ### Auditing an analysis
 

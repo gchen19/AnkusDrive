@@ -50,10 +50,11 @@ _NAME_DIFFERS_OK = {
     "render_fem_results",            # calls "fem_field_surface" (#174), rasterizes host-side
     "granular_screen",               # public DFx screen → closed-form "granular_oracle" handler
     "visual_review",                 # calls "tessellate" (+ "get_object"), rasterizes host-side (#509)
+    "note_rationale",                # host-side note; calls "list_handles" only to check a handle
 }
 
 # Handlers intentionally NOT surfaced as an MCP tool (worker-internal only).
-_INTERNAL_HANDLERS = {"list_handles", "recompute_stress"}
+_INTERNAL_HANDLERS = {"recompute_stress"}   # list_handles: note_rationale checks a handle with it
 
 # Docstring ratchet: tools that predate the "document your return value" rule.
 # New tools are held to the standard (test_tools_document_return_value); these

@@ -234,7 +234,7 @@ _PATHLIKE = re.compile(
 _NAME_KEYS = frozenset("""
 name label title doc document author company customer client project owner engineer
 drawn_by checked_by approved_by designer part part_number part_name item drawing_number
-description text material_name filename basename
+description text material_name filename basename rationale req_ids
 """.split())
 _PATH_KEY = re.compile(r"(path|_dir|dir|file|files|paths)$")
 # Never hashed: replay linkage (worker counters, not names) and the analysis itself.
@@ -280,6 +280,9 @@ def redact_entry(entry: dict) -> dict:
         out["input_files"] = _redact(out["input_files"])    # the path; the hash stays
     if isinstance(out.get("error"), str):
         out["error"] = _redact_text(out["error"])
+    if isinstance(out.get("rationale"), dict):
+        # the agent's free text and the requirement ids it cited (rationale.py)
+        out["rationale"] = _redact(out["rationale"])
     if isinstance(out.get("geometry"), dict):
         # "Doc/Object" keys name the document; the fingerprints are numbers
         geo = dict(out["geometry"])
@@ -731,6 +734,8 @@ def load(path: str) -> dict:
         gd = _geometry_digest(r.get("geometry"))
         if gd:
             row["geometry_digest"] = gd
+        if isinstance(r.get("rationale"), dict):
+            row["rationale"] = r["rationale"]
         ledger.append(row)
     entries = [{k: v for k, v in r.items() if k not in _DISK_ONLY} for r in ordered]
     return {"header": header, "entries": entries, "workers": workers, "ledger": ledger,
