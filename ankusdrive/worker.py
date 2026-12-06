@@ -7307,8 +7307,8 @@ def _h_assembly_lock(p):
     lock = {"manifest": _os.path.basename(manifest_path),
             "schema": man.get("schema", _MANIFEST_SCHEMA),
             "manifest_hash": _manifest_content_hash(man), "components": state}
-    with open(lockfile, "w", encoding="utf-8") as f:
-        _json.dump(lock, f, indent=2, sort_keys=True)
+    from ankusdrive import atomic_io as _aio
+    _aio.atomic_write_json(lockfile, lock, indent=2, sort_keys=True)  # no torn baseline
     return {"lockfile": lockfile, "components": state,
             "schema": lock["schema"], "manifest_hash": lock["manifest_hash"]}
 
@@ -20939,21 +20939,21 @@ def _h_items_resolve(p):
 def _h_items_new(p):
     """Allocate a non-significant sequential part number and register a new item in
     an items.json sidecar (created if absent), writing it back. params: registry
-    (path), item (id), files?, metadata?. Returns {part_number, item, registry}."""
-    import json as _json
-    import os as _os
+    (path), item (id), files?, metadata?. Returns {part_number, item, registry}.
+
+    The read-allocate-write runs under the registry's cross-process lock and is
+    written back atomically (items.update_registry): two workspaces allocating at
+    once get distinct numbers, and a crash mid-write cannot truncate items.json."""
     from ankusdrive import items as _items
     path = p["registry"]
-    if _os.path.exists(path):
-        reg = _items.load_registry(path)
-    else:
-        reg = _items.empty_registry()
-    _items.new_item(reg, p["item"], files=p.get("files"),
-                    metadata=p.get("metadata"))
-    with open(path, "w", encoding="utf-8") as f:
-        _json.dump(reg, f, indent=2, sort_keys=True)
-    return {"part_number": reg["items"][p["item"]]["part_number"],
-            "item": p["item"], "registry": path}
+
+    def _allocate(reg):
+        _items.new_item(reg, p["item"], files=p.get("files"),
+                        metadata=p.get("metadata"))
+        return reg["items"][p["item"]]["part_number"]
+
+    pn = _items.update_registry(path, _allocate, create=True)
+    return {"part_number": pn, "item": p["item"], "registry": path}
 
 
 @handler("items_check_manifest")
@@ -21048,8 +21048,8 @@ def _h_project_resolve_manifest(p):
     reg = _items.load_registry(_os.path.join(base_dir, proj.get("registry", "items.json")))
     lowered = _proj.lower_item_refs(manifest, reg)
     out = p.get("out") or (_os.path.splitext(mpath)[0] + ".resolved.json")
-    with open(out, "w", encoding="utf-8") as f:
-        _json.dump(lowered, f, indent=2)
+    from ankusdrive import atomic_io as _aio
+    _aio.atomic_write_json(out, lowered, indent=2)      # never a half-written manifest
     return {"path": out, "lowered": lowered}
 # --- design tables / variant families (issue #138, B1, append-only) -----------
 # A FAMILY is a row x column design table (row = a variant, column = a parameter /
@@ -21079,26 +21079,27 @@ def _h_family_materialize(p):
     one sequential part number. params: table (path), registry? (path, created if
     absent and written back), mode? (instances|configurations override). Builds into
     the active document. Returns {schema, family, recipe, mode, key, count, rows,
-    registry}."""
-    import json as _json
-    import os as _os
+    registry}.
+
+    With a registry path, the whole materialize runs under the registry's
+    cross-process lock (items.update_registry): the rows' part numbers are allocated
+    as the parts are built, so releasing the lock between the read and the write
+    would let another workspace hand out the same numbers. A failed build writes
+    nothing, as before."""
     from ankusdrive import families as _fam
     from ankusdrive import items as _items
     table = _fam.load_table(p["table"])
     reg_path = p.get("registry")
-    if reg_path and _os.path.exists(reg_path):
-        registry = _items.load_registry(reg_path)
-    else:
-        registry = _items.empty_registry()
 
     def _call(_tool, **kw):
         return HANDLERS[_tool](kw)
 
-    result = _fam.materialize(table, _call, registry=registry, mode=p.get("mode"))
+    def _run(registry):
+        return _fam.materialize(table, _call, registry=registry, mode=p.get("mode"))
+
     if reg_path:
-        with open(reg_path, "w", encoding="utf-8") as f:
-            _json.dump(registry, f, indent=2, sort_keys=True)
-    return result
+        return _items.update_registry(reg_path, _run, create=True)
+    return _run(_items.empty_registry())
 # --- Liskov-substitutability gate (issue #147, T1; DESIGN_HIERARCHY §7.1) -----
 # Append-only registration of the Form/Fit/Function-as-code swap gate. All logic
 # lives in the owned, FreeCAD-free module ankusdrive/gates/substitutability.py; this
@@ -21140,6 +21141,31 @@ def _h_substitutability_check(p):
 # (C1) handlers above. Read-only handlers (editable / classify) do not write back;
 # mutating handlers (transition / apply_change) persist the registry.
 
+class _RegistryRefused(Exception):
+    """A lifecycle rule refused the change: abort the registry write, report it."""
+
+
+def _registry_change(path, change, refusals):
+    """Apply ``change(registry)`` through items.update_registry (cross-process lock,
+    atomic write-back) and turn a REFUSAL — one of the exception types in
+    ``refusals``, raised by the change itself — into {ok: False, problems}, with
+    nothing written. Only the change's own exceptions are translated: an unreadable
+    or corrupt registry (a JSONDecodeError is a ValueError) still fails loudly, as
+    it did when load_registry ran outside the try."""
+    from ankusdrive import items as _items
+
+    def _guarded(reg):
+        try:
+            return change(reg)
+        except refusals as e:
+            raise _RegistryRefused(str(e)) from e
+
+    try:
+        return _items.update_registry(path, _guarded)
+    except _RegistryRefused as e:
+        return {"ok": False, "problems": [str(e)]}
+
+
 @handler("lifecycle_editable")
 def _h_lifecycle_editable(p):
     """The cheap "is this editable?" check a builder runs before writing (issue
@@ -21159,21 +21185,17 @@ def _h_lifecycle_transition(p):
     (issue #141 / C2): an illegal edge (e.g. skip review in_work->released) is
     rejected loudly; releasing stamps the first revision and freezes the item.
     params: registry (path), item (id), to (state), actor?, note?. Persists the
-    registry. Returns {ok, state, rev} or {ok:false, problems}."""
-    import json as _json
-    from ankusdrive import items as _items
+    registry (locked + atomic, items.update_registry). Returns {ok, state, rev} or
+    {ok:false, problems}."""
     from ankusdrive import lifecycle as _lc
-    path = p["registry"]
-    reg = _items.load_registry(path)
-    try:
+
+    def _move(reg):
         _lc.transition(reg, p["item"], p["to"], actor=p.get("actor"),
                        note=p.get("note"))
-    except (_lc.LifecycleError, KeyError) as e:
-        return {"ok": False, "problems": [str(e)]}
-    with open(path, "w", encoding="utf-8") as f:
-        _json.dump(reg, f, indent=2, sort_keys=True)
-    rec = reg["items"][p["item"]]
-    return {"ok": True, "state": rec["lifecycle"], "rev": rec.get("rev", "-")}
+        rec = reg["items"][p["item"]]
+        return {"ok": True, "state": rec["lifecycle"], "rev": rec.get("rev", "-")}
+
+    return _registry_change(p["registry"], _move, (_lc.LifecycleError, KeyError))
 
 
 @handler("lifecycle_classify_change")
@@ -21197,23 +21219,21 @@ def _h_lifecycle_apply_change(p):
     original released item is never silently mutated. params: registry (path),
     item (id), after (metadata object), new_item? (id), extra_f3?, actor?, note?.
     Persists the registry. Returns {ok, disposition, item, part_number, rev, ...}
-    or {ok:false, problems}."""
-    import json as _json
-    from ankusdrive import items as _items
+    or {ok:false, problems}. The registry is persisted locked + atomically
+    (items.update_registry) — an F3-breaking change allocates a part number, so it
+    must not race another workspace's allocation."""
     from ankusdrive import lifecycle as _lc
-    path = p["registry"]
-    reg = _items.load_registry(path)
-    try:
+
+    def _apply(reg):
         res = _lc.apply_change(reg, p["item"], p["after"],
                                new_item_id=p.get("new_item"),
                                extra_f3=p.get("extra_f3"),
                                actor=p.get("actor"), note=p.get("note"))
-    except (_lc.LifecycleError, KeyError, ValueError) as e:
-        return {"ok": False, "problems": [str(e)]}
-    with open(path, "w", encoding="utf-8") as f:
-        _json.dump(reg, f, indent=2, sort_keys=True)
-    res["ok"] = True
-    return res
+        res["ok"] = True
+        return res
+
+    return _registry_change(p["registry"], _apply,
+                            (_lc.LifecycleError, KeyError, ValueError))
 
 
 # --- feature templates (issue #139, B2 — append-only registration) ------------
@@ -21372,8 +21392,8 @@ def _h_eco_create(p):
     if p.get("lockfile"):
         eco = _chg.eco_with_impact(eco, _chg.load_lockfile(p["lockfile"]))
     if p.get("out"):
-        with open(p["out"], "w", encoding="utf-8") as f:
-            f.write(_chg.serialize_eco(eco))
+        from ankusdrive import atomic_io as _aio
+        _aio.atomic_write_text(p["out"], _chg.serialize_eco(eco))   # never a torn record
     return eco
 
 
@@ -21394,8 +21414,8 @@ def _h_baseline_create(p):
     baseline = _chg.create_baseline(p["label"], reg, base_dir=base_dir,
                                     items=p.get("items"), note=p.get("note"))
     if p.get("out"):
-        with open(p["out"], "w", encoding="utf-8") as f:
-            f.write(_chg.serialize_baseline(baseline))
+        from ankusdrive import atomic_io as _aio
+        _aio.atomic_write_text(p["out"], _chg.serialize_baseline(baseline))
     return baseline
 
 
@@ -21430,9 +21450,13 @@ def _h_baseline_verify(p):
 # Two structural rules the code below enforces literally:
 #   * NOTHING is written until release_gate passes. A refused release must not
 #     leave a half-populated directory a build script could mistake for a package.
-#   * Every artifact is produced into a scratch directory first and only moved into
-#     out_dir once the whole set exists, so an exporter that blows up half way
-#     through does not leave a partial bundle either.
+#   * Every artifact is produced in memory (via a scratch directory for the
+#     exporters that only write files), then the whole set is STAGED beside out_dir,
+#     verified against its manifest, and only then published into out_dir
+#     (release.write_package). An exporter that blows up half way, a staged file
+#     that fails verification, or a crash mid-write never leaves a partial bundle
+#     in out_dir — and an out_dir already holding files the new manifest would not
+#     list is refused, because verify_package now treats those as a failure too.
 
 
 def _release_pages(doc, refs):
@@ -21547,11 +21571,23 @@ def _h_release_package(p):
     all) are scrubbed to a fixed epoch, so a re-released package is diffable by
     checksum.
 
+    Writing: the package is staged in a directory beside out_dir, verified there,
+    and only then published (a new out_dir is one atomic rename; an existing one
+    has its files replaced, manifest last). An out_dir that already holds files the
+    new manifest does not list is refused before anything is written
+    (`unlisted_files`) — a stale artifact from an earlier revision would otherwise
+    sit in the package looking like part of it.
+
     Returns {ok, dir, item, part_number, rev, lifecycle, eco, draft, flavor, kinds,
     dropped_kinds, implied_kinds, pages, files:[{name,kind,bytes,blake2b}],
-    manifest, manifest_path, verify, problems}. ok=False means the gate refused and
-    NOTHING was written — `problems` carries a code, a reason, and expected/actual
-    for every disagreement."""
+    manifest, manifest_path, committed, verify, document_changes, problems}.
+    ok=False means the gate refused, or verification failed, and `problems`
+    carries a code, a reason, and expected/actual for every disagreement; unless
+    `committed` is True, NOTHING in out_dir was changed. ok is True only when the
+    gate passed AND verify_package passed on the published directory.
+    `document_changes` lists the ECO title-block stamps made in the live document
+    ({document, page, field, before, after, saved: False}) — unsaved;
+    save_document persists them."""
     import shutil
     import tempfile
 
@@ -21595,7 +21631,8 @@ def _h_release_package(p):
                 "item": item_id, "part_number": ident["part_number"],
                 "rev": ident["rev"], "lifecycle": ident["lifecycle"],
                 "eco": ident["eco"], "draft": draft,
-                "flavor": "rfq" if p.get("rfq") else "release"}
+                "flavor": "rfq" if p.get("rfq") else "release",
+                "committed": False, "document_changes": []}
 
     watermark = verdict["watermark"]
     pn, rev = ident["part_number"], ident["rev"]
@@ -21604,10 +21641,27 @@ def _h_release_package(p):
     # into the title block, so the print names the same change order the manifest
     # does. Only onto a block that already exists — an absent title block is a gate
     # failure above, never something we quietly invent.
+    #
+    # The stamp lands in the LIVE document and is deliberately kept there rather
+    # than applied to a throwaway copy: the shipped print names the ECO, so a
+    # source drawing that did not would disagree with what the vendor holds, and
+    # the next release would have to stamp it all over again. But it is NOT saved
+    # — a release writes its package, never the user's .FCStd behind their back —
+    # so the result says so in `document_changes` (document, page, field,
+    # before, after, saved=False): the caller knows the document is now modified
+    # and that save_document is what persists the stamp. It is reported in the
+    # result only, not in the manifest: a second release of the same revision
+    # finds the block already stamped and changes nothing, and a manifest that
+    # recorded the difference would break the byte-identical re-release.
+    document_changes = []
     if ident["eco"]:
         for pg in pages:
             fields = _page_title_fields(pg)
             if fields is not None and fields.get("eco") != ident["eco"]:
+                document_changes.append({
+                    "document": doc.Name, "page": pg.Name, "field": "eco",
+                    "before": fields.get("eco"), "after": ident["eco"],
+                    "saved": False})
                 fields = dict(fields)
                 fields["eco"] = ident["eco"]
                 _stamp_title_block(pg, fields)
@@ -21712,27 +21766,30 @@ def _h_release_package(p):
         ident, [_rel.describe_file(n, k, d) for n, k, d in blobs],
         kinds=kinds, draft=draft, rfq=rfq_block, pages=[pg.Name for pg in pages],
         dropped=resolved["dropped"], implied=resolved["implied"])
-    man_name = _rel.artifact_name(pn, rev, _rel.MANIFEST_JSON)
-
-    os.makedirs(out_dir, exist_ok=True)
-    for name, _kind, data in blobs:
-        with open(os.path.join(out_dir, name), "wb") as f:
-            f.write(data)
-    man_path = os.path.join(out_dir, man_name)
-    with open(man_path, "w", encoding="utf-8") as f:
-        f.write(_rel.serialize_manifest(manifest))
+    # Stage beside out_dir, verify the stage, publish (atomically where the
+    # platform allows), then verify what landed — release.write_package. ok is the
+    # verification's verdict, not a constant: a package whose bytes do not match
+    # its own manifest, or whose directory also holds files the manifest does not
+    # list, is not a release, and it says so in `problems`.
+    written = _rel.write_package(out_dir, blobs, manifest)
 
     return {
-        "ok": True, "problems": [], "dir": out_dir, "item": item_id,
+        "ok": written["ok"], "problems": written["problems"], "dir": out_dir,
+        "item": item_id,
         "part_number": pn, "rev": rev, "lifecycle": ident["lifecycle"],
         "eco": ident["eco"], "material": ident["material"], "draft": draft,
         "watermark": watermark, "flavor": manifest["flavor"], "kinds": kinds,
         "dropped_kinds": resolved["dropped"], "implied_kinds": resolved["implied"],
-        "pages": [pg.Name for pg in pages], "files": manifest["files"],
-        "manifest": manifest, "manifest_path": man_path,
-        # self-check: re-read what we just wrote so the manifest can never claim a
+        "pages": [pg.Name for pg in pages],
+        # files are claimed only once they are really in out_dir, exactly like
+        # the gate refusal above
+        "files": manifest["files"] if written["committed"] else [],
+        "manifest": manifest, "manifest_path": written["manifest_path"],
+        "committed": written["committed"],
+        # self-check: re-read what was written so the manifest can never claim a
         # checksum the bytes on disk don't have
-        "verify": _rel.verify_package(manifest, out_dir),
+        "verify": written["verify"],
+        "document_changes": document_changes,
     }
 # --- sheet metal (issue #230) -------------------------------------------------
 #
