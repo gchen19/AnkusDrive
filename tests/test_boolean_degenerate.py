@@ -30,6 +30,7 @@ treatment, including strict (#287).
   test_hole_reports_removed_volume         : hole carries the numbers too
   test_pocket_strict_raises_on_miss        : #287 — strict reaches pocket
   test_hole_strict_raises_on_miss          : #287 — strict reaches hole
+  test_strict_pocket_failure_restores_...  : a strict failure is rolled back, Tip too
   test_strict_exempts_away_from_body       : an intentional no-op never raises
   test_strict_false_is_byte_identical_...  : strict=False == omitted
   test_mcp_wrappers_forward_strict         : the MCP surface exposes it
@@ -373,6 +374,34 @@ def test_pocket_strict_raises_on_miss():
 
 def test_hole_strict_raises_on_miss():
     _assert_strict_raises_on_miss("hole")
+
+
+def test_strict_pocket_failure_restores_the_body():
+    """A strict pocket raises after the feature joined the Body and became its Tip.
+    The failed call is rolled back (call_guard): the feature leaves the Body, the
+    Tip is the pad again, the handle counter is restored, and the same sketch then
+    pockets cleanly — the Body is the one the session record describes."""
+    noop = _noop_reversed_value("pocket")
+    with Worker() as w:
+        w.call("new_document", name="bd_pocket_rollback")
+        h = _build_cube_body(w)
+        sk = _top_face_sketch(w, h)
+        tip = ("__result__ = (lambda b: b.Tip.Name if b.Tip else None)"
+               f"(_resolve({h['body']!r}))")
+        names = [o["name"] for o in w.call("list_objects")]
+        tip_before = w.call("run_script", code=tip, auto_register=False)["result"]
+        e = _expect_error(w.call, "pocket", sketch=sk, length=5.0, reversed=noop,
+                          strict=True)
+        assert "[strict=True]" in e.remote_message, e.remote_message
+        rb = e.rolled_back
+        assert rb and [o["type"] for o in rb["removed_objects"]] == ["PartDesign::Pocket"], rb
+        assert rb["handles_dropped"] == ["pocket_1"], rb
+        assert not rb.get("errors"), rb
+        assert [o["name"] for o in w.call("list_objects")] == names
+        assert w.call("run_script", code=tip, auto_register=False)["result"] == tip_before
+        r = w.call("pocket", sketch=sk, length=5.0, reversed=not noop, strict=True)
+        assert r["handle"] == "pocket_1", r
+        assert r["removed_volume"] > 0 and "warnings" not in r, r
 
 
 def test_strict_exempts_away_from_body():

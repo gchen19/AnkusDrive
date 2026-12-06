@@ -376,7 +376,9 @@ def test_every_solver_launch_records_its_deck():
 
 def test_the_worker_gives_synchronous_requests_a_job_boundary():
     src = (PKG / "worker.py").read_text(encoding="utf-8")
-    assert "_cases.forget()" in src and "_cases.attach(HANDLERS[method](params))" in src
+    # The request runs through _dispatch (the failed-call rollback, call_guard), which
+    # calls HANDLERS[method](params) itself.
+    assert "_cases.forget()" in src and "_cases.attach(_dispatch(method, params))" in src
     assert "only=[os.path.basename(inp)]" in src, "FEM must hash its .inp, not the workdir"
     assert "r = _attach_decks(r)" in (PKG / "jobs.py").read_text(encoding="utf-8")
 

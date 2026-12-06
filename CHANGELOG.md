@@ -44,6 +44,11 @@ annotated part read back as a bare solid.
 
 ### Changed
 
+- **`strict=True` failures no longer keep the degenerate object.** `boolean_op`,
+  `pocket` and `hole` used to leave the object they built in the document "for
+  inspection" when strict raised; it is now rolled back with the rest of the failed
+  call, so the document matches the session record. The error still carries the
+  volumes; to look at the degenerate result, repeat the call without `strict`.
 - `ankusdrive doctor` reports, as `IGNORED`, each `DRIFTPIN_*` variable still set,
   a pre-rename config file, a pre-rename solver directory that still exists, and a
   `driftpin` command still on `PATH`, each with its fix. `--json` carries them under
@@ -126,7 +131,28 @@ annotated part read back as a bare solid.
   the worker's call lock; sequential sessions number exactly as before.
   `tests/test_mcp_concurrency.py`, which guards this area, now runs in `run_all.sh`,
   `run_all.ps1` and (its FreeCAD-free fake-worker tier) the fast checks.
-
+- **A failed call no longer leaves half its work behind.** Handlers raise wherever
+  they find a problem, often after they have already added an object, registered a
+  handle and hidden its inputs: `boolean_op(strict=True)` raised with its Cut built
+  and both operands hidden, `pocket`/`hole` strict with the feature in the Body as
+  its Tip. The journal, `session_transcript` and the provenance a saved `.FCStd`
+  carries all leave a failed call out of the record, so the next call built on state
+  the record never mentions, and a replay built a different part. The worker now
+  rolls back every failed call that can change a document: objects it created,
+  documents it opened, Body tips, visibility, the active document, and the handle
+  registry with its counters, so the next handle is the one a replay hands out. The
+  error says what was undone, in its message (the text the journal records) and as
+  `rolled_back` on `WorkerError`. Read-only tools and the document/transaction
+  plumbing are not snapshotted; a rollback inside `transaction_open` is part of the
+  transaction, so `transaction_abort` still restores the state at its open.
+- **A boolean the kernel could not compute is an error, not `volume: 0`.** FreeCAD
+  records a failed recompute on the object's `State` and `recompute()` does not
+  raise, so a fuse or common that failed returned `{volume: 0, removed_volume:
+  <base>}` with no warning. A call whose newly created shape-bearing object is left
+  `Invalid` now fails with `RecomputeFailed`, naming the object, its State and
+  FreeCAD's message (`failed_objects` on `WorkerError`), and is rolled back. Sketches
+  are exempt (a conflicting constraint is reported by `close_sketch`), as is
+  `run_script`.
 - **`dfm_check` on an assembly answers instead of timing out.** An assembly handle's
   shape is a compound of every placed part, and the screen runs three booleans per
   face against the whole of it: 23 s per face on the 52-part, 11,123-face OCP

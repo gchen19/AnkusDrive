@@ -19,7 +19,11 @@ record is cut down to the calls that built *this* document:
   excluded, as are ``close_document`` and workspace switches. Tools act on the active document, so this is
   what they could have touched. A cross-document operation (an assembly linking a part
   saved from another document) records only this document's side;
-* **successful** calls only. A failed call changed nothing a replay needs.
+* **successful** calls only. A failed call changed nothing a replay needs: the
+  worker's dispatcher rolls a failed call back — objects it created, documents it
+  opened, Body tips, visibility, handles (``call_guard``) — and its error says what it
+  undid. Not restored: a property a handler had already edited on an object that
+  existed before the call (``call_guard`` says why).
 * except a call whose **outcome is unknown** (journal ``outcome: "unknown"``: it reached
   the worker, got no trustworthy reply, and the worker was killed). It may have changed
   something, so it is never dropped as a failure: in scope it is kept, flagged by the

@@ -3207,9 +3207,16 @@ def _h_boolean_op(p):
         removed nothing at all.
     Default is warn, not fail: cutting everything away is legitimate in some
     workflows (interference subtraction checks). strict=True (default False)
-    upgrades both cases to a RuntimeError for scripted/recipe use — the boolean
-    object is still created, so the document keeps the degenerate result for
-    inspection."""
+    upgrades both cases to a RuntimeError for scripted/recipe use. Like every
+    failed call, a strict failure is rolled back by the dispatcher (call_guard):
+    the boolean object is removed, its handle dropped and the operands shown
+    again, so the document is exactly what the session record says it is. The
+    error carries the volumes; to inspect the degenerate result itself, repeat
+    the call without strict.
+
+    A boolean the kernel could not compute (the object's State is Invalid) is an
+    error, not a {volume: 0} result: the dispatcher fails the call and rolls it
+    back, naming the object and its State."""
     doc = App.ActiveDocument
     op = p["op"]
     type_map = {"cut": "Part::Cut", "fuse": "Part::Fuse", "common": "Part::Common"}
@@ -4272,7 +4279,8 @@ def _annotate_subtractive(out, base_volume, direction, what, strict=False):
     nothing.
 
     strict=True raises on the warned cases instead of annotating, exactly as
-    boolean_op does (#287); the feature stays in the document for inspection.
+    boolean_op does (#287); like any failed call it is then rolled back, the
+    feature removed from the Body and the Tip put back.
 
     `direction='away_from_body'` is an explicit request for a feature that
     removes no material, so the miss warning would be noise there, not news —
@@ -4313,8 +4321,8 @@ def _h_pocket(p):
     when the pocket removed the entire body or removed nothing at all — the
     key is absent otherwise (see boolean_op for the same pair of degenerate
     outcomes, #282). strict=True (default False) raises a RuntimeError on
-    those cases instead, like boolean_op's strict (#287); the pocket stays in
-    the document for inspection. A pocket asked for with
+    those cases instead, like boolean_op's strict (#287), and the pocket is
+    rolled back with the failed call. A pocket asked for with
     direction='away_from_body' is meant to remove nothing, so it is neither
     warned about nor raised under strict."""
     doc = _active_doc()
@@ -4665,8 +4673,8 @@ def _h_hole(p):
     when the hole consumed the entire body or removed nothing at all — the key
     is absent otherwise (same degenerate pair as boolean_op's cut, #282).
     strict=True (default False) raises a RuntimeError on those cases instead,
-    like boolean_op's strict (#287); the hole stays in the document for
-    inspection. A hole asked for with direction='away_from_body' is meant to
+    like boolean_op's strict (#287), and the hole is rolled back with the
+    failed call. A hole asked for with direction='away_from_body' is meant to
     remove nothing, so it is neither warned about nor raised under strict."""
     doc = _active_doc()
     sketch = _resolve_sketch(p["sketch"])
@@ -22400,6 +22408,252 @@ def _h_sheet_check(p):
 
 
 
+# --- the dispatcher's contract: a failed call changes nothing --------------------
+# The journal, the transcript and the provenance a saved .FCStd carries all leave a
+# failed call out of the record (or keep it as a comment, not replayed). Handlers
+# raise wherever they find a problem — often after adding an object, registering a
+# handle and hiding its inputs — so that is only true if the dispatcher makes it
+# true: snapshot before every call that can change a document, put it back when the
+# call raises, and say what was put back. And FreeCAD records a kernel failure on the
+# object's State rather than raising from recompute(), so a handler that reads a null
+# Shape's volume as 0.0 reports a boolean that never happened as a success; the
+# dispatcher fails that call too. The policy (which methods, which objects, what is
+# and is not restored, and why) is in ankusdrive/call_guard.py, FreeCAD-free so the
+# fast lane can test it; this is the half that touches FreeCAD.
+from ankusdrive import call_guard as _call_guard  # noqa: E402
+
+
+class RecomputeFailed(RuntimeError):
+    """A call returned, but an object it created failed to recompute. Carries the
+    objects so the error payload can name them (`failed_objects`)."""
+
+    def __init__(self, message, failed_objects):
+        super().__init__(message)
+        self.failed_objects = failed_objects
+
+
+def _call_snapshot():
+    """What a rollback needs: per open document each object's Visibility and each
+    Body's Tip; the active document; and copies of the per-handle registries.
+    O(objects) attribute reads — a few ms on a document of thousands."""
+    docs = {}
+    for dname, d in App.listDocuments().items():
+        objs, tips = {}, {}
+        for o in d.Objects:
+            try:
+                name = o.Name
+                objs[name] = getattr(o, "Visibility", None)
+                if o.TypeId == "PartDesign::Body":
+                    tips[name] = o.Tip.Name if o.Tip is not None else None
+            except Exception:                         # noqa: BLE001 - a half-dead object
+                continue
+        docs[dname] = {"objects": objs, "tips": tips}
+    return {
+        "docs": docs,
+        "active": App.ActiveDocument.Name if App.ActiveDocument is not None else None,
+        # Every registry a handler adds to under a new handle. The counters matter as
+        # much as the handles: restored, the next handle gets the name it would have
+        # had, which is the name a replay that skips the failed call gives it.
+        "handles": dict(_handles), "counters": dict(_counters),
+        "sheet_models": dict(_sheet_models), "imported_docs": set(_imported_docs),
+    }
+
+
+def _object_names_now():
+    return {dn: [o.Name for o in d.Objects] for dn, d in App.listDocuments().items()}
+
+
+def _before_names(snap):
+    return {d: set(v["objects"]) for d, v in snap["docs"].items()}
+
+
+def _failed_recomputes(snap):
+    """[{doc, name, type, state, status}] for each shape-bearing Part::Feature this
+    call CREATED (in a document open before it) whose State says its recompute
+    failed. Sketches are exempt — see call_guard for why the scope is this narrow."""
+    bad = []
+    for dname, names in _call_guard.created(_before_names(snap), _object_names_now()).items():
+        doc = App.getDocument(dname)
+        for n in names:
+            o = doc.getObject(n)
+            if o is None or not o.isDerivedFrom("Part::Feature") \
+                    or o.isDerivedFrom("Part::Part2DObject"):
+                continue
+            if not isinstance(getattr(o, "Shape", None), Part.Shape):
+                continue
+            states = _call_guard.failed_states(getattr(o, "State", None))
+            if not states:
+                continue
+            try:
+                status = str(o.getStatusString() or "")
+            except Exception:                         # noqa: BLE001
+                status = ""
+            bad.append({"doc": dname, "name": n, "type": o.TypeId,
+                        "state": list(o.State), "status": status})
+    return bad
+
+
+def _remove_created(doc, dname, names, report):
+    """Remove the objects `names` (creation order) from `doc`, newest first, so a
+    feature goes before what it was built on. Two passes: a container's removal
+    takes its own children with it (a Body its Origin), so a child that refused to
+    go first is simply gone by the second pass."""
+    pending, failed = list(reversed(names)), []
+    for _attempt in (1, 2):
+        failed = []
+        for n in pending:
+            o = doc.getObject(n)
+            if o is None:
+                continue
+            typ = o.TypeId
+            try:
+                # Out of its Body/Part first: Body.removeObject also moves the Tip
+                # back and re-links the next feature's BaseFeature, which a bare
+                # doc.removeObject leaves dangling.
+                for parent in list(o.InList):
+                    grp = getattr(parent, "Group", None)
+                    if grp is not None and hasattr(parent, "removeObject") and o in grp:
+                        parent.removeObject(o)
+                doc.removeObject(n)
+                report["removed_objects"].append({"doc": dname, "name": n, "type": typ})
+            except Exception as e:                    # noqa: BLE001
+                failed.append((n, e))
+        pending = [n for n, _ in failed]
+        if not failed:
+            break
+    for n, e in failed:
+        if doc.getObject(n) is not None:
+            report["errors"].append(f"remove {n} from {dname}: {e}")
+
+
+def _restore_tips_and_visibility(doc, dname, saved, report):
+    """Put each pre-existing Body's Tip back, then each pre-existing object's
+    Visibility (last: restoring a Tip can toggle feature visibility itself).
+    Returns True when a Tip moved, so the document needs a recompute."""
+    moved = False
+    for bname, tip_name in saved["tips"].items():
+        body = doc.getObject(bname)
+        if body is None:
+            continue
+        cur = body.Tip.Name if body.Tip is not None else None
+        if cur == tip_name:
+            continue
+        tip = doc.getObject(tip_name) if tip_name else None
+        if tip_name and tip is None:
+            report["errors"].append(f"Tip of {bname}: {tip_name} is gone")
+            continue
+        try:
+            body.Tip = tip
+            report["tips_restored"].append({"doc": dname, "body": bname, "tip": tip_name})
+            moved = True
+        except Exception as e:                        # noqa: BLE001
+            report["errors"].append(f"Tip of {bname}: {e}")
+    for oname, vis in saved["objects"].items():
+        o = doc.getObject(oname) if vis is not None else None
+        if o is None or bool(getattr(o, "Visibility", vis)) == bool(vis):
+            continue
+        if _set_visibility(o, vis):
+            report["visibility_restored"].append(
+                {"doc": dname, "name": oname, "visible": bool(vis)})
+    return moved
+
+
+def _rollback(snap):
+    """Undo what a failed call left behind (call_guard's list). Never raises: a
+    cleanup that throws would replace the error that says what actually went wrong,
+    so every step is best-effort and a step that could not be undone is reported
+    under `errors`. Returns the report, empty keys dropped.
+
+    Inside a user transaction (transaction_open) the removals are recorded in it like
+    any other edit, so a later transaction_abort still returns the document to its
+    state at transaction_open, and a commit keeps the rolled-back state."""
+    report = {"removed_objects": [], "closed_documents": [], "handles_dropped": [],
+              "tips_restored": [], "visibility_restored": [], "active_document": None,
+              "errors": []}
+    recompute = set()
+    try:
+        before = _before_names(snap)
+        for dname, names in _call_guard.created(before, _object_names_now()).items():
+            _remove_created(App.getDocument(dname), dname, names, report)
+            recompute.add(dname)
+        for dname in _call_guard.opened(before, App.listDocuments()):
+            try:
+                App.closeDocument(dname)
+                report["closed_documents"].append(dname)
+            except Exception as e:                    # noqa: BLE001
+                report["errors"].append(f"close {dname}: {e}")
+        open_now = App.listDocuments()
+        for dname, saved in snap["docs"].items():
+            if dname in open_now and _restore_tips_and_visibility(
+                    App.getDocument(dname), dname, saved, report):
+                recompute.add(dname)
+        active = snap["active"]
+        cur = App.ActiveDocument.Name if App.ActiveDocument is not None else None
+        if active is not None and active != cur and active in open_now:
+            App.setActiveDocument(active)
+            report["active_document"] = active
+        for dname in sorted(recompute):
+            if dname in open_now:
+                try:
+                    App.getDocument(dname).recompute()
+                except Exception as e:                # noqa: BLE001
+                    report["errors"].append(f"recompute {dname}: {e}")
+    except Exception as e:                            # noqa: BLE001 - never mask the cause
+        report["errors"].append(f"rollback stopped: {type(e).__name__}: {e}")
+    finally:
+        # Registries last and unconditionally: plain containers, so this cannot fail,
+        # and a handle must never outlive the object a rollback removed.
+        report["handles_dropped"] = sorted(set(_handles) - set(snap["handles"]))
+        for live, saved in ((_handles, snap["handles"]), (_counters, snap["counters"]),
+                            (_sheet_models, snap["sheet_models"]),
+                            (_imported_docs, snap["imported_docs"])):
+            live.clear()
+            live.update(saved)
+    return {k: v for k, v in report.items() if v}
+
+
+def _dispatch(method, params):
+    """Run one request's handler under the contract above. Read-only methods and the
+    document/transaction plumbing run bare (call_guard.guarded)."""
+    fn = HANDLERS[method]
+    if not _call_guard.guarded(method):
+        return fn(params)
+    snap = _call_snapshot()
+    try:
+        result = fn(params)
+        if _call_guard.state_checked(method):
+            bad = _failed_recomputes(snap)
+            if bad:
+                raise RecomputeFailed(_call_guard.state_failure_message(method, bad), bad)
+        return result
+    except BaseException as e:
+        report = _rollback(snap)
+        if report:
+            try:
+                e.ankusdrive_rolled_back = report
+            except Exception:                         # noqa: BLE001 - slotted exception
+                pass
+        raise
+
+
+def _error_payload(e):
+    """The error a failed request answers with: type/message/traceback, plus what the
+    rollback undid (`rolled_back`, and a one-line summary on the message, which is the
+    text the journal records) and, for a failed recompute, `failed_objects`."""
+    err = {"type": type(e).__name__, "message": str(e),
+           "traceback": traceback.format_exc()}
+    rolled = getattr(e, "ankusdrive_rolled_back", None)
+    if rolled:
+        err["rolled_back"] = rolled
+        line = _call_guard.summary(rolled)
+        if line:
+            err["message"] += f" [rolled back: {line}]"
+    failed = getattr(e, "failed_objects", None)
+    if failed:
+        err["failed_objects"] = failed
+    return err
+
+
 def _main():
     from ankusdrive import mainthread
     # This thread is the one FreeCAD's document API may be touched from, and so the
@@ -22459,13 +22713,9 @@ def _serve(mainthread):
             # thread's: a synchronous solve's deck is recorded during it and attached
             # to its result here, and nothing carries over to the next request (#437).
             _cases.forget()
-            _respond({"id": mid, "result": _cases.attach(HANDLERS[method](params))})
+            _respond({"id": mid, "result": _cases.attach(_dispatch(method, params))})
         except Exception as e:
-            _respond({"id": mid, "error": {
-                "type": type(e).__name__,
-                "message": str(e),
-                "traceback": traceback.format_exc(),
-            }})
+            _respond({"id": mid, "error": _error_payload(e)})
 
 
 _main()

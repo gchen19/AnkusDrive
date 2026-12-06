@@ -15,7 +15,8 @@ says a solver is missing or a tool is disabled raises instead of passing quietly
 that script. It is pure Python (no FreeCAD, no ``mcp``):
 
 * **Handles are linked by value.** Worker handles are per-prefix counters, which drift
-  after a failed call, a ``run_script`` auto-register, or a restart. A result string
+  after an aborted transaction, a ``run_script`` auto-register, or a restart (a failed
+  call is rolled back, counters included). A result string
   under ``handle`` / ``*_handle`` / ``*handles`` / ``job_id`` / ``doc`` / ``analysis``
   becomes a variable, and a later argument equal to it uses the variable. A result
   that only echoes one of its own arguments binds nothing.
