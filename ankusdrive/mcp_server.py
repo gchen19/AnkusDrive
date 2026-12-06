@@ -391,14 +391,12 @@ def session_transcript(workspace: str | None = None, include_read_only: bool = F
                        provenance: bool = True) -> dict:
     """Export this session as a Python script that regenerates it (model, drawings,
     simulations) by calling these same tools in a fresh worker — and, with it, the
-    record of what computed each number. Read-only: returns the script as text and
-    writes nothing.
+    record of what computed each number. Read-only: returns the script as text.
 
     Covers one workspace (default: the current one). In the script, handles are
     variables, job polls are one s.wait(job), and inspection calls are dropped unless
     a later call used their result. Absolute paths become WORKDIR-relative. The header
-    lists failed calls, run_script use and input files, and flags as a GAP any call
-    whose outcome is unknown (its worker timed out or lost sync and was killed).
+    lists failed calls, run_script use, input files and GAPs (lost-worker calls).
 
     THE AUDIT SURFACE. Analysis calls are never dropped — every hand-calc, FEM read
     and *_submit is in the script, because they are the derivation, not inspection.
@@ -415,10 +413,10 @@ def session_transcript(workspace: str | None = None, include_read_only: bool = F
 
     include_read_only: keep every inspection call. checkpoints: emit s.check()/s.expect().
     prune_aborted: drop calls a transaction_abort undid. provenance=False skips the
-    environment record (and the solver version probes it runs, ~0.1-3 s per solver).
+    environment record (and its solver probes, ~0.1-3 s each).
 
     Returns {workspace, script, calls, exported, skipped: {reason: count}, warnings,
-    prerequisites, outcome_unknown: [step], truncated, provenance}. Run it as `python transcript.py [WORKDIR]`."""
+    prerequisites, outcome_unknown, truncated, provenance}. Run: `python transcript.py [WORKDIR]`."""
     from . import journal as _j, replay as _replay
     ws = workspace or _current_workspace
     snap = _j.snapshot(ws)
