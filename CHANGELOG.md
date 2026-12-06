@@ -83,6 +83,17 @@ annotated part read back as a bare solid.
 
 ### Added
 
+- **A replay now fails when a step builds a different shape.** After each mutating
+  call that succeeds, the worker fingerprints every shape the call built or changed:
+  solid, shell, face, edge and vertex counts, volume, area, edge length, and a hash of
+  the vertex positions. The journal keeps the fingerprints on the call's entry, and an
+  exported script checks them with `s.geometry(...)` right after the call. A box
+  moved, a hole drilled somewhere else, or a bar rebuilt in other proportions at the
+  same volume used to pass a replay, because it compared only the numbers a tool
+  returned. Tool results are unchanged: the fingerprints travel beside them. Both
+  ledgers carry a `geometry_digest` per call. `ANKUSDRIVE_GEOMETRY_FINGERPRINT=0`
+  records without them. Measured cost is in the PR.
+
 - **A dollar cap on the paid evals.** `paid-evals.yml` stops a run once it has
   billed `spend_cap_usd` (default $5) at list price, metered per API call in
   `orchestration/spend_cap.py` (`ANKUSDRIVE_SPEND_CAP_USD`), so an `opus` dispatch

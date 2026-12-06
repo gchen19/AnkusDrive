@@ -284,12 +284,14 @@ def _digest(result: Any):
 def record(tool: str, args: dict, started: float, *, ok: bool | None,
            result: Any = None, error: BaseException | None = None, workspace: str,
            worker_pid, seq: int, txn_depth: int, freecad: Any = None,
-           rejected: bool = False, inputs: list | None = None) -> str | None:
+           rejected: bool = False, inputs: list | None = None,
+           geometry: dict | None = None) -> str | None:
     """Store one finished call. Called by the wrapper; public for tests. ``freecad`` is
     the worker's FreeCAD identity, used only by the durable journal. ``rejected`` marks
     a call refused before the tool ran (#457). ``ok=None`` records a call whose outcome
     is unknown (module docstring); it carries ``error`` like a failure. ``inputs`` is
-    :func:`input_files`, taken before the call ran. Returns ``None``, or — formal mode
+    :func:`input_files`, taken before the call ran; ``geometry`` the fingerprints of the
+    shapes a successful call built or changed (geometry_fp). Returns ``None``, or — formal mode
     only — why the entry could not be written to disk."""
     entry = {"seq": seq, "tool": tool, "args": args, "ok": ok,
              "workspace": workspace, "worker_pid": worker_pid, "txn_depth": txn_depth,
@@ -303,6 +305,8 @@ def record(tool: str, args: dict, started: float, *, ok: bool | None,
     if ok:
         entry["result"] = compact(result)
         entry["result_digest"] = _digest(result)
+        if geometry:
+            entry["geometry"] = geometry
     else:
         entry["error"] = f"{type(error).__name__}: {error}"
     if tool == "run_script" and isinstance(args.get("code"), str):
@@ -421,6 +425,15 @@ def _execute_hook():
         return None
 
 
+def _geometry_hook():
+    """``client.on_geometry`` (geometry_fp); ``None`` if the client cannot be imported."""
+    try:
+        from ankusdrive import client
+        return client.on_geometry
+    except Exception:
+        return None
+
+
 def wrap(name: str, fn: Callable, workspace_of: Callable[[], str],
          worker_pid_of: Callable[[str], Any],
          freecad_of: Callable[[str], Any] | None = None) -> Callable:
@@ -434,6 +447,7 @@ def wrap(name: str, fn: Callable, workspace_of: Callable[[], str],
     # call ran, and a replay must not hard-code the original session's names.
     routing = getattr(fn, "__ankusdrive_workspace_pin__", False)
     hook_var = _execute_hook()
+    geo_var = _geometry_hook()
 
     @functools.wraps(fn)
     def journaled(*a, **kwargs):
@@ -468,6 +482,18 @@ def wrap(name: str, fn: Callable, workspace_of: Callable[[], str],
                                depth=_txn_depth_locked(workspace, pid))
 
             token = hook_var.set(on_execute) if hook_var is not None else None
+            # Fingerprints of the shapes the call built (geometry_fp), kept on its
+            # entry. An outer observer (a nested tool, a replay) still gets them.
+            geo: dict = {}
+            outer = geo_var.get() if geo_var is not None else None
+
+            def on_geometry(g):
+                from ankusdrive import geometry_fp
+                geometry_fp.merge(geo, g)
+                if outer is not None:
+                    outer(g)
+
+            gtoken = geo_var.set(on_geometry) if geo_var is not None else None
         except Exception:                      # the journal must never break a tool
             if refused:
                 raise JournalUnavailable(_refusal(name, refused)) from None
@@ -476,6 +502,7 @@ def wrap(name: str, fn: Callable, workspace_of: Callable[[], str],
             # in memory as a call refused before it ran; its line waits with the rest
             # and lands once the journal can be written again
             _reset(hook_var, token)
+            _reset(geo_var, gtoken)
             err = JournalUnavailable(_refusal(name, refused))
             _safe_record(name, args, started, ok=False, error=err, workspace=workspace,
                          worker_pid_of=worker_pid_of, freecad_of=freecad_of,
@@ -485,6 +512,7 @@ def wrap(name: str, fn: Callable, workspace_of: Callable[[], str],
             result = fn(*a, **kwargs)
         except BaseException as e:
             _reset(hook_var, token)
+            _reset(geo_var, gtoken)
             unknown = outcome_unknown(e)
             _safe_record(name, args, started, ok=None if unknown else False, error=e,
                          workspace=workspace, worker_pid_of=worker_pid_of,
@@ -492,10 +520,11 @@ def wrap(name: str, fn: Callable, workspace_of: Callable[[], str],
                          ran_on=ran.get("pid") if unknown else None, inputs=inputs)
             raise
         _reset(hook_var, token)
+        _reset(geo_var, gtoken)
         unwritten = _safe_record(name, args, started, ok=True, result=result,
                                  workspace=workspace, worker_pid_of=worker_pid_of,
                                  freecad_of=freecad_of, ran=ran, txn_depth=depth,
-                                 inputs=inputs)
+                                 inputs=inputs, geometry=geo or None)
         if unwritten:                          # formal mode only (_persist)
             msg = _unrecorded(name, unwritten)
             if isinstance(result, dict):

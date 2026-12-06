@@ -95,6 +95,11 @@ def _known_tools() -> frozenset:
     return frozenset(ta.READ_ONLY) | frozenset(ta.ADDITIVE) | frozenset(ta.DESTRUCTIVE)
 
 
+def _merge_geometry(into: dict, more) -> None:
+    from ankusdrive import geometry_fp
+    geometry_fp.merge(into, more)
+
+
 class Session:
     """Drive AnkusDrive's tools from Python, the way an exported transcript does.
 
@@ -115,6 +120,12 @@ class Session:
         self._known = _known_tools()
         self.strict = strict
         self.step = None
+        self._geometry = None           # what the last call's replies fingerprinted
+        try:
+            from ankusdrive import client
+            self._geo_var = client.on_geometry
+        except Exception:
+            self._geo_var = None
 
     def __enter__(self):
         return self
@@ -135,10 +146,17 @@ class Session:
 
         @functools.wraps(fn)
         def call(**kwargs):
+            got: dict = {}
+            token = self._geo_var.set(lambda g: _merge_geometry(got, g)) \
+                if self._geo_var is not None else None
             try:
                 result = fn(**kwargs)
             except Exception as e:
                 raise ReplayError(f"{self._where()}{name} failed: {e}") from e
+            finally:
+                if token is not None:
+                    self._geo_var.reset(token)
+            self._geometry = got or None
             if self.strict:
                 self._refuse_if_unavailable(name, result)
             return result
@@ -192,6 +210,22 @@ class Session:
             raise ReplayError(f"{self._where()}{'.'.join(map(str, keys))} = {got!r}, "
                               f"recorded {expected!r} (rel {rel})")
         return got
+
+    def geometry(self, recorded: dict) -> None:
+        """Assert the shapes the last call built match their recorded fingerprints
+        (``ankusdrive.geometry_fp``): exact sub-shape counts, volume / area / edge
+        length within 1e-6, the same vertex positions. Catches what a returned volume
+        cannot — a solid of the same volume in another shape or place."""
+        from ankusdrive import geometry_fp
+        if self._geometry is None:
+            off = "" if geometry_fp.enabled() else f" ({geometry_fp.ENV} is off)"
+            raise ReplayError(f"{self._where()}no geometry came back for this step{off}; "
+                              f"recorded {len(recorded.get('objects') or {})} shape(s)")
+        diffs = geometry_fp.compare(recorded, self._geometry)
+        if diffs:
+            more = f" (+{len(diffs) - 6} more)" if len(diffs) > 6 else ""
+            raise ReplayError(f"{self._where()}geometry differs from the recording: "
+                              + "; ".join(diffs[:6]) + more)
 
     def expect(self, result: Any, path, recorded) -> Any:
         """Assert ``result[path]`` still equals ``recorded`` exactly; return it.
@@ -609,11 +643,13 @@ def _provenance_lines(rec: dict) -> list:
 def export(entries: list, *, workspace: str = "default", include_read_only: bool = False,
            checkpoints: bool = True, prune_aborted: bool = False, workdir: str | None = None,
            truncated: bool = False, generator: str | None = None,
-           provenance: dict | None = None) -> dict:
+           provenance: dict | None = None, geometry: bool = True) -> dict:
     """Turn journal entries for one workspace into a replay script.
 
     ``provenance`` is the environment record (:func:`ankusdrive.provenance.from_entries`)
     to carry with the script; omit it for a script with no environment header.
+    ``geometry`` (with ``checkpoints``) checks each step's recorded shape fingerprints
+    with ``s.geometry(...)`` (``ankusdrive.geometry_fp``).
 
     Returns ``{script, calls, exported, skipped, warnings, prerequisites,
     outcome_unknown}``: ``calls`` is how many entries came in, ``exported`` how many
@@ -751,7 +787,7 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
     need_result = {b for used in refs.values() for b in used.values()}
     submitted: dict[str, tuple] = {}            # job_id -> (seq, variable) not yet waited
     body: list[str] = []
-    last_pid, n_exported = None, 0
+    last_pid, n_exported, n_geometry = None, 0, 0
     unknown: list = []                          # steps whose outcome is unknown
     lost = False                                # the worker was killed at the last one
     dirs_needed: set = set()
@@ -858,7 +894,17 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
         expects = _expects(result) if (checkpoints and wide) else []
         decks = _decks(result) if checkpoints else []
         job_binds = [v for v, p in binds if p and p[-1] == "job_id"]
+        geo = e.get("geometry") if (checkpoints and geometry and kind[seq] == "call") else None
+        if geo and geo.get("objects"):
+            n_geometry += 1
+        else:
+            geo = None
 
+        # right after the call, so a shape that drifted is named before any number
+        # derived from it fails a check below
+        geo_lines = ("s.geometry(" + pprint.pformat({"objects": geo["objects"]}, width=84,
+                                                   sort_dicts=True) + ")").splitlines() \
+            if geo else []
         if used_binds or checks or expects or decks or job_binds:
             rv = f"r{seq}"
             body.append(f"{rv} = {call}")
@@ -871,6 +917,7 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
                 var_of_binder[(seq, v)] = var
                 if v in job_binds:
                     submitted[v] = (seq, var)
+            body += geo_lines
             # the deck first: when a check below fails, what the solver was handed
             # has already been compared and printed right above it
             for path, m in decks:
@@ -886,6 +933,7 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
                 body.append(f"s.expect({rv}, {keyexpr}, {v!r})")
         else:
             body.append(call)
+            body += geo_lines
         n_exported += 1
     flush_jobs()
 
@@ -910,6 +958,9 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
         "Needs AnkusDrive and FreeCAD, plus any solver the recorded simulations used.",
         "Each s.check() fails the run at the first result that drifted from the recording.",
     ]
+    if n_geometry:
+        head += [f"Each s.geometry() ({n_geometry} step(s)) fails it at the first shape that "
+                 "differs from the recording."]
     if unknown:
         head += [""] + textwrap.wrap(
             f"GAP: {len(unknown)} call(s) with an UNKNOWN outcome (steps "

@@ -162,6 +162,9 @@ def build(entries: list, *, doc: str, workspace: str, worker_pid=None,
         for k in ("result_digest", "code_sha256", "input_files"):
             if e.get(k):
                 row[k] = e[k]
+        gd = journal_store._geometry_digest(e.get("geometry"))
+        if gd:
+            row["geometry_digest"] = gd
         ledger.append(row)
     rec = {"format": FORMAT,
            "saved": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

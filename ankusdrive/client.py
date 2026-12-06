@@ -158,6 +158,12 @@ class WorkerDesync(WorkerLost):
 # journal.wrap); default None costs one lookup. A hook that raises is ignored.
 on_execute: ContextVar = ContextVar("ankusdrive_on_execute", default=None)
 
+# Geometry hook (geometry_fp). A successful mutating call's reply may carry, beside its
+# result, fingerprints of the shapes it built or changed; call() hands them to this
+# callable, set the same per-invocation way as on_execute (the journal keeps them on the
+# call's entry; a replay Session compares them). A hook that raises is ignored.
+on_geometry: ContextVar = ContextVar("ankusdrive_on_geometry", default=None)
+
 
 class Worker:
     def __init__(
@@ -348,6 +354,13 @@ class Worker:
                                  f"got {resp.get('id')!r})")
             if "error" in resp:
                 raise WorkerError(resp["error"])
+            if "geometry" in resp:
+                hook = on_geometry.get()
+                if hook is not None:
+                    try:
+                        hook(resp["geometry"])
+                    except Exception:      # an observer must never break the call
+                        pass
             return resp["result"]
 
     def _reap_group(self):

@@ -166,6 +166,13 @@ jobs:
         # export -> re-run tier SKIPs without mcp + FreeCAD and runs in run_all.
         run: python tests/test_replay.py
 
+      - name: Geometry fingerprints — a replay that builds another shape fails
+        # Static tier here (the fingerprint of a stand-in shape, the comparison, the
+        # client hook, the journal entry, the exported s.geometry line, Session.geometry,
+        # redaction and the ledger digest). The real-FreeCAD replay tier SKIPs without
+        # mcp + FreeCAD and runs in run_all.sh / run_all.ps1.
+        run: python tests/test_geometry_fp.py
+
       - name: session_transcript — read-only, writes nothing, no replay-as-tool (#409)
         # The directory-policy constraints on the export tool, statically. The stdio and
         # worker tiers SKIP without mcp / FreeCAD and run in run_all.
