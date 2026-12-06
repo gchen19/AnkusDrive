@@ -147,6 +147,14 @@ echo "== Replay: journal -> script that regenerates the session (#408) =="
 if [ -x "$VENV_PY" ]; then "$VENV_PY" tests/test_replay.py; else python3 tests/test_replay.py; fi
 
 echo
+echo "== Geometry fingerprints: a replay that builds another shape fails (review item 7) =="
+# Static tier (the fingerprint, the comparison, the client hook, the journal entry, the
+# exported s.geometry line, Session.geometry); the worker tier records a real session
+# and replays it unchanged (passes), with a hole moved and with a box reproportioned to
+# the same volume (both fail), and reports the cost per call.
+if [ -x "$VENV_PY" ]; then "$VENV_PY" tests/test_geometry_fp.py; else python3 tests/test_geometry_fp.py; fi
+
+echo
 echo "== session_transcript tool: read-only, writes nothing, no replay-as-tool (#409) =="
 if [ -x "$VENV_PY" ]; then "$VENV_PY" tests/test_session_transcript.py; else python3 tests/test_session_transcript.py; fi
 

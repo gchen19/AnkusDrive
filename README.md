@@ -638,7 +638,11 @@ Save it and run `python transcript.py [WORKDIR]` to rebuild the session in a fre
 worker. `ankusdrive.replay.Session` calls the same functions the MCP server serves,
 so a transcript can call no tool the server doesn't have. `run_script` stays behind
 its switch, and a missing solver stops the run at that step. Each `s.check()` stops
-the run at the first result that differs from the recording. The script's header
+the run at the first result that differs from the recording. After each step that
+built or changed a shape, `s.geometry(...)` compares that shape with the recording:
+sub-shape counts, volume, area, edge length and vertex positions. So a hole drilled
+somewhere else stops the run even when every returned volume still matches
+(`ANKUSDRIVE_GEOMETRY_FINGERPRINT=0` records without these checks). The script's header
 lists what it can't reproduce: failed calls, `run_script` code, and files the session
 read, which you copy into `WORKDIR` first.
 

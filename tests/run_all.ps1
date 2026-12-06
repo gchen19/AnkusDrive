@@ -116,6 +116,8 @@ Test-Module 'Session journal (#407)' 'test_session_journal.py'
 Test-Module 'Multi-agent safety + lost worker calls (#167)' 'test_mcp_concurrency.py'
 # Journal -> replay script; the worker tier records, exports and re-runs a real session (#408).
 Test-Module 'Replay (#408)' 'test_replay.py'
+# Geometry fingerprints: a replay that builds another shape fails (review item 7).
+Test-Module 'Geometry fingerprints on replay' 'test_geometry_fp.py'
 # session_transcript within the directory policy: read-only, writes nothing, no replay-as-tool (#409).
 Test-Module 'session_transcript tool (#409)' 'test_session_transcript.py'
 # The opt-in durable journal: on-disk record, retention, redaction, export (#433).

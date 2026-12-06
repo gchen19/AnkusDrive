@@ -280,6 +280,11 @@ def redact_entry(entry: dict) -> dict:
         out["input_files"] = _redact(out["input_files"])    # the path; the hash stays
     if isinstance(out.get("error"), str):
         out["error"] = _redact_text(out["error"])
+    if isinstance(out.get("geometry"), dict):
+        # "Doc/Object" keys name the document; the fingerprints are numbers
+        geo = dict(out["geometry"])
+        geo["objects"] = {_hash_str(k): v for k, v in (geo.get("objects") or {}).items()}
+        out["geometry"] = geo
     if out.get("solvers"):
         try:
             from ankusdrive import provenance
@@ -723,6 +728,9 @@ def load(path: str) -> dict:
                   "result_elided"):
             if r.get(k) is not None:
                 row[k] = r[k]
+        gd = _geometry_digest(r.get("geometry"))
+        if gd:
+            row["geometry_digest"] = gd
         ledger.append(row)
     entries = [{k: v for k, v in r.items() if k not in _DISK_ONLY} for r in ordered]
     return {"header": header, "entries": entries, "workers": workers, "ledger": ledger,
@@ -730,6 +738,14 @@ def load(path: str) -> dict:
             "elided": sum(1 for r in ordered if r.get("result_elided")),
             "redacted": bool((header or {}).get("journal", {}).get("redact"))
             or any(r.get("redacted") for r in ordered)}
+
+
+def _geometry_digest(geometry):
+    try:
+        from ankusdrive import geometry_fp
+        return geometry_fp.digest(geometry)
+    except Exception:
+        return None
 
 
 def final_workspace(entries: list) -> str:

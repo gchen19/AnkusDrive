@@ -22485,6 +22485,7 @@ def _h_sheet_check(p):
 # and is not restored, and why) is in ankusdrive/call_guard.py, FreeCAD-free so the
 # fast lane can test it; this is the half that touches FreeCAD.
 from ankusdrive import call_guard as _call_guard  # noqa: E402
+from ankusdrive import geometry_fp as _geometry_fp  # noqa: E402
 
 
 class RecomputeFailed(RuntimeError):
@@ -22513,6 +22514,7 @@ def _call_snapshot():
                 continue
         docs[dname] = {"objects": objs, "tips": tips}
     return {
+        "shapes": _shapes_now() if _geometry_fp.enabled() else None,
         "docs": docs,
         "active": App.ActiveDocument.Name if App.ActiveDocument is not None else None,
         # Every registry a handler adds to under a new handle. The counters matter as
@@ -22521,6 +22523,64 @@ def _call_snapshot():
         "handles": dict(_handles), "counters": dict(_counters),
         "sheet_models": dict(_sheet_models), "imported_docs": set(_imported_docs),
     }
+
+
+def _shapes_now():
+    """{doc: {name: Shape}} for every Part::Feature: what _changed_geometry compares
+    against. A Shape copy shares its TShape, so this is O(objects) handle copies."""
+    out = {}
+    for dname, d in App.listDocuments().items():
+        shapes = {}
+        for o in d.Objects:
+            try:
+                if o.isDerivedFrom("Part::Feature"):
+                    shapes[o.Name] = o.Shape
+            except Exception:                         # noqa: BLE001 - a half-dead object
+                continue
+        out[dname] = shapes
+    return out
+
+
+def _changed_geometry(snap):
+    """``{objects: {"Doc/Name": fingerprint}, omitted}`` for each Part::Feature whose
+    Shape this call created or changed (not ``isSame`` as before), within
+    geometry_fp's bounds; ``None`` when off or nothing changed. Never raises."""
+    before = snap.get("shapes")
+    if before is None:
+        return None
+    t0 = time.monotonic()
+    objects, omitted = {}, 0
+    try:
+        for dname, d in App.listDocuments().items():
+            prior = before.get(dname, {})
+            for o in d.Objects:
+                try:
+                    if not o.isDerivedFrom("Part::Feature"):
+                        continue
+                    shp = o.Shape
+                    old = prior.get(o.Name)
+                    if shp.isNull() or (old is not None and old.isSame(shp)):
+                        continue
+                    if len(objects) >= _geometry_fp.MAX_OBJECTS or \
+                            time.monotonic() - t0 > _geometry_fp.BUDGET_S:
+                        omitted += 1
+                        continue
+                    objects[f"{dname}/{o.Name}"] = _geometry_fp.fingerprint(shp)
+                except Exception:                     # noqa: BLE001 - never fail the call
+                    continue
+    except Exception:                                 # noqa: BLE001
+        return None
+    if not objects and not omitted:
+        return None
+    out = {"objects": objects}
+    if omitted:
+        out["omitted"] = omitted
+    return out
+
+
+# The geometry the request being answered changed (_dispatch sets it, _serve sends it
+# beside the result). One request at a time runs on this thread.
+_last_geometry = None
 
 
 def _object_names_now():
@@ -22679,6 +22739,7 @@ def _rollback(snap):
 def _dispatch(method, params):
     """Run one request's handler under the contract above. Read-only methods and the
     document/transaction plumbing run bare (call_guard.guarded)."""
+    global _last_geometry
     fn = HANDLERS[method]
     if not _call_guard.guarded(method):
         return fn(params)
@@ -22689,6 +22750,7 @@ def _dispatch(method, params):
             bad = _failed_recomputes(snap)
             if bad:
                 raise RecomputeFailed(_call_guard.state_failure_message(method, bad), bad)
+        _last_geometry = _changed_geometry(snap)
         return result
     except BaseException as e:
         report = _rollback(snap)
@@ -22740,6 +22802,7 @@ def _main():
 
 
 def _serve(mainthread):
+    global _last_geometry
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -22777,7 +22840,13 @@ def _serve(mainthread):
             # thread's: a synchronous solve's deck is recorded during it and attached
             # to its result here, and nothing carries over to the next request (#437).
             _cases.forget()
-            _respond({"id": mid, "result": _cases.attach(_dispatch(method, params))})
+            _last_geometry = None
+            reply = {"id": mid, "result": _cases.attach(_dispatch(method, params))}
+            # Beside the result, not in it: the tool's result (and its tokens) stay
+            # as they were; client.on_geometry hands this to the journal.
+            if _last_geometry:
+                reply["geometry"] = _last_geometry
+            _respond(reply)
         except Exception as e:
             _respond({"id": mid, "error": _error_payload(e)})
 
