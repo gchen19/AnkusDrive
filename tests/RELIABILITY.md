@@ -184,9 +184,11 @@ Don't run it on every commit. Run it on every renderer change.
 `.github/workflows/paid-evals.yml` runs Layers A-D, the tool-selection eval and a
 fixed M2 panel every Monday at 09:00 UTC on the current Haiku, and on demand from
 the Actions tab (`workflow_dispatch` takes the suites, the model, the M2 toys and
-the M2 trial count). It needs an `ANTHROPIC_API_KEY` repository secret. A free
-preflight probes the key against the models endpoint and stops the run before any
-paid call if the key is missing or rejected.
+trial count, the tool-selection trials per case and toolsets, and the spend cap).
+It needs an `ANTHROPIC_API_KEY` repository secret. A free preflight probes the key
+against the models endpoint and stops the run before any paid call if the key is
+missing or rejected. The suites run one after another, cheapest first (tool
+selection, Layers A-D, M2), so the spend cap below sees the whole run.
 
 Each job runs on a fresh runner, so every answer is a new API call and nothing is
 graded from a stale cache. Layer A is graded by the judge
@@ -198,9 +200,17 @@ the run's summary, and it is the only gate:
 
 - **Red** when a suite crashed before writing its report, or its pass rate fell
   below `tests/paid_eval_baseline.json` by more than the allowed drop:
-  `max(margin, 2 × standard error of the baseline rate)`. The default margin is
-  0.15. An entry can set its own. The standard-error term keeps ordinary sampling
-  noise on the 7- and 10-item layers from going red.
+  `max(margin, 2 × standard error)`, the standard error of a run of this run's
+  size at the baseline rate (clipped off 0 and 1, so a 100% baseline still has
+  one). Margins are per suite: 0.05 for tool selection and M2 (`suite_margins`),
+  the default 0.15 for Layers A-D; an entry can set its own. The standard-error
+  term keeps ordinary sampling noise on the 7- and 10-item layers from going red,
+  and on the larger suites the margin decides: tool selection at 96.8% now goes
+  red at 90%, where the flat 0.15 let it fall to about 82%.
+- **Red** on any miss in a must-pass cluster (`must_pass_clusters`; today tool
+  selection's `controls`), on any model and with or without a baseline: those
+  requests are plain enough that a miss means the harness or prompt is broken.
+- **Red** when the spend cap stopped a suite or kept it from starting (below).
 - **Not red** when a harness misses its own bar (Layer A's 70% and so on). The
   exit code is logged as a warning and the number is in the table.
 - **No baseline yet**, a new model ID, or a different M2 panel: reported and
@@ -229,6 +239,18 @@ The M2 figure scales the billed Haiku 4.5 rounds in
 a tenth of the price. Every run's summary has the real figure, so check the first
 one against this table. A manual run on `sonnet` costs about 20× as much, and on
 `opus` about 40×.
+
+**Spend cap.** `spend_cap_usd` (default $5) bounds the whole run. With
+`ANKUSDRIVE_SPEND_CAP_USD` set, `orchestration/spend_cap.py` costs every billed
+response at list price as it arrives (the hook is in `claude_models.usage_dict`,
+which every harness reads usage through) and adds it to a ledger the jobs hand
+on to each other. The call that crosses the cap ends that harness with exit
+code 3, later suites are not started, and the summary names the cap. A Haiku
+week fits with headroom; an `opus` or `sonnet` dispatch reaches $5 before M2
+starts, so raise the cap on the dispatch when you mean to pay for that. The
+`toolsets=all` tool-selection run is undercounted on Haiku (its ~128k-token
+block is past Haiku 5.5's 100K-token price tier, which `PRICING` does not
+model); the workflow header has the per-option cost of more trials or `all`.
 
 ---
 
