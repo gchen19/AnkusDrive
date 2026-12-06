@@ -70,8 +70,25 @@ annotated part read back as a bare solid.
   the sheet tools did not build is developed from its solid and labelled
   `source: "recovered_from_solid"`; only a solid with no planar face is still
   "not a sheet-metal part" ([#497](https://github.com/gchen19/AnkusDrive/issues/497)).
+- **A release is not tagged while the slow lanes are red.** `release-tag.yml` now
+  checks the latest completed `heavy-solves.yml` and `paid-evals.yml` runs on main
+  and tags only if both succeeded. Re-run it from the Actions tab once they are
+  green; `skip_release_gate` with a `skip_reason` overrides it, and the reason is
+  logged.
+- **The weekly paid evals gate harder.** Tool selection and M2 may drop 5 points
+  from their baseline instead of 15 (tool selection at 96.8% now fails at 90%; it
+  used to pass down to ~82%), never less than two standard errors of a run that
+  size. Any miss in tool selection's `controls` cluster fails the run. The suites
+  now run one after another instead of in parallel.
 
 ### Added
+
+- **A dollar cap on the paid evals.** `paid-evals.yml` stops a run once it has
+  billed `spend_cap_usd` (default $5) at list price, metered per API call in
+  `orchestration/spend_cap.py` (`ANKUSDRIVE_SPEND_CAP_USD`), so an `opus` dispatch
+  can no longer bill ~40x the weekly run unnoticed. Tool selection's trials per case
+  (`TOOL_SELECTION_TRIALS`) and toolsets are now dispatch inputs; the defaults are
+  unchanged.
 
 - **`open_document` imports STEP, IGES and BREP.** It used to open FreeCAD documents
   only; a STEP file died inside FreeCAD with "Invalid project file ... iostream
