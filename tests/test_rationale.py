@@ -268,12 +268,12 @@ def _run_tool():
     return run, mcp_server
 
 
-def _fails(run, tool, **args):
+def _fails(run, _tool, **args):
     try:
-        run(tool, **args)
+        run(_tool, **args)
     except Exception as e:
         return str(e)
-    raise AssertionError(f"{tool}({args}) was expected to fail")
+    raise AssertionError(f"{_tool}({args}) was expected to fail")
 
 
 def worker_test_notes_reach_the_steps_the_script_and_both_ledgers():
@@ -364,10 +364,12 @@ def worker_test_the_tool_costs_one_definition_on_a_full_install_and_none_on_the_
     finally:
         mcp_server._cleanup()
     (t,) = [t for t in tools if t.name == R.TOOL]
-    cost = len(json.dumps(t.model_dump(exclude_none=True)))
+    wire = t.model_dump(mode="json", by_alias=True, exclude_none=True)   # as tools/list sends it
+    cost = len(json.dumps(wire))
     print(f"    note_rationale's tools/list entry: {cost} characters (~{cost // 4} tokens)")
     assert cost < 2000, cost
-    assert t.annotations.readOnlyHint is False and t.annotations.destructiveHint is False, t.annotations
+    ann = wire.get("annotations") or {}
+    assert ann.get("readOnlyHint") is False and ann.get("destructiveHint") is False, ann
 
 
 def _freecad_available() -> bool:
