@@ -133,6 +133,14 @@ echo "== Session journal: every tool call recorded, no result changed (#407) =="
 if [ -x "$VENV_PY" ]; then "$VENV_PY" tests/test_session_journal.py; else python3 tests/test_session_journal.py; fi
 
 echo
+echo "== Multi-agent safety + a lost worker call: concurrency, workspaces, timeouts (#167, #516) =="
+# Fake-worker tier (plain-Python stand-in for freecadcmd: a timed-out call kills and
+# replaces its worker, journal order = execution order), the server pool with that
+# fake (respawn after a timeout, the idle reaper spares a busy workspace), and the
+# real-FreeCAD tier. Was in no runner before; it guards exactly this area.
+if [ -x "$VENV_PY" ]; then "$VENV_PY" tests/test_mcp_concurrency.py; else python3 tests/test_mcp_concurrency.py; fi
+
+echo
 echo "== Replay: journal -> script that regenerates the session (#408) =="
 # Exporter on synthetic journals, Session against a stub server, and a real round trip:
 # record through the MCP tool layer, export, run in a fresh interpreter, compare.
