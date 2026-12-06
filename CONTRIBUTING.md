@@ -230,6 +230,14 @@ For the maintainer, recorded here so it is not folklore:
    API token to leak — then publishes `server.json` to the MCP Registry and builds
    `ankusdrive-X.Y.Z.mcpb`. Pushing a `vX.Y.Z` tag by hand still works the same way.
    `workflow_dispatch` with `target=testpypi` dry-runs the PyPI half.
+   **Before tagging, it checks the two lanes that never run on a PR:** the latest
+   completed `heavy-solves.yml` and `paid-evals.yml` runs on `main` must both have
+   succeeded (`scripts/release_gate.py`). If either is red, cancelled or missing,
+   nothing is tagged. Get the lane green (or re-run it), then run `release-tag.yml`
+   from the Actions tab on `main`. For an emergency release, dispatch it with
+   `skip_release_gate` checked and a `skip_reason`; the reason is written into the
+   run's log and summary. A `vX.Y.Z` tag pushed by hand goes straight to
+   `publish.yml` and is not gated.
 4. The GitHub release is created by that same run, with the changelog section as its
    notes and the `.mcpb` (plus its `.sha256`) attached. The changelog is the source; the
    release page is a copy of it, not a second draft. The run titles it `X.Y.Z` — add
