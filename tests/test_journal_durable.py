@@ -644,6 +644,37 @@ def test_formal_write_failure_after_the_call_ran_is_surfaced():
             journal_store._write_locked = real
 
 
+def test_formal_records_a_lost_worker_call_as_outcome_unknown():
+    """#538 x formal mode: a call whose worker was lost mid-call (``client.WorkerLost``,
+    duck-typed on ``outcome_unknown``) may have changed the model, so the formal journal
+    keeps it on disk as ``ok: null`` / ``outcome: "unknown"``, never as a failure, and
+    the ledger carries the marker."""
+    class Lost(RuntimeError):
+        outcome_unknown = True
+
+    def boom(**kw):
+        raise Lost("worker timed out; outcome unknown")
+    with _Env(ANKUSDRIVE_JOURNAL_FORMAL="1") as env:
+        stub = _Stub(add_primitive=lambda **kw: {"handle": "h1"}, pocket=boom)
+        stub.apply()
+        stub.call("add_primitive")
+        try:
+            stub.call("pocket", depth=2)
+        except Lost:
+            pass
+        else:
+            raise AssertionError("the lost call's error must reach the caller")
+        stub.call("add_primitive")             # the journal is still writable after it
+        calls = {c["tool"] + str(c["seq"]): c for c in env.lines() if c["type"] == "call"}
+        lost = next(c for c in calls.values() if c["tool"] == "pocket")
+        assert lost["ok"] is None and lost["outcome"] == "unknown", lost
+        assert "outcome unknown" in lost["error"], lost
+        loaded = journal_store.load(env.file())
+        row = next(r for r in loaded["ledger"] if r["tool"] == "pocket")
+        assert row["outcome"] == "unknown" and row["ok"] is None, row
+        assert loaded["gaps"] == [], loaded["gaps"]
+
+
 def test_input_files_are_hashed_into_the_entry():
     with _Env() as env:
         part = os.path.join(env.tmp, "supplier", "bracket.step")
