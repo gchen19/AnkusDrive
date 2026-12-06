@@ -785,10 +785,7 @@ def test_mcp_dependency_is_ceiling_pinned():
 
 # Test files no runner starts yet, each with its reason. Keep it short: an entry here
 # is a file whose assertions protect nothing until it is wired.
-_UNWIRED_TESTS = {
-    # Wired in a separate change in flight; not this list's to decide.
-    "tests/test_mcp_concurrency.py",
-}
+_UNWIRED_TESTS: set[str] = set()   # a test file deliberately run nowhere; keep empty
 
 
 def test_every_test_file_is_started_by_a_runner():
