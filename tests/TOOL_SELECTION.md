@@ -60,6 +60,7 @@ The grade is the **first `tool_use` block's name**. It is `pass` if that name is
 | `TOOL_SELECTION_MODEL` | alias (`opus`/`sonnet`/`haiku`) or full ID; default `sonnet` (via `orchestration/claude_models.resolve_model`) |
 | `TOOL_SELECTION_TOOLSETS` | `bundle` (default) or `all`. See below |
 | `TOOL_SELECTION_CASES` | comma list of case ids and/or cluster names |
+| `TOOL_SELECTION_TRIALS` | queries per case (default 1); n = cases × trials, each trial its own cache entry. Costs roughly trials × the output and cache reads |
 | `TOOL_SELECTION_LOADING` | `eager` (default), `search_bm25`, `search_regex` or `client_search`. See [Deferred loading](#deferred-loading-514) |
 | `TOOL_SELECTION_MIN` | exit 1 if overall accuracy is below this (e.g. `0.8`) |
 | `TOOL_SELECTION_REFRESH=1` | ignore cached responses |
@@ -183,7 +184,9 @@ The run prints the following, and writes the same data to
    is in the report's `cases[].text`. That usually points at the request, not the
    description: the request was ambiguous, so rewrite the case.
 4. A miss in `controls` means the harness or the system prompt is wrong. Fix that
-   before you trust any other number.
+   before you trust any other number. The scheduled run (`paid-evals.yml`) fails on
+   any `controls` miss, whatever the overall rate (`must_pass_clusters` in
+   `tests/paid_eval_baseline.json`).
 5. Rerun. Only the clusters whose tool block changed are re-queried. Check that
    `test_toolsets_budget.py` still passes, because longer descriptions spend the
    bundle's token budget.
