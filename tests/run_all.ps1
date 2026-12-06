@@ -111,6 +111,9 @@ Test-Module 'Toolset token budget (#377)' 'test_toolsets_budget.py'
 Test-Module 'run_script gate (#378)' 'test_run_script_gate.py'
 # Every tool call journaled for session export, no result changed: static, server, worker tiers (#407).
 Test-Module 'Session journal (#407)' 'test_session_journal.py'
+# Concurrent calls, workspace isolation, and a lost (timed-out / desynced) worker call:
+# fake-worker, server-pool and real-FreeCAD tiers (#167, #516).
+Test-Module 'Multi-agent safety + lost worker calls (#167)' 'test_mcp_concurrency.py'
 # Journal -> replay script; the worker tier records, exports and re-runs a real session (#408).
 Test-Module 'Replay (#408)' 'test_replay.py'
 # session_transcript within the directory policy: read-only, writes nothing, no replay-as-tool (#409).

@@ -100,6 +100,33 @@ annotated part read back as a bare solid.
 
 ### Fixed
 
+- **A timed-out worker call no longer leaves the workspace answering the wrong
+  question.** On a timeout the reader thread stayed blocked on the worker's stdout and
+  the worker kept computing, so the next call could receive the late reply (`id
+  mismatch`) while the leaked thread swallowed its own; both operations had run in
+  FreeCAD but were journaled as failed, and the replay commented them out. Now a
+  timeout, an out-of-turn reply or junk on stdout kills the worker's process tree and
+  raises `WorkerTimeout` / `WorkerDesync` (subclasses of `WorkerDied`; the timeout is
+  also a `TimeoutError`), whose message says the call's outcome is unknown and the
+  workspace's documents are lost. The server drops that worker and the next call
+  spawns a fresh one. The journal records such a call as `ok: null` with
+  `outcome: "unknown"` (the only schema addition; absent on every other call) against
+  the worker it killed; `session_transcript` / `journal_export` flag it as a GAP in
+  the script header and at the step (new `outcome_unknown` key), and an attached
+  `.FCStd` record lists it in `scope.outcome_unknown` / `outcome_unknown_earlier`.
+- **The idle reaper killed workspaces in the middle of a call.** Idle time was counted
+  from the start of the last call, so a call longer than `ANKUSDRIVE_WORKSPACE_IDLE_S`
+  (900 s; `open_document` allows 7200 s) was reaped when another workspace spawned. A
+  workspace with a call in flight is never reaped now, and idle time counts from the
+  end of the last call.
+- **Concurrent calls to one workspace were journaled in the wrong order.** `seq` was
+  assigned when a tool call started, but calls queue on the worker afterwards, so two
+  overlapping calls could be recorded, exported and replayed in the reverse of the
+  order the worker ran them. `seq` is now taken when the call's first request holds
+  the worker's call lock; sequential sessions number exactly as before.
+  `tests/test_mcp_concurrency.py`, which guards this area, now runs in `run_all.sh`,
+  `run_all.ps1` and (its FreeCAD-free fake-worker tier) the fast checks.
+
 - **`dfm_check` on an assembly answers instead of timing out.** An assembly handle's
   shape is a compound of every placed part, and the screen runs three booleans per
   face against the whole of it: 23 s per face on the 52-part, 11,123-face OCP

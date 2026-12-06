@@ -15,11 +15,26 @@ without anyone remembering to add it.
 
 Each entry:
 
-* ``seq`` — call-start order across the whole server, from 1.
+* ``seq`` — **execution** order across the whole server, from 1. A call that reaches a
+  worker is numbered at the moment its first request takes that worker's call lock
+  (``client.on_execute``), which is the order the worker actually runs requests in;
+  a call that never reaches a worker (``use_workspace``, ``session_transcript``, one
+  that fails before its RPC) is numbered when it finishes. Numbering at call START,
+  as the journal once did, let two concurrent calls on one workspace be journaled in
+  the opposite order to the one they ran in, and :func:`snapshot`, ``journal_store.load``
+  and the exporter all sort by ``seq`` — so a replay ran them backwards. Sequential
+  sessions number exactly as before.
 * ``tool``, ``args`` — the name and the full validated keyword arguments, defaults
   included, as a JSON-safe copy. Arguments are kept whole: replay needs them exactly
   (a sketch's geometry, ``run_script``'s code).
-* ``ok``, and ``result`` or ``error`` (``"Type: message"``). The result is a
+* ``ok``: ``True``, ``False``, or ``None`` with ``outcome: "unknown"`` — the request
+  reached the worker and no trustworthy reply came back (a timeout, a reply out of
+  turn, the worker dying mid-call: ``client.WorkerLost``). The worker was killed, so
+  the call may or may not have taken effect, and nothing before it in that workspace
+  survives. ``outcome`` is written only for that case, so a journal with no such call
+  is byte-for-byte the old schema; readers that test ``ok`` for truth treat it as not
+  successful, and the exporter flags it as a gap rather than a harmless failure.
+* ``result`` or ``error`` (``"Type: message"``). The result is a
   **compacted** copy (:func:`compact`): long strings such as base64 renders and long
   lists are replaced by a marker with their size, since the exporter needs the handles
   and scalars a result carries, not its payloads. The client still gets the real value.
@@ -27,7 +42,9 @@ Each entry:
 * ``worker_pid`` — that workspace's worker process after the call, or ``None``. A
   change of pid within one workspace means a fresh worker (restart, close and reuse,
   idle reap, a crash): handles and documents from before it are gone, and the exporter
-  starts a new section there.
+  starts a new section there. For an ``outcome: "unknown"`` call it is the pid of the
+  worker the call ran on — the one that was then killed — so the call stays in the
+  section it belongs to.
 * ``txn_depth`` — open ``transaction_open`` brackets in this workspace when the call
   started, so the exporter can tell which calls an abort undid. Resets with the worker.
 * ``elapsed_s``.
@@ -198,15 +215,19 @@ def _digest(result: Any):
         return None
 
 
-def record(tool: str, args: dict, started: float, *, ok: bool, result: Any = None,
-           error: BaseException | None = None, workspace: str, worker_pid,
-           seq: int, txn_depth: int, freecad: Any = None, rejected: bool = False) -> None:
+def record(tool: str, args: dict, started: float, *, ok: bool | None,
+           result: Any = None, error: BaseException | None = None, workspace: str,
+           worker_pid, seq: int, txn_depth: int, freecad: Any = None,
+           rejected: bool = False) -> None:
     """Store one finished call. Called by the wrapper; public for tests. ``freecad`` is
     the worker's FreeCAD identity, used only by the durable journal. ``rejected`` marks
-    a call refused before the tool ran (#457)."""
+    a call refused before the tool ran (#457). ``ok=None`` records a call whose outcome
+    is unknown (module docstring); it carries ``error`` like a failure."""
     entry = {"seq": seq, "tool": tool, "args": args, "ok": ok,
              "workspace": workspace, "worker_pid": worker_pid, "txn_depth": txn_depth,
              "elapsed_s": round(time.monotonic() - started, 3)}
+    if ok is None:
+        entry["outcome"] = "unknown"
     if rejected:
         entry["rejected"] = True
     if ok:
@@ -243,6 +264,30 @@ def _persist(entry: dict, result: Any, freecad: Any) -> None:
         pass
 
 
+def outcome_unknown(error: BaseException) -> bool:
+    """Whether ``error`` (or anything it was raised from) is a ``client.WorkerLost``:
+    the request reached a worker and its outcome is unknown. Duck-typed on the class's
+    ``outcome_unknown`` marker so this module stays stdlib-only, and walks the cause
+    chain because a tool may re-raise it wrapped."""
+    seen = 0
+    while error is not None and seen < 8:
+        if getattr(error, "outcome_unknown", False) is True:
+            return True
+        error = error.__cause__ or error.__context__
+        seen += 1
+    return False
+
+
+def _execute_hook():
+    """``client.on_execute``, the ContextVar ``Worker.call`` invokes inside its call
+    lock; ``None`` if the client cannot be imported (a stub-only test)."""
+    try:
+        from ankusdrive import client
+        return client.on_execute
+    except Exception:
+        return None
+
+
 def wrap(name: str, fn: Callable, workspace_of: Callable[[], str],
          worker_pid_of: Callable[[str], Any],
          freecad_of: Callable[[str], Any] | None = None) -> Callable:
@@ -255,6 +300,7 @@ def wrap(name: str, fn: Callable, workspace_of: Callable[[], str],
     # is not a model input: the entry's own `workspace` field records where the
     # call ran, and a replay must not hard-code the original session's names.
     routing = getattr(fn, "__ankusdrive_workspace_pin__", False)
+    hook_var = _execute_hook()
 
     @functools.wraps(fn)
     def journaled(*a, **kwargs):
@@ -271,20 +317,37 @@ def wrap(name: str, fn: Callable, workspace_of: Callable[[], str],
             if routing:
                 args.pop("workspace", None)
             with _lock:
-                _state["seq"] += 1
-                seq = _state["seq"]
                 depth = _txn_depth_locked(workspace, worker_pid_of(workspace))
+            # seq is taken when the call's first worker request holds that worker's
+            # call lock (see the module docstring's ``seq``), so it is the order the
+            # worker ran things in, not the order threads happened to enter tools.
+            ran: dict = {}
+
+            def on_execute(worker):
+                if "seq" in ran:
+                    return                     # a tool making several RPCs: the first
+                pid = worker.proc.pid
+                with _lock:
+                    _state["seq"] += 1
+                    ran.update(seq=_state["seq"], pid=pid,
+                               depth=_txn_depth_locked(workspace, pid))
+
+            token = hook_var.set(on_execute) if hook_var is not None else None
         except Exception:                      # the journal must never break a tool
             return fn(*a, **kwargs)
         try:
             result = fn(*a, **kwargs)
         except BaseException as e:
-            _safe_record(name, args, started, ok=False, error=e, workspace=workspace,
-                         worker_pid_of=worker_pid_of, freecad_of=freecad_of, seq=seq,
-                         txn_depth=depth)
+            _reset(hook_var, token)
+            unknown = outcome_unknown(e)
+            _safe_record(name, args, started, ok=None if unknown else False, error=e,
+                         workspace=workspace, worker_pid_of=worker_pid_of,
+                         freecad_of=freecad_of, ran=ran, txn_depth=depth,
+                         ran_on=ran.get("pid") if unknown else None)
             raise
+        _reset(hook_var, token)
         _safe_record(name, args, started, ok=True, result=result, workspace=workspace,
-                     worker_pid_of=worker_pid_of, freecad_of=freecad_of, seq=seq,
+                     worker_pid_of=worker_pid_of, freecad_of=freecad_of, ran=ran,
                      txn_depth=depth)
         return result
 
@@ -292,17 +355,36 @@ def wrap(name: str, fn: Callable, workspace_of: Callable[[], str],
     return journaled
 
 
-def _safe_record(name, args, started, *, worker_pid_of, workspace, freecad_of=None,
-                 **kw) -> None:
+def _reset(var, token) -> None:
     try:
+        if token is not None:
+            var.reset(token)
+    except Exception:
+        pass
+
+
+def _safe_record(name, args, started, *, worker_pid_of, workspace, freecad_of=None,
+                 ran: dict | None = None, ran_on=None, **kw) -> None:
+    """Record a finished call. ``ran`` is the execution hook's record: its ``seq`` and
+    transaction depth (taken under the worker's call lock) win; a call that never
+    reached a worker is numbered now. ``ran_on`` overrides the worker pid (an
+    outcome-unknown call keeps the pid of the worker it killed)."""
+    try:
+        if ran and "seq" in ran:
+            kw["seq"], kw["txn_depth"] = ran["seq"], ran["depth"]
+        elif "seq" not in kw:
+            with _lock:
+                _state["seq"] += 1
+                kw["seq"] = _state["seq"]
         freecad = None
-        if freecad_of is not None:
+        if freecad_of is not None and ran_on is None:
             try:
                 freecad = freecad_of(workspace)
             except Exception:
                 freecad = None
-        record(name, args, started, workspace=workspace,
-               worker_pid=worker_pid_of(workspace), freecad=freecad, **kw)
+        pid = ran_on if ran_on is not None else worker_pid_of(workspace)
+        record(name, args, started, workspace=workspace, worker_pid=pid,
+               freecad=freecad, **kw)
     except Exception:
         pass
 

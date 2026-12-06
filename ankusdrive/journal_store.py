@@ -30,7 +30,8 @@ line (UTF-8, ``\\n`` on every OS):
 * ``{"type": "call", ts, session, ...}`` — one per tool call: exactly the entry
   :func:`journal.record` built (``seq``, ``tool``, ``args``, ``ok``, ``result`` or
   ``error``, ``workspace``, ``worker_pid``, ``txn_depth``, ``elapsed_s``, ``solvers``,
-  ``code_sha256``) plus ``result_digest``: ``sha256:`` over the canonical JSON
+  ``code_sha256``; ``ok: null`` with ``outcome: "unknown"`` for a call that lost its
+  worker, journal.py) plus ``result_digest``: ``sha256:`` over the canonical JSON
   (:func:`digest`) of the **full, uncompacted** result. The stored ``result`` is the
   compacted copy — a base64 render is a size marker — so the digest is what lets
   whoever holds the real value prove it is the one this call returned.
@@ -524,7 +525,9 @@ def load(path: str) -> dict:
     for r in ordered:
         row = {"seq": r["seq"], "ts": r.get("ts"), "tool": r.get("tool"),
                "workspace": r.get("workspace"), "ok": r.get("ok")}
-        for k in ("result_digest", "code_sha256", "error", "result_elided"):
+        # outcome: "unknown" (journal.record) rides along so the ledger never shows such
+        # a call as a plain ok: None row that reads like a failure
+        for k in ("outcome", "result_digest", "code_sha256", "error", "result_elided"):
             if r.get(k) is not None:
                 row[k] = r[k]
         ledger.append(row)

@@ -152,6 +152,14 @@ jobs:
         # and run in run_all.sh / run_all.ps1.
         run: python tests/test_session_journal.py
 
+      - name: Worker RPC — a lost call kills its worker, journal in execution order (#167)
+        # Fake-worker tier here (a plain-Python stand-in speaking the worker protocol:
+        # timeout / out-of-turn reply poison and kill the worker, the call is journaled
+        # as outcome unknown and flagged by the replay, concurrent calls keep execution
+        # order). The server-pool and FreeCAD tiers SKIP without mcp / FreeCAD and run
+        # in run_all.sh / run_all.ps1.
+        run: python tests/test_mcp_concurrency.py
+
       - name: Replay — a session journal becomes a script that regenerates it (#408)
         # Static tier here (the exporter on synthetic journals: handle linking, job-poll
         # collapse, pruning, path redaction; Session against a stub). The record ->
