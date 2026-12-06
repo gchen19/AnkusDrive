@@ -576,9 +576,16 @@ def _provenance_lines(rec: dict) -> list:
     env = rec.get("env") or {}
     plat = env.get("platform") or {}
     fc = (env.get("freecad") or {}).get("version")
-    bits = [f"ankusdrive {env.get('ankusdrive', '?')}", f"Python {env.get('python', '?')}"]
+    occt = (env.get("freecad") or {}).get("occt")
+    git = env.get("git") or {}
+    ankus = f"ankusdrive {env.get('ankusdrive', '?')}"
+    if git.get("commit"):
+        dirty = {True: ", uncommitted changes", None: ", dirty state unknown"}.get(
+            git.get("dirty"), "")
+        ankus += f" (git {git['commit'][:12]}{dirty})"
+    bits = [ankus, f"Python {env.get('python', '?')}"]
     if fc:
-        bits.append(f"FreeCAD {fc}")
+        bits.append(f"FreeCAD {fc}" + (f" (OCCT {occt})" if occt else ""))
     bits.append(" ".join(x for x in (plat.get("system"), plat.get("machine")) if x) or "?")
     if env.get("substrate"):
         bits.append(f"solvers via {env['substrate']}")
@@ -707,6 +714,9 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
     paths = _Paths(_collect_paths(emitted), workdir)
     produced = _produced_paths(entries)
     prerequisites, written = [], set()
+    # the content each input had when the session read it (journal ``input_files``):
+    # a prerequisite named by path alone could be next week's revision of the file
+    input_sha: dict = {}
     for e in emitted:
         if kind[e["seq"]] in ("fail", "unknown"):
             continue
@@ -730,6 +740,10 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
                     "temp dir), so re-point this argument by hand before running")
             elif rel not in prerequisites:
                 prerequisites.append(rel)
+                for f in e.get("input_files") or []:
+                    if f.get("path") == v and f.get("sha256"):
+                        input_sha[rel] = f["sha256"]
+                        break
 
     # 5. emit --------------------------------------------------------------------------
     names: dict[str, str] = {}                  # linked value -> variable
@@ -906,7 +920,8 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
         head += _provenance_lines(provenance)
     if prerequisites:
         head += ["", "Prerequisites (copy into WORKDIR at these relative paths):"]
-        head += [f"  - {p}" for p in prerequisites]
+        head += [f"  - {p}" + (f"  ({input_sha[p]} when recorded)" if p in input_sha else "")
+                 for p in prerequisites]
     if warnings:
         head += ["", "Warnings:"]
         head += [f"  - {w}" for w in warnings]

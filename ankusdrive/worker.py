@@ -200,7 +200,14 @@ def _h_ping(p):
 
 @handler("version")
 def _h_version(p):
-    return {"freecad": list(App.Version()), "python": sys.version.split()[0]}
+    out = {"freecad": list(App.Version()), "python": sys.version.split()[0]}
+    # The OpenCASCADE kernel this FreeCAD links: the same FreeCAD release ships against
+    # different OCCT versions per platform/packager, and every boolean, fillet and STEP
+    # read is OCCT's, so a reproducibility record needs it beside FreeCAD's own.
+    occ = getattr(Part, "OCC_VERSION", None)
+    if occ:
+        out["occt"] = str(occ)
+    return out
 
 
 @handler("new_document")

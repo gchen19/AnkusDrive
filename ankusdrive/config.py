@@ -20,6 +20,8 @@ prefix)::
 
     freecadcmd = "C:/Program Files/FreeCAD 1.1/bin/freecadcmd.exe"
     journal_dir = "~/ankusdrive-journal"         # ANKUSDRIVE_JOURNAL_DIR (#433); unset = off
+    journal_formal = true                        # ANKUSDRIVE_JOURNAL_FORMAL: no retention,
+                                                 # fsync'd, a failed write is an error
     [solvers]
     su2_path        = "C:/.../SU2_CFD.exe"       # ANKUSDRIVE_SU2_PATH
     elmer_path      = "C:/.../ElmerSolver.exe"   # ANKUSDRIVE_ELMER_PATH

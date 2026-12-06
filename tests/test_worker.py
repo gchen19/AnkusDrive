@@ -20,6 +20,7 @@ Run:  /Applications/FreeCAD.app/Contents/Resources/bin/python tests/test_worker.
   or  python3 tests/test_worker.py   (host-side subprocess management is pure stdlib)
 """
 import os
+import re
 import sys
 import tempfile
 import time
@@ -48,6 +49,14 @@ def test_version():
         v = w.call("version")
         assert v["freecad"][:2] == ["1", "1"]
         assert v["python"].startswith("3.11"), f"expected py 3.11, got {v['python']}"
+        # the OpenCASCADE kernel is part of the reproducibility record, live and in the
+        # ready line the durable journal's worker line is read from
+        assert re.match(r"^\d+\.\d+", v.get("occt") or ""), f"no OCCT version: {v}"
+        assert w.version_info.get("occt") == v["occt"], w.version_info
+        from ankusdrive import provenance
+        ident = provenance.freecad_identity(w.version_info, w.freecad_version,
+                                            w.worker_python)
+        assert ident["occt"] == v["occt"], ident
 
 
 def test_state_persists():

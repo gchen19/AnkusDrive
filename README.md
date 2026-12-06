@@ -693,8 +693,43 @@ directory: a header with the environment (AnkusDrive / Python / platform / subst
 the FreeCAD each worker booted, and one line per call — arguments whole (`run_script`
 code verbatim with its SHA-256), the trimmed result, the solver each solve resolved
 to, and `result_digest`, a SHA-256 over the **full** result, so a result the journal
-had to trim is still pinned. Writes are best-effort: a journal that cannot be written
-logs a warning and never fails or changes a tool call.
+had to trim is still pinned. Each file the session opened (`open_document`, an
+`add_part` part file, an `stl_path` …) is recorded with the SHA-256 of its content at
+the moment it was read, and the header names the AnkusDrive git commit (plus whether
+the checkout had uncommitted changes) when it runs from a clone; each worker line
+names the FreeCAD build and the OCCT kernel it links. Writes are best-effort: a
+journal that cannot be written logs a warning and never fails or changes a tool call
+— unless you turn on formal mode.
+
+#### Formal mode: a record a design review can cite
+
+The default journal is a convenience record: retention (below) deletes the oldest
+sessions — and every MCP client restart is a new session, so about 50 restarts erase
+the history — and a failed write is only logged. **For work a formal design review
+will reference, turn on formal mode as well** — it is the recommended setting
+whenever the journal is the record of how a design was made:
+
+```bash
+export ANKUSDRIVE_JOURNAL_DIR=~/ankusdrive-journal
+export ANKUSDRIVE_JOURNAL_FORMAL=1                      # or journal_formal = true in config.toml
+```
+
+In formal mode:
+
+- **nothing is ever deleted** — the session-count and size caps are off; you delete
+  formal records yourself, deliberately;
+- **every line is durable** — flushed and `fsync`'d before the tool call returns (and
+  the directory, when a session file is created);
+- **a call that cannot be recorded does not happen silently.** If the session's
+  journal file cannot be opened or written (no directory set, unwritable, disk full),
+  the tool call is refused *before it runs* with an error naming the cause. If a write
+  fails *after* a call already ran, the call's result carries a `journal_error`
+  (a result that is not a dict raises instead, saying the call ran); the unwritten
+  entry is held in memory and written first once the journal recovers, so the file
+  has no gap. `setup_status` keeps working throughout, and it and `ankusdrive doctor`
+  report the journal's mode, directory and any error.
+
+The default (no `ANKUSDRIVE_JOURNAL_FORMAL`) behaves exactly as before.
 
 After the server has exited, the file turns back into what `session_transcript`
 would have returned — replay script, recorded environment, ordered call ledger with
@@ -707,8 +742,8 @@ ankusdrive journal export latest -o transcript.py      # --json for the whole re
 
 or, from an agent, `journal_export(session="latest")` (omit `session` to list).
 
-Retention is stated, not left to the OS: at most 50 session files and 512 MB
-(`ANKUSDRIVE_JOURNAL_KEEP`, `ANKUSDRIVE_JOURNAL_MAX_MB`), oldest first, never the live
+Retention (outside formal mode) is stated, not left to the OS: at most 50 session
+files and 512 MB (`ANKUSDRIVE_JOURNAL_KEEP`, `ANKUSDRIVE_JOURNAL_MAX_MB`), oldest first, never the live
 session's file or one written in the last hour (`ANKUSDRIVE_JOURNAL_GRACE_S`); one
 session past 64 MB (`ANKUSDRIVE_JOURNAL_FILE_MAX_MB`) keeps arguments and digests but
 drops result bodies. `ANKUSDRIVE_JOURNAL_REDACT=1` hashes paths and names (document

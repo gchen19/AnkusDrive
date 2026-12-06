@@ -159,7 +159,7 @@ def build(entries: list, *, doc: str, workspace: str, worker_pid=None,
         row = {"seq": e["seq"], "tool": e.get("tool")}
         if e.get("outcome") == "unknown":
             row["outcome"] = "unknown"
-        for k in ("result_digest", "code_sha256"):
+        for k in ("result_digest", "code_sha256", "input_files"):
             if e.get(k):
                 row[k] = e[k]
         ledger.append(row)
