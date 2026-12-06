@@ -207,6 +207,8 @@ Test-Module 'Advanced cross-family toys (numpy)'         'test_toys_advanced.py'
 
 # --- FreeCAD worker / geometry (spawns freecadcmd.exe; CalculiX bundled) --------
 Test-Module 'Worker / FreeCAD-side tests'                'test_worker.py'
+# `python -m ankusdrive <cmd>` as a subprocess of the venv interpreter, driving freecadcmd.exe.
+Test-Module 'CLI: ping/version/box/export/run/fem/setup' 'test_cli.py'
 Test-Module 'Drawing gate: completeness'                 'test_drawing_gate.py'
 Test-Module 'Drawing gate: worker'                       'test_drawing_gate_worker.py'
 Test-Module 'Drawing gate: curved/periodic'              'test_drawing_gate_curved.py'
@@ -225,6 +227,8 @@ Test-Module 'Release package: vendor/RFQ bundle (worker)' 'test_release_package_
 Test-Module 'Orderable parts: designations + catalog'    'test_orderable.py'
 Test-Module 'Orderable parts: catalog (worker)'          'test_orderable_worker.py'
 Test-Module 'Nonlinear structural FEM (oracles; ccx.exe bundled)' 'test_fem_nonlinear.py'
+# Oracle/deck/parser/gate always; the live ccx.exe solve only under RUN_HEAVY_SOLVES=1.
+Test-Module 'Injection-molding warpage (#113; live ccx gated)' 'test_warpage.py'
 Test-Module 'fem_run_submit (#308; wrapper legs POSIX-only)' 'test_fem_run_submit.py'
 Test-Module 'Laminate / composite stack (oracles; layered FEM gated)' 'test_laminate.py'
 Test-Module 'Golden fixtures (issue #19)'                'test_golden_issue19.py'

@@ -14,11 +14,37 @@ name: Release tag
 #
 # A changed __version__ whose tag already exists (a re-run, or a hand-tagged
 # release) is a no-op, not an error.
+#
+# RELEASE GATE. Two lanes never run on a pull request, so nothing else stops a
+# release while they are red: the live external-solver suite (heavy-solves.yml)
+# and the paid agent evals (paid-evals.yml). Before tagging, the `gate` job reads
+# the latest COMPLETED run of each on main with this run's token (actions: read)
+# and refuses unless both concluded success (scripts/release_gate.py). When it
+# refuses, nothing is tagged: fix or re-run the red lane, then run this workflow
+# by hand (Actions tab, workflow_dispatch on main). In an emergency, dispatch it
+# with `skip_release_gate` and a `skip_reason`; the reason goes into the log, a
+# warning annotation and the run summary. A dispatch tags the commit it runs on,
+# main's head at that moment, which is the release commit unless more has merged
+# since.
+#
+# Jobs and their permissions: `plan` (contents: read) works out whether there is
+# a new version to tag; `gate` (contents + actions: read) checks the lanes, only
+# when there is; `tag` (contents + actions: write) runs only after both.
 
 on:
   push:
     branches: [main]
     paths: [ankusdrive/__init__.py]
+  workflow_dispatch:
+    inputs:
+      skip_release_gate:
+        description: "EMERGENCY ONLY: tag even if the latest heavy-solves or paid-evals run on main is not green"
+        type: boolean
+        default: false
+      skip_reason:
+        description: "Required with skip_release_gate: why this release cannot wait (logged in the run)"
+        type: string
+        default: ""
 
 concurrency:
   group: release-tag
@@ -28,23 +54,28 @@ permissions:
   contents: read
 
 jobs:
-  tag:
-    name: Tag and publish
+  plan:
+    name: New version to tag?
     if: github.repository == 'gchen19/AnkusDrive'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      contents: write   # push the tag
-      actions: write    # dispatch publish.yml
+      contents: read
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0   # existing tags, to tell a new version from a re-run
 
-      - name: Tag a new version, if this is one
-        id: tag
+      - name: Find the version and whether it is tagged
+        id: plan
         run: |
           set -euo pipefail
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Releases are tagged from main only (this run is on $GITHUB_REF)."; exit 1
+          fi
           version="$(sed -nE 's/^__version__ = "([^"]+)"$/\1/p' ankusdrive/__init__.py)"
           tag="v${version}"
           if [ -z "$version" ]; then
@@ -60,12 +91,72 @@ jobs:
             echo "::error::CHANGELOG.md has no '## [${version}]' section. Run scripts/prepare_release.py."
             exit 1
           fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+  gate:
+    name: Heavy solves + paid evals green on main
+    needs: plan
+    if: needs.plan.outputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read   # checkout, for scripts/release_gate.py
+      actions: read    # list the two workflows' runs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Refuse unless the latest completed runs succeeded
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Empty on a push; set only on a dispatch.
+          SKIP: ${{ inputs.skip_release_gate && 'true' || 'false' }}
+          SKIP_REASON: ${{ inputs.skip_reason }}
+        run: |
+          set -euo pipefail
+          for wf in heavy-solves paid-evals; do
+            gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${wf}.yml/runs?branch=main&status=completed&per_page=1" \
+              > "$RUNNER_TEMP/${wf}.json"
+          done
+          args=()
+          if [ "$SKIP" = "true" ]; then
+            echo "Override requested by ${GITHUB_ACTOR}: skip_release_gate, reason: ${SKIP_REASON}"
+            args+=(--skip-reason "$SKIP_REASON")
+          fi
+          python3 scripts/release_gate.py --heavy "$RUNNER_TEMP/heavy-solves.json" \
+            --paid "$RUNNER_TEMP/paid-evals.json" --summary "$GITHUB_STEP_SUMMARY" "${args[@]}"
+
+  tag:
+    name: Tag and publish
+    needs: [plan, gate]
+    if: needs.plan.outputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write   # push the tag
+      actions: write    # dispatch publish.yml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0   # existing tags, to tell a new version from a re-run
+
+      - name: Tag the version
+        id: tag
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "::notice::${TAG} already exists; nothing to release."
+            echo "tag=" >> "$GITHUB_OUTPUT"; exit 0
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$tag" -m "$version" "$GITHUB_SHA"
-          git push origin "refs/tags/${tag}"
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          echo "::notice::Tagged ${tag} at ${GITHUB_SHA}"
+          git tag -a "$TAG" -m "$VERSION" "$GITHUB_SHA"
+          git push origin "refs/tags/${TAG}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "::notice::Tagged ${TAG} at ${GITHUB_SHA}"
 
       - name: Publish the tag
         if: steps.tag.outputs.tag != ''

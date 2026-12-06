@@ -104,12 +104,24 @@ def cost_of(usage: dict, model: str) -> float:
 
 
 def usage_dict(resp) -> dict:
-    """Pull the four billed token counts off an SDK response (or a stub)."""
+    """Pull the four billed token counts off an SDK response (or a stub).
+
+    Also the spend meter: with ``ANKUSDRIVE_SPEND_CAP_USD`` set, the response is
+    billed against that cap here, and the call that crosses it ends the process
+    (``orchestration/spend_cap.py``). Every harness reads each response's tokens
+    through this function exactly once, which is what makes it the one place a
+    cap can see every paid call. Unset (local runs, offline tests), it only reads.
+    """
     u = resp.usage
-    return {"in_tokens": getattr(u, "input_tokens", 0) or 0,
-            "out_tokens": getattr(u, "output_tokens", 0) or 0,
-            "cache_read": getattr(u, "cache_read_input_tokens", 0) or 0,
-            "cache_write": getattr(u, "cache_creation_input_tokens", 0) or 0}
+    d = {"in_tokens": getattr(u, "input_tokens", 0) or 0,
+         "out_tokens": getattr(u, "output_tokens", 0) or 0,
+         "cache_read": getattr(u, "cache_read_input_tokens", 0) or 0,
+         "cache_write": getattr(u, "cache_creation_input_tokens", 0) or 0}
+    if os.environ.get("ANKUSDRIVE_SPEND_CAP_USD"):
+        # Imported here: spend_cap imports this module for PRICING / cost_of.
+        from orchestration import spend_cap
+        spend_cap.charge(d, getattr(resp, "model", None))
+    return d
 
 
 def first_text(resp) -> str:

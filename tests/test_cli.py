@@ -1,6 +1,11 @@
 """
 Toy problems for the AnkusDrive CLI. Each test invokes `python3 -m ankusdrive <cmd>`
 as a subprocess, checks exit code, stdout shape, and any on-disk artifacts.
+
+Most commands spawn the FreeCAD worker, so those tests (marked @needs_freecad) SKIP
+when freecadcmd does not resolve; the `setup` tests need no FreeCAD and always run.
+run_all.sh / run_all.ps1 run this file in their FreeCAD worker sections, where it
+resolves, so a skip there would be a provisioning failure the worker suites report.
 """
 import json
 import os
@@ -12,6 +17,23 @@ import traceback
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+
+
+def needs_freecad(fn):
+    """Mark a test that spawns the worker (skipped when freecadcmd is absent)."""
+    fn.needs_freecad = True
+    return fn
+
+
+def _freecad_available() -> bool:
+    try:
+        from ankusdrive import client
+        path = client._resolve_freecadcmd()
+        # resolution returns the path it WOULD use, present or not
+        return bool(path and Path(path).exists())
+    except Exception:
+        return False
 
 
 def dp(*args, timeout=300):
@@ -24,6 +46,7 @@ def dp(*args, timeout=300):
     )
 
 
+@needs_freecad
 def test_ping():
     r = dp("ping")
     assert r.returncode == 0, r.stderr
@@ -31,6 +54,7 @@ def test_ping():
     assert "freecad=1.1" in r.stdout, r.stdout
 
 
+@needs_freecad
 def test_version():
     r = dp("version")
     assert r.returncode == 0, r.stderr
@@ -38,6 +62,7 @@ def test_version():
     assert "python=3.11" in r.stdout
 
 
+@needs_freecad
 def test_box():
     with tempfile.TemporaryDirectory() as tmp:
         out = os.path.join(tmp, "b.FCStd")
@@ -49,6 +74,7 @@ def test_box():
         assert abs(vol - 1000.0) < 1e-6, f"unexpected volume {vol}"
 
 
+@needs_freecad
 def test_cylinder():
     with tempfile.TemporaryDirectory() as tmp:
         out = os.path.join(tmp, "c.FCStd")
@@ -57,6 +83,7 @@ def test_cylinder():
         assert os.path.isfile(out)
 
 
+@needs_freecad
 def test_export_step():
     with tempfile.TemporaryDirectory() as tmp:
         fcstd = os.path.join(tmp, "b.FCStd")
@@ -70,6 +97,7 @@ def test_export_step():
         assert "ISO-10303" in head, f"not a STEP file: {head!r}"
 
 
+@needs_freecad
 def test_export_stl():
     with tempfile.TemporaryDirectory() as tmp:
         fcstd = os.path.join(tmp, "b.FCStd")
@@ -80,6 +108,7 @@ def test_export_stl():
         assert os.path.getsize(stl) > 0
 
 
+@needs_freecad
 def test_run_script():
     with tempfile.TemporaryDirectory() as tmp:
         script = os.path.join(tmp, "s.py")
@@ -97,6 +126,7 @@ def test_run_script():
         assert payload["types"] == ["Part::Box"]
 
 
+@needs_freecad
 def test_run_script_error_surfaces():
     """Broken script → nonzero exit, error on stderr with traceback."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -108,6 +138,7 @@ def test_run_script_error_surfaces():
         assert "toy problem" in r.stderr
 
 
+@needs_freecad
 def test_fem_cantilever():
     r = dp("fem", "cantilever", "--mesh-size", "500")
     assert r.returncode == 0, r.stderr
@@ -165,7 +196,13 @@ def _discover():
 def main():
     failures = []
     t_suite = time.time()
+    have_freecad = _freecad_available()
+    if not have_freecad:
+        print("  SKIP worker-backed CLI commands — freecadcmd not resolvable")
     for name, fn in _discover():
+        if getattr(fn, "needs_freecad", False) and not have_freecad:
+            print(f"  SKIP {name}")
+            continue
         t0 = time.time()
         try:
             fn()
@@ -177,12 +214,14 @@ def main():
 
     print()
     total = time.time() - t_suite
+    ran = [n for n, f in _discover() if have_freecad or not getattr(f, "needs_freecad", False)]
+    skipped = f", {len(_discover()) - len(ran)} skipped" if len(ran) < len(_discover()) else ""
     if failures:
-        print(f"== {len(failures)}/{len(_discover())} failed  ({total:.1f}s) ==")
+        print(f"== {len(failures)}/{len(ran)} failed{skipped}  ({total:.1f}s) ==")
         for name, _, tb in failures:
             print(f"\n--- {name} ---\n{tb}")
         sys.exit(1)
-    print(f"== {len(_discover())}/{len(_discover())} passed  ({total:.1f}s) ==")
+    print(f"== {len(ran)}/{len(ran)} passed{skipped}  ({total:.1f}s) ==")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,13 @@
 {
-  "_doc": "Pass-rate baselines for the scheduled paid evals (.github/workflows/paid-evals.yml, #517). scripts/paid_eval_report.py fails a run when a suite's rate falls below its entry here by more than max(margin, 2 x the baseline's binomial standard error). Entries are keyed by suite, then by the full model ID that ran, so a new model generation starts with no baseline instead of being compared to the old one. Each run's job summary ends with a block built from that run: paste it under suites once its numbers look right. An entry may set its own margin. The m2 entry also records the panel (toys, conditions, trials) and only compares against a run of the same panel.",
+  "_doc": "Pass-rate baselines for the scheduled paid evals (.github/workflows/paid-evals.yml, #517). scripts/paid_eval_report.py fails a run when a suite's rate falls below its entry here by more than max(margin, 2 x the baseline's binomial standard error). Entries are keyed by suite, then by the full model ID that ran, so a new model generation starts with no baseline instead of being compared to the old one. Each run's job summary ends with a block built from that run: paste it under suites once its numbers look right. The margin is the entry's own margin if it sets one, else suite_margins for its suite, else the default margin: tool selection and M2 are big enough to hold 5 points, the 7-10 item vision layers and Layer D keep 0.15 (their standard-error term is wider anyway). must_pass_clusters lists, per suite, clusters where any single miss fails the run on any model, baseline or not: tool selection's controls are requests so plain that a miss means the harness or the system prompt is broken (tests/TOOL_SELECTION.md). The m2 entry also records the panel (toys, conditions, trials) and only compares against a run of the same panel; a tool_selection entry with no panel was recorded on toolsets=bundle, loading=eager.",
   "margin": 0.15,
+  "suite_margins": {
+    "tool_selection": 0.05,
+    "m2": 0.05
+  },
+  "must_pass_clusters": {
+    "tool_selection": ["controls"]
+  },
   "suites": {
     "layer_a": {
       "claude-haiku-5-5": {
