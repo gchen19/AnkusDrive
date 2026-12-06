@@ -92,7 +92,7 @@ annotated part read back as a bare solid.
   same volume used to pass a replay, because it compared only the numbers a tool
   returned. Tool results are unchanged: the fingerprints travel beside them. Both
   ledgers carry a `geometry_digest` per call. `ANKUSDRIVE_GEOMETRY_FINGERPRINT=0`
-  records without them. Measured cost is in the PR.
+  records without them [#543](https://github.com/gchen19/AnkusDrive/pull/543).
 
 - **A dollar cap on the paid evals.** `paid-evals.yml` stops a run once it has
   billed `spend_cap_usd` (default $5) at list price, metered per API call in
