@@ -296,7 +296,11 @@ processes:
   builder's calls. Handles and documents do **not** cross workspaces;
   `list_workspaces` shows the pool and `close_workspace` frees a slot (cap
   `ANKUSDRIVE_MAX_WORKSPACES`, default 4 including `default`; idle reap
-  `ANKUSDRIVE_WORKSPACE_IDLE_S`). A single agent may still call `use_workspace` once
+  `ANKUSDRIVE_WORKSPACE_IDLE_S`, counted from the end of the last call and never
+  applied to a workspace with a call in flight). A call that times out or loses
+  sync with its worker kills that workspace's worker (its documents are lost and
+  the call's outcome is unknown, as the error says); the next call gets a fresh
+  one. A single agent may still call `use_workspace` once
   and omit the argument; a client that does neither sees the historical
   single-worker behavior unchanged.
 

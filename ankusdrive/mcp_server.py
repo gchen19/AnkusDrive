@@ -46,7 +46,7 @@ from typing import Annotated, Any
 
 from pydantic import Field
 
-from .client import Worker, WorkerError
+from .client import Worker, WorkerError, WorkerLost
 from ._mcp_compat import Server as _Server, as_tool_error as _as_tool_error
 from . import render as _render
 from . import fcstd_provenance as _fcstd_prov
@@ -72,6 +72,15 @@ _IDLE_REAP_S = float(os.environ.get("ANKUSDRIVE_WORKSPACE_IDLE_S", "900"))
 _workers: dict[str, Worker] = {}
 _last_used: dict[str, float] = {}
 _pool_lock = threading.Lock()
+# Worker calls currently running per workspace. The idle reaper never touches a
+# workspace with one in flight: _last_used is stamped when a call STARTS, so without
+# this a single long call (open_document allows 7200 s, a solve longer than the
+# 900 s idle limit) looked idle and was killed mid-call when another workspace
+# spawned. Own lock, never held while taking _pool_lock (the reaper takes it inside
+# _pool_lock), so a worker spawn holding the pool lock never blocks a call's
+# bookkeeping.
+_inflight: dict[str, int] = {}
+_inflight_lock = threading.Lock()
 
 # The workspace subsequent tool calls route to. Process-global and mutated by
 # use_workspace(); the single-client MCP model is "an agent claims its workspace,
@@ -196,6 +205,10 @@ def _reap_idle_locked(now: float, protect: str) -> None:
     for name in list(_workers):
         if name in (DEFAULT_WORKSPACE, protect):
             continue
+        with _inflight_lock:
+            busy = _inflight.get(name, 0) > 0
+        if busy:
+            continue                    # mid-call is not idle, however long the call
         if now - _last_used.get(name, now) > _IDLE_REAP_S:
             _drop_locked(name)
 
@@ -207,15 +220,15 @@ def _ensure_worker(name: str | None = None) -> Worker:
     enforces the pool cap (after first reaping anything idle)."""
     name = name or _active_workspace()
     w = _workers.get(name)
-    if w is not None and w.proc.poll() is None:
+    if w is not None and w.proc.poll() is None and not getattr(w, "poisoned", False):
         _last_used[name] = time.monotonic()
         return w
     with _pool_lock:
         now = time.monotonic()
         _reap_idle_locked(now, protect=name)
         w = _workers.get(name)
-        if w is not None and w.proc.poll() is not None:
-            _drop_locked(name)          # worker died — clear the slot to respawn
+        if w is not None and (w.proc.poll() is not None or getattr(w, "poisoned", False)):
+            _drop_locked(name)          # worker died or lost sync — respawn the slot
             w = None
         if w is None:
             if name not in _workers and len(_workers) >= _MAX_WORKSPACES:
@@ -228,16 +241,48 @@ def _ensure_worker(name: str | None = None) -> Worker:
         return w
 
 
+def _forget_lost(name: str, worker: Worker) -> None:
+    """Drop a worker that lost sync (WorkerLost) from the pool, so the next call in
+    its workspace spawns a fresh one instead of reusing a poisoned Worker. Only if
+    the slot still holds THAT worker: a concurrent call may already have replaced it,
+    and the replacement must survive."""
+    with _pool_lock:
+        if _workers.get(name) is worker:
+            _drop_locked(name)
+
+
 def _call(_method: str, _timeout: float | None = None, **params: Any) -> Any:
     # _method is underscored so a tool param named `method` (e.g. tolerance_stackup)
     # passes through **params instead of colliding with this positional argument.
+    name = _active_workspace()
     try:
-        worker = _ensure_worker()
+        worker = _ensure_worker(name)
+    except WorkerError as e:
+        raise RuntimeError(f"{e.type}: {e.remote_message}") from e
+    with _inflight_lock:
+        _inflight[name] = _inflight.get(name, 0) + 1
+    try:
         if _timeout is not None:
             return worker.call(_method, _timeout=_timeout, **params)
         return worker.call(_method, **params)
+    except WorkerLost:
+        # Timed out or desynced: the Worker killed itself and its documents are gone.
+        # Raised as-is — its message tells the agent the outcome is unknown, and the
+        # journal keys on its outcome_unknown marker (journal.record, ok: None).
+        _forget_lost(name, worker)
+        raise
     except WorkerError as e:
         raise RuntimeError(f"{e.type}: {e.remote_message}") from e
+    finally:
+        with _inflight_lock:
+            _inflight[name] -= 1
+            if not _inflight[name]:
+                del _inflight[name]
+        # Stamp the END of the call too: idle means "nothing since the last call
+        # finished", not "since the last call started". Only for a live slot, so a
+        # dropped workspace is not resurrected in _last_used.
+        if name in _workers:
+            _last_used[name] = time.monotonic()
 
 
 @atexit.register
@@ -352,7 +397,8 @@ def session_transcript(workspace: str | None = None, include_read_only: bool = F
     Covers one workspace (default: the current one). In the script, handles are
     variables, job polls are one s.wait(job), and inspection calls are dropped unless
     a later call used their result. Absolute paths become WORKDIR-relative. The header
-    lists failed calls, run_script use and input files.
+    lists failed calls, run_script use and input files, and flags as a GAP any call
+    whose outcome is unknown (its worker timed out or lost sync and was killed).
 
     THE AUDIT SURFACE. Analysis calls are never dropped — every hand-calc, FEM read
     and *_submit is in the script, because they are the derivation, not inspection.
@@ -372,7 +418,7 @@ def session_transcript(workspace: str | None = None, include_read_only: bool = F
     environment record (and the solver version probes it runs, ~0.1-3 s per solver).
 
     Returns {workspace, script, calls, exported, skipped: {reason: count}, warnings,
-    prerequisites, truncated, provenance}. Run it as `python transcript.py [WORKDIR]`."""
+    prerequisites, outcome_unknown: [step], truncated, provenance}. Run it as `python transcript.py [WORKDIR]`."""
     from . import journal as _j, replay as _replay
     ws = workspace or _current_workspace
     snap = _j.snapshot(ws)

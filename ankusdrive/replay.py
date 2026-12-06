@@ -75,6 +75,7 @@ import keyword
 import math
 import pprint
 import re
+import textwrap
 import time
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
@@ -606,9 +607,11 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
     ``provenance`` is the environment record (:func:`ankusdrive.provenance.from_entries`)
     to carry with the script; omit it for a script with no environment header.
 
-    Returns ``{script, calls, exported, skipped, warnings, prerequisites}``: ``calls``
-    is how many entries came in, ``exported`` how many became live calls, ``skipped``
-    ``[{seq, tool, reason}]``."""
+    Returns ``{script, calls, exported, skipped, warnings, prerequisites,
+    outcome_unknown}``: ``calls`` is how many entries came in, ``exported`` how many
+    became live calls, ``skipped`` ``[{seq, tool, reason}]``, ``outcome_unknown`` the
+    steps whose outcome the session never learned (journal ``outcome: "unknown"``) —
+    each a gap the script cannot close, flagged in its header and at the step."""
     entries = sorted(entries, key=lambda e: e["seq"])
     read_only = _read_only()
     analysis = analysis_tools()
@@ -619,7 +622,7 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
                         "so the script stops short of the end of the session")
 
     # 1. what each entry is ------------------------------------------------------------
-    kind = {}                                   # seq -> call|fetch|fail|skip|prune
+    kind = {}                                   # seq -> call|fetch|fail|unknown|skip|prune
     job_waited = set()
     for e in entries:
         tool, seq = e["tool"], e["seq"]
@@ -631,6 +634,11 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
         elif tool in SKIP_TOOLS:
             kind[seq] = "skip"
             skipped.append({"seq": seq, "tool": tool, "reason": SKIP_TOOLS[tool]})
+        elif e.get("outcome") == "unknown":
+            # Reached the worker, never got a trustworthy reply, and the worker was
+            # killed (client.WorkerLost). Not a failure: it may have run. Emitted as a
+            # flagged gap, never as a quiet "failed" comment.
+            kind[seq] = "unknown"
         elif not e.get("ok"):
             kind[seq] = "fail"
         elif tool in _JOB_FETCH:
@@ -678,14 +686,14 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
             if v in binder:
                 used[v] = binder[v]
         refs[seq] = used
-        if kind[seq] in ("skip", "fail"):
+        if kind[seq] in ("skip", "fail", "unknown"):
             continue
         for v, _path in _bindings(e):
             binder[v] = seq
     live = {"call", "fetch"}
     for e in reversed(entries):
         seq = e["seq"]
-        if kind[seq] in live or kind[seq] == "fail":
+        if kind[seq] in live or kind[seq] in ("fail", "unknown"):
             for b in refs[seq].values():
                 if kind.get(b) == "prune":
                     kind[b] = "call"
@@ -694,12 +702,12 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
             skipped.append({"seq": e["seq"], "tool": e["tool"], "reason": "read-only"})
 
     # 4. paths -------------------------------------------------------------------------
-    emitted = [e for e in entries if kind[e["seq"]] in live | {"fail"}]
+    emitted = [e for e in entries if kind[e["seq"]] in live | {"fail", "unknown"}]
     paths = _Paths(_collect_paths(emitted), workdir)
     produced = _produced_paths(entries)
     prerequisites, written = [], set()
     for e in emitted:
-        if kind[e["seq"]] == "fail":
+        if kind[e["seq"]] in ("fail", "unknown"):
             continue
         for k, v in (e.get("args") or {}).items():
             if not (isinstance(v, str) and _is_path(v)):
@@ -729,6 +737,8 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
     submitted: dict[str, tuple] = {}            # job_id -> (seq, variable) not yet waited
     body: list[str] = []
     last_pid, n_exported = None, 0
+    unknown: list = []                          # steps whose outcome is unknown
+    lost = False                                # the worker was killed at the last one
     dirs_needed: set = set()
     geometry_tol, job_tol = 1e-6, 1e-3
 
@@ -758,16 +768,24 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
     for e in emitted:
         seq, tool, args = e["seq"], e["tool"], e.get("args") or {}
         pid = e.get("worker_pid")
-        if pid is not None and last_pid is not None and pid != last_pid and tool != "restart_worker":
+        replaced = pid is not None and last_pid is not None and pid != last_pid
+        if (replaced or lost) and tool != "restart_worker":
             flush_jobs()
             body.append("")
-            body.append("# The original worker was replaced here (idle reap, crash, or a closed and")
-            body.append("# reused workspace); its documents and handles were gone.")
+            if lost:
+                # the outcome-unknown call killed its worker; the session went on in a
+                # fresh one, and so must the replay
+                body.append("# The worker was killed after the outcome-unknown step above; the")
+                body.append("# session continued in a fresh worker with no documents or handles.")
+            else:
+                body.append("# The original worker was replaced here (idle reap, crash, or a closed and")
+                body.append("# reused workspace); its documents and handles were gone.")
+                warnings.append(f"step {seq}: a fresh worker replaced the old one without a "
+                                "restart_worker call; the script restarts it explicitly")
             body.append("s.restart_worker()")
-            warnings.append(f"step {seq}: a fresh worker replaced the old one without a "
-                            "restart_worker call; the script restarts it explicitly")
         if tool == "restart_worker":
             flush_jobs()
+        lost = False
         if pid is not None:
             last_pid = pid
 
@@ -781,6 +799,22 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
             body.append(f"# FAILED in the session, not replayed: {err}")
             body.append("# " + " ".join(call.split()))
             warnings.append(f"step {seq}: {tool} failed in the session and is left as a comment")
+            continue
+        if kind[seq] == "unknown":
+            call = _call_text(tool, args, expr)
+            err = " ".join(str(e.get("error", "")).split())
+            if len(err) > 240:
+                err = err[:239] + "…"
+            body.append("# GAP: OUTCOME UNKNOWN in the session, not replayed. The worker gave no")
+            body.append("# trustworthy reply and was killed: this step may have run, partly or")
+            body.append("# fully, and whatever it did (in the model, or to a file) is not")
+            body.append(f"# reproduced here. {err}")
+            body.append("# " + " ".join(call.split()))
+            warnings.append(f"step {seq}: GAP — {tool}'s outcome is unknown (its worker timed "
+                            "out or lost sync and was killed); the script cannot reproduce "
+                            "whatever it did, and any file it wrote may or may not exist")
+            unknown.append(seq)
+            lost = True
             continue
 
         if tool == "run_script":
@@ -861,6 +895,12 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
         "Needs AnkusDrive and FreeCAD, plus any solver the recorded simulations used.",
         "Each s.check() fails the run at the first result that drifted from the recording.",
     ]
+    if unknown:
+        head += [""] + textwrap.wrap(
+            f"GAP: {len(unknown)} call(s) with an UNKNOWN outcome (steps "
+            f"{', '.join(str(x) for x in unknown)}). Each reached the worker and got no "
+            "trustworthy reply; the worker was killed. This script is not a complete "
+            "record of how the session's result was reached.", width=88)
     if provenance:
         head += _provenance_lines(provenance)
     if prerequisites:
@@ -887,7 +927,8 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
         body.insert(0, "s.provenance(PROVENANCE)")
     script = "\n".join(head + [("    " + line) if line else "" for line in body]) + "\n"
     return {"script": script, "calls": len(entries), "exported": n_exported,
-            "skipped": skipped, "warnings": warnings, "prerequisites": prerequisites}
+            "skipped": skipped, "warnings": warnings, "prerequisites": prerequisites,
+            "outcome_unknown": unknown}
 
 
 def _generator() -> str:
