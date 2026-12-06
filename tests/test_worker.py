@@ -9,6 +9,9 @@ Each test exercises ONE design property:
   - test_save_document            : disk-side effect, file size sanity
   - test_bad_method_survives      : unknown method is a recoverable error
   - test_handler_exception_survives: error mid-handler doesn't poison worker state
+  - test_failed_call_is_rolled_back: a handler that raises after building leaves nothing
+  - test_kernel_failed_boolean_is_not_a_success: a failed recompute is an error, not volume 0
+  - test_rollback_inside_a_user_transaction: rollback composes with transaction_abort
   - test_stdio_hygiene            : chatter-heavy ops don't corrupt stdout
   - test_graceful_shutdown        : shutdown exits cleanly, no zombie
   - test_fem_cantilever           : full FEM pipeline through IPC
@@ -247,6 +250,109 @@ def test_handler_exception_survives():
             raise AssertionError("expected WorkerError for bad handle")
 
         assert w.call("ping") == "pong", "worker poisoned by handler exception"
+
+
+# --- a failed call changes nothing; a failed recompute is a failure (call_guard) ---
+
+def _object_names(w):
+    return [o["name"] for o in w.call("list_objects")]
+
+
+def _visibility(w, names):
+    """{name: Visibility} read straight off the active document."""
+    return w.call("run_script", auto_register=False, code=(
+        "__result__ = {n: bool(App.ActiveDocument.getObject(n).Visibility) "
+        f"for n in {list(names)!r}}}"))["result"]
+
+
+def test_failed_call_is_rolled_back():
+    """boolean_op(strict=True) raises AFTER it built the Cut, registered cut_N and
+    hid both operands. The journal and the .FCStd provenance leave a failed call out
+    of the record, so the dispatcher must put all of that back — and the next handle
+    must be the one a replay without the failed call would hand out."""
+    with Worker() as w:
+        w.call("new_document", name="rollback_strict")
+        base = w.call("add_primitive", kind="box", w=10, d=10, h=10)
+        tool = w.call("add_primitive", kind="box", w=40, d=40, h=40,
+                      placement=[-10, -10, -10])
+        names = _object_names(w)
+        handles = set(w.call("list_handles"))
+        try:
+            w.call("boolean_op", op="cut", base=base["handle"], tool=tool["handle"],
+                   strict=True)
+        except WorkerError as e:
+            err = e
+        else:
+            raise AssertionError("strict annihilation must raise")
+        assert "[strict=True]" in err.remote_message, err.remote_message
+        assert "rolled back:" in err.remote_message, err.remote_message   # the journal's text
+        rb = err.rolled_back
+        assert rb, "the error must say what was rolled back"
+        assert [o["type"] for o in rb["removed_objects"]] == ["Part::Cut"], rb
+        assert rb["handles_dropped"] == ["cut_1"], rb
+        assert {v["name"] for v in rb["visibility_restored"]} == {base["name"], tool["name"]}, rb
+        assert not rb.get("errors"), rb
+        # The document and the registry are exactly what they were.
+        assert _object_names(w) == names, (_object_names(w), names)
+        assert set(w.call("list_handles")) == handles
+        assert _visibility(w, names) == {n: True for n in names}
+        # Counters restored: the next cut is cut_1, as in a replay that skips the failure.
+        pin = w.call("add_primitive", kind="cylinder", r=2, h=10, placement=[5, 5, 0])
+        cut = w.call("boolean_op", op="cut", base=base["handle"], tool=pin["handle"])
+        assert cut["handle"] == "cut_1", cut
+
+
+def test_kernel_failed_boolean_is_not_a_success():
+    """A boolean whose recompute fails leaves the object Invalid with a null Shape,
+    and doc.recompute() does not raise; boolean_op then read the null Shape as
+    volume 0 and reported {volume: 0, removed_volume: base} as a success. An empty
+    PartDesign Body has a null Shape, so it is a tool the kernel cannot use. The
+    honest outcomes are: the call fails naming the object and its State (and is
+    rolled back), or the kernel really answered and the volume is the base's.
+    Never a silent zero."""
+    with Worker() as w:
+        w.call("new_document", name="failed_boolean")
+        box = w.call("add_primitive", kind="box", w=10, d=10, h=10)
+        empty = w.call("make_body")
+        names = _object_names(w)
+        for op in ("fuse", "cut"):
+            try:
+                r = w.call("boolean_op", op=op, base=box["handle"], tool=empty["handle"])
+            except WorkerError as e:
+                assert e.type == "RecomputeFailed", (op, e.type, e.remote_message)
+                bad = e.failed_objects
+                assert bad and bad[0]["type"] == f"Part::{op.capitalize()}", (op, bad)
+                assert {"Invalid", "Error"} & set(bad[0]["state"]), (op, bad)
+                assert bad[0]["name"] in e.remote_message, e.remote_message
+                assert _object_names(w) == names, (op, _object_names(w), names)
+            else:
+                assert abs(r["volume"] - 1000.0) < 1e-6, (
+                    f"{op} with an empty tool reported success with volume "
+                    f"{r['volume']} — a failed boolean presented as a result: {r}")
+
+
+def test_rollback_inside_a_user_transaction():
+    """A failed call inside transaction_open is rolled back within the transaction,
+    so transaction_abort still returns the document to its state at
+    transaction_open, and the worker's own transaction bookkeeping is untouched."""
+    with Worker() as w:
+        w.call("new_document", name="rollback_tx")
+        base = w.call("add_primitive", kind="box", w=10, d=10, h=10)
+        w.call("transaction_open", label="try a cutter")
+        tool = w.call("add_primitive", kind="box", w=40, d=40, h=40,
+                      placement=[-10, -10, -10])
+        try:
+            w.call("boolean_op", op="cut", base=base["handle"], tool=tool["handle"],
+                   strict=True)
+        except WorkerError as e:
+            assert e.rolled_back and e.rolled_back["removed_objects"], e.rolled_back
+        else:
+            raise AssertionError("strict annihilation must raise")
+        assert _object_names(w) == [base["name"], tool["name"]], _object_names(w)
+        assert w.call("transaction_abort")["depth"] == 0
+        assert _object_names(w) == [base["name"]], _object_names(w)
+        assert _visibility(w, [base["name"]]) == {base["name"]: True}
+        assert w.call("ping") == "pong"
 
 
 def test_stdio_hygiene():

@@ -109,6 +109,11 @@ class WorkerError(Exception):
         self.type = payload.get("type", "Unknown")
         self.remote_message = payload.get("message", "")
         self.remote_traceback = payload.get("traceback", "")
+        # What the worker's dispatcher put back after the failure (call_guard), and
+        # the objects whose recompute failed when that was the failure. None when the
+        # call left nothing to undo / failed for another reason.
+        self.rolled_back = payload.get("rolled_back")
+        self.failed_objects = payload.get("failed_objects")
         super().__init__(f"{self.type}: {self.remote_message}")
 
 
