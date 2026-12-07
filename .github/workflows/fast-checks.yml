@@ -160,6 +160,14 @@ jobs:
         # in run_all.sh / run_all.ps1.
         run: python tests/test_structured_errors.py
 
+      - name: Scenario panel — harder parts on the real tool surface (review item 9)
+        # Static tier (panel well formed, every reference tool on the bundle surface,
+        # prompts name no tools, expected values worked twice) and the server tier when
+        # mcp is installed (the live bundle tools/list serves every tool and argument the
+        # references use). The replayed builds need FreeCAD and run in run_all.sh /
+        # run_all.ps1. RUN_RELIABILITY is unset here, so no model is called.
+        run: python tests/test_reliability_scenarios.py
+
       - name: Session journal — every tool call recorded, no result changed (#407)
         # Static tier here (the wrapper against stub tools, memory-only, applied after
         # every tool filter); the server and worker tiers SKIP without mcp / FreeCAD

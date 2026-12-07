@@ -71,6 +71,7 @@ SUITES = {
     "layer_b": ("layer_b.json", "Layer B: diff detection"),
     "layer_c": ("layer_c.json", "Layer C: spec match/violate"),
     "layer_d": ("layer_d.json", "Layer D: agent drives the tools"),
+    "scenarios": ("scenarios.json", "Scenario panel: harder parts, real tools"),
     "tool_selection": ("tool_selection.json", "Tool selection"),
     "m2": ("m2.json", "M2: multi-agent partition vs single"),
 }
@@ -80,7 +81,8 @@ DEFAULT_MARGIN = 0.15
 # the panel a baseline entry recorded before panels were stored is taken to be.
 # Tool selection under every toolset family (`all`) is a harder test than
 # `bundle`, so an `all` run is reported against no baseline rather than going red.
-PANEL_DEFAULTS = {"m2": None, "tool_selection": "toolsets=bundle;loading=eager"}
+# A scenario run on another surface or another set of scenarios is another panel too.
+PANEL_DEFAULTS = {"m2": None, "tool_selection": "toolsets=bundle;loading=eager", "scenarios": None}
 
 
 # --- per-suite extraction -----------------------------------------------------
@@ -128,6 +130,17 @@ def extract(suite: str, report: dict) -> list[dict]:
                          "n": sum(c["n"] for c in cells),
                          "cost_usd": sum(c.get("avg_cost", 0.0) * c["n"] for c in cells),
                          "extra": f"{report.get('trials')} trials x {len(cells)} tasks"})
+    elif suite == "scenarios":
+        rows = []
+        for model in report.get("models", []):
+            cells = {k.split("/", 1)[1]: c for k, c in report.get("cells", {}).items()
+                     if k.startswith(model + "/")}
+            per_sc = ", ".join(f"{sid} {c['pass']}/{c['n']}" for sid, c in cells.items())
+            rows.append({"model": model, "passed": sum(c["pass"] for c in cells.values()),
+                         "n": sum(c["n"] for c in cells.values()),
+                         "cost_usd": sum(c.get("avg_cost", 0.0) * c["n"] for c in cells.values()),
+                         "panel": report.get("panel"),
+                         "extra": f"{report.get('toolsets')} surface, {report.get('trials')} trials: {per_sc}"})
     elif suite == "tool_selection":
         oc = report.get("outcomes", {})
         trials = report.get("trials", 1)

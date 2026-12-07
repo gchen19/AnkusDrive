@@ -230,6 +230,7 @@ rounds' token counts:
 | Layers A-C | 27 single-image calls | under $0.02 |
 | Layer A judge (Opus) | 10 short text calls | ~$0.10-0.20 |
 | Layer D | 4 tasks × 5 trials, cached tool block | ~$0.05-0.10 |
+| Scenario panel (opt-in, not in `all`) | 6 scenarios × 5 trials, ~10-25 turns each, cached ~31k-token tool block | ~$0.20-0.50 |
 | Tool selection (`bundle`) | 63 cases, cached tool blocks | ~$0.10 |
 | M2 panel | 9 toys × 2 conditions × 5 trials = 90 agent runs | ~$0.90-1.50 |
 | **Total** | | **~$1-3 a week** |
@@ -318,6 +319,46 @@ Same gating as B/C: real runs need `RUN_RELIABILITY=1` + `ANTHROPIC_API_KEY`; th
 scripted `ScriptedClient` path runs free as the harness self-test / grader
 negative-control. Multi-trial (pass *rate*, not pass/fail) × multi-model
 (haiku/sonnet/opus), with per-miss tool-trace + oracle-reason capture.
+
+### Scenario panel — harder parts on the real tool surface (`tests/test_reliability_scenarios.py`)
+
+**Built December 2026 (review item 9); no paid run yet, so no baseline.** Layer D
+sits at 100% because it is too easy: four simple parts and a hand-written list of
+nine tools dispatched straight to the worker, so a change to the server's own tool
+descriptions, schemas or errors never reaches it. The scenario panel asks for six
+parts a user would ask for, in a user's words, and hands the model the server's
+real `tools/list`:
+
+| Scenario | Asks for | Graded on |
+|---|---|---|
+| `plate_holes_fillet` | 80×60×8 plate, 4× Ø6.6 holes 10 mm in, R5 vertical corners | size, hole positions, 4 R5 faces, volume |
+| `flange_bolt_circle` | Ø100×12 disc, Ø40 bore, 6× Ø9 on a Ø75 bolt circle | size, bore on axis, 6 holes at r 37.5 and 60° apart, volume |
+| `l_bracket` | 6 mm L-bracket, 60×40 base, 50 tall, 2× Ø8 base holes | one solid, size, hole positions, volume |
+| `open_enclosure` | 60×40×30 box, 2 mm walls and floor, open top, Ø10 drain | size, drain position, volume |
+| `spacer_drawing` | 60×40×10 spacer with Ø12 hole, 3-view drawing, dimensions, DXF | the part, ≥3 views, ≥2 dimensions, a DXF file written |
+| `cantilever_fem` | 120×12×8 steel bar, fixed at x=0, 50 N down at the tip, static FEM | max displacement within 15% of beam theory (0.268 mm) |
+
+- **Real surface.** Each trial starts `python -m ankusdrive mcp` over stdio
+  (`orchestration/mcp_stdio.py`) with the Claude Desktop bundle's families (core,
+  drawings, fem: 114 tools with `run_script` off) and sends every call through it.
+  `SCENARIO_TOOLSETS=all` offers every family instead, which is a different panel.
+- **Graded by geometry.** The checkers (`tests/reliability_scenarios.py`) look at
+  every solid in the document through the server's inspection tools and pass if
+  any one is the part, measured from its own bounding box, so names, placement and
+  the tools chosen don't matter. Tolerances: 0.3 mm on positions, 0.5% on volume.
+- **Free tier, every CI run.** Each scenario has a correct reference build and a
+  wrong one (a hole size, the bolt circle, the height, the wall, a missing export,
+  double the load). Both are replayed through the same agent loop and server the
+  paid run uses, with no model: the correct one must pass its checker and the wrong
+  one must fail it. Static and server checks also run in Fast checks.
+- **Paid tier.** `RUN_RELIABILITY=1`, `ANKUSDRIVE_MODELS` (default haiku),
+  `ANKUSDRIVE_TRIALS` (default 5), `SCENARIOS` to pick a subset. Up to 40 turns a
+  trial. Writes `tests/reliability_cache/report_scenarios.json` after every trial,
+  so a run the spend cap stops keeps what it paid for.
+- **In the scheduled workflow** it is the `scenarios` suite, run in the reliability
+  job after Layer D. It is **opt-in**: `all` leaves it out, so the weekly bill is
+  unchanged until it is named in `suites` on a dispatch. Once a calibration run has
+  set its baseline, add it to `all` to run it weekly.
 
 ---
 

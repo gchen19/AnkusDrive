@@ -74,8 +74,17 @@ def m2(passes=((5, 5), (4, 3)), trials=5, neg=True):
     return {"model": H, "trials": trials, "rows": rows, "total_cost_usd": 0.2}
 
 
+def scenarios(passes=(5, 4, 3, 5, 5, 2), toolsets="bundle"):
+    ids = ("plate", "flange", "bracket", "box", "drawing", "fem")[:len(passes)]
+    cells = {f"{H}/{sid}": {"pass": p, "n": 5, "rate": p / 5, "avg_turns": 12.0, "avg_cost": 0.004}
+             for sid, p in zip(ids, passes)}
+    return {"suite": "scenarios", "trials": 5, "models": [H], "toolsets": toolsets,
+            "panel": f"toolsets={toolsets};scenarios=" + ",".join(sorted(ids)),
+            "cells": cells, "failures": []}
+
+
 ALL = {"layer_a": layer_a(), "layer_b": layer_b(), "layer_c": layer_c(),
-       "layer_d": layer_d(), "tool_selection": tool_sel(), "m2": m2()}
+       "layer_d": layer_d(), "scenarios": scenarios(), "tool_selection": tool_sel(), "m2": m2()}
 
 
 def _run(reports, baseline=None, expect=None):
@@ -114,6 +123,9 @@ def test_rates_and_costs_are_read_from_each_report_shape():
     assert (rows["layer_d"]["passed"], rows["layer_d"]["n"]) == (17, 20)
     assert abs(rows["layer_d"]["cost_usd"] - 0.2) < 1e-9
     assert (rows["tool_selection"]["passed"], rows["tool_selection"]["n"]) == (55, 63)
+    assert (rows["scenarios"]["passed"], rows["scenarios"]["n"]) == (24, 30), rows["scenarios"]
+    assert abs(rows["scenarios"]["cost_usd"] - 0.12) < 1e-9
+    assert "fem 2/5" in rows["scenarios"]["extra"] and "bundle surface" in rows["scenarios"]["extra"]
     # M2 pools agent rows only; the neg/ row's 3 trials are not in n
     assert (rows["m2"]["passed"], rows["m2"]["n"]) == (17, 20), rows["m2"]
     assert "partition 9/10" in rows["m2"]["extra"] and "single 8/10" in rows["m2"]["extra"]
@@ -365,6 +377,18 @@ def test_clean_controls_and_a_dropped_controls_cluster():
     code, out, _ = _run({"tool_selection": tool_sel_clusters(controls=False)}, COMMITTED,
                         ["tool_selection"])
     assert code == 1 and "was not in the run" in out["rows"][0]["control_misses"][0]
+
+
+def test_a_scenario_run_on_another_panel_is_not_compared():
+    """A scenario baseline holds only for the same surface and the same scenarios: an
+    `all`-surface run, or a run with a scenario added, is reported against no baseline
+    rather than going red (or green) on a harder or easier panel."""
+    base = _baseline_from({"scenarios": scenarios()})
+    code, out, _ = _run({"scenarios": scenarios(passes=(1, 1, 1, 1, 1, 1))}, base, ["scenarios"])
+    assert code == 1 and out["rows"][0]["status"] == "regressed", out["rows"]
+    for other in (scenarios(passes=(1, 1, 1, 1, 1, 1), toolsets="all"), scenarios(passes=(1, 1, 1, 1, 1))):
+        code, out, _ = _run({"scenarios": other}, base, ["scenarios"])
+        assert code == 0 and out["rows"][0]["status"] == "panel_changed", out["rows"]
 
 
 def test_an_all_toolsets_run_is_not_compared_to_the_bundle_baseline():

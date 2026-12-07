@@ -233,6 +233,13 @@ echo "== Reviewer scenarios: docs/REVIEWER_GUIDE.md's three example prompts (#36
 if [ -x "$VENV_PY" ]; then "$VENV_PY" tests/test_reviewer_scenarios.py; else python3 tests/test_reviewer_scenarios.py; fi
 
 echo
+echo "== Scenario panel — harder parts on the real tool surface, replayed (free, review item 9) =="
+# Each scenario's correct build, replayed through the paid run's agent loop and the
+# real server, must PASS its geometry checker and a wrong build must FAIL it. No
+# model is called (RUN_RELIABILITY forced off). Needs FreeCAD and the mcp SDK.
+if [ -x "$VENV_PY" ]; then RUN_RELIABILITY= "$VENV_PY" tests/test_reliability_scenarios.py; else RUN_RELIABILITY= python3 tests/test_reliability_scenarios.py; fi
+
+echo
 echo "== Typed units / quantity layer (pure-Python; no FreeCAD) =="
 python3 tests/test_units.py
 
@@ -715,6 +722,9 @@ if [[ "$RUN_RELIABILITY" == "1" ]]; then
     echo
     echo "== Reliability Layer D (LLM-drives-MCP, real models) =="
     $VENV_PY tests/test_reliability_tasks.py
+    echo
+    echo "== Scenario panel (harder parts, real tool surface, real models) =="
+    $VENV_PY tests/test_reliability_scenarios.py
     echo
     echo "== Tool selection (does each description make Claude pick its tool? #508) =="
     $VENV_PY tests/test_tool_selection.py
