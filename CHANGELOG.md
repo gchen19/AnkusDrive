@@ -160,6 +160,11 @@ annotated part read back as a bare solid.
 
 ### Fixed
 
+- **`interference_check` with `budget_s=0` checks nothing, on Windows too.** The
+  budget was compared with a strict `>` on the wall clock, which on Windows ticks
+  about every 16 ms, so a zero budget could read as "0.0 s spent, not over" and run
+  one boolean before stopping. It now uses the monotonic clock and stops once the
+  budget is reached.
 - **A timed-out worker call no longer leaves the workspace answering the wrong
   question.** On a timeout the reader thread stayed blocked on the worker's stdout and
   the worker kept computing, so the next call could receive the late reply (`id

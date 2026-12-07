@@ -7577,7 +7577,9 @@ def _h_interference_check(p):
     asm = _resolve(p["assembly"])
     budget = p.get("budget_s")
     budget = float(budget) if budget is not None else None
-    started = time.time()
+    # monotonic, and ">=" below: Windows' clock ticks every ~16 ms, so with
+    # budget_s=0 a strict "elapsed > budget" could read 0.0 > 0 and run a boolean.
+    started = time.monotonic()
     shapes = []
     _leaf_world_shapes(asm.Group, App.Matrix(), shapes)
 
@@ -7606,7 +7608,7 @@ def _h_interference_check(p):
     checked = 0
 
     def _out_of_time():
-        return budget is not None and time.time() - started > budget
+        return budget is not None and time.monotonic() - started >= budget
 
     def _record(a, c, vol):
         if vol <= _CLASH_MIN_MM3:
@@ -7739,7 +7741,7 @@ def _h_interference_check(p):
     return {"hits": overlaps, "complete": remaining == 0,
             "candidate_pairs": len(candidates), "pairs_checked": checked,
             "pairs_remaining": remaining, "untested": untested,
-            "seconds": round(time.time() - started, 1)}
+            "seconds": round(time.monotonic() - started, 1)}
 
 
 # --- orderable standard parts (issue #234) ------------------------------------
