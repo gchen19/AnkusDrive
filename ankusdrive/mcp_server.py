@@ -2153,8 +2153,8 @@ def run_script(code: str, auto_register: bool = True) -> Any:
     can address script-created objects via handle without a separate
     register_handle round-trip.
 
-    Disabled unless ANKUSDRIVE_ALLOW_RUN_SCRIPT permits it (the Claude Desktop
-    extension defaults it off); when disabled this tool is not registered at all.
+    Off by default (0.6.0): served only when the install sets ANKUSDRIVE_ALLOW_RUN_SCRIPT
+    to true; otherwise this tool is not registered at all.
 
     Returns {result, registered}.
     """

@@ -965,7 +965,7 @@ def render(report: dict) -> str:
         elif rs["allowed"]:
             out.append("run_script: allowed (executes agent-written Python)")
         else:
-            out.append(f"{_MARK['absent']} run_script: disabled")
+            out.append(f"{_MARK['absent']} run_script: off (the default since 0.6.0)")
             out.append(f"        enable: {rs['enable']}")
         out.append("")
     jr = report.get("journal")

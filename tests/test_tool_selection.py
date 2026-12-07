@@ -138,9 +138,11 @@ def static_registry() -> dict:
 
 
 def live_tools_list() -> list:
-    """The real ``tools/list`` with every family enabled, from the server over stdio."""
+    """The real ``tools/list`` with every family enabled, from the server over stdio.
+    ``run_script`` is switched on too (off by default since 0.6.0), so this is the whole
+    surface the static registry describes."""
     from test_toolsets_budget import _tools_list
-    return _tools_list("all")
+    return _tools_list("all", allow_run_script=True)
 
 
 # --- what the paid run exposes ------------------------------------------------

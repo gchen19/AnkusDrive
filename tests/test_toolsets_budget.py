@@ -12,7 +12,9 @@ default and once with ``all``, and asserts:
   * the bundle default's ``tools/list`` stays under BUDGET_CHARS — a family quietly
     growing, or a tool landing in core that belongs elsewhere, shows up here;
   * ``all`` still serves every tool, so opting in loses nothing;
-  * a disabled family's tools are really absent from the wire, not just unreported.
+  * a disabled family's tools are really absent from the wire, not just unreported;
+  * ``run_script`` (core, but off by default since 0.6.0) is served only when the
+    switch is on. The budget is measured with it on: what an opted-in client pays.
 
 Measured in JSON characters of the tool list, the same unit the budget was set in;
 ~4 characters per token is the working conversion.
@@ -42,8 +44,12 @@ from _mcp_python import HOST_DEPS, ensure_mcp_interpreter, mcp_skip_reason  # no
 BUDGET_CHARS = 140_000          # bundle default measured at 124,921 (2026-09-13); 139,099 → ~124k after #459's trims
 
 
-def _tools_list(toolsets: str) -> list:
-    env = {**os.environ, "ANKUSDRIVE_TOOLSETS": toolsets}
+def _tools_list(toolsets: str, allow_run_script: bool = False) -> list:
+    # Pin the run_script switch (and point config.toml at nothing) so a developer's own
+    # setting can't change what is measured.
+    env = {**os.environ, "ANKUSDRIVE_TOOLSETS": toolsets,
+           "ANKUSDRIVE_ALLOW_RUN_SCRIPT": "true" if allow_run_script else "false",
+           "ANKUSDRIVE_CONFIG": str(REPO / "tests" / "no-such-config.toml")}
     p = subprocess.Popen([sys.executable, "-m", "ankusdrive", "mcp"], cwd=REPO, env=env,
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                          text=True, bufsize=1)
@@ -85,7 +91,7 @@ def _largest(tools: list, n: int = 10) -> str:
 
 def test_bundle_default_fits_the_budget():
     from ankusdrive import toolsets
-    tools = _tools_list(",".join(toolsets.BUNDLE_DEFAULT))
+    tools = _tools_list(",".join(toolsets.BUNDLE_DEFAULT), allow_run_script=True)
     chars = len(json.dumps(tools))
     names = {t["name"] for t in tools}
     want = frozenset().union(*(toolsets.FAMILIES[f] for f in toolsets.BUNDLE_DEFAULT))
@@ -101,8 +107,11 @@ def test_bundle_default_fits_the_budget():
 def test_all_serves_everything_and_off_means_absent():
     from ankusdrive import toolsets
     every = frozenset().union(*toolsets.FAMILIES.values())
-    all_tools = {t["name"] for t in _tools_list("all")}
+    all_tools = {t["name"] for t in _tools_list("all", allow_run_script=True)}
     assert all_tools == every, f"'all' is missing {sorted(every - all_tools)[:8]}"
+    default = {t["name"] for t in _tools_list("all")}
+    assert default == every - {"run_script"}, \
+        f"with the switch off, 'all' should serve everything but run_script: {sorted(default ^ every)[:8]}"
     lean = {t["name"] for t in _tools_list("fem")}
     leaked = lean & toolsets.FAMILIES["simulation"]
     assert not leaked, f"disabled simulation tools still served: {sorted(leaked)[:5]}"

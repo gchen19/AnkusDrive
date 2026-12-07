@@ -80,7 +80,7 @@ def test_header_and_freecad_version():
 
 def test_header_run_script_flag_follows_the_policy():
     """The header must record what the server actually did: script_policy's resolution
-    (env, then config.toml, unset = ALLOWED), not "is the env var non-empty"."""
+    (env, then config.toml, unset = OFF since 0.6.0), not "is the env var non-empty"."""
     import tempfile
     from ankusdrive import config, provenance as prov
     saved = {k: os.environ.get(k) for k in ("ANKUSDRIVE_ALLOW_RUN_SCRIPT", "ANKUSDRIVE_CONFIG")}
@@ -89,16 +89,16 @@ def test_header_run_script_flag_follows_the_policy():
     try:
         os.environ.pop("ANKUSDRIVE_ALLOW_RUN_SCRIPT", None)
         os.environ["ANKUSDRIVE_CONFIG"] = cfg          # absent: no config file either
-        assert prov.header()["run_script_allowed"] is True, "unset means allowed"
+        assert prov.header()["run_script_allowed"] is False, "unset means off (0.6.0)"
         for raw, want in (("true", True), ("1", True), ("false", False), ("0", False),
                           ("off", False)):
             os.environ["ANKUSDRIVE_ALLOW_RUN_SCRIPT"] = raw
             assert prov.header()["run_script_allowed"] is want, (raw, prov.header())
         os.environ.pop("ANKUSDRIVE_ALLOW_RUN_SCRIPT")
         with open(cfg, "w", encoding="utf-8") as fh:
-            fh.write('allow_run_script = "false"\n')
+            fh.write('allow_run_script = "true"\n')    # opting in: the off default can't fake it
         config._cache.clear()
-        assert prov.header()["run_script_allowed"] is False, "config.toml is honoured"
+        assert prov.header()["run_script_allowed"] is True, "config.toml is honoured"
         os.environ["ANKUSDRIVE_ALLOW_RUN_SCRIPT"] = "maybe"   # the server refuses to start
         head = prov.header()
         assert head["run_script_allowed"] is None and "maybe" in head["run_script_error"], head

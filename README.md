@@ -352,13 +352,17 @@ and off: `core` (always on), `drawings`, `fem`, `components`, `sheet_metal`, `as
 `setup_status` lists the families that are off and exactly how to enable each one.
 
 **`run_script`** executes Python the agent writes, with full access to your files and
-processes. It's controlled by `ANKUSDRIVE_ALLOW_RUN_SCRIPT` (env, or `allow_run_script`
-in `config.toml`):
-- **pip / pipx / uvx / clone:** allowed unless set to `false`.
-- **Claude Desktop extension:** **off by default**; turn it on in the extension's
-  settings.
+processes. It is **off by default in every install** (since 0.6.0; until 0.5.x pip, pipx,
+uvx and clone installs had it on). Turn it on only if you need a FreeCAD feature no typed
+tool covers:
+- **pip / pipx / uvx / clone:** set `ANKUSDRIVE_ALLOW_RUN_SCRIPT=true` in the MCP
+  server's environment, or `allow_run_script = "true"` in `config.toml`, then restart
+  the server.
+- **Claude Desktop extension:** turn on "Allow run_script" in the extension's settings.
 
-When it's off, the tool isn't offered at all, and `setup_status` says how to enable it.
+When it's off, the tool isn't offered at all, and `setup_status` and `ankusdrive doctor`
+say how to enable it. `ankusdrive run script.py` (your own script, from your shell) is
+not affected.
 
 ## Simulation solvers & review-video demos
 
@@ -573,7 +577,7 @@ Loft, internal tunables on a CCX solver).
 
 ### Layer 3 — `run_script` (the universal escape hatch)
 
-For features that have **no first-class MCP tool at all** — e.g. Path
+Off by default: turn it on with `ANKUSDRIVE_ALLOW_RUN_SCRIPT=true` (see above). For features that have **no first-class MCP tool at all** — e.g. Path
 workbench (CAM toolpaths), Surface workbench, Arch/BIM, Spreadsheet,
 TechDraw dimensions, contact/spring FEM constraints, B-spline sketcher
 operations, expression-engine bindings, anything in a workbench AnkusDrive
