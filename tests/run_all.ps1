@@ -111,6 +111,8 @@ Test-Module 'Toolset token budget (#377)' 'test_toolsets_budget.py'
 Test-Module 'run_script gate (#378)' 'test_run_script_gate.py'
 # Renders as MCP image content, not base64 text: static, stubbed-server and real FreeCAD tiers (review item 10).
 Test-Module 'Image results (review item 10)' 'test_image_results.py'
+# One structured error for every failed tool call: static, stubbed-server and real FreeCAD tiers (review item 11).
+Test-Module 'Structured errors (review item 11)' 'test_structured_errors.py'
 # Every tool call journaled for session export, no result changed: static, server, worker tiers (#407).
 Test-Module 'Session journal (#407)' 'test_session_journal.py'
 # Concurrent calls, workspace isolation, and a lost (timed-out / desynced) worker call:

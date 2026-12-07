@@ -562,6 +562,23 @@ All tools return JSON; geometry-creating tools return a `handle` (e.g.
 a `{ok: false, reason, install}` dict (rather than crashing) when their solver
 isn't installed — see [Simulation solvers](#simulation-solvers--review-video-demos).
 
+A call that fails comes back as an MCP error whose first line is the message
+(`Error executing tool fillet_edges: BlendCheckFailed: ...`) and whose last line is
+one JSON object the agent can act on:
+
+```json
+{"error": {"code": "geometry_failed", "message": "...", "retryable": false,
+           "hint": "FreeCAD could not build valid geometry. Change the dimensions or references and call again.",
+           "tool": "fillet_edges", "type": "BlendCheckFailed", "rolled_back": true}}
+```
+
+`code` comes from a fixed list (`ankusdrive/tool_errors.py`): `invalid_arguments`,
+`invalid_value`, `unknown_handle`, `not_found`, `no_document`, `file_error`,
+`geometry_failed`, `solver_failed`, `outcome_unknown`, `worker_unavailable`,
+`workspace_pool_full` and a few more. `retryable` is true only when the same call may
+succeed if sent again, and `rolled_back: true` means the model is as it was before the
+call. The journal keeps the same code on the call as `error_code`.
+
 ### Layer 2 — generic property reflection
 
 For the long tail of "I just need to tweak this one property" without a
