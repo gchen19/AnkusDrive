@@ -109,6 +109,8 @@ Test-Module 'MCP stdio boot without FreeCAD (#279)' 'test_mcp_boot.py'
 Test-Module 'Toolset token budget (#377)' 'test_toolsets_budget.py'
 # run_script only where ANKUSDRIVE_ALLOW_RUN_SCRIPT allows it: static, server and worker tiers (#378).
 Test-Module 'run_script gate (#378)' 'test_run_script_gate.py'
+# Renders as MCP image content, not base64 text: static, stubbed-server and real FreeCAD tiers (review item 10).
+Test-Module 'Image results (review item 10)' 'test_image_results.py'
 # Every tool call journaled for session export, no result changed: static, server, worker tiers (#407).
 Test-Module 'Session journal (#407)' 'test_session_journal.py'
 # Concurrent calls, workspace isolation, and a lost (timed-out / desynced) worker call:

@@ -127,6 +127,12 @@ echo "== run_script gate: unregistered when off, worker refuses agent code (#378
 if [ -x "$VENV_PY" ]; then "$VENV_PY" tests/test_run_script_gate.py; else python3 tests/test_run_script_gate.py; fi
 
 echo
+echo "== Renders as MCP image content, not base64 text (review item 10) =="
+# Static, the real server module with a stubbed worker (image blocks, base64 mode, the
+# journal digest over what the client got), and a real FreeCAD box over stdio.
+if [ -x "$VENV_PY" ]; then "$VENV_PY" tests/test_image_results.py; else python3 tests/test_image_results.py; fi
+
+echo
 echo "== Session journal: every tool call recorded, no result changed (#407) =="
 # Static wrapper contract, every registered tool journaled through FastMCP, and a real
 # worker build (handles, transaction depth, a new worker pid after restart_worker).

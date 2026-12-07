@@ -28,7 +28,7 @@ import time
 
 from pathlib import Path
 
-from . import install_kind, script_policy, solvers, toolsets
+from . import image_results, install_kind, script_policy, solvers, toolsets
 from .client import (
     _DEFAULT_FREECADCMD_CANDIDATES,
     _freecadcmd_candidates,
@@ -447,6 +447,8 @@ def build_report(probe_version: bool = True, mcp_serve: bool = False,
         "toolsets": _toolsets_report(),
         # Whether the run_script tool may execute agent-written code (#378).
         "run_script": script_policy.report(),
+        # How renders reach the client: image content blocks, or base64 JSON text.
+        "image_results": image_results.report(),
         # Where tool calls are recorded: memory only, the durable journal, or formal
         # mode — and, for formal, whether it can be written (calls are refused if not).
         "journal": _journal_report(),
@@ -967,6 +969,15 @@ def render(report: dict) -> str:
         else:
             out.append(f"{_MARK['absent']} run_script: off (the default since 0.6.0)")
             out.append(f"        enable: {rs['enable']}")
+        out.append("")
+    ir = report.get("image_results")
+    if ir:
+        if ir.get("error"):
+            out.append(f"{_MARK['missing']} renders: {ir['error']}")
+        elif ir["mode"] == "base64":
+            out.append(f"renders: base64 text in the JSON ({image_results.ENV}=base64)")
+        else:
+            out.append("renders: MCP image content (the default since 0.6.0)")
         out.append("")
     jr = report.get("journal")
     if jr:
