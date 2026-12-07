@@ -83,6 +83,19 @@ annotated part read back as a bare solid.
 
 ### Added
 
+- **A transcript can say why each step was made.** `note_rationale(rationale,
+  req_ids=None, handle=None)` records the agent's reason for the change it is about
+  to make and the requirements it serves. The journal attaches it to the next
+  successful model change in that workspace as `rationale: {text, req_ids,
+  noted_at}`; reads, plumbing and failed calls leave it waiting. The exported script
+  prints it as `# Why:` and `# Requirements:` comments above that step, and both
+  ledgers (the on-disk journal's and the one saved in a `.FCStd`) carry it. A note
+  with `handle` is about an existing object and stays where it was made. It is one
+  tool in the `intent` family, not optional arguments on every mutating tool: those
+  would have added about 18k characters to the Claude Desktop bundle's tool list
+  (over its budget) and about 35k to a full install. `ANKUSDRIVE_JOURNAL_REDACT`
+  hashes the text and the ids.
+
 - **A replay now fails when a step builds a different shape.** After each mutating
   call that succeeds, the worker fingerprints every shape the call built or changed:
   solid, shell, face, edge and vertex counts, volume, area, edge length, and a hash of

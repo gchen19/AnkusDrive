@@ -112,7 +112,7 @@
     "toolset_intent": {
       "type": "boolean",
       "title": "Tools: Design intent and performance contracts",
-      "description": "Register the 8 intent tools. Each enabled family adds to the context every conversation uses; turn on what you need.",
+      "description": "Register the 9 intent tools. Each enabled family adds to the context every conversation uses; turn on what you need.",
       "required": false,
       "default": false
     },

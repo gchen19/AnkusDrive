@@ -461,6 +461,35 @@ def journal_export(session: str | None = None, workspace: str | None = None,
     return out
 
 
+@mcp.tool()
+def note_rationale(rationale: str, req_ids: list[str] | None = None,
+                   handle: str | None = None) -> dict:
+    """Record WHY you are about to change the model, and which requirements it serves.
+    Call it right before the change: the session journal attaches the note to the next
+    successful model change in this workspace, and it travels with that step into
+    session_transcript (a comment above the call), the on-disk journal ledger and a
+    saved .FCStd's provenance. A failed or read-only call leaves the note waiting; a
+    second note before any change replaces it. handle: a note about an existing object
+    instead (attached to nothing). Changes nothing in the model.
+
+    rationale: one or two sentences. req_ids: requirement ids, e.g. ["REQ-12"].
+    Returns {rationale, req_ids, applies_to: "next model change" | handle, replaced}."""
+    from . import journal as _j, rationale as _r
+    try:
+        note = _r.validate(rationale, req_ids, handle)
+    except ValueError as e:
+        raise RuntimeError(str(e)) from None
+    if "handle" in note:
+        known = _call("list_handles") or {}
+        if note["handle"] not in known:
+            raise RuntimeError(f"no handle {note['handle']!r} in this workspace "
+                               f"(known: {', '.join(sorted(known)[:12]) or 'none'})")
+    replaced = "handle" not in note and _j.pending(_active_workspace()) is not None
+    return {"rationale": note["text"], "req_ids": note["req_ids"],
+            **({"handle": note["handle"]} if "handle" in note else {}),
+            "applies_to": note.get("handle", "next model change"), "replaced": replaced}
+
+
 def _session_provenance(ws: str, entries: list) -> dict | None:
     """The environment record for a transcript: the session's own versions plus every
     solver its entries reached. FreeCAD's version comes from the worker, and only if

@@ -310,6 +310,7 @@ SKIP_TOOLS = {
     "session_transcript": "the transcript tool itself",
     "save_transcript": "the transcript tool itself",
     "journal_export": "the transcript tool itself",
+    "note_rationale": "design note (a comment at the step it explains)",
 }
 _JOB_FETCH = {"job_result", "render_job"}
 _LINK_KEYS = {"handle", "job_id", "doc", "analysis"}
@@ -656,6 +657,7 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
     became live calls, ``skipped`` ``[{seq, tool, reason}]``, ``outcome_unknown`` the
     steps whose outcome the session never learned (journal ``outcome: "unknown"``) —
     each a gap the script cannot close, flagged in its header and at the step."""
+    from ankusdrive import rationale as _rationale
     entries = sorted(entries, key=lambda e: e["seq"])
     read_only = _read_only()
     analysis = analysis_tools()
@@ -816,8 +818,26 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
             body.append(f"s.wait({var})  # submitted but never fetched in the session")
             submitted.pop(jid)
 
-    for e in emitted:
+    # note_rationale (ankusdrive.rationale): a note the journal attached to a step that
+    # is in the script is printed above that step; any other note (about a handle, no
+    # change followed, or its change is not in the script) stays where it was made
+    shown = {e["rationale"].get("noted_at") for e in emitted
+             if kind[e["seq"]] in live and isinstance(e.get("rationale"), dict)}
+    notes = [e for e in entries if e["tool"] == _rationale.TOOL and e.get("ok")
+             and not e.get("rejected") and isinstance(e.get("rationale"), dict)
+             and e["seq"] not in shown]
+    n_notes = len(shown - {None}) + len(notes)
+    stream = sorted(emitted + notes, key=lambda x: x["seq"])
+
+    for e in stream:
         seq, tool, args = e["seq"], e["tool"], e.get("args") or {}
+        if tool == _rationale.TOOL and kind[seq] == "skip":
+            note = e["rationale"]
+            body.append("")
+            body += _rationale.comment_lines(
+                note, about=f"about {note['handle']}" if note.get("handle")
+                else "no model change in this script followed this note")
+            continue
         pid = e.get("worker_pid")
         replaced = pid is not None and last_pid is not None and pid != last_pid
         if (replaced or lost) and tool != "restart_worker":
@@ -841,6 +861,8 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
             last_pid = pid
 
         body.append("")
+        if kind[seq] in live and isinstance(e.get("rationale"), dict):
+            body += _rationale.comment_lines(e["rationale"])
         body.append(f"s.step = {seq}")
         if kind[seq] == "fail":
             call = _call_text(tool, args, expr)
@@ -961,6 +983,10 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
     if n_geometry:
         head += [f"Each s.geometry() ({n_geometry} step(s)) fails it at the first shape that "
                  "differs from the recording."]
+    if n_notes:
+        head += textwrap.wrap(f"Each '# Why:' comment ({n_notes}) is the agent's own note "
+                              "(note_rationale): what it said the step was for, and the "
+                              "requirements it cited.", width=88)
     if unknown:
         head += [""] + textwrap.wrap(
             f"GAP: {len(unknown)} call(s) with an UNKNOWN outcome (steps "

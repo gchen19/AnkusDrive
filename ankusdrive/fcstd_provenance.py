@@ -165,6 +165,8 @@ def build(entries: list, *, doc: str, workspace: str, worker_pid=None,
         gd = journal_store._geometry_digest(e.get("geometry"))
         if gd:
             row["geometry_digest"] = gd
+        if isinstance(e.get("rationale"), dict):
+            row["rationale"] = e["rationale"]
         ledger.append(row)
     rec = {"format": FORMAT,
            "saved": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

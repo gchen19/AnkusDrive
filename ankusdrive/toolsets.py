@@ -77,7 +77,7 @@ FAMILIES: dict = {
     """,
     "intent": """
         annotate_face list_face_roles classify_face_sides check_airtight_path declare_intent
-        verify_intent declare_performance verify_performance
+        verify_intent declare_performance verify_performance note_rationale
     """,
     "manufacturing": """
         dfm_check dfa_check moldability_check optics_moldability_check pack_check
