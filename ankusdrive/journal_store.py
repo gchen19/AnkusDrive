@@ -728,7 +728,7 @@ def load(path: str) -> dict:
         # outcome: "unknown" (journal.record) rides along so the ledger never shows such
         # a call as a plain ok: None row that reads like a failure
         for k in ("outcome", "result_digest", "code_sha256", "input_files", "error",
-                  "result_elided"):
+                  "error_code", "result_elided"):
             if r.get(k) is not None:
                 row[k] = r[k]
         gd = _geometry_digest(r.get("geometry"))

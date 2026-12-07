@@ -46,8 +46,9 @@ from typing import Annotated, Any
 
 from pydantic import Field
 
-from .client import Worker, WorkerError, WorkerLost
-from ._mcp_compat import Server as _Server, as_tool_error as _as_tool_error
+from .client import Worker, WorkerDied, WorkerError, WorkerLost
+from ._mcp_compat import Server as _Server, ToolError as _ToolError, as_tool_error as _as_tool_error
+from . import tool_errors as _tool_errors
 from . import render as _render
 from . import fcstd_provenance as _fcstd_prov
 
@@ -142,7 +143,10 @@ def _pin_call_workspace(manager) -> None:
     defaults to None here because mcp 2.x made it a required argument of
     ``ToolManager.call_tool`` and no AnkusDrive tool takes a Context, and a 2.x
     crash is turned back into a ToolError carrying the tool's own message
-    (``_mcp_compat.as_tool_error``), which is what mcp 1.x sent the client."""
+    (``_mcp_compat.as_tool_error``), which is what mcp 1.x sent the client.
+
+    Every failure leaves here as a ToolError whose text is that message plus one
+    line of structured error (``tool_errors``): a code, whether to retry, a hint."""
     original = manager.call_tool
 
     @functools.wraps(original)
@@ -155,10 +159,12 @@ def _pin_call_workspace(manager) -> None:
         try:
             return await original(name, arguments, context, *a, **kw)
         except Exception as e:
+            if any(c.__name__ in ("MCPError", "McpError") for c in type(e).__mro__):
+                raise                    # a protocol error, not a failed call
             err = _as_tool_error(e)
-            if err is e:
-                raise
-            raise err from err.__cause__
+            structured = _tool_errors.classify(err, str(name))
+            out = _ToolError(_tool_errors.render(str(err), structured))
+            raise out from (err.__cause__ if err.__cause__ is not None else err)
         finally:
             if token is not None:
                 _call_workspace.reset(token)
@@ -259,6 +265,10 @@ def _call(_method: str, _timeout: float | None = None, **params: Any) -> Any:
         worker = _ensure_worker(name)
     except WorkerError as e:
         raise RuntimeError(f"{e.type}: {e.remote_message}") from e
+    except OSError as e:
+        # FreeCAD could not be launched at all (a missing or broken freecadcmd):
+        # a WorkerDied, so the error reads as worker_unavailable, not a file error
+        raise WorkerDied(f"the FreeCAD worker could not start: {e}") from e
     with _inflight_lock:
         _inflight[name] = _inflight.get(name, 0) + 1
     try:
@@ -331,7 +341,7 @@ def use_workspace(name: str) -> dict:
     baseline single-agent workspace.
     Returns {workspace: <name>, freecad: [...], workspaces: [names]}."""
     if not name or not isinstance(name, str):
-        raise RuntimeError("workspace name must be a non-empty string")
+        raise ValueError("workspace name must be a non-empty string")
     global _current_workspace
     w = _ensure_worker(name)          # spawn now so a full-pool error surfaces here
     if _call_workspace.get() is None:  # a pinned call must not move the global
@@ -478,7 +488,7 @@ def note_rationale(rationale: str, req_ids: list[str] | None = None,
     try:
         note = _r.validate(rationale, req_ids, handle)
     except ValueError as e:
-        raise RuntimeError(str(e)) from None
+        raise ValueError(str(e)) from None
     if "handle" in note:
         known = _call("list_handles") or {}
         if note["handle"] not in known:

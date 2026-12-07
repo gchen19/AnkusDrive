@@ -54,6 +54,19 @@ the old shape.
 
 ### Changed
 
+- **A failed tool call says what kind of failure it was.** The error text keeps its
+  first line exactly as before (`Error executing tool <name>: <message>`) and adds a
+  last line of JSON, `{"error": {code, message, retryable, hint, tool, type}}`, on
+  both SDK lines. `code` is one of a fixed list in `ankusdrive/tool_errors.py`
+  (`invalid_arguments`, `invalid_value`, `unknown_handle`, `no_document`,
+  `geometry_failed`, `outcome_unknown`, `worker_unavailable`, `workspace_pool_full`
+  and others), `retryable` is true only when the same call may succeed if sent again,
+  and `hint` names the AnkusDrive tool to use next. A call the worker rolled back says
+  `rolled_back: true`, so the agent knows the model is as it was. A FreeCAD that
+  cannot be launched now reads as `worker_unavailable` rather than a bare
+  `FileNotFoundError`. The session journal records the code as `error_code` on each
+  failed call, and the release ledger carries it. Tool descriptions are unchanged.
+  (review item 11)
 - **Renders come back as images, not base64 text.** `render_view`, `render_views`,
   `render_fem_results`, `render_photoreal` and `render_job` used to put each PNG in
   the JSON as `png_base64`, which the model paid for in full as text it could not

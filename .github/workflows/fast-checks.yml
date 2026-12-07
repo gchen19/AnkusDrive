@@ -153,6 +153,13 @@ jobs:
         # run_all.ps1.
         run: python tests/test_image_results.py
 
+      - name: One structured error for every failed tool call (review item 11)
+        # Static tier here (every failure maps to its code, the first line is kept and
+        # the JSON is the last line, hints name real tools, wired outermost, journal
+        # error_code). The server and FreeCAD tiers SKIP without mcp / FreeCAD and run
+        # in run_all.sh / run_all.ps1.
+        run: python tests/test_structured_errors.py
+
       - name: Session journal — every tool call recorded, no result changed (#407)
         # Static tier here (the wrapper against stub tools, memory-only, applied after
         # every tool filter); the server and worker tiers SKIP without mcp / FreeCAD

@@ -133,6 +133,12 @@ echo "== Renders as MCP image content, not base64 text (review item 10) =="
 if [ -x "$VENV_PY" ]; then "$VENV_PY" tests/test_image_results.py; else python3 tests/test_image_results.py; fi
 
 echo
+echo "== One structured error for every failed tool call (review item 11) =="
+# Static, the real server module with a stubbed worker (each failure's code over the
+# MCP call path, journal error_code), and real FreeCAD failures over stdio.
+if [ -x "$VENV_PY" ]; then "$VENV_PY" tests/test_structured_errors.py; else python3 tests/test_structured_errors.py; fi
+
+echo
 echo "== Session journal: every tool call recorded, no result changed (#407) =="
 # Static wrapper contract, every registered tool journaled through FastMCP, and a real
 # worker build (handles, transaction depth, a new worker pid after restart_worker).

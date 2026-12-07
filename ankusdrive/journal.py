@@ -34,7 +34,8 @@ Each entry:
   survives. ``outcome`` is written only for that case, so a journal with no such call
   is byte-for-byte the old schema; readers that test ``ok`` for truth treat it as not
   successful, and the exporter flags it as a gap rather than a harmless failure.
-* ``result`` or ``error`` (``"Type: message"``). The result is a
+* ``result`` or ``error`` (``"Type: message"``), and with an error its
+  ``error_code`` (``tool_errors.CODES``: the same code the client was sent). The result is a
   **compacted** copy (:func:`compact`): long strings such as base64 renders and long
   lists are replaced by a marker with their size, since the exporter needs the handles
   and scalars a result carries, not its payloads. The client still gets the real value.
@@ -314,6 +315,10 @@ def record(tool: str, args: dict, started: float, *, ok: bool | None,
             entry["geometry"] = geometry
     else:
         entry["error"] = f"{type(error).__name__}: {error}"
+        from ankusdrive import tool_errors
+        code = tool_errors.code_of(error)
+        if code:
+            entry["error_code"] = code
     if tool == "run_script" and isinstance(args.get("code"), str):
         entry["code_sha256"] = "sha256:" + hashlib.sha256(
             args["code"].encode("utf-8", "replace")).hexdigest()
