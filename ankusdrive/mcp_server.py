@@ -3081,9 +3081,8 @@ def render_view(
     deflection: tessellation accuracy in mm (smaller = finer mesh, slower).
     edges: draw triangle edges over filled faces.
 
-    Returns {image, width, height, view, vertices, triangles}. The PNG comes back as an
-    image content block after this JSON; `image` is its position (1 = first). An
-    install with ANKUSDRIVE_IMAGE_RESULTS=base64 puts png_base64 in its place.
+    Returns {image, width, height, view, vertices, triangles}; the PNG follows as an
+    image block (`image` = its position).
     """
     mesh = _call("tessellate", handle=handle, deflection=deflection)
     png = _render.render_mesh(
@@ -3108,8 +3107,7 @@ def render_views(
     height: int = 384,
     deflection: float = 0.5,
 ) -> dict:
-    """Render multiple views of a single object. Returns {views: {view_name: {image,...}}},
-    one image block per view, numbered as in render_view.
+    """Render multiple views of a single object. Returns {views: {view_name: {image,...}}}.
     Default views: ['iso', 'top', 'front']."""
     if views is None:
         views = ["iso", "top", "front"]
@@ -3172,11 +3170,9 @@ def render_fem_results(
 ) -> dict:
     """Render a completed FEM result's surface, colored by a per-vertex field.
 
-    Pulls the result surface (boundary triangulation + per-node field values +
-    displacement vectors) from the worker, then colors it with a viridis
-    colormap (barycentrically interpolated), overlays the deformed shape, and
-    draws a colorbar with the field min/max — the "agent eyes" for a stress /
-    displacement / thermal solve.
+    Colors the result surface with viridis, overlays the deformed shape and draws
+    a colorbar with the field min/max: the "agent eyes" for a stress, displacement
+    or thermal solve.
 
     field: 'vonmises' (default) | 'displacement' | 'temperature'.
     view: a preset ('iso'|'top'|'front'|…) or a custom '(azimuth,elevation)'
@@ -3432,8 +3428,8 @@ def setup_status(verify_freecad_boot: bool = False, verify_image: bool = False) 
     the install every fix string is written for), toolsets: {enabled, disabled:
     {family: {label, tools, enable}}} (tool families switched off in this install and
     exactly how to switch each on), run_script: {allowed, enable?} (whether the
-    run_script tool may execute agent-written code here), image_results: {mode}
-    (renders as image content or base64 text), journal: {mode, dir, error?}, solvers: {available, unwired, prepared_case_only, solvers:
+    run_script tool may execute agent-written code here), image_results: {mode},
+    journal: {mode, dir, error?}, solvers: {available, unwired, prepared_case_only, solvers:
     {name: {..., install_hint | wire_hint}}, families: {family: {solvers, available,
     unwired, prepared_case_only, any_available}}, extras}} —
     `families[*].any_available` is what gates each *_submit family, and every
