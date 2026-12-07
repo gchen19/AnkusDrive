@@ -232,9 +232,9 @@ def _stdio(mode, calls):
                     raise RuntimeError(f"{method}: {msg['error']}")
                 return msg["result"]
 
-    def tool(name, **args):
-        r = rpc("tools/call", {"name": name, "arguments": args})
-        assert not r.get("isError"), f"{name} failed: {r['content'][0].get('text', '')[:500]}"
+    def tool(_tool, **args):          # positional-only in spirit: new_document takes `name`
+        r = rpc("tools/call", {"name": _tool, "arguments": args})
+        assert not r.get("isError"), f"{_tool} failed: {r['content'][0].get('text', '')[:500]}"
         return r["content"]
     try:
         rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
