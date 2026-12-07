@@ -7,7 +7,7 @@ same function the MCP server serves: 273 of the 282 tools pass straight through 
 worker, so a script replays through the public surface with no MCP protocol.
 Only tools the annotation registry knows are callable, so a script can't reach
 internals. ``run_script`` still sends ``origin="mcp"`` and the worker still refuses it
-when ``ANKUSDRIVE_ALLOW_RUN_SCRIPT`` is off. :meth:`Session.wait` polls a job to its
+when ``ANKUSDRIVE_ALLOW_RUN_SCRIPT`` is off, which is the default. :meth:`Session.wait` polls a job to its
 end, and :meth:`Session.check` fails at the first result that drifted. A result that
 says a solver is missing or a tool is disabled raises instead of passing quietly.
 
@@ -892,7 +892,7 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
 
         if tool == "run_script":
             warnings.append(f"step {seq}: run_script replays agent-written code, and needs "
-                            "ANKUSDRIVE_ALLOW_RUN_SCRIPT on")
+                            "ANKUSDRIVE_ALLOW_RUN_SCRIPT=true (off by default)")
             body.append("# run_script: agent-written code. Read it before running this script.")
             if e.get("code_sha256"):
                 body.append(f"# code {e['code_sha256']}")

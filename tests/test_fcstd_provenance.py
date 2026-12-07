@@ -42,6 +42,11 @@ from _mcp_python import HOST_DEPS, ensure_mcp_interpreter, mcp_skip_reason  # no
 
 from ankusdrive import fcstd_provenance as fp, journal, journal_store  # noqa: E402
 
+# The worker tier re-saves through FreeCAD's own saveAs via the MCP run_script tool, which
+# is off by default since 0.6.0. Opt in before anything imports mcp_server (registration
+# happens at import). tests/test_run_script_gate.py covers the off path.
+os.environ["ANKUSDRIVE_ALLOW_RUN_SCRIPT"] = "true"
+
 CODE = "__result__ = {'k': 2.5}  # the load-bearing step\n"
 SECRET = "/srv/alice/client_x/bracket.FCStd"
 

@@ -37,7 +37,10 @@ things that look alarming are the documented design.
 
 - **Arbitrary code execution through the intended entry points.** `ankusdrive run
   script.py` and the `run_script` MCP tool execute Python inside FreeCAD's embedded
-  interpreter, on purpose. That is the feature. The MCP server runs as a local stdio
+  interpreter, on purpose. The `run_script` tool is off unless the install opts in
+  (`ANKUSDRIVE_ALLOW_RUN_SCRIPT=true`, since 0.6.0); with it off, the server does not
+  offer it and the worker refuses agent-tagged calls. A way to run agent-written code
+  with the switch off *is* in scope. That is the feature. The MCP server runs as a local stdio
   process with the privileges of whoever launched it and trusts its host — it has no
   authentication layer because it was never a network service.
 - **An MCP host running tools without asking.** Whether a tool call requires approval

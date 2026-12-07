@@ -6,8 +6,10 @@ extension it reads as a way around the host's guardrails, which Anthropic's Soft
 Directory Policy rules out. So it is a switch, ``ANKUSDRIVE_ALLOW_RUN_SCRIPT``
 (env, then ``allow_run_script`` in config.toml):
 
-* **unset** — allowed. pip / pipx / uvx / clone installs keep today's behaviour; the
-  switch exists for installs that opt out, and the change is recorded in CHANGELOG.
+* **unset** — **not allowed** (0.6.0). Until 0.5.x an unset switch meant allowed for
+  pip / pipx / uvx / clone installs; it is now off for every install, because one
+  prompt-injected instruction is enough to run arbitrary code otherwise, and FreeCAD's
+  Addons "AI Agents" rules expect code execution to be opt-in.
 * ``true`` / ``1`` / ``yes`` / ``on`` — allowed; ``false`` / ``0`` / ``no`` / ``off``
   — not. Anything else raises at server start: a typo must not silently re-enable
   code execution, or silently disable it.
@@ -30,10 +32,11 @@ _FALSE = {"false", "0", "no", "off"}
 
 
 def allowed(value: str | None) -> bool:
-    """Parse a raw switch value. Unset/blank -> True. Raises ValueError on junk."""
+    """Parse a raw switch value. Unset/blank -> False (off by default since 0.6.0).
+    Raises ValueError on junk."""
     raw = (value or "").strip().lower()
     if not raw:
-        return True
+        return False
     if raw in _TRUE:
         return True
     if raw in _FALSE:

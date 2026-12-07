@@ -4,16 +4,18 @@
 ``ANKUSDRIVE_ALLOW_RUN_SCRIPT``, off by default in the Claude Desktop extension. Three
 tiers, each skipping (and saying so) when its prerequisite is missing:
 
-  * **static** (stdlib, fast lane) — switch parsing (unset -> allowed, junk raises);
+  * **static** (stdlib, fast lane) — switch parsing (unset -> off since 0.6.0, junk
+    raises);
     the refusal is structured and names the switch; the server applies the gate after
     toolsets; the MCP wrapper tags ``origin="mcp"``; the worker checks that origin
     BEFORE any ``exec``; package-internal callers pass no origin; the bundle's toggle
     defaults off and the launcher makes a missing toggle explicit-off.
-  * **server** (needs ``mcp``) — over real stdio, ``false`` leaves ``run_script`` off
-    the tool list and ``setup_status`` reports how to enable it; ``true`` serves it.
-  * **worker** (needs FreeCAD) — with the switch off, an ``origin="mcp"`` call is
-    refused without executing, while an origin-less call (feature templates, the CLI)
-    still runs.
+  * **server** (needs ``mcp``) — over real stdio, ``false`` and an unset switch (no
+    env, no config.toml) leave ``run_script`` off the tool list and ``setup_status``
+    reports how to enable it; ``true`` serves it.
+  * **worker** (needs FreeCAD) — with the switch off or unset, an ``origin="mcp"``
+    call is refused without executing, while an origin-less call (feature templates,
+    the CLI) still runs.
 
 Run:  .venv/bin/python3 tests/test_run_script_gate.py
 """
@@ -45,7 +47,8 @@ def _load(name, path):
 
 def test_switch_parsing():
     sp = _load("script_policy_under_test", PKG / "script_policy.py")
-    assert sp.allowed(None) is True and sp.allowed("") is True, "unset must keep existing installs working"
+    assert sp.allowed(None) is False and sp.allowed("") is False and sp.allowed("  ") is False, \
+        "unset must mean off (0.6.0): agent-written code runs only where someone opted in"
     for v in ("true", "1", "YES", " on "):
         assert sp.allowed(v) is True, v
     for v in ("false", "0", "No", "off"):
@@ -121,8 +124,16 @@ def test_annotations_still_classify_it_destructive():
 
 # --- server (needs mcp) -------------------------------------------------------------
 
-def _serve(allow: str):
-    env = {**os.environ, "ANKUSDRIVE_ALLOW_RUN_SCRIPT": allow, "ANKUSDRIVE_TOOLSETS": "all"}
+def _serve(allow: str | None, config: str | None = None):
+    """allow=None removes the switch from the environment; config points
+    ANKUSDRIVE_CONFIG at a file (or at nothing), so a developer's own config.toml
+    cannot decide the default under test."""
+    env = {**os.environ, "ANKUSDRIVE_TOOLSETS": "all"}
+    env.pop("ANKUSDRIVE_ALLOW_RUN_SCRIPT", None)
+    if allow is not None:
+        env["ANKUSDRIVE_ALLOW_RUN_SCRIPT"] = allow
+    if config is not None:
+        env["ANKUSDRIVE_CONFIG"] = config
     p = subprocess.Popen([sys.executable, "-m", "ankusdrive", "mcp"], cwd=REPO, env=env, text=True, bufsize=1,
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
@@ -159,24 +170,45 @@ def server_test_off_means_unregistered_and_reported():
     assert "run_script" in names and status["run_script"] == {"allowed": True}, status.get("run_script")
 
 
+def server_test_unset_means_off_and_config_can_opt_in():
+    import tempfile
+    tmp = tempfile.mkdtemp(prefix="rs_gate_")
+    names, status = _serve(None, config=os.path.join(tmp, "absent.toml"))
+    assert "run_script" not in names, "run_script served with the switch unset (0.6.0: off by default)"
+    assert status["run_script"]["allowed"] is False and "ANKUSDRIVE_ALLOW_RUN_SCRIPT" in status["run_script"]["enable"], \
+        status["run_script"]
+    cfg = os.path.join(tmp, "config.toml")
+    with open(cfg, "w", encoding="utf-8") as fh:
+        fh.write('allow_run_script = "true"\n')
+    names, status = _serve(None, config=cfg)
+    assert "run_script" in names and status["run_script"] == {"allowed": True}, status.get("run_script")
+
+
 # --- worker (needs FreeCAD) ---------------------------------------------------------
 
 def worker_test_mcp_origin_refused_internal_runs():
     from ankusdrive import Worker
-    saved = os.environ.get("ANKUSDRIVE_ALLOW_RUN_SCRIPT")
-    os.environ["ANKUSDRIVE_ALLOW_RUN_SCRIPT"] = "false"
+    import tempfile
+    saved = {k: os.environ.get(k) for k in ("ANKUSDRIVE_ALLOW_RUN_SCRIPT", "ANKUSDRIVE_CONFIG")}
+    os.environ["ANKUSDRIVE_CONFIG"] = os.path.join(tempfile.mkdtemp(prefix="rs_gate_w_"), "absent.toml")
     try:
-        with Worker() as w:
-            refused = w.call("run_script", code="__result__ = 'EXECUTED'", origin="mcp")
-            assert refused.get("ok") is False and refused.get("status") == "disabled", refused
-            assert refused.get("result") != "EXECUTED", "gated code ran"
-            internal = w.call("run_script", code="__result__ = 'EXECUTED'")
-            assert internal.get("result") == "EXECUTED", f"package-internal run_script was blocked: {internal}"
+        for allow in ("false", None):          # explicit off, and unset (the 0.6.0 default)
+            if allow is None:
+                os.environ.pop("ANKUSDRIVE_ALLOW_RUN_SCRIPT", None)
+            else:
+                os.environ["ANKUSDRIVE_ALLOW_RUN_SCRIPT"] = allow
+            with Worker() as w:
+                refused = w.call("run_script", code="__result__ = 'EXECUTED'", origin="mcp")
+                assert refused.get("ok") is False and refused.get("status") == "disabled", (allow, refused)
+                assert refused.get("result") != "EXECUTED", f"gated code ran with the switch {allow!r}"
+                internal = w.call("run_script", code="__result__ = 'EXECUTED'")
+                assert internal.get("result") == "EXECUTED", f"package-internal run_script was blocked: {internal}"
     finally:
-        if saved is None:
-            os.environ.pop("ANKUSDRIVE_ALLOW_RUN_SCRIPT", None)
-        else:
-            os.environ["ANKUSDRIVE_ALLOW_RUN_SCRIPT"] = saved
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 def _freecad_available() -> bool:
@@ -195,6 +227,7 @@ def _tests():
         print(f"  SKIP server tier — {mcp_skip_reason()}")
     else:
         out.append(("server_test_off_means_unregistered_and_reported", server_test_off_means_unregistered_and_reported))
+        out.append(("server_test_unset_means_off_and_config_can_opt_in", server_test_unset_means_off_and_config_can_opt_in))
     if not _freecad_available():
         print("  SKIP worker tier — freecadcmd not resolvable")
     else:

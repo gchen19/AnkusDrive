@@ -45,7 +45,7 @@ A working install reports:
 - **`install: mcpb`**, meaning the extension is detected.
 - **`toolsets` enabled: `core`, `drawings`, `fem`**. The other families are listed as
   switched off, each with how to turn it on (see §4).
-- **`run_script: disabled`** (see §4).
+- **`run_script: off (the default since 0.6.0)`** (see §4).
 - **A solver-families list** in which only CalculiX-based structural analysis is
   normally available. The external solvers (OpenFOAM, Elmer, openEMS, …) are optional,
   separately installed programs. Their absence is expected and shows as "not
@@ -130,9 +130,10 @@ them, those two formats fail with a clear error naming the missing package.
   components, sheet metal, assemblies, design intent, manufacturing, hand
   calculations, external-solver simulation, design control/PLM, and rendering.
   `setup_status` lists every disabled family with its toggle.
-- **`run_script` is off by default.** It would let Claude execute Python it writes
-  inside FreeCAD, with full file access. It is an opt-in toggle ("Allow run_script"),
-  and while off the tool is not offered at all. None of the examples need it.
+- **`run_script` is off by default, in this extension and in every other install.** It
+  would let Claude execute Python it writes inside FreeCAD, with full file access. It
+  is an opt-in toggle ("Allow run_script"), and while off the tool is not offered at
+  all. None of the examples need it.
 - **Tool annotations.** Every tool declares `title`, `readOnlyHint` and
   `destructiveHint`. Measurements and checks are read-only. Tools that can overwrite a
   file, edit an existing object or discard unsaved work are marked destructive, so a

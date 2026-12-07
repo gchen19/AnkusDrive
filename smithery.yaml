@@ -188,8 +188,8 @@ license: Apache-2.0
 #     BOUNDARY MUST NEVER BE THE SECURITY BOUNDARY. Required: bearer token
 #     (FastMCP `token_verifier`) or OAuth on the HTTP plane; refusal to bind a
 #     non-loopback interface when no auth is configured, failing closed and
-#     loudly; a policy switch (ANKUSDRIVE_ALLOW_RUN_SCRIPT=0) that disables
-#     run_script on shared deployments by returning the same structured
+#     loudly; a policy switch (ANKUSDRIVE_ALLOW_RUN_SCRIPT, off by default
+#     since 0.6.0 and #378) that disables run_script by returning the same structured
 #     refusal shape solvers.require_solver() already uses rather than raising;
 #     and an audit-log entry for every run_script body.
 #

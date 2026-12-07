@@ -31,6 +31,11 @@ The `DP_*` document properties are the exception and keep working: they live ins
 users' saved parts, and dropping them without a document migration would make an
 annotated part read back as a bare solid.
 
+0.6.0 also turns the `run_script` tool **off by default** for pip, pipx, uvx and clone
+installs, as the Claude Desktop extension already was. If your agent relies on it, set
+`ANKUSDRIVE_ALLOW_RUN_SCRIPT=true` in the MCP server's environment, or
+`allow_run_script = "true"` in `config.toml`, and restart the server.
+
 ### Removed
 
 - The `driftpin` console script and `ankusdrive/_legacy_cli.py`. Use `ankusdrive`,
@@ -44,6 +49,17 @@ annotated part read back as a bare solid.
 
 ### Changed
 
+- **`run_script` is off unless you turn it on, in every install.** An unset
+  `ANKUSDRIVE_ALLOW_RUN_SCRIPT` used to mean allowed for pip, pipx, uvx and clone
+  installs. It now means off, so the tool is not offered and the worker refuses agent
+  code. The tool runs arbitrary Python with full file and process access, so a single
+  prompt-injected instruction could use it; FreeCAD's Addons "AI Agents" rules also
+  expect code execution to be opt-in. `true`/`false` behave as before, a typo still
+  stops the server from starting, and `setup_status` and `ankusdrive doctor` say how to
+  turn it on. Your own `ankusdrive run script.py`, feature templates and other
+  package-internal callers are not affected. A session transcript that used
+  `run_script` now needs the switch on to replay that step, and says so
+  ([#378](https://github.com/gchen19/AnkusDrive/issues/378)).
 - **`strict=True` failures no longer keep the degenerate object.** `boolean_op`,
   `pocket` and `hole` used to leave the object they built in the document "for
   inspection" when strict raised; it is now rolled back with the rest of the failed
