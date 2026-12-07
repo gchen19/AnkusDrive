@@ -36,6 +36,11 @@ installs, as the Claude Desktop extension already was. If your agent relies on i
 `ANKUSDRIVE_ALLOW_RUN_SCRIPT=true` in the MCP server's environment, or
 `allow_run_script = "true"` in `config.toml`, and restart the server.
 
+0.6.0 also sends renders as MCP image content instead of base64 text, so the model
+sees the picture and stops paying for a string it cannot read. A client or script that
+parses `png_base64` out of the JSON can set `ANKUSDRIVE_IMAGE_RESULTS=base64` to keep
+the old shape.
+
 ### Removed
 
 - The `driftpin` console script and `ankusdrive/_legacy_cli.py`. Use `ankusdrive`,
@@ -49,6 +54,18 @@ installs, as the Claude Desktop extension already was. If your agent relies on i
 
 ### Changed
 
+- **Renders come back as images, not base64 text.** `render_view`, `render_views`,
+  `render_fem_results`, `render_photoreal` and `render_job` used to put each PNG in
+  the JSON as `png_base64`, which the model paid for in full as text it could not
+  look at (tens of thousands of characters for a 512x512 preview). Each PNG now goes
+  back as an MCP image content block, after a text block holding the same JSON with
+  `png_base64` replaced by `image`, the PNG's position among the image blocks
+  (`render_views` numbers one per view). Results without a PNG are unchanged. Set
+  `ANKUSDRIVE_IMAGE_RESULTS=base64` (or `image_results = "base64"` in `config.toml`)
+  to get the old JSON back; any other value stops the server from starting. The
+  Python functions and the session journal still carry `png_base64`, and the
+  journal's `result_digest` is over the PNG the client received. `setup_status` and
+  `ankusdrive doctor` report the mode. (review item 10)
 - **`run_script` is off unless you turn it on, in every install.** An unset
   `ANKUSDRIVE_ALLOW_RUN_SCRIPT` used to mean allowed for pip, pipx, uvx and clone
   installs. It now means off, so the tool is not offered and the worker refuses agent
