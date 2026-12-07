@@ -211,12 +211,18 @@ A rename is a breaking change: agents, prompts and docs call tools by name, and
 journals record the name of every call, so a replay of an old journal depends on
 it. So the pairs were measured before anything was renamed.
 
-**Runs.** Both on Haiku 5.5 with eager loading, graded as above.
+**Runs.** Both on Haiku 5.5 with eager loading, graded as above. Every figure in
+this section comes from the "Tool selection" job log of the run named in the
+table: the per-case lines, the per-cluster table, the confusion list and the cost
+line. The 12-07 run was dispatched by hand with `suites=tool_selection`,
+`model=haiku`, `tool_selection_trials=3`, `tool_selection_toolsets=all` and
+`spend_cap_usd=5`. GitHub keeps Actions logs for 90 days by default, so the
+numbers are copied here in full.
 
 | Run | Exposure | Trials | n | Accuracy | Misses |
 |---|---|---|---|---|---|
-| 2026-12-01, `paid-evals.yml` run 46576170510 | `bundle` | 1 | 63 | 96.8% (61/63) | `cat_browse`, `fdm_quick` |
-| 2026-12-07, `paid-evals.yml` run 47782325903 | `all` (every family, about 128k tokens) | 3 | 189 | 96.8% (183/189) | `fdm_quick` ×3, `chamfer_part` ×2, `modal_psd` ×1 |
+| 2026-12-01, [`paid-evals.yml` run 46576170510](https://github.com/gchen19/AnkusDrive/actions/runs/46576170510) | `bundle` | 1 | 63 | 96.8% (61/63) | `cat_browse`, `fdm_quick` |
+| 2026-12-07, [`paid-evals.yml` run 47782325903](https://github.com/gchen19/AnkusDrive/actions/runs/47782325903) | `all` (every family, about 128k tokens) | 3 | 189 | 96.8% (183/189) | `fdm_quick` ×3, `chamfer_part` ×2, `modal_psd` ×1 |
 
 The 12-07 run is the hard case: every tool from every family on screen, three
 samples per request. The 12-01 run is the lean surface most users get.
