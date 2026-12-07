@@ -13,6 +13,9 @@ work on the parts people actually make, not only on the ones they built themselv
   * the addon's stored thickness and K-factor are read off the document WITHOUT the
     addon and agree with what the solid shows;
   * the DXF re-imports as closed cut loops whose area is the blank area;
+  * the flat patterns agree with the ones the SheetMetal addon's OWN unfolder
+    produces (#530): a second, independent implementation, recorded once in
+    tests/fixtures/ocp_discovery_addon_unfold.json;
   * `sheet_check` screens the same parts; `sheet_refold` refuses them plainly;
   * the enclosure's A2plus ASSEMBLY — loose parts and constraint objects, no
     container — is adopted on open, so bom_extract / interference_check /
@@ -23,6 +26,8 @@ Opt-in: needs `scripts/fetch-ocp-fixtures.sh discovery`. Skips (exit 0) otherwis
 
 Run: python3 tests/test_ocp_discovery.py
 """
+import json
+import math
 import os
 import sys
 import tempfile
@@ -114,8 +119,76 @@ def test_every_part_develops(w, enclosure):
         w.call("close_document")
 
 
+# Bend lines: on these three parts the addon emits more, shorter fold edges than we
+# draw bend lines (20 + 90 + 20 mm against one 160 mm line), which is what one edge
+# per stretch of MATERIAL against one line per bend would give. Lengths only are
+# compared. On the other four parts the two lists are identical.
+ADDON_SPLITS_BEND_LINES = {"Bottom", "PSU_Support", "support_power_board_sheet"}
+ADDON_REFERENCE = REPO / "tests" / "fixtures" / "ocp_discovery_addon_unfold.json"
+
+
+def _perimeter(points):
+    return sum(math.dist(a, b) for a, b in zip(points, points[1:] + points[:1]))
+
+
+def test_against_addon_unfold(w, enclosure):
+    """#530: hold the recovered flat patterns against the addon's own unfolder.
+
+    Same K (0.5, the value every part declares) on both sides, so nothing here is a
+    K-factor difference. Arcs are polygonised on our side and exact on the addon's,
+    which is the whole of the perimeter tolerance."""
+    ref = json.loads(ADDON_REFERENCE.read_text(encoding="utf-8"))
+    print(f"\n[2] flat patterns vs the SheetMetal addon's own unfolder "
+          f"(v{ref['addon']['version']} @ {ref['addon']['commit']}, K={ref['k_factor']})")
+    split, unfolded = set(), 0
+    for name, r in ref["parts"].items():
+        handle = _open_body(w, enclosure / f"{name}.FCStd")
+        flat = w.call("sheet_unfold", handle=handle, build=False, k_factor=ref["k_factor"])
+        if not r["unfolded"]:
+            # the addon gives up on these ("sheet thickness invalid") from every one
+            # of the six faces it was started on. All five carry a 180-degree hem,
+            # but so does Side_wall, which it unfolds, so the cause is not pinned.
+            # All we can say is that ours conserves volume, as test [1] holds.
+            _check(f"{name}: addon produced no flat pattern; ours does",
+                   flat["ok"] and flat["volume_gate"]["ok"], str(flat["warnings"]))
+            w.call("close_document")
+            continue
+        unfolded += 1
+        d_area = flat["blank_area_mm2"] - r["blank_area_mm2"]
+        _check(f"{name}: blank area {r['blank_area_mm2']:.3f} mm^2 ({d_area:+.1e})",
+               abs(d_area) < 1e-3, str(flat["blank_area_mm2"]))
+        _check(f"{name}: flat size {r['flat_size_mm']}",
+               all(abs(a - b) < 0.01 for a, b
+                   in zip(sorted(flat["flat_size"]), r["flat_size_mm"])),
+               str(flat["flat_size"]))
+        d_per = _perimeter(flat["outline"]) - r["outer_perimeter_mm"]
+        _check(f"{name}: outline length {r['outer_perimeter_mm']:.2f} mm ({d_per:+.3f})",
+               abs(d_per) < 0.05, str(d_per))
+        openings = len(flat["holes"]) + len(flat["cutouts"])
+        open_len = (sum(math.pi * h["diameter_mm"] for h in flat["holes"])
+                    + sum(_perimeter(c) for c in flat["cutouts"]))
+        _check(f"{name}: {r['openings']} openings, {r['opening_perimeter_mm']:.2f} mm of cut",
+               openings == r["openings"]
+               and abs(open_len - r["opening_perimeter_mm"]) < 0.05,
+               f"{openings}, {open_len:.3f}")
+        ours = sorted(round(math.dist(*b["points"]), 3) for b in flat["bend_lines"])
+        theirs = r["fold_edge_lengths_mm"]
+        same = len(ours) == len(theirs) and all(abs(a - b) < 0.01
+                                                for a, b in zip(ours, theirs))
+        if not same:
+            split.add(name)
+        _check(f"{name}: bend lines "
+               + ("identical" if same else f"{len(ours)} whole vs {len(theirs)} split"),
+               same or sum(ours) > sum(theirs), f"{ours} vs {theirs}")
+        w.call("close_document")
+    _check(f"the addon splits bend lines at openings on exactly {sorted(ADDON_SPLITS_BEND_LINES)}",
+           split == ADDON_SPLITS_BEND_LINES, str(sorted(split)))
+    _check(f"compared {unfolded} of {len(ref['parts'])} parts (the addon unfolds no more)",
+           unfolded == 7 and set(ref["parts"]) == set(PARTS), str(unfolded))
+
+
 def test_addon_declarations(w, enclosure):
-    print("\n[2] the addon's stored numbers are read without the addon")
+    print("\n[3] the addon's stored numbers are read without the addon")
     handle = _open_body(w, enclosure / "Side_wall.FCStd")
     flat = w.call("sheet_unfold", handle=handle, build=False)
     decl = flat["declared"]
@@ -150,7 +223,7 @@ def test_addon_declarations(w, enclosure):
 
 
 def test_flat_solid_and_dxf(w, enclosure):
-    print("\n[3] the flat blank is a real solid and the DXF a real cutting file")
+    print("\n[4] the flat blank is a real solid and the DXF a real cutting file")
     handle = _open_body(w, enclosure / "Door_metalsheet.FCStd")
     flat = w.call("sheet_unfold", handle=handle)
     _check("door: 51 non-circular cut-outs survive the unfold",
@@ -189,7 +262,7 @@ def test_flat_solid_and_dxf(w, enclosure):
 
 
 def test_check_and_refusals(w, enclosure):
-    print("\n[4] sheet_check screens them; what cannot be done is refused plainly")
+    print("\n[5] sheet_check screens them; what cannot be done is refused plainly")
     handle = _open_body(w, enclosure / "Side_wall.FCStd")
     res = w.call("sheet_check", handle=handle, material="Steel-A36")
     codes = {f["code"] for f in res["findings"]}
@@ -249,7 +322,7 @@ BOM_DISAGREES = {"Hinge F6 leaf door": 3}
 
 
 def test_a2plus_assembly(w, root):
-    print("\n[5] the A2plus assembly is usable without A2plus")
+    print("\n[6] the A2plus assembly is usable without A2plus")
     doc = w.call("open_document", path=str(root / "Discovery_asm.FCStd"))
     a2p = doc.get("a2plus")
     _check("recognised as an A2plus assembly", bool(a2p), str(doc)[:200])
@@ -325,6 +398,7 @@ def main():
     enclosure = enclosure / "Enclosure"
     with Worker() as w:
         test_every_part_develops(w, enclosure)
+        test_against_addon_unfold(w, enclosure)
         test_addon_declarations(w, enclosure)
         test_flat_solid_and_dxf(w, enclosure)
         test_check_and_refusals(w, enclosure)

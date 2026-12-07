@@ -203,6 +203,13 @@ the old shape.
   environment header names the AnkusDrive git commit and a dirty flag when running
   from a clone; the worker's `version` (and its ready line, so the journal's worker
   line) reports the OCCT kernel FreeCAD links, which provenance drift now compares.
+- **Recovered flat patterns are checked against the SheetMetal addon's own
+  unfolder.** The addon unfolds 7 of the 12 Discovery parts headless; on those,
+  blank area, flat size, outline length and every opening agree with
+  `sheet_unfold`. It produces nothing for the other five, and on three parts it
+  splits bend lines where AnkusDrive draws one. The addon's numbers are recorded in
+  `tests/fixtures/`; AnkusDrive still does not import the addon
+  ([#530](https://github.com/gchen19/AnkusDrive/issues/530)).
 
 ### Fixed
 

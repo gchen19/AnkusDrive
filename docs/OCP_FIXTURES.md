@@ -90,8 +90,37 @@ purpose: recovery from the solid is the only path, and it reports `exact` only w
 every K was supplied (by the caller or by the addon), the volume gate passes, and
 nothing the addon declared is contradicted. Otherwise it reports `correlation`.
 
-**Not done:** comparing against the addon's own unfold. That needs a GUI-side run of
-the addon to produce reference DXFs, which this environment does not have.
+**Against the addon's own unfolder (#530).** The addon's unfolder module
+(`SheetMetalUnfolder.getUnfold`, v0.8.30 @ `fdb37c3`) imports and runs under
+`freecadcmd`, so no GUI was needed. It was run once on the 12 parts at K = 0.5 and
+its results are recorded in `tests/fixtures/ocp_discovery_addon_unfold.json`;
+`scripts/addon-unfold-reference.py` regenerates the file. AnkusDrive still never
+imports the addon. `tests/test_ocp_discovery.py` compares the two:
+
+| | Result |
+|---|---|
+| Parts the addon unfolds | 7 of 12 |
+| Blank area, those 7 | equal to within 4e-7 mm² |
+| Flat size | equal to within 0.01 mm |
+| Outline length | within 0.04 mm (our arcs are polygons, the addon's are exact) |
+| Openings | same count on every part (1 to 55), cut length within 0.02 mm |
+| Bend lines | identical on 4 parts; on 3 the addon splits them (below) |
+
+- **Bend lines differ in form on three parts.** On `Bottom`, `PSU_Support` and
+  `support_power_board_sheet` the addon emits more, shorter fold edges than
+  AnkusDrive draws bend lines (for example 20 + 90 + 20 mm against one 160 mm
+  line). That is consistent with the addon drawing one edge per stretch of material
+  and AnkusDrive drawing one line the full length of the bend, across any opening
+  in it. Only lengths were compared, not positions.
+- **The addon produces nothing for five parts**: `Back_wall` and the four corner
+  walls stop with "sheet thickness invalid for this face", from each of the six
+  largest faces. All five carry a 180° hem, but so does `Side_wall`, which the
+  addon unfolds, so the cause is not established. For these five the only check on
+  AnkusDrive's flat pattern remains the volume gate.
+- **No K-factor difference to report.** Both sides used K = 0.5, the value the parts
+  declare. The comparison says nothing about other K values.
+- The addon's flat solid for `PSU_Support` is reported invalid by OCC and is 8 mm³
+  short of the source; its blank face still matches ours.
 
 **The A2plus assembly.** `Discovery_asm.FCStd` holds 52 placed parts and 112
 constraint objects loose in the document, with no container, so no assembly tool
@@ -257,8 +286,9 @@ needs the full assembly.
 
 ## Open follow-ups
 
-- Reference DXFs from the SheetMetal addon's own unfolder, to compare flat patterns
-  entity by entity (needs a GUI-side FreeCAD run with the addon installed).
+- Bend lines appear to be drawn across openings in a bend, where the SheetMetal
+  addon splits them. Bend-line positions are not yet compared, and it is not decided whether `sheet_flat_export` should do the same.
+- Five Discovery parts have no second opinion: the addon's unfolder fails on them.
 - Zero-radius creases on both skins of one part: the opposite-skin fallback handles
   a crease on one side only. The volume gate reports the other case; it does not
   solve it.
