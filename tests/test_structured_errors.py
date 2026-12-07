@@ -348,7 +348,9 @@ def _stdio(calls):
     def tool(_tool, **args):
         r = rpc("tools/call", {"name": _tool, "arguments": args})
         assert not r.get("isError"), f"{_tool} failed: {r['content'][0].get('text', '')[:500]}"
-        return json.loads(r["content"][0]["text"])
+        # mcp 1.x sends a list result as one text block per item, 2.x as one JSON list
+        parts = [json.loads(b["text"]) for b in r["content"] if b.get("type") == "text"]
+        return parts[0] if len(parts) == 1 else parts
 
     def fails(_tool, **args):
         r = rpc("tools/call", {"name": _tool, "arguments": args})
@@ -379,6 +381,7 @@ def freecad_test_real_failures_carry_their_codes():
         cube = tool("add_primitive", kind="box", w=20, d=20, h=20)
         out["stale_handle"] = fails("mass_properties", handle="NoSuchBox9")
         edges = tool("list_edges", handle=cube["handle"])
+        assert isinstance(edges, list) and len(edges) == 12, edges
         out["bad_fillet"] = fails("fillet_edges", handle=cube["handle"],
                                   edges=[e["tag"] for e in edges], radius=11.0)
         cutter = tool("add_primitive", kind="box", w=40, d=40, h=40, placement=[-10, -10, -10])
