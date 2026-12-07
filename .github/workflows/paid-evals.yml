@@ -8,7 +8,9 @@ name: Paid evals
 #   reliability      Layers A-D (tests/RELIABILITY.md): classify a render, spot a
 #                    diff, judge a render against a spec, drive the tools to a goal.
 #                    Layer A is graded by the #507 judge, so a paraphrase is not a
-#                    regression.
+#                    regression. Then, when asked for, the scenario panel: six harder
+#                    parts built with the server's real bundle tools/list, graded by
+#                    geometry (tests/RELIABILITY.md "Scenario panel").
 #   tool-selection   does each tool's description make Claude pick it (#508,
 #                    tests/TOOL_SELECTION.md). Bundle toolsets, one trial per case,
 #                    no FreeCAD needed (both configurable on a dispatch; see below).
@@ -28,6 +30,11 @@ name: Paid evals
 # and the number is in the summary. A suite with no baseline for the model that
 # ran passes (unless a control missed), and the summary prints a baseline block
 # to commit once the numbers look right.
+#
+# SCENARIOS ARE OPT-IN. `all` leaves the `scenarios` suite out, so the weekly run
+# costs what it did before it existed: name it in `suites` on a dispatch. Fold it
+# into `all` once a calibration run has set its baseline and the owner wants it
+# weekly (a Haiku pass of 6 scenarios x 5 trials is estimated at $0.20-0.50).
 #
 # MODEL. The current Haiku (`haiku` resolves through orchestration/claude_models.py)
 # for every model under test. Prompt caching is already on where a prefix repeats:
@@ -81,7 +88,7 @@ on:
   workflow_dispatch:
     inputs:
       suites:
-        description: "Comma list of layer_a,layer_b,layer_c,layer_d,tool_selection,m2, or all"
+        description: "Comma list of layer_a,layer_b,layer_c,layer_d,scenarios,tool_selection,m2, or all (all leaves out scenarios)"
         default: all
       model:
         description: "Model under test: opus / sonnet / haiku, or a full claude-... ID"
@@ -145,10 +152,11 @@ jobs:
           set -euo pipefail
           model_id=$(python3 -c "import os, sys; sys.path.insert(0, '.'); from orchestration.claude_models import resolve_model; print(resolve_model(os.environ['EVAL_MODEL']))")
           all="layer_a,layer_b,layer_c,layer_d,tool_selection,m2"
+          known="$all,scenarios"   # scenarios is opt-in: not in `all` (see the header)
           if [ "$SUITES" = "all" ]; then expect=$all; else expect=$(echo "$SUITES" | tr -d ' '); fi
           IFS=, read -ra picked <<< "$expect"
           for s in "${picked[@]}"; do
-            case ",$all," in *",$s,"*) ;; *) echo "::error::unknown suite '$s' (known: $all)"; exit 1 ;; esac
+            case ",$known," in *",$s,"*) ;; *) echo "::error::unknown suite '$s' (known: $known)"; exit 1 ;; esac
           done
           case "$TOOL_SELECTION_TRIALS" in
             ''|*[!0-9]*|0) echo "::error::tool_selection_trials must be a whole number >= 1, not '$TOOL_SELECTION_TRIALS'"; exit 1 ;;
@@ -251,11 +259,13 @@ jobs:
           retention-days: 90
 
   reliability:
-    name: Reliability layers A-D
+    name: Reliability layers A-D + scenarios
     needs: [preflight, tool-selection]
-    if: ${{ !cancelled() && needs.preflight.result == 'success' && contains(needs.preflight.outputs.expect, 'layer_') }}
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && (contains(needs.preflight.outputs.expect, 'layer_') || contains(needs.preflight.outputs.expect, 'scenarios')) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Layers A-D take well under an hour; the scenario panel starts a fresh server
+    # and FreeCAD worker per trial and solves the FEM scenario five times.
+    timeout-minutes: 120
     outputs:
       spent: ${{ steps.spent.outputs.usd }}
     defaults:
@@ -265,7 +275,7 @@ jobs:
       RUN_RELIABILITY: "1"
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       ANKUSDRIVE_EVAL_MODEL: ${{ needs.preflight.outputs.model_id }}   # Layers A-C
-      ANKUSDRIVE_MODELS: ${{ needs.preflight.outputs.model_id }}       # Layer D
+      ANKUSDRIVE_MODELS: ${{ needs.preflight.outputs.model_id }}       # Layer D + scenarios
       ANKUSDRIVE_TRIALS: "5"
       RELIABILITY_GRADER: judge
       RELIABILITY_JUDGE_MODEL: opus
@@ -331,6 +341,7 @@ jobs:
           run layer_b test_reliability_diff.py       tests/reliability_cache/report_diff.json
           run layer_c test_reliability_agent_loop.py tests/reliability_cache/report_agent_loop.json
           run layer_d test_reliability_tasks.py      tests/reliability_cache/report_tasks.json
+          run scenarios test_reliability_scenarios.py tests/reliability_cache/report_scenarios.json
 
       - name: Hand the spend total to the next suite
         id: spent

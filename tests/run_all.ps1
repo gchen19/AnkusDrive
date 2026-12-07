@@ -144,6 +144,12 @@ Test-Module 'Regeneration round trip (#410)' 'test_regeneration_roundtrip.py'
 Test-Module 'MCP tool suite driving the worker (#288)' 'test_mcp.py'
 # docs/REVIEWER_GUIDE.md's three example prompts, run in the extension's default configuration (#368).
 Test-Module 'Reviewer scenarios (#368)' 'test_reviewer_scenarios.py'
+# Review item 9's scenario panel, free tier: each correct build replayed through the
+# paid run's agent loop must pass its geometry checker, each wrong one must fail.
+$savedRel = $env:RUN_RELIABILITY
+$env:RUN_RELIABILITY = ''
+Test-Module 'Scenario panel - replayed builds vs geometry checkers (free)' 'test_reliability_scenarios.py'
+$env:RUN_RELIABILITY = $savedRel
 
 # --- static contracts + pure-Python toys (all cross-platform, no FreeCAD) -------
 Test-Module 'Static contracts (registry parity + docstrings + determinism coverage)' 'test_contracts.py'
@@ -322,6 +328,7 @@ if ($env:RUN_RELIABILITY -eq '1') {
     Test-Module 'Reliability Layer B (diff detection)' 'test_reliability_diff.py'
     Test-Module 'Reliability Layer C (agent-loop closure)' 'test_reliability_agent_loop.py'
     Test-Module 'Reliability Layer D (LLM-drives-MCP)' 'test_reliability_tasks.py'
+    Test-Module 'Scenario panel (harder parts, real tool surface)' 'test_reliability_scenarios.py'
     Test-Module 'Tool selection (description disambiguation, #508)' 'test_tool_selection.py'
 } else {
     Write-Host '(Skipping reliability suites - set RUN_RELIABILITY=1 to enable.)'
