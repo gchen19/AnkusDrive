@@ -315,7 +315,8 @@ def check_drawing(s, ctx):
         return False, f"{os.path.basename(dxf)} is not a DXF drawing ({os.path.getsize(dxf)} bytes)"
     types = [o.get("type", "") for o in s.call("list_objects").as_list() if isinstance(o, dict)]
     views = sum(t in ("TechDraw::DrawProjGroupItem", "TechDraw::DrawViewPart") for t in types)
-    dims = sum(t == "TechDraw::DrawViewDimension" for t in types)
+    # Distance dims are DrawViewDimension; auto/extent dims are DrawViewDimExtent.
+    dims = sum(t.startswith("TechDraw::DrawViewDim") for t in types)
     if views < 3 or dims < 2:
         return False, f"{views} views and {dims} dimensions on the drawing, want 3+ and 2+"
 
