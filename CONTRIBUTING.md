@@ -105,11 +105,10 @@ Two separate mechanisms, and it is worth knowing which is which:
   them would re-introduce exactly the flakiness the split removed. They run on
   pushes to `main`, nightly, and on demand via `workflow_dispatch`.
 
-- **`Agent review` waits for a label.** Every PR gets an automated Claude review,
-  posted as one comment that is updated on each push. On a PR from outside the
-  maintainers it runs only after a maintainer adds `safe-to-review`, and a new push
-  removes the label again. Until then the check passes with a note saying it is
-  waiting. The review is advisory: a red result flags something for the maintainer
+- **`Agent review` skips fork PRs.** A maintainer's PR from a branch in this repo
+  gets an automated Claude review, posted as one comment that is updated on each
+  push. A PR from a fork gets no secrets, so the check passes with a note that it
+  was not reviewed, and a maintainer reads it by hand. The review is advisory: a red result flags something for the maintainer
   to look at, but it is not a required check and never approves a PR. A maintainer
   merges.
 
