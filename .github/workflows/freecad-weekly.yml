@@ -26,8 +26,9 @@ name: FreeCAD weekly
 # release list; SHA-256 from GitHub's recorded digest or FreeCAD's -SHA256.txt, and
 # no checksum means no run), downloads the Linux x86_64 AppImage, and installs it
 # with scripts/install-freecad-appimage.sh: the documented Linux install path
-# (#280), whose live verify boots a worker and solves a CalculiX cantilever through
-# the bundled ccx. Then it runs, against that freecadcmd:
+# (#280). The installer's live verify (boot a worker, solve a CalculiX cantilever
+# through the bundled ccx) runs as its own step. Then it runs, against that
+# freecadcmd:
 #
 #   tests/test_worker.py               the worker suite (the 1.1 / py3.11 pin is
 #                                      skipped via ANKUSDRIVE_EXPECT_FREECAD=any on
@@ -96,7 +97,7 @@ jobs:
           BUILD: ${{ matrix.build }}
         run: python scripts/freecad_build.py "$BUILD"
 
-      - name: Download and install the AppImage (live verify included)
+      - name: Download and install the AppImage
         id: install
         env:
           URL: ${{ steps.build.outputs.url }}
@@ -107,12 +108,23 @@ jobs:
           curl -fL --retry 3 --connect-timeout 30 -sS -o "$RUNNER_TEMP/freecad.AppImage" "$URL"
           FREECAD_VERSION="$TAG" PY=python scripts/install-freecad-appimage.sh \
             --appimage "$RUNNER_TEMP/freecad.AppImage" \
-            --prefix "$RUNNER_TEMP/freecad" --bindir "$RUNNER_TEMP/bin" \
+            --prefix "$RUNNER_TEMP/freecad" --bindir "$RUNNER_TEMP/bin" --no-verify \
             2>&1 | tee "$LOGS/install.log"
           rm -f "$RUNNER_TEMP/freecad.AppImage"
           FC_BIN="$RUNNER_TEMP/freecad/squashfs-root/usr/bin"
           echo "$FC_BIN" >> "$GITHUB_PATH"
           echo "ANKUSDRIVE_FREECADCMD=$FC_BIN/freecadcmd" >> "$GITHUB_ENV"
+
+      # The installer's own live verify, as its own step: a red verify (say, the
+      # CalculiX smoke) must not stop the suites below from showing what else broke.
+      - name: Live verify (worker ping, CalculiX cantilever)
+        id: verify
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          PY=python scripts/install-freecad-appimage.sh --verify-only \
+            --prefix "$RUNNER_TEMP/freecad" --bindir "$RUNNER_TEMP/bin" \
+            2>&1 | tee "$LOGS/verify.log"
 
       - name: Record the FreeCAD identity
         id: identity
@@ -166,6 +178,7 @@ jobs:
           TAG: ${{ steps.build.outputs.tag }}
           ASSET: ${{ steps.build.outputs.asset }}
           R_INSTALL: ${{ steps.install.outcome }}
+          R_VERIFY: ${{ steps.verify.outcome }}
           R_WORKER: ${{ steps.worker.outcome }}
           R_MATING: ${{ steps.mating.outcome }}
           R_FILLET: ${{ steps.fillet.outcome }}
@@ -179,7 +192,8 @@ jobs:
             echo
             echo "| Suite | Outcome |"
             echo "|---|---|"
-            echo "| Install + live verify (ping, CalculiX cantilever) | ${R_INSTALL:-not run} |"
+            echo "| Download + install | ${R_INSTALL:-not run} |"
+            echo "| Live verify (ping, CalculiX cantilever) | ${R_VERIFY:-not run} |"
             echo "| Worker suite | ${R_WORKER:-not run} |"
             echo "| Mating-dimension golden table | ${R_MATING:-not run} |"
             echo "| Fillet / chamfer validation | ${R_FILLET:-not run} |"
