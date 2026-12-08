@@ -13,10 +13,10 @@ name: Agent review
 # token, so fork PRs are not agent-reviewed (the gate says so and passes). A
 # maintainer can still read an outside PR and review it by hand.
 #
-# The workflow file and scripts come from the PR's own branch, which only people
-# with write access can push to. The agent's working tree is still the BASE commit,
-# and the PR reaches the agent only as text (`gh pr diff`); nothing from the PR is
-# executed by the review step.
+# This workflow file comes from the PR's own branch, which only people with write
+# access can push to. The one checkout is the BASE commit, so the agent's working
+# tree and scripts/post_agent_review.py are main's copies, not the PR's. The PR
+# reaches the agent only as text (`gh pr diff`); nothing from the PR is executed.
 #
 # Who gets reviewed:
 #   - owner / members / collaborators, on a branch in this repo: every push.
@@ -57,7 +57,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
-      pull-requests: write   # the gate's label removal and the comment step only
+      pull-requests: write   # the review action and the comment step only
     env:
       GH_TOKEN: ${{ github.token }}
       PR: ${{ github.event.pull_request.number }}
