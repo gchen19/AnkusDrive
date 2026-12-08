@@ -81,10 +81,12 @@ specifically working on them:
 | `Test suite (hosted Windows, FreeCAD 1.1)` | hosted Windows | `pwsh tests\run_all.ps1` |
 | `Core install (hosted Windows, Python 3.x)` | hosted Windows | `pip install -e .`, then the MCP stdio boot |
 | `Heavy solver regressions` (lanes A–D) | hosted Linux amd64/arm64 + macOS, inside `ghcr.io/gchen19/ankusdrive-heavy` | `RUN_HEAVY_SOLVES=1 bash tests/run_all.sh` with the solvers installed; `tests/run_macos_heavy.sh` on a Mac |
+| `FreeCAD weekly / stable / 1.1.3 (AppImage, not required)` | hosted Linux; Thursdays, on demand, and on PRs that change the lane | `scripts/install-freecad-appimage.sh --appimage <FreeCAD AppImage>`, then `ANKUSDRIVE_EXPECT_FREECAD=any python3 tests/test_worker.py` (and `test_mating_dims.py`, `test_fillet_validation.py`, `test_reliability_scenarios.py`) |
 
 Every lane runs on a GitHub-hosted runner; the project uses no self-hosted machines
 (retired in #343). Branch protection requires the lint, secret-scan, hosted worker,
-hosted Linux and hosted Windows suites.
+hosted Linux and hosted Windows suites. The FreeCAD-weekly cells are left out on purpose: a broken FreeCAD
+weekly build must not block merges.
 
 Green CI is not "everything ran": a live test whose solver is absent SKIPs. What CI
 deliberately does **not** exercise, and what covers each gap instead, is listed in

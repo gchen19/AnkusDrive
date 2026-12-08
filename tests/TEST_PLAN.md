@@ -497,6 +497,7 @@ it from a log.
 | `test_engrave_text` | every lane | no system TrueType font on the hosted images | nothing; the engrave path is otherwise unit-tested |
 | The Linux-only solver families (OpenFOAM, YADE, openEMS, bempp, preCICE) | the Windows lane | no native Windows build; `tests/run_all.ps1` skips those modules outright rather than running them to crash | the Linux lanes |
 | Perf baselines | every lane | noisy | run by hand: `RUN_PERF=1` |
+| FreeCAD builds other than 1.1.x: the newest stable (26.3) and the weekly development build | every per-push lane | the 1.1 pin keeps a broken upstream build from blocking merges | `.github/workflows/freecad-weekly.yml`, Thursdays and on demand, not required: the worker suite, mating dimensions, fillet validation and the eval scenario replays on the newest weekly, the newest stable and a 1.1.3 control, each through the documented AppImage install |
 | The paid reliability layers, tool selection and M2 | every per-push lane | cost API credits | weekly (Mondays) and on demand in `.github/workflows/paid-evals.yml`, gated by `scripts/paid_eval_report.py` against `tests/paid_eval_baseline.json`; `release-tag.yml` refuses to tag while its latest run on main is not green. Locally: `RUN_RELIABILITY=1` |
 
 If you add a heavy family, add its solver to `REQUIRED` in `scripts/ci-linux-preflight.sh`.

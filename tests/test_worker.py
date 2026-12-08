@@ -36,19 +36,32 @@ from ankusdrive.client import WorkerDied  # noqa: E402
 from fem_scratch import fem_workdir  # noqa: E402
 
 
+# The FreeCAD build every lane pins: 1.1.x on Python 3.11. The FreeCAD-weekly lane
+# (.github/workflows/freecad-weekly.yml) runs this same suite on FreeCAD's newest
+# stable and weekly builds, whose version and bundled Python are the point of that
+# lane, so it sets ANKUSDRIVE_EXPECT_FREECAD=any and only that lane skips the pin.
+# Anything else (unset included) keeps the 1.1 / 3.11 assert.
+_PIN_FREECAD = os.environ.get("ANKUSDRIVE_EXPECT_FREECAD", "1.1") != "any"
+
+
 # --- individual tests ---------------------------------------------------------
 
 def test_ready_and_ping():
     with Worker() as w:
-        assert w.freecad_version[:2] == ["1", "1"], f"wrong version: {w.freecad_version}"
+        if _PIN_FREECAD:
+            assert w.freecad_version[:2] == ["1", "1"], f"wrong version: {w.freecad_version}"
         assert w.call("ping") == "pong"
 
 
 def test_version():
     with Worker() as w:
         v = w.call("version")
-        assert v["freecad"][:2] == ["1", "1"]
-        assert v["python"].startswith("3.11"), f"expected py 3.11, got {v['python']}"
+        if _PIN_FREECAD:
+            assert v["freecad"][:2] == ["1", "1"], f"wrong version: {v['freecad']}"
+            assert v["python"].startswith("3.11"), f"expected py 3.11, got {v['python']}"
+        else:
+            print(f"    (pin skipped) FreeCAD {'.'.join(map(str, v['freecad'][:3]))}"
+                  f" on Python {v['python']}, OCCT {v.get('occt')}")
         # the OpenCASCADE kernel is part of the reproducibility record, live and in the
         # ready line the durable journal's worker line is read from
         assert re.match(r"^\d+\.\d+", v.get("occt") or ""), f"no OCCT version: {v}"
