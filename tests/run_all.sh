@@ -702,6 +702,10 @@ echo "== Paid-eval summary — scheduled run's gate: crash or drop past baseline
 python3 tests/test_paid_eval_report.py
 
 echo
+echo "== FreeCAD-weekly lane — build picker (free, no network) =="
+python3 tests/test_freecad_build.py
+
+echo
 if [[ "$RUN_PERF" == "1" ]]; then
     echo "== Perf baselines =="
     $VENV_PY tests/test_perf.py

@@ -140,6 +140,10 @@ jobs:
         # The only gate on paid-evals.yml, which ignores the harnesses' own exit codes.
         run: python tests/test_paid_eval_report.py
 
+      - name: FreeCAD-weekly lane — picks the weekly / stable / control build it means to
+        # freecad-weekly.yml downloads whatever scripts/freecad_build.py picks; offline.
+        run: python tests/test_freecad_build.py
+
       - name: run_script gate — agent code only where the install allows it (#378)
         # Static tier here (switch parsing, origin tag, worker checks before exec, the
         # bundle toggle defaults off); the server and worker tiers SKIP without mcp /

@@ -1,0 +1,195 @@
+name: FreeCAD weekly
+
+# Runs AnkusDrive's FreeCAD-side suites on builds of FreeCAD other than the 1.1.x
+# every other lane pins:
+#
+#   weekly  the newest FreeCAD development build (GitHub release weekly-YYYY.MM.DD)
+#   stable  FreeCAD's newest stable release (26.3 since Dec 3 2026, the CalVer
+#           successor of 1.1), which is what a new user downloads today
+#   1.1.3   the control: the release the other lanes pin, through the same AppImage
+#           path, so a red weekly/stable cell with a green control points at the
+#           FreeCAD build, and a red control points at this lane
+#
+# Why it exists (review of Dec 6, "Only FreeCAD 1.1 is tested"): a FreeCAD change
+# that breaks AnkusDrive should show up here before users install it, and FreeCAD's
+# bug-report template asks for a repro on its latest weekly build. A failing cell
+# here is that repro: the step names the suite, and the logs artifact holds the
+# output. Bug reports to FreeCAD are written by a person (FreeCAD's AI_POLICY.md);
+# this lane only produces the evidence.
+#
+# NOT REQUIRED. Nothing in branch protection should name these checks: a broken
+# FreeCAD weekly must not block AnkusDrive merges. It runs on a schedule, by hand,
+# and on pull requests that change the lane itself (so a change to it is proven
+# before it merges). It never pushes, comments or opens issues.
+#
+# HOW. Each cell resolves its build with scripts/freecad_build.py (FreeCAD's public
+# release list; SHA-256 from GitHub's recorded digest or FreeCAD's -SHA256.txt, and
+# no checksum means no run), downloads the Linux x86_64 AppImage, and installs it
+# with scripts/install-freecad-appimage.sh: the documented Linux install path
+# (#280), whose live verify boots a worker and solves a CalculiX cantilever through
+# the bundled ccx. Then it runs, against that freecadcmd:
+#
+#   tests/test_worker.py               the worker suite (the 1.1 / py3.11 pin is
+#                                      skipped via ANKUSDRIVE_EXPECT_FREECAD=any on
+#                                      weekly and stable, kept on the control)
+#   tests/test_mating_dims.py          golden mating dimensions
+#   tests/test_fillet_validation.py    the silent-corrupt-fillet repros (#283); if a
+#                                      new FreeCAD fixes the OCC defect, the
+#                                      "still corrupts" fixtures fail here first
+#   tests/test_reliability_scenarios.py  the six eval scenarios' reference builds,
+#                                      replayed through the real MCP server and
+#                                      graded by geometry (#551); a SKIP of the
+#                                      FreeCAD tier fails the step, so it cannot go
+#                                      green without running
+#
+# Each suite runs even when an earlier one failed, and the job summary lists the
+# FreeCAD, OCCT and Python versions with each suite's outcome.
+
+on:
+  schedule:
+    - cron: "0 8 * * 4"   # Thursdays 08:00 UTC: FreeCAD tags its weekly build mid-week
+  workflow_dispatch: {}
+  pull_request:
+    paths:
+      - .github/workflows/freecad-weekly.yml
+      - scripts/freecad_build.py
+      - scripts/install-freecad-appimage.sh
+
+concurrency:
+  group: freecad-weekly-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  freecad-build:
+    name: FreeCAD ${{ matrix.build }} (AppImage, not required)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [weekly, stable, "1.1.3"]
+    env:
+      ANKUSDRIVE_EXPECT_FREECAD: ${{ matrix.build == '1.1.3' && '1.1' || 'any' }}
+      LOGS: ${{ github.workspace }}/freecad-weekly-logs
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Install AnkusDrive
+        run: |
+          python -m pip install -e .
+          mkdir -p "$LOGS"
+
+      - name: Resolve the FreeCAD build
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD: ${{ matrix.build }}
+        run: python scripts/freecad_build.py "$BUILD"
+
+      - name: Download and install the AppImage (live verify included)
+        id: install
+        env:
+          URL: ${{ steps.build.outputs.url }}
+          TAG: ${{ steps.build.outputs.tag }}
+          FREECAD_SHA256: ${{ steps.build.outputs.sha256 }}
+        run: |
+          set -o pipefail
+          curl -fL --retry 3 --connect-timeout 30 -sS -o "$RUNNER_TEMP/freecad.AppImage" "$URL"
+          FREECAD_VERSION="$TAG" PY=python scripts/install-freecad-appimage.sh \
+            --appimage "$RUNNER_TEMP/freecad.AppImage" \
+            --prefix "$RUNNER_TEMP/freecad" --bindir "$RUNNER_TEMP/bin" \
+            2>&1 | tee "$LOGS/install.log"
+          rm -f "$RUNNER_TEMP/freecad.AppImage"
+          FC_BIN="$RUNNER_TEMP/freecad/squashfs-root/usr/bin"
+          echo "$FC_BIN" >> "$GITHUB_PATH"
+          echo "ANKUSDRIVE_FREECADCMD=$FC_BIN/freecadcmd" >> "$GITHUB_ENV"
+
+      - name: Record the FreeCAD identity
+        id: identity
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          python - <<'EOF' | tee "$LOGS/identity.txt"
+          from ankusdrive import Worker
+          with Worker() as w:
+              v = w.call("version")
+          print(f"freecad={v.get('freecad')} occt={v.get('occt')} python={v.get('python')}")
+          EOF
+
+      - name: Worker suite
+        id: worker
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          python tests/test_worker.py 2>&1 | tee "$LOGS/test_worker.log"
+
+      - name: Mating-dimension golden table
+        id: mating
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          python tests/test_mating_dims.py 2>&1 | tee "$LOGS/test_mating_dims.log"
+
+      - name: Fillet / chamfer validation (#283)
+        id: fillet
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          python tests/test_fillet_validation.py 2>&1 | tee "$LOGS/test_fillet_validation.log"
+
+      - name: Eval scenarios, reference builds replayed through the server (#551)
+        id: scenarios
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        env:
+          RUN_RELIABILITY: ""
+        run: |
+          set -o pipefail
+          python tests/test_reliability_scenarios.py 2>&1 | tee "$LOGS/test_reliability_scenarios.log"
+          if grep -E "SKIP (server|freecad)" "$LOGS/test_reliability_scenarios.log"; then
+            echo "::error::the FreeCAD tier skipped, so this step proved nothing"
+            exit 1
+          fi
+
+      - name: Summary
+        if: ${{ always() }}
+        env:
+          BUILD: ${{ matrix.build }}
+          TAG: ${{ steps.build.outputs.tag }}
+          ASSET: ${{ steps.build.outputs.asset }}
+          R_INSTALL: ${{ steps.install.outcome }}
+          R_WORKER: ${{ steps.worker.outcome }}
+          R_MATING: ${{ steps.mating.outcome }}
+          R_FILLET: ${{ steps.fillet.outcome }}
+          R_SCENARIOS: ${{ steps.scenarios.outcome }}
+        run: |
+          {
+            echo "### FreeCAD ${BUILD}: ${TAG:-not resolved}"
+            echo
+            echo "Asset: \`${ASSET:-none}\`"
+            if [ -s "$LOGS/identity.txt" ]; then echo "Worker reports: \`$(tail -1 "$LOGS/identity.txt")\`"; fi
+            echo
+            echo "| Suite | Outcome |"
+            echo "|---|---|"
+            echo "| Install + live verify (ping, CalculiX cantilever) | ${R_INSTALL:-not run} |"
+            echo "| Worker suite | ${R_WORKER:-not run} |"
+            echo "| Mating-dimension golden table | ${R_MATING:-not run} |"
+            echo "| Fillet / chamfer validation | ${R_FILLET:-not run} |"
+            echo "| Eval scenario replays | ${R_SCENARIOS:-not run} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the logs of a failing build
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freecad-${{ matrix.build }}-logs
+          path: freecad-weekly-logs
+          retention-days: 30
