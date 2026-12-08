@@ -9519,36 +9519,75 @@ def _h_merge_assembly(p):
     return report
 
 
+def _builtin_drawing_template():
+    """Path of FreeCAD's built-in A4 landscape TechDraw template.
+
+    The file names changed between 0.21, 1.0 and 1.1, and the FreeCAD 27.1
+    development builds no longer keep them directly in Mod/TechDraw/Templates
+    (found by .github/workflows/freecad-weekly.yml). So search each templates root
+    and the folders under it, and take the first landscape template in a stable
+    order: A4_Landscape_TD itself, then other A4 sheets, title-block sheets
+    before blank ones, shallower folders before deeper, then by name.
+    """
+    import os as _os
+    roots = []
+    for base in (App.getResourceDir(), App.getHomePath()):
+        for rel in (("Mod", "TechDraw", "Templates"),
+                    ("share", "Mod", "TechDraw", "Templates"),
+                    ("Mod", "TechDraw", "Resources", "templates")):
+            r = _os.path.normpath(_os.path.join(base, *rel))
+            if r not in roots:
+                roots.append(r)
+    found = []
+    for root in roots:
+        if not _os.path.isdir(root):
+            continue
+        for dirpath, _dirs, files in _os.walk(root):
+            depth = _os.path.relpath(dirpath, root).count(_os.sep) + \
+                (0 if dirpath == root else 1)
+            for fn in files:
+                low = fn.lower()
+                if low.endswith(".svg") and "landscape" in low:
+                    found.append((low != "a4_landscape_td.svg", "a4" not in low,
+                                  "blank" in low, depth, low,
+                                  _os.path.join(dirpath, fn)))
+        if found:
+            return min(found)[-1]
+    # Last resort: any folder named like "templates" anywhere under the resource
+    # dir (a few thousand files at most, well under a second).
+    for dirpath, _dirs, files in _os.walk(App.getResourceDir()):
+        if "template" not in _os.path.basename(dirpath).lower():
+            continue
+        for fn in files:
+            low = fn.lower()
+            if low.endswith(".svg") and "landscape" in low:
+                found.append((low != "a4_landscape_td.svg", "a4" not in low,
+                              "blank" in low, dirpath.count(_os.sep), low,
+                              _os.path.join(dirpath, fn)))
+    if found:
+        return min(found)[-1]
+    td = _os.path.join(App.getResourceDir(), "Mod", "TechDraw")
+    try:
+        seen = sorted(_os.listdir(td))[:20]
+    except OSError:
+        seen = "missing"
+    raise RuntimeError(
+        f"no built-in TechDraw template found under {roots}; "
+        f"{td} holds: {seen}. Pass template= with an .svg path."
+    )
+
+
 @handler("make_drawing_page")
 def _h_make_drawing_page(p):
     """Create a TechDraw page using a built-in template (A4_Landscape_TD by
     default). Returns handle."""
     import TechDraw  # noqa: F401
-    import os as _os
     doc = _active_doc()
     page = doc.addObject("TechDraw::DrawPage", p.get("name", "Page"))
     template = doc.addObject("TechDraw::DrawSVGTemplate", "Template")
-    fc_resource = App.getResourceDir()
     template_path = p.get("template")
     if template_path is None:
-        # FreeCAD's template names changed between 0.21 / 1.0 / 1.1; search.
-        roots = [
-            _os.path.join(fc_resource, "Mod", "TechDraw", "Templates"),
-            _os.path.join(fc_resource, "share", "Mod", "TechDraw", "Templates"),
-        ]
-        for root in roots:
-            if not _os.path.isdir(root):
-                continue
-            for fn in _os.listdir(root):
-                if fn.lower().endswith(".svg") and "landscape" in fn.lower():
-                    template_path = _os.path.join(root, fn)
-                    break
-            if template_path:
-                break
-        if template_path is None:
-            raise RuntimeError(
-                f"no built-in TechDraw template found under {roots}"
-            )
+        template_path = _builtin_drawing_template()
     template.Template = template_path
     page.Template = template
     doc.recompute()
@@ -13526,6 +13565,25 @@ _CCX_TUNABLES = {
 }
 
 
+# CalculiX's two nonlinearity switches were enumerations ("linear" / "nonlinear")
+# through FreeCAD 1.1 and are booleans from FreeCAD 26.3, where the old string write
+# raises "type must be bool, not str" (found by .github/workflows/freecad-weekly.yml).
+# Every write of a solver property goes through here, so callers and agents can pass
+# either form on either FreeCAD.
+_NONLINEAR_WORDS = {"linear": False, "nonlinear": True}
+
+
+def _set_solver_prop(solver, prop, value):
+    kind = solver.getTypeIdOfProperty(prop)
+    if kind == "App::PropertyBool" and isinstance(value, str) \
+            and value.strip().lower() in _NONLINEAR_WORDS:
+        value = _NONLINEAR_WORDS[value.strip().lower()]
+    elif kind == "App::PropertyEnumeration" and isinstance(value, bool) \
+            and prop.endswith("Nonlinearity"):
+        value = "nonlinear" if value else "linear"
+    setattr(solver, prop, value)
+
+
 @handler("fem_set_solver")
 def _h_fem_set_solver(p):
     """Add a solver to an analysis. kind='ccx' (CalculiX) | 'elmer'.
@@ -13555,7 +13613,7 @@ def _h_fem_set_solver(p):
                 f"solver has no property {prop!r}; "
                 f"available: {sorted(p for p in solver.PropertiesList if not p.startswith('_'))[:20]}"
             )
-        setattr(solver, prop, value)
+        _set_solver_prop(solver, prop, value)
 
     analysis.addObject(solver)
     doc.recompute()
@@ -14239,7 +14297,7 @@ def _h_contact_setup(p):
         try:
             solver = _solver_of(analysis)
             if "GeometricalNonlinearity" in solver.PropertiesList:
-                solver.GeometricalNonlinearity = "nonlinear"
+                _set_solver_prop(solver, "GeometricalNonlinearity", "nonlinear")
                 nonlinear = True
             # Store only the final converged increment (see fem_set_nonlinear_material):
             # a contact run is nonlinear and would otherwise write a many-frame .frd.
@@ -14338,11 +14396,11 @@ def _h_fem_set_nonlinear_material(p):
     try:
         solver = _solver_of(analysis)
         if "MaterialNonlinearity" in solver.PropertiesList:
-            solver.MaterialNonlinearity = "nonlinear"
+            _set_solver_prop(solver, "MaterialNonlinearity", "nonlinear")
             mat_nl = True
         if p.get("geometric_nonlinearity", False) and \
                 "GeometricalNonlinearity" in solver.PropertiesList:
-            solver.GeometricalNonlinearity = "nonlinear"
+            _set_solver_prop(solver, "GeometricalNonlinearity", "nonlinear")
             geo_nl = True
         # Ramp the load over several increments so ccx's plastic return-mapping
         # converges (one-shot loading past first yield routinely diverges).
@@ -14900,7 +14958,7 @@ def _h_fem_cantilever(p):
 
     analysis = ObjectsFem.makeAnalysis(doc, "Analysis")
     solver = ObjectsFem.makeSolverCalculiXCcxTools(doc, "CcxTools")
-    solver.GeometricalNonlinearity = "linear"
+    _set_solver_prop(solver, "GeometricalNonlinearity", "linear")
     solver.ThermoMechSteadyState = True
     solver.MatrixSolverType = "default"
     solver.IterationsControlParameterTimeUse = False
