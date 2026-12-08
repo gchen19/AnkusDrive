@@ -86,7 +86,8 @@ specifically working on them:
 Every lane runs on a GitHub-hosted runner; the project uses no self-hosted machines
 (retired in #343). Branch protection requires the lint, secret-scan, hosted worker,
 hosted Linux and hosted Windows suites. The FreeCAD-weekly cells are left out on purpose: a broken FreeCAD
-weekly build must not block merges.
+weekly build must not block merges. The stable cell is also the only CI that runs FreeCAD 26.3, which the
+README lists as supported; see [Supported FreeCAD versions](README.md#supported-freecad-versions).
 
 Green CI is not "everything ran": a live test whose solver is absent SKIPs. What CI
 deliberately does **not** exercise, and what covers each gap instead, is listed in
