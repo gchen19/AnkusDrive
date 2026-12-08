@@ -29,10 +29,25 @@ FreeCAD exposes almost everything it does through a Python API — create docume
 
 ## Target environment
 
-- FreeCAD 1.1.x. The `freecadcmd` binary is auto-discovered per-OS (macOS `.app` bundle, Linux `/usr/bin` etc., **Windows** `C:\Program Files\FreeCAD 1.1\bin\freecadcmd.exe` — version-globbed); override via `$ANKUSDRIVE_FREECADCMD` or rely on PATH. Run `ankusdrive doctor` to see exactly what resolved.
+- FreeCAD 1.1.x or 26.3 (see [Supported FreeCAD versions](#supported-freecad-versions)). The `freecadcmd` binary is auto-discovered per-OS (macOS `.app` bundle, Linux `/usr/bin` etc., **Windows** `C:\Program Files\FreeCAD 1.1\bin\freecadcmd.exe` — version-globbed); override via `$ANKUSDRIVE_FREECADCMD` or rely on PATH. Run `ankusdrive doctor` to see exactly what resolved.
 - Bundled Python, `ccx` (CalculiX), and `gmsh` already ship **inside every FreeCAD install** — the macOS `.app`, the Linux package, and the Windows `bin\` — so core CAD + structural FEM work on all three with no extra install.
 - Host-side rendering needs `Pillow` and `numpy`; both are installed by AnkusDrive as regular pip deps.
 - **One optional exception:** drawing **PDF/SVG** export (`export_drawing`) renders inside FreeCAD's *bundled* Python, so it needs `reportlab` + `svglib` installed **there** — see [Drawing export (PDF/SVG)](#drawing-export-pdfsvg). DXF export and everything else leave FreeCAD's Python untouched.
+
+### Supported FreeCAD versions
+
+| FreeCAD | Status | What CI runs against it |
+|---|---|---|
+| **1.1.x** (1.1.3 tested) | Supported, the reference version | The full test suite on every push and PR: Linux (conda FreeCAD 1.1) and Windows (1.1.3 portable). Plus the 1.1.3 AppImage control cell in the weekly lane below. |
+| **26.3** (current stable) | Supported, Linux tested | Weekly (Thursdays) and on demand in `.github/workflows/freecad-weekly.yml`, from the official Linux AppImage: the worker suite (150 tests), mating dimensions, fillet validation and the 12 eval scenario replays. Not run per PR, so a 26.3-only break can land and show up in the next weekly run. Windows and macOS on 26.3 are not tested. |
+| **Weekly development builds** (27.1 dev) | Tested, not supported | Same weekly lane as 26.3. A failure there is an early warning, not a bug in a supported setup, and can happen any week. |
+| **1.0 and older** | Not supported | Not tested. |
+
+When more than one FreeCAD is installed, auto-discovery picks the newest
+versioned install (so `FreeCAD 26.3` beats `FreeCAD 1.1` on Windows); set
+`$ANKUSDRIVE_FREECADCMD` to pin one. `ankusdrive doctor` prints the version it
+found. The weekly lane is not a required check, so an upstream break never
+blocks a merge; see [CONTRIBUTING.md](CONTRIBUTING.md) for the CI table.
 
 ## Setup
 
@@ -42,7 +57,7 @@ along with the install. `freecadcmd` is launched as a subprocess and uses its
 own bundled Python — AnkusDrive doesn't touch it.
 
 ```bash
-# 1. Install FreeCAD 1.1.x from https://www.freecad.org/
+# 1. Install FreeCAD 1.1.x or 26.3 from https://www.freecad.org/
 #    (macOS: drag to /Applications; Linux: distro package or AppImage;
 #     Windows: run the installer — default C:\Program Files\FreeCAD 1.1)
 
