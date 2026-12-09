@@ -221,6 +221,24 @@ def test_release_tag_workflow_gates_before_tagging():
     assert 'if [ "$GITHUB_REF" != "refs/heads/main" ]' in _job(wf, "plan")
 
 
+def test_publish_tells_the_website_after_the_release_exists():
+    # www.ankusdrive.com reads the GitHub release (version, notes, .mcpb name), so
+    # the dispatch must follow release-mcpb, which creates it. The release is out by
+    # then, so a missing or broken SITE_DISPATCH_TOKEN must warn, never fail the run.
+    wf = (REPO / ".github/workflows/publish.yml").read_text(encoding="utf-8")
+    job = _job(wf, "notify-site")
+    assert "needs: release-mcpb" in job
+    assert "if: startsWith(github.ref, 'refs/tags/v')" in job
+    assert "permissions: {}" in job  # the workflow token gets nothing here
+    assert "GH_TOKEN: ${{ secrets.SITE_DISPATCH_TOKEN }}" in job
+    assert "repos/gchen19/ankusdrive.com/dispatches" in job
+    assert "event_type=ankusdrive-release" in job
+    run = job[job.index("run: |"):]
+    assert "exit 1" not in run and "set -e" not in run
+    assert re.search(r'if \[ -z "\$GH_TOKEN" \]; then\n.*\n\s+exit 0', run), run
+    assert re.search(r"if gh api .*?\n\s*else\n", run, re.S), "a failed dispatch must fall to a warning"
+
+
 def test_release_and_eval_workflows_pin_actions_to_commits():
     for name in ("release-tag.yml", "paid-evals.yml"):
         text = (REPO / ".github/workflows" / name).read_text(encoding="utf-8")

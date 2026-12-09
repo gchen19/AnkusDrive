@@ -245,6 +245,13 @@ For the maintainer, recorded here so it is not folklore:
    release page is a copy of it, not a second draft. The run titles it `X.Y.Z` — add
    the descriptive half by hand. A release you create before the run finishes keeps
    its notes; the run only attaches the bundle.
+   Last, the run's `notify-site` job asks [ankusdrive.com](https://www.ankusdrive.com)
+   to rebuild, which reads the new release (version, notes, `.mcpb` name) and this
+   repo at the tag (README's supported FreeCAD versions, `pyproject.toml`'s Python
+   classifiers, `ankusdrive/toolsets.py`'s tool counts). Keep those three in step
+   with the release, and the site follows. The job needs the `SITE_DISPATCH_TOKEN`
+   secret (a fine-grained token for `gchen19/ankusdrive.com` with Contents: Read
+   and write); without it the job only warns and the site catches up within the hour.
 5. Publish to Smithery (`ankusdrive/ankusdrive`), by hand — it needs a logged-in
    Smithery CLI. Until Smithery accepts MCPB `server.type: "uv"`
    ([smithery-ai/cli#801](https://github.com/smithery-ai/cli/issues/801)), publish a
