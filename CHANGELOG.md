@@ -23,6 +23,14 @@ separately, so this file is the source and the release page is the copy.
 
 ## [Unreleased]
 
+0.6.0 is the release where AnkusDrive stops being lenient. It finishes the rename by
+deleting the DriftPin shims, turns arbitrary code execution off unless you ask for it,
+and makes a failed call leave nothing behind: the worker rolls it back, says what kind
+of failure it was, and a replay now checks the shapes each step built, not just the
+numbers it returned. It also runs on mcp 2.x and supports FreeCAD 26.3 alongside
+1.1.x. Three of these changes can break an existing setup; the paragraphs below say
+which and how to keep the old behaviour.
+
 0.6.0 deletes the DriftPin rename shims, as 0.5.0 promised. The old command, the
 `DRIFTPIN_*` environment variables, the old config file and the old solver directory
 are no longer read. Each of those now fails silently on a machine that never
@@ -129,6 +137,26 @@ the old shape.
 
 ### Added
 
+- **FreeCAD 26.3 is supported.** 1.1.x stays the reference version and runs the full
+  suite on every PR; 26.3 is supported and tested weekly from the Linux AppImage in
+  the new `freecad-weekly.yml` lane, alongside the 27.1 development builds (tested,
+  not supported) and a 1.1.3 control. Windows and macOS on 26.3 are not tested yet,
+  and 1.0 and older are not supported. The README has a supported-versions table. When
+  several FreeCADs are installed, auto-discovery picks the newest; set
+  `ANKUSDRIVE_FREECADCMD` to pin one
+  ([#553](https://github.com/gchen19/AnkusDrive/pull/553),
+  [#554](https://github.com/gchen19/AnkusDrive/pull/554)).
+- **`visual_review`: an opt-in second opinion from Claude's vision.** It renders the
+  standard views of a part and asks an independent Claude vision model, through the
+  Anthropic API, whether they match the stated intent or the part's `declare_intent`
+  contract, and returns `{matches_intent, confidence, observed_features,
+  discrepancies, notes}` with the model and token usage. It is advisory and does not
+  replace the geometric gates. It is off by default and sends nothing until you
+  install the `review` extra and set `ANKUSDRIVE_VISUAL_REVIEW=1` plus an Anthropic
+  key; PRIVACY.md says what is sent
+  ([#509](https://github.com/gchen19/AnkusDrive/issues/509),
+  [#513](https://github.com/gchen19/AnkusDrive/pull/513)).
+
 - **A transcript can say why each step was made.** `note_rationale(rationale,
   req_ids=None, handle=None)` records the agent's reason for the change it is about
   to make and the requirements it serves. The journal attaches it to the next
@@ -212,6 +240,12 @@ the old shape.
   ([#530](https://github.com/gchen19/AnkusDrive/issues/530)).
 
 ### Fixed
+
+- **FEM solver setup works on FreeCAD 26.3.** 26.3 made CalculiX's geometric and
+  material nonlinearity settings booleans, so every write of `"linear"` or
+  `"nonlinear"` raised. Solver settings now accept either form on either version. The
+  TechDraw template lookup also finds the 27.1 dev layout, and its error lists what it
+  found ([#554](https://github.com/gchen19/AnkusDrive/pull/554)).
 
 - **`interference_check` with `budget_s=0` checks nothing, on Windows too.** The
   budget was compared with a strict `>` on the wall clock, which on Windows ticks
