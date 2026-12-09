@@ -16,6 +16,7 @@ import shutil
 import signal
 import subprocess
 import threading
+from contextvars import ContextVar
 from pathlib import Path
 
 from . import install_kind as _install_kind
@@ -108,11 +109,60 @@ class WorkerError(Exception):
         self.type = payload.get("type", "Unknown")
         self.remote_message = payload.get("message", "")
         self.remote_traceback = payload.get("traceback", "")
+        # What the worker's dispatcher put back after the failure (call_guard), and
+        # the objects whose recompute failed when that was the failure. None when the
+        # call left nothing to undo / failed for another reason.
+        self.rolled_back = payload.get("rolled_back")
+        self.failed_objects = payload.get("failed_objects")
         super().__init__(f"{self.type}: {self.remote_message}")
 
 
 class WorkerDied(RuntimeError):
     pass
+
+
+class WorkerLost(WorkerDied):
+    """A request was SENT and no trustworthy reply came back: the worker timed out,
+    answered out of turn, wrote junk on stdout, or died mid-call. Two things follow,
+    and the message says both:
+
+    * the call's **outcome is unknown**. The worker may have run it, partly or fully
+      (a file written, a feature added) — a timeout only means the host stopped
+      waiting. ``outcome_unknown`` is the marker the session journal keys on to record
+      the call as neither ok nor failed (``journal.record``, ``ok: None``).
+    * the worker is **gone**. Its stdout can no longer be trusted to pair replies with
+      requests (a late reply would be read as the next call's), so the Worker is
+      poisoned and its process tree killed; every document, unsaved change and handle
+      it held is lost. Reusing it is refused; the MCP server drops it from the pool and
+      the next call spawns a fresh one (``mcp_server._call``).
+    """
+    outcome_unknown = True
+
+
+class WorkerTimeout(WorkerLost, TimeoutError):
+    """No reply within ``_timeout``. Also a ``TimeoutError``, which is what callers
+    caught before this class existed (``tests/test_merge_modal_gate.py``)."""
+
+
+class WorkerDesync(WorkerLost):
+    """The reply did not belong to the request (``id mismatch``) or was not JSON."""
+
+
+# Execution-order hook (#407's ``seq``). Concurrent tool calls on one workspace queue
+# on the Worker's _call_lock, so the order they START in (when the journal used to
+# number them) is not the order the worker RUNS them in. A caller that needs the true
+# order sets this to a callable; call() invokes it with the Worker while holding
+# _call_lock, immediately before the request is written, so whatever it records is
+# ordered exactly as the worker executes. A ContextVar so it reaches only the calls
+# made by the tool invocation that set it (the journal sets it per call,
+# journal.wrap); default None costs one lookup. A hook that raises is ignored.
+on_execute: ContextVar = ContextVar("ankusdrive_on_execute", default=None)
+
+# Geometry hook (geometry_fp). A successful mutating call's reply may carry, beside its
+# result, fingerprints of the shapes it built or changed; call() hands them to this
+# callable, set the same per-invocation way as on_execute (the journal keeps them on the
+# call's entry; a replay Session compares them). A hook that raises is ignored.
+on_geometry: ContextVar = ContextVar("ankusdrive_on_geometry", default=None)
 
 
 class Worker:
@@ -171,6 +221,10 @@ class Worker:
         # parallel (#516); this lock makes each call atomic without making the
         # worker multi-threaded.
         self._call_lock = threading.Lock()
+        # Set (to the reason) once a call lost sync with the worker (WorkerLost): the
+        # process is killed and every later call() refuses, so a stale reply can never
+        # be paired with a new request.
+        self._poisoned = None
 
         ready = self._read_response(timeout=boot_timeout)
         if not ready.get("ready"):
@@ -212,6 +266,41 @@ class Worker:
         except json.JSONDecodeError as e:
             raise WorkerDied(f"non-JSON on stdout (stdio hygiene broken): {line!r}") from e
 
+    @property
+    def poisoned(self):
+        """True once a call lost sync with this worker; it is dead and unusable."""
+        return self._poisoned is not None
+
+    def _lose(self, cls, method, what):
+        """Poison this Worker, kill its process tree, and return the ``cls`` (a
+        WorkerLost) to raise. Called with _call_lock held, so no other call can be
+        mid-flight on it. Killing — not just abandoning — the worker is the point:
+        left alive it keeps computing the lost call, and its eventual reply would be
+        read as the answer to whatever is asked next (#516's id mismatch), while the
+        reader thread _read_response leaked stays blocked on the same stdout and
+        swallows the reply after that. Once the process dies that thread reads EOF
+        and ends."""
+        self._poisoned = f"{method!r}: {what}"
+        # The tree first, while the leader still roots it (Windows' taskkill /T walks
+        # from the live parent; POSIX killpg takes the leader too), then the leader.
+        self._reap_group()
+        try:
+            self.proc.kill()
+        except OSError:
+            pass
+        try:
+            self.proc.wait(timeout=5.0)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        return cls(
+            f"worker call {method!r} {what}. Its outcome is UNKNOWN: it may have run, "
+            f"partly or fully, and any file it was writing may or may not exist. The "
+            f"worker (pid {self.proc.pid}) was killed because its replies can no longer "
+            f"be trusted, so every document, unsaved change and handle in this "
+            f"workspace is lost. The next call starts a fresh, empty worker: re-open or "
+            f"rebuild the model and check any file the call was to write before "
+            f"relying on it.")
+
     def call(self, _method, _timeout=120.0, **params):
         # _method/_timeout are underscored (like the worker protocol's reserved
         # keys) so a tool param of the same name — e.g. tolerance_stackup(method=)
@@ -222,10 +311,23 @@ class Worker:
         # e.g. one per MCP workspace — hold distinct locks and still run in
         # parallel; only same-process calls contend.
         with self._call_lock:
+            if self._poisoned is not None:
+                # Not sent: this call's outcome is known (it never ran), so a plain
+                # WorkerDied, not a WorkerLost. Queued behind the call that lost sync.
+                raise WorkerDied(
+                    f"worker was killed after call {self._poisoned}; {_method!r} was "
+                    f"not sent. Its documents and handles are gone; the next call gets "
+                    f"a fresh worker.")
             if self.proc.poll() is not None:
                 raise WorkerDied(f"worker exited with code {self.proc.returncode}")
             self._id += 1
             mid = f"r{self._id}"
+            hook = on_execute.get()
+            if hook is not None:
+                try:
+                    hook(self)
+                except Exception:          # an observer must never break the call
+                    pass
             req = {"id": mid, "method": _method, "params": params}
             try:
                 self.proc.stdin.write(json.dumps(req) + "\n")
@@ -233,11 +335,32 @@ class Worker:
             except BrokenPipeError as e:
                 raise WorkerDied("worker stdin closed") from e
 
-            resp = self._read_response(timeout=_timeout)
+            # From here the request is out: any failure to get ITS reply leaves the
+            # outcome unknown and the pipe unusable (WorkerLost, see _lose).
+            try:
+                resp = self._read_response(timeout=_timeout)
+            except TimeoutError:
+                raise self._lose(WorkerTimeout, _method,
+                                 f"got no reply within {_timeout}s") from None
+            except WorkerDied as e:
+                # junk on stdout (a stray print) desyncs the pairing; EOF means the
+                # worker died mid-call — either way the reply is lost
+                junk = isinstance(e.__cause__, json.JSONDecodeError)
+                raise self._lose(WorkerDesync if junk else WorkerLost,
+                                 _method, f"lost its reply ({e})") from e
             if resp.get("id") != mid:
-                raise RuntimeError(f"id mismatch: expected {mid}, got {resp.get('id')!r}")
+                raise self._lose(WorkerDesync, _method,
+                                 f"got a reply out of turn (id mismatch: expected {mid}, "
+                                 f"got {resp.get('id')!r})")
             if "error" in resp:
                 raise WorkerError(resp["error"])
+            if "geometry" in resp:
+                hook = on_geometry.get()
+                if hook is not None:
+                    try:
+                        hook(resp["geometry"])
+                    except Exception:      # an observer must never break the call
+                        pass
             return resp["result"]
 
     def _reap_group(self):

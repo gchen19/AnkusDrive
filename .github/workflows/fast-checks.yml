@@ -140,11 +140,37 @@ jobs:
         # The only gate on paid-evals.yml, which ignores the harnesses' own exit codes.
         run: python tests/test_paid_eval_report.py
 
+      - name: FreeCAD-weekly lane — picks the weekly / stable / control build it means to
+        # freecad-weekly.yml downloads whatever scripts/freecad_build.py picks; offline.
+        run: python tests/test_freecad_build.py
+
       - name: run_script gate — agent code only where the install allows it (#378)
         # Static tier here (switch parsing, origin tag, worker checks before exec, the
         # bundle toggle defaults off); the server and worker tiers SKIP without mcp /
         # FreeCAD and run in run_all.sh / run_all.ps1.
         run: python tests/test_run_script_gate.py
+
+      - name: Renders as MCP image content, not base64 text (review item 10)
+        # Static tier here (switch parsing, split/rebuild exact so the journal digest is
+        # over what the client got, wired after the journal, every PNG tool listed). The
+        # server and FreeCAD tiers SKIP without mcp / FreeCAD and run in run_all.sh /
+        # run_all.ps1.
+        run: python tests/test_image_results.py
+
+      - name: One structured error for every failed tool call (review item 11)
+        # Static tier here (every failure maps to its code, the first line is kept and
+        # the JSON is the last line, hints name real tools, wired outermost, journal
+        # error_code). The server and FreeCAD tiers SKIP without mcp / FreeCAD and run
+        # in run_all.sh / run_all.ps1.
+        run: python tests/test_structured_errors.py
+
+      - name: Scenario panel — harder parts on the real tool surface (review item 9)
+        # Static tier (panel well formed, every reference tool on the bundle surface,
+        # prompts name no tools, expected values worked twice) and the server tier when
+        # mcp is installed (the live bundle tools/list serves every tool and argument the
+        # references use). The replayed builds need FreeCAD and run in run_all.sh /
+        # run_all.ps1. RUN_RELIABILITY is unset here, so no model is called.
+        run: python tests/test_reliability_scenarios.py
 
       - name: Session journal — every tool call recorded, no result changed (#407)
         # Static tier here (the wrapper against stub tools, memory-only, applied after
@@ -152,11 +178,32 @@ jobs:
         # and run in run_all.sh / run_all.ps1.
         run: python tests/test_session_journal.py
 
+      - name: Worker RPC — a lost call kills its worker, journal in execution order (#167)
+        # Fake-worker tier here (a plain-Python stand-in speaking the worker protocol:
+        # timeout / out-of-turn reply poison and kill the worker, the call is journaled
+        # as outcome unknown and flagged by the replay, concurrent calls keep execution
+        # order). The server-pool and FreeCAD tiers SKIP without mcp / FreeCAD and run
+        # in run_all.sh / run_all.ps1.
+        run: python tests/test_mcp_concurrency.py
+
       - name: Replay — a session journal becomes a script that regenerates it (#408)
         # Static tier here (the exporter on synthetic journals: handle linking, job-poll
         # collapse, pruning, path redaction; Session against a stub). The record ->
         # export -> re-run tier SKIPs without mcp + FreeCAD and runs in run_all.
         run: python tests/test_replay.py
+
+      - name: Geometry fingerprints — a replay that builds another shape fails
+        # Static tier here (the fingerprint of a stand-in shape, the comparison, the
+        # client hook, the journal entry, the exported s.geometry line, Session.geometry,
+        # redaction and the ledger digest). The real-FreeCAD replay tier SKIPs without
+        # mcp + FreeCAD and runs in run_all.sh / run_all.ps1.
+        run: python tests/test_geometry_fp.py
+
+      - name: Rationale and requirement ids on model changes
+        # Static tier here (validation, the journal's attachment rules, the script
+        # comments, both ledgers, redaction, registration). The real-FreeCAD tier SKIPs
+        # without mcp + FreeCAD and runs in run_all.sh / run_all.ps1.
+        run: python tests/test_rationale.py
 
       - name: session_transcript — read-only, writes nothing, no replay-as-tool (#409)
         # The directory-policy constraints on the export tool, statically. The stdio and
@@ -210,6 +257,12 @@ jobs:
         # Every wsl/docker call is faked: the relay argv, the setup steps, the scratch
         # ACL exception and doctor's container-route hint. No engine, no FreeCAD.
         run: python tests/test_windows_container.py
+
+      - name: Atomic sidecar writes + cross-process registry lock (items.json)
+        # Two real processes allocating part numbers at once must get distinct ones,
+        # a write that fails mid-way must leave the old registry intact, and a held
+        # lock must time out with a clear error. Pure Python, no FreeCAD.
+        run: python tests/test_atomic_io.py
 
       - name: Worker sys.path — host venv wheels never shadow FreeCAD's Qt/numpy (#468)
         # Runs the worker's real path-setup lines in a subprocess: the package parent

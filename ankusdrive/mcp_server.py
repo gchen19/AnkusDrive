@@ -46,8 +46,9 @@ from typing import Annotated, Any
 
 from pydantic import Field
 
-from .client import Worker, WorkerError
-from ._mcp_compat import Server as _Server, as_tool_error as _as_tool_error
+from .client import Worker, WorkerDied, WorkerError, WorkerLost
+from ._mcp_compat import Server as _Server, ToolError as _ToolError, as_tool_error as _as_tool_error
+from . import tool_errors as _tool_errors
 from . import render as _render
 from . import fcstd_provenance as _fcstd_prov
 
@@ -72,6 +73,15 @@ _IDLE_REAP_S = float(os.environ.get("ANKUSDRIVE_WORKSPACE_IDLE_S", "900"))
 _workers: dict[str, Worker] = {}
 _last_used: dict[str, float] = {}
 _pool_lock = threading.Lock()
+# Worker calls currently running per workspace. The idle reaper never touches a
+# workspace with one in flight: _last_used is stamped when a call STARTS, so without
+# this a single long call (open_document allows 7200 s, a solve longer than the
+# 900 s idle limit) looked idle and was killed mid-call when another workspace
+# spawned. Own lock, never held while taking _pool_lock (the reaper takes it inside
+# _pool_lock), so a worker spawn holding the pool lock never blocks a call's
+# bookkeeping.
+_inflight: dict[str, int] = {}
+_inflight_lock = threading.Lock()
 
 # The workspace subsequent tool calls route to. Process-global and mutated by
 # use_workspace(); the single-client MCP model is "an agent claims its workspace,
@@ -133,7 +143,10 @@ def _pin_call_workspace(manager) -> None:
     defaults to None here because mcp 2.x made it a required argument of
     ``ToolManager.call_tool`` and no AnkusDrive tool takes a Context, and a 2.x
     crash is turned back into a ToolError carrying the tool's own message
-    (``_mcp_compat.as_tool_error``), which is what mcp 1.x sent the client."""
+    (``_mcp_compat.as_tool_error``), which is what mcp 1.x sent the client.
+
+    Every failure leaves here as a ToolError whose text is that message plus one
+    line of structured error (``tool_errors``): a code, whether to retry, a hint."""
     original = manager.call_tool
 
     @functools.wraps(original)
@@ -146,10 +159,12 @@ def _pin_call_workspace(manager) -> None:
         try:
             return await original(name, arguments, context, *a, **kw)
         except Exception as e:
+            if any(c.__name__ in ("MCPError", "McpError") for c in type(e).__mro__):
+                raise                    # a protocol error, not a failed call
             err = _as_tool_error(e)
-            if err is e:
-                raise
-            raise err from err.__cause__
+            structured = _tool_errors.classify(err, str(name))
+            out = _ToolError(_tool_errors.render(str(err), structured))
+            raise out from (err.__cause__ if err.__cause__ is not None else err)
         finally:
             if token is not None:
                 _call_workspace.reset(token)
@@ -196,6 +211,10 @@ def _reap_idle_locked(now: float, protect: str) -> None:
     for name in list(_workers):
         if name in (DEFAULT_WORKSPACE, protect):
             continue
+        with _inflight_lock:
+            busy = _inflight.get(name, 0) > 0
+        if busy:
+            continue                    # mid-call is not idle, however long the call
         if now - _last_used.get(name, now) > _IDLE_REAP_S:
             _drop_locked(name)
 
@@ -207,15 +226,15 @@ def _ensure_worker(name: str | None = None) -> Worker:
     enforces the pool cap (after first reaping anything idle)."""
     name = name or _active_workspace()
     w = _workers.get(name)
-    if w is not None and w.proc.poll() is None:
+    if w is not None and w.proc.poll() is None and not getattr(w, "poisoned", False):
         _last_used[name] = time.monotonic()
         return w
     with _pool_lock:
         now = time.monotonic()
         _reap_idle_locked(now, protect=name)
         w = _workers.get(name)
-        if w is not None and w.proc.poll() is not None:
-            _drop_locked(name)          # worker died — clear the slot to respawn
+        if w is not None and (w.proc.poll() is not None or getattr(w, "poisoned", False)):
+            _drop_locked(name)          # worker died or lost sync — respawn the slot
             w = None
         if w is None:
             if name not in _workers and len(_workers) >= _MAX_WORKSPACES:
@@ -228,16 +247,52 @@ def _ensure_worker(name: str | None = None) -> Worker:
         return w
 
 
+def _forget_lost(name: str, worker: Worker) -> None:
+    """Drop a worker that lost sync (WorkerLost) from the pool, so the next call in
+    its workspace spawns a fresh one instead of reusing a poisoned Worker. Only if
+    the slot still holds THAT worker: a concurrent call may already have replaced it,
+    and the replacement must survive."""
+    with _pool_lock:
+        if _workers.get(name) is worker:
+            _drop_locked(name)
+
+
 def _call(_method: str, _timeout: float | None = None, **params: Any) -> Any:
     # _method is underscored so a tool param named `method` (e.g. tolerance_stackup)
     # passes through **params instead of colliding with this positional argument.
+    name = _active_workspace()
     try:
-        worker = _ensure_worker()
+        worker = _ensure_worker(name)
+    except WorkerError as e:
+        raise RuntimeError(f"{e.type}: {e.remote_message}") from e
+    except OSError as e:
+        # FreeCAD could not be launched at all (a missing or broken freecadcmd):
+        # a WorkerDied, so the error reads as worker_unavailable, not a file error
+        raise WorkerDied(f"the FreeCAD worker could not start: {e}") from e
+    with _inflight_lock:
+        _inflight[name] = _inflight.get(name, 0) + 1
+    try:
         if _timeout is not None:
             return worker.call(_method, _timeout=_timeout, **params)
         return worker.call(_method, **params)
+    except WorkerLost:
+        # Timed out or desynced: the Worker killed itself and its documents are gone.
+        # Raised as-is — its message tells the agent the outcome is unknown, and the
+        # journal keys on its outcome_unknown marker (journal.record, ok: None).
+        _forget_lost(name, worker)
+        raise
     except WorkerError as e:
         raise RuntimeError(f"{e.type}: {e.remote_message}") from e
+    finally:
+        with _inflight_lock:
+            _inflight[name] -= 1
+            if not _inflight[name]:
+                del _inflight[name]
+        # Stamp the END of the call too: idle means "nothing since the last call
+        # finished", not "since the last call started". Only for a live slot, so a
+        # dropped workspace is not resurrected in _last_used.
+        if name in _workers:
+            _last_used[name] = time.monotonic()
 
 
 @atexit.register
@@ -286,7 +341,7 @@ def use_workspace(name: str) -> dict:
     baseline single-agent workspace.
     Returns {workspace: <name>, freecad: [...], workspaces: [names]}."""
     if not name or not isinstance(name, str):
-        raise RuntimeError("workspace name must be a non-empty string")
+        raise ValueError("workspace name must be a non-empty string")
     global _current_workspace
     w = _ensure_worker(name)          # spawn now so a full-pool error surfaces here
     if _call_workspace.get() is None:  # a pinned call must not move the global
@@ -346,13 +401,12 @@ def session_transcript(workspace: str | None = None, include_read_only: bool = F
                        provenance: bool = True) -> dict:
     """Export this session as a Python script that regenerates it (model, drawings,
     simulations) by calling these same tools in a fresh worker — and, with it, the
-    record of what computed each number. Read-only: returns the script as text and
-    writes nothing.
+    record of what computed each number. Read-only, writes nothing: returns the script.
 
     Covers one workspace (default: the current one). In the script, handles are
     variables, job polls are one s.wait(job), and inspection calls are dropped unless
     a later call used their result. Absolute paths become WORKDIR-relative. The header
-    lists failed calls, run_script use and input files.
+    lists failed calls, run_script use, input files and lost-worker GAPs.
 
     THE AUDIT SURFACE. Analysis calls are never dropped — every hand-calc, FEM read
     and *_submit is in the script, because they are the derivation, not inspection.
@@ -369,10 +423,10 @@ def session_transcript(workspace: str | None = None, include_read_only: bool = F
 
     include_read_only: keep every inspection call. checkpoints: emit s.check()/s.expect().
     prune_aborted: drop calls a transaction_abort undid. provenance=False skips the
-    environment record (and the solver version probes it runs, ~0.1-3 s per solver).
+    environment record (and its solver probes, ~0.1-3 s each).
 
     Returns {workspace, script, calls, exported, skipped: {reason: count}, warnings,
-    prerequisites, truncated, provenance}. Run it as `python transcript.py [WORKDIR]`."""
+    prerequisites, outcome_unknown, truncated, provenance}. Run: `python transcript.py [WORKDIR]`."""
     from . import journal as _j, replay as _replay
     ws = workspace or _current_workspace
     snap = _j.snapshot(ws)
@@ -417,6 +471,35 @@ def journal_export(session: str | None = None, workspace: str | None = None,
     return out
 
 
+@mcp.tool()
+def note_rationale(rationale: str, req_ids: list[str] | None = None,
+                   handle: str | None = None) -> dict:
+    """Record WHY you are about to change the model, and which requirements it serves.
+    Call it right before the change: the session journal attaches the note to the next
+    successful model change in this workspace, and it travels with that step into
+    session_transcript (a comment above the call), the on-disk journal ledger and a
+    saved .FCStd's provenance. A failed or read-only call leaves the note waiting; a
+    second note before any change replaces it. handle: a note about an existing object
+    instead (attached to nothing). Changes nothing in the model.
+
+    rationale: one or two sentences. req_ids: requirement ids, e.g. ["REQ-12"].
+    Returns {rationale, req_ids, applies_to: "next model change" | handle, replaced}."""
+    from . import journal as _j, rationale as _r
+    try:
+        note = _r.validate(rationale, req_ids, handle)
+    except ValueError as e:
+        raise ValueError(str(e)) from None
+    if "handle" in note:
+        known = _call("list_handles") or {}
+        if note["handle"] not in known:
+            raise RuntimeError(f"no handle {note['handle']!r} in this workspace "
+                               f"(known: {', '.join(sorted(known)[:12]) or 'none'})")
+    replaced = "handle" not in note and _j.pending(_active_workspace()) is not None
+    return {"rationale": note["text"], "req_ids": note["req_ids"],
+            **({"handle": note["handle"]} if "handle" in note else {}),
+            "applies_to": note.get("handle", "next model change"), "replaced": replaced}
+
+
 def _session_provenance(ws: str, entries: list) -> dict | None:
     """The environment record for a transcript: the session's own versions plus every
     solver its entries reached. FreeCAD's version comes from the worker, and only if
@@ -436,7 +519,7 @@ def _session_provenance(ws: str, entries: list) -> dict | None:
 
 @mcp.tool()
 def version() -> dict:
-    """Return FreeCAD and bundled Python versions from the worker."""
+    """Return the worker's {freecad, python, occt} versions."""
     return _call("version")
 
 
@@ -447,8 +530,17 @@ def new_document(name: str = "part") -> dict:
 
 
 @mcp.tool()
-def open_document(path: str) -> dict:
-    """Open an existing .FCStd file, make it active. Returns doc name and object list."""
+def open_document(path: str, max_objects: int = 200) -> dict:
+    """Open a .FCStd, or IMPORT a STEP/IGES/BREP file as a new document; make it
+    active. Returns {doc, objects}. An import keeps the assembly tree, adds
+    `imported` {counts, parts, solids, roots} and caps `objects` at max_objects;
+    register_handle a root to use the assembly tools."""
+    if os.path.splitext(path)[1].lower() in (".step", ".stp", ".iges", ".igs",
+                                             ".brep", ".brp"):
+        # OCC's STEP translator is single-threaded and superlinear: 4 MB reads in
+        # seconds, the 200 MB Evenstar assembly took 40 minutes (#498).
+        return _call("open_document", _timeout=7200.0, path=path,
+                     max_objects=max_objects)
     return _call("open_document", path=path)
 
 
@@ -457,12 +549,10 @@ def save_document(path: str, visibility_hygiene: bool = True,
                   attach_provenance: bool = False) -> dict:
     """Save the active document to the given .FCStd path.
 
-    visibility_hygiene (default True): before saving, hide any object that has
-    been consumed as a producer-input (the Base/Tool of a Cut, the BaseFeature
-    of a Body, every feature inside a Body's Group, etc.). Without this the
-    re-opened doc double-renders intermediates on top of the final shape — a
-    failure mode that looks identical to broken geometry. Pass False to keep
-    explicit set_visibility overrides intact.
+    visibility_hygiene (default True): first hide objects consumed as producer
+    inputs (a Cut's Base/Tool, a Body's features); otherwise the reopened doc
+    double-renders them, which looks like broken geometry. False keeps explicit
+    set_visibility overrides.
     attach_provenance: embed this document's journal_export record (PRIVACY.md)."""
     if not attach_provenance:
         return _call("save_document", path=path, visibility_hygiene=visibility_hygiene)
@@ -1195,19 +1285,17 @@ def bounding_box(handle: str, oriented: bool = False, tight: bool = False,
     """Axis-aligned bounding box (AABB) of a shaped object, mm, world coordinates.
     A measurement: returns numbers, creates nothing.
 
-    QUIRK (#284): min/max/size are OCC's ANALYTIC box, an UPPER bound. A trimmed
+    QUIRK: min/max/size are OCC's ANALYTIC box, an UPPER bound. A trimmed
     face is boxed by its untrimmed carrier surface, so cuts through fillets,
-    chamfers, lofts or spheres can report mm of material that isn't there (a real
-    trim at X=-32.0 read -36.7). Before calling a part wrong-sized, check
-    `verified` and pass tight=True.
+    chamfers, lofts or spheres can report mm of material that isn't there. Before
+    calling a part wrong-sized, check `verified` and pass tight=True.
 
-    oriented:   also return the minimum-volume box at any orientation (OBB) under
-                "oriented" (null if unsupported). Same analytic over-estimate.
-    tight:      also tessellate and return the mesh-derived box under "tight" —
-                the trustworthy numbers. Opt-in: ~1.4s on a 200mm plate with 60
-                filleted holes.
+    oriented: also return the minimum-volume box at any orientation (OBB) under
+    "oriented" (null if unsupported). Same analytic over-estimate.
+    tight: also tessellate and return the mesh-derived box under "tight" — the
+    trustworthy numbers. Opt-in: ~1.4s on a plate with 60 filleted holes.
     deflection: mesh chord tolerance mm for tight (default diagonal/2000, floor
-                0.001).
+    0.001).
 
     Returns {min, max, size, center ([x,y,z] mm, analytic), diagonal (mm),
     oriented (null | {size, center, diagonal}), verified, tight (null |
@@ -2075,8 +2163,8 @@ def run_script(code: str, auto_register: bool = True) -> Any:
     can address script-created objects via handle without a separate
     register_handle round-trip.
 
-    Disabled unless ANKUSDRIVE_ALLOW_RUN_SCRIPT permits it (the Claude Desktop
-    extension defaults it off); when disabled this tool is not registered at all.
+    Off by default (0.6.0): served only when the install sets ANKUSDRIVE_ALLOW_RUN_SCRIPT
+    to true; otherwise this tool is not registered at all.
 
     Returns {result, registered}.
     """
@@ -2153,12 +2241,15 @@ def list_assembly_parts(assembly: str) -> list:
 
 
 @mcp.tool()
-def interference_check(assembly: str) -> list:
-    """Pairwise interference: compute volume of intersection between every pair
-    of parts. Returns [{a, b, interference_mm3}, ...] descending by volume.
-    Empty list = no interference.
-    """
-    return _call("interference_check", assembly=assembly)
+def interference_check(assembly: str, budget_s: float | None = None) -> list | dict:
+    """Volume of intersection between every pair of parts. Returns
+    [{a, b, interference_mm3}, ...] descending; [] = no interference.
+    budget_s: stop after ~that many seconds, returning
+    {hits, complete, pairs_remaining, untested, ...} instead."""
+    if budget_s is None:
+        return _call("interference_check", assembly=assembly)
+    return _call("interference_check", assembly=assembly, budget_s=budget_s,
+                 _timeout=2.0 * budget_s + 1800.0)
 
 
 @mcp.tool()
@@ -3000,7 +3091,8 @@ def render_view(
     deflection: tessellation accuracy in mm (smaller = finer mesh, slower).
     edges: draw triangle edges over filled faces.
 
-    Returns {png_base64, width, height, view, vertices, triangles}.
+    Returns {image, width, height, view, vertices, triangles}; the PNG follows as an
+    image block (`image` = its position).
     """
     mesh = _call("tessellate", handle=handle, deflection=deflection)
     png = _render.render_mesh(
@@ -3025,7 +3117,7 @@ def render_views(
     height: int = 384,
     deflection: float = 0.5,
 ) -> dict:
-    """Render multiple views of a single object. Returns {views: {view_name: {png_base64,...}}}.
+    """Render multiple views of a single object. Returns {views: {view_name: {image,...}}}.
     Default views: ['iso', 'top', 'front']."""
     if views is None:
         views = ["iso", "top", "front"]
@@ -3088,11 +3180,9 @@ def render_fem_results(
 ) -> dict:
     """Render a completed FEM result's surface, colored by a per-vertex field.
 
-    Pulls the result surface (boundary triangulation + per-node field values +
-    displacement vectors) from the worker, then colors it with a viridis
-    colormap (barycentrically interpolated), overlays the deformed shape, and
-    draws a colorbar with the field min/max — the "agent eyes" for a stress /
-    displacement / thermal solve.
+    Colors the result surface with viridis, overlays the deformed shape and draws
+    a colorbar with the field min/max: the "agent eyes" for a stress, displacement
+    or thermal solve.
 
     field: 'vonmises' (default) | 'displacement' | 'temperature'.
     view: a preset ('iso'|'top'|'front'|…) or a custom '(azimuth,elevation)'
@@ -3100,7 +3190,7 @@ def render_fem_results(
     deformation_scale: 'auto' scales the peak displacement to ~8% of the model
         diagonal; a number is used verbatim; '0' disables the deformed overlay.
 
-    Returns {png_base64, width, height, field, units, min, max, view,
+    Returns {image, width, height, field, units, min, max, view,
     node_count, triangle_count}.
     """
     surf = _call("fem_field_surface", analysis=analysis, field=field)
@@ -3180,7 +3270,7 @@ def render_photoreal(
     output_dir (where render.png + render.blend are written; default a temp dir).
     view: 'iso' | 'top' | 'bottom' | 'front' | 'back' | 'left' | 'right' | 'side'.
 
-    Returns {png_base64, png_path, renderer, auto_selected, view, material, width,
+    Returns {image, png_path, renderer, auto_selected, view, material, width,
     height}. The Blender backend adds {blend_path, scene, quality, samples, denoised,
     device, blender_version, elapsed_s, parts: [{name, material, triangles}]}: open
     blend_path in Blender 5.1+ (optionally with Blender's own MCP server connected) to
@@ -3240,7 +3330,7 @@ def render_job(job_id: str, discard: bool = False) -> dict:
     """Poll an async render started by render_photoreal_submit.
 
     Returns {job_id, status} where status is 'running', 'done', or 'failed'. When
-    'done', also returns {png_base64, png_path, renderer, view, material, width,
+    'done', also returns {image, png_path, renderer, view, material, width,
     height}; when 'failed', {error}. The result remains available for repeat polls.
 
     Pass discard=True once you have a terminal result to free the job immediately
@@ -3281,21 +3371,20 @@ def render_capabilities() -> dict:
 def solve_capabilities() -> dict:
     """Report which P2 external solvers (CFD/MBD/topology/transient-thermal/optics)
     are usable right now — so you can pick a working solver for a *_submit family
-    instead of discovering availability by trial and error. The solver twin of
-    render_capabilities.
+    instead of finding out by trial and error. The solver twin of render_capabilities.
 
-    Takes no arguments. Resolves each solver side-effect-free: a binary by
-    ANKUSDRIVE_<SOLVER>_PATH env -> PATH -> per-OS install dirs; a pip-wheel solver by
-    importability. It executes nothing and installs nothing.
+    Resolves each solver side-effect-free: a binary by ANKUSDRIVE_<SOLVER>_PATH env
+    -> PATH -> per-OS install dirs; a pip-wheel solver by importability. Executes
+    and installs nothing.
 
-    `families[*].any_available` is the gate to trust: it means AnkusDrive can actually
-    DRIVE that family here, not just that a binary resolved. A solver that resolves
+    `families[*].any_available` is the gate to trust: AnkusDrive can actually DRIVE that
+    family here, not just resolve a binary. A solver that resolves
     but that no AnkusDrive tool can build a case for is listed under the family's
     `prepared_case_only` (with the reason on the solver entry) and does NOT set
-    `any_available` — today that is SU2, which only ever runs a `case_dir` you
-    prepared yourself (*.cfg + *.su2); every built-in CFD case mode is OpenFOAM-only.
+    `any_available` — today SU2, which only runs a `case_dir` you prepared
+    (*.cfg + *.su2); every built-in CFD case mode is OpenFOAM-only.
 
-    Returns {platform, available (sorted ready solver names), unwired,
+    Returns {platform, available (sorted ready names), unwired,
     prepared_case_only, solvers: {name: {available, kind ('binary'|'wheel'), family,
     extra, and either path/module (when available) or install_hint, plus
     prepared_case_only when nothing can build it a case}}, families: {family:
@@ -3309,7 +3398,7 @@ def solve_capabilities() -> dict:
     `cases` is where every generated solver deck is written (one managed root) and the
     retention it is held to: at most `keep` directories and `max_gb` GB, reaped
     oldest-first, never touching one younger than `grace_s` seconds. Point a user at
-    `cases.root` when they ask where a solve's files went (issue #437)."""
+    `cases.root` when they ask where a solve's files went."""
     out = _call("solve_capabilities")
     if isinstance(out, dict):
         out["toolsets"] = TOOLSETS
@@ -3323,9 +3412,8 @@ def setup_status(verify_freecad_boot: bool = False, verify_image: bool = False) 
     when the user asks to set up, diagnose, or finish installing AnkusDrive, then walk
     them through the per-item `fix`/`install_hint` commands for their `platform`.
 
-    Read-only and side-effect-free: nothing is executed or installed and no
-    environment is mutated (`verify_freecad_boot=True` additionally boots FreeCAD
-    once, time-boxed, purely to read back its version — leave it False unless the
+    Read-only: nothing is executed, installed or mutated (`verify_freecad_boot=True`
+    additionally boots FreeCAD once, time-boxed, purely to read back its version — leave it False unless the
     user doubts the install actually runs).
 
     `verify_image=True` additionally checks, OVER THE NETWORK, that the solver
@@ -3350,7 +3438,8 @@ def setup_status(verify_freecad_boot: bool = False, verify_image: bool = False) 
     the install every fix string is written for), toolsets: {enabled, disabled:
     {family: {label, tools, enable}}} (tool families switched off in this install and
     exactly how to switch each on), run_script: {allowed, enable?} (whether the
-    run_script tool may execute agent-written code here), solvers: {available, unwired, prepared_case_only, solvers:
+    run_script tool may execute agent-written code here), image_results: {mode},
+    journal: {mode, dir, error?}, solvers: {available, unwired, prepared_case_only, solvers:
     {name: {..., install_hint | wire_hint}}, families: {family: {solvers, available,
     unwired, prepared_case_only, any_available}}, extras}} —
     `families[*].any_available` is what gates each *_submit family, and every
@@ -6688,15 +6777,15 @@ def dfm_check(
     pull_axis (0 = a vertical wall needing draft; <0 = a re-entrant undercut) — OR
     a live `handle`, whose per-face descriptors are read off the solid (draft vs
     the pull axis + a ray-cast undercut test + inward-chord wall sampling) and
-    scored identically (v2 Shape wiring). draft_violations are 0≤draft<min_draft_deg,
+    scored identically. One part only: an assembly handle is refused, naming its
+    parts. draft_violations are 0≤draft<min_draft_deg,
     undercut_faces are draft<0, min_wall_violations are wall_mm<min_wall_mm
     (defaults by process: injection 1.0, cnc 0.5, sheet/fdm 0.8).
 
     Sheet metal: a `handle` built by sheet_base/sheet_flange/sheet_tab/sheet_hem is
     ALSO screened against the press-brake rules (minimum bend radius by material,
-    minimum flange length, hole-to-bend distance, refold collision) with no extra
-    argument — those rules are DELEGATED to the same implementation sheet_check
-    calls, so the two tools cannot return different verdicts on one part. Pass an
+    minimum flange length, hole-to-bend distance, refold collision) — DELEGATED to
+    the implementation sheet_check calls, so the two cannot disagree. Pass an
     explicit `sheet` block {thickness_mm, material?, bends, holes?, interferences?}
     to screen bends on a part AnkusDrive did not model.
 
@@ -8138,7 +8227,11 @@ def release_package(registry: str, item: str, out_dir: str,
         check that it and the model describe the same thing.
 
     A refused release writes NOTHING — no half-populated directory a build script
-    could mistake for a package.
+    could mistake for a package. A passing one is staged beside out_dir, verified
+    against its manifest there, and only then published (manifest last), so a
+    failed verification or a crash leaves out_dir as it was. An out_dir that already
+    holds files the new manifest would not list (an earlier revision's, a dropped
+    kind's) is refused with `unlisted_files`: release into a new or empty directory.
 
     registry / item: the items.json sidecar and the item id being released.
     out_dir: where the bundle is written (created if absent).
@@ -8152,7 +8245,9 @@ def release_package(registry: str, item: str, out_dir: str,
         ratios, not the dollars) and drops internal-only artifacts (the inspection
         package, which states your acceptance criteria).
     eco: the change order this release is cut under; defaults to the item's
-        metadata.eco. Stamped into the manifest AND the title block's REV cell.
+        metadata.eco. Stamped into the manifest AND the title block's REV cell —
+        in the live document, unsaved; `document_changes` lists each stamp, and
+        save_document persists them.
     pages: page handles/names/labels (default: every page in the document).
     handle / object: the geometry to export (default: the first page's main view
         source — literally the solid the drawing dimensions).
@@ -8168,9 +8263,12 @@ def release_package(registry: str, item: str, out_dir: str,
 
     Returns {ok, dir, item, part_number, rev, lifecycle, eco, material, draft,
     watermark, flavor, kinds, dropped_kinds, implied_kinds, pages,
-    files:[{name, kind, bytes, blake2b}], manifest, manifest_path, verify,
-    problems}. ok=False means the gate refused and nothing was written; each
-    problem carries {code, where, field, expected, actual, reason}."""
+    files:[{name, kind, bytes, blake2b}], manifest, manifest_path, committed,
+    verify:{ok, checked, missing, mismatched, unlisted},
+    document_changes:[{document, page, field, before, after, saved}], problems}.
+    ok is True only when the gate passed AND the written package verified;
+    ok=False with committed=False means out_dir was not touched. Each problem
+    carries {code, where, field, expected, actual, reason}."""
     params: dict = {"registry": registry, "item": item, "out_dir": out_dir,
                     "draft": draft, "rfq": rfq, "process": process,
                     "recursive": recursive, "cost_process": cost_process}
@@ -8313,13 +8411,26 @@ def sheet_hem(handle: str, edge: str, length_mm: float, kind: str = "closed",
 @mcp.tool()
 def sheet_unfold(handle: str, k_factor: float | None = None,
                  bend_table: list | None = None, build: bool = True,
-                 origin: list | None = None, name: str = "SheetFlat") -> dict:
+                 origin: list | None = None, name: str = "SheetFlat",
+                 material: str | None = None,
+                 thickness_mm: float | None = None) -> dict:
     """Develop a sheet part into its flat pattern — the blank the part is cut from —
     and report every bend.
 
-    The flat pattern is derived from the bend tree, not reverse-engineered out of
-    the fused solid, so it is exact rather than fitted: each bend contributes its
+    For a part built with sheet_base and friends the flat pattern is derived from
+    the bend tree, so it is exact rather than fitted: each bend contributes its
     bend allowance BA = angle·(R + K·t), the arc length of the neutral fibre.
+
+    ANY OTHER single solid — an opened FreeCAD SheetMetal-addon body, an imported
+    STEP bracket — is developed from the solid itself (source=
+    'recovered_from_solid'): one skin is walked plane-bend-plane and unbent by rigid
+    motions, so real cut-outs, slots and mitres survive (non-circular ones in
+    `cutouts`). The addon's stored thickness / K-factor are read off the document
+    without the addon and compared in `declared`. `volume_gate` is the independent
+    check: at K=0.5 unfolding conserves volume, so the flat must hold the solid's
+    material — a missed flange or a formed feature fails it and ok=False.
+    material / thickness_mm apply to such parts only (thickness is measured when
+    omitted); bend_table and sheet_refold do not.
 
     k_factor: pins K for every bend.
     bend_table: a shop's own measured rows [{thickness_mm, inner_radius_mm,
@@ -8349,7 +8460,8 @@ def sheet_unfold(handle: str, k_factor: float | None = None,
     footprints overlap — with `warnings` naming which."""
     params: dict = {"handle": handle, "build": build, "name": name}
     for key, value in (("k_factor", k_factor), ("bend_table", bend_table),
-                       ("origin", origin)):
+                       ("origin", origin), ("material", material),
+                       ("thickness_mm", thickness_mm)):
         if value is not None:
             params[key] = value
     return _call("sheet_unfold", **params)
@@ -8395,7 +8507,9 @@ def sheet_refold(handle: str | None = None, flat: dict | None = None,
 
 @mcp.tool()
 def sheet_flat_export(handle: str, path: str, k_factor: float | None = None,
-                      bend_table: list | None = None) -> dict:
+                      bend_table: list | None = None,
+                      material: str | None = None,
+                      thickness_mm: float | None = None) -> dict:
     """Write the flat pattern as a LAYERED DXF — the file a laser, punch or
     press-brake shop actually quotes and cuts from. This is the deliverable the
     whole sheet-metal family exists to produce.
@@ -8407,14 +8521,16 @@ def sheet_flat_export(handle: str, path: str, k_factor: float | None = None,
     than through TechDraw — a flat pattern is not a drawing view and does not want a
     sheet frame, a scale or a title block around it. `path` must end in .dxf.
 
-    Takes the same k_factor / bend_table arguments as sheet_unfold, since the
-    outline it writes IS the development.
+    Takes the same arguments as sheet_unfold, since the outline it writes IS the
+    development — including a part recovered from its solid (an addon-built or
+    imported one), whose non-circular cut-outs go on CUT as closed polylines.
 
-    Returns {ok, path, size, layers, entities, flat_size, blank_area_mm2, bends
-    (with bend_allowance_mm, bend_deduction_mm, k_factor and k_source per bend),
-    fidelity, band_pct, warnings}."""
+    Returns {ok, path, size, layers, entities, source, flat_size, blank_area_mm2,
+    bends (with bend_allowance_mm, bend_deduction_mm, k_factor and k_source per
+    bend), fidelity, band_pct, warnings}."""
     params: dict = {"handle": handle, "path": path}
-    for key, value in (("k_factor", k_factor), ("bend_table", bend_table)):
+    for key, value in (("k_factor", k_factor), ("bend_table", bend_table),
+                       ("material", material), ("thickness_mm", thickness_mm)):
         if value is not None:
             params[key] = value
     return _call("sheet_flat_export", **params)
@@ -8423,7 +8539,9 @@ def sheet_flat_export(handle: str, path: str, k_factor: float | None = None,
 @mcp.tool()
 def sheet_check(handle: str, k_factor: float | None = None,
                 bend_table: list | None = None, min_flange_t: float | None = None,
-                hole_to_bend_t: float | None = None) -> dict:
+                hole_to_bend_t: float | None = None,
+                material: str | None = None,
+                thickness_mm: float | None = None) -> dict:
     """Press-brake manufacturability screen for a sheet part — four rules, each with
     the number it came from:
 
@@ -8445,6 +8563,10 @@ def sheet_check(handle: str, k_factor: float | None = None,
     fallback WITH an info finding saying so, rather than skipping the rule silently.
 
     min_flange_t / hole_to_bend_t: override the thresholds (multiples of thickness).
+    material / thickness_mm: for a part NOT built by the sheet tools (addon-built or
+        imported — see sheet_unfold), which is screened off its recovered bends; it
+        has no feature model to refold, so refold_collision does not apply and the
+        result carries `source` and `volume_gate` instead.
 
     fidelity='correlation' with band_pct=None — these are press-brake rules of
     thumb, thresholds for ranking and gating rather than measured predictions.
@@ -8456,7 +8578,8 @@ def sheet_check(handle: str, k_factor: float | None = None,
     params: dict = {"handle": handle}
     for key, value in (("k_factor", k_factor), ("bend_table", bend_table),
                        ("min_flange_t", min_flange_t),
-                       ("hole_to_bend_t", hole_to_bend_t)):
+                       ("hole_to_bend_t", hole_to_bend_t),
+                       ("material", material), ("thickness_mm", thickness_mm)):
         if value is not None:
             params[key] = value
     return _call("sheet_check", **params)
@@ -8483,7 +8606,8 @@ RUN_SCRIPT = _script_policy.apply(mcp)
 # Last, journal every tool still registered, so a session can be exported as a script
 # that regenerates it (#407, epic #309). Memory only unless ANKUSDRIVE_JOURNAL_DIR is
 # set, which also appends each call to a per-session JSONL file (#433). Never changes
-# a result.
+# a result — except in formal mode, where a call that cannot be journaled is refused
+# or flagged (journal.py).
 from ankusdrive import journal as _journal  # noqa: E402
 
 
@@ -8507,10 +8631,22 @@ def _worker_freecad(name: str):
 
 JOURNAL = _journal.apply(mcp, workspace_of=_active_workspace,
                          worker_pid_of=_worker_pid, freecad_of=_worker_freecad)
+
+# Renders go to the client as MCP image content instead of base64 inside JSON (review
+# item 10). After the journal, which keeps the full dict with png_base64.
+from ankusdrive import image_results as _image_results  # noqa: E402
+
+IMAGE_RESULTS = _image_results.apply(mcp)
 _pin_call_workspace(mcp._tool_manager)
 
 
 def run():
+    # Formal mode (ANKUSDRIVE_JOURNAL_FORMAL) opens this session's journal file before
+    # serving, so an unwritable directory is logged at startup instead of being found
+    # by the first tool call (which is refused either way, as is every call until the
+    # journal can be written). Here, not at import: `ankusdrive doctor` imports this
+    # module to probe it and must not leave a session file behind.
+    JOURNAL.update(_journal.start_session())
     mcp.run()
 
 

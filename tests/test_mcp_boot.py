@@ -125,7 +125,8 @@ def test_tool_error_text_and_workspace_pin_reach_the_client():
     """Two call-path properties that must hold on both SDK lines (#516), checked over
     stdio with tools that need no FreeCAD:
 
-      * a tool that raises reports its own message. mcp 2.x sends only
+      * a tool that raises reports its own message, then one line of structured
+        error (ankusdrive.tool_errors). mcp 2.x sends only
         "Error executing tool <name>" for an exception that is not a ToolError;
         _mcp_compat.as_tool_error restores the 1.x text the agent needs to recover.
       * a per-call `workspace` pin reaches the tool body. On mcp 2.x the body runs
@@ -139,8 +140,14 @@ def test_tool_error_text_and_workspace_pin_reach_the_client():
     ]), timeout=120))
     assert is_error(bad), bad
     text = bad.content[0].text
-    assert text == ("Error executing tool use_workspace: "
-                    "workspace name must be a non-empty string"), text
+    first, structured = text.split("\n", 1)
+    assert first == ("Error executing tool use_workspace: "
+                     "workspace name must be a non-empty string"), text
+    # ... and the structured error line after it, the same on both SDK lines
+    err = json.loads(structured)["error"]
+    assert err["code"] == "invalid_value" and err["tool"] == "use_workspace", err
+    assert err["message"] == "workspace name must be a non-empty string", err
+    assert err["retryable"] is False and err["hint"], err
     assert not is_error(pinned), pinned
     body = json.loads(pinned.content[0].text)
     assert body["current"] == "boot_pin" and body["selected"] == "default", body

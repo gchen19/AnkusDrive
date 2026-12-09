@@ -8,21 +8,33 @@ name: Paid evals
 #   reliability      Layers A-D (tests/RELIABILITY.md): classify a render, spot a
 #                    diff, judge a render against a spec, drive the tools to a goal.
 #                    Layer A is graded by the #507 judge, so a paraphrase is not a
-#                    regression.
+#                    regression. Then, when asked for, the scenario panel: six harder
+#                    parts built with the server's real bundle tools/list, graded by
+#                    geometry (tests/RELIABILITY.md "Scenario panel").
 #   tool-selection   does each tool's description make Claude pick it (#508,
-#                    tests/TOOL_SELECTION.md). Bundle toolsets, no FreeCAD needed.
+#                    tests/TOOL_SELECTION.md). Bundle toolsets, one trial per case,
+#                    no FreeCAD needed (both configurable on a dispatch; see below).
 #   m2               a fixed panel of multi-agent toys, partition and single
 #                    (tests/MULTI_AGENT_EVAL.md): the toys with billed history,
 #                    from the at-ceiling controls to the ones that discriminate.
 #   summary          scripts/paid_eval_report.py posts every pass rate and what
 #                    the run billed to the job summary, and is the only gate.
 #
-# WHAT GOES RED. Only (1) a suite that crashed before writing its report and
-# (2) a pass rate that fell below tests/paid_eval_baseline.json by more than the
-# margin. A harness's own accuracy bar (Layer A's 70% and so on) is ignored here:
-# its exit code is logged as a warning, and the number is in the summary. A suite
-# with no baseline for the model that ran passes, and the summary prints a
-# baseline block to commit once the numbers look right.
+# WHAT GOES RED. Only (1) a suite that crashed before writing its report,
+# (2) a pass rate that fell below tests/paid_eval_baseline.json by more than its
+# allowed drop (per-suite margins there: 5 points for tool selection and M2, 15
+# for the small vision layers and Layer D, never less than 2 standard errors),
+# (3) any miss in a must-pass cluster (tool selection's `controls`), and (4) a
+# suite the spend cap stopped or kept from starting. A harness's own accuracy bar
+# (Layer A's 70% and so on) is ignored here: its exit code is logged as a warning,
+# and the number is in the summary. A suite with no baseline for the model that
+# ran passes (unless a control missed), and the summary prints a baseline block
+# to commit once the numbers look right.
+#
+# SCENARIOS ARE OPT-IN. `all` leaves the `scenarios` suite out, so the weekly run
+# costs what it did before it existed: name it in `suites` on a dispatch. Fold it
+# into `all` once a calibration run has set its baseline and the owner wants it
+# weekly (a Haiku pass of 6 scenarios x 5 trials is estimated at $0.20-0.50).
 #
 # MODEL. The current Haiku (`haiku` resolves through orchestration/claude_models.py)
 # for every model under test. Prompt caching is already on where a prefix repeats:
@@ -35,6 +47,32 @@ name: Paid evals
 # COST. Estimated $1-3 a week at list prices, mostly M2; the summary prints the
 # real figure every run. See the "Scheduled run" section of tests/RELIABILITY.md
 # for the per-suite breakdown and the assumptions behind it.
+#
+# SPEND CAP. `spend_cap_usd` (default $5, the weekly Haiku estimate's top with
+# headroom) is a ceiling on the whole run. Every billed response is costed at list
+# price as it arrives (orchestration/spend_cap.py, hooked into
+# claude_models.usage_dict) and added to a ledger that each job hands the next one
+# as its `spent` output. The call that crosses the cap ends that harness (exit 3),
+# the suites after it are not started, and the summary goes red naming the cap.
+# So the suites run ONE AFTER ANOTHER, cheapest first (tool selection, Layers A-D,
+# then M2, the bulk of the bill), instead of in parallel: a parallel M2 could not
+# know what the others had spent. A Haiku week fits with room to spare. An
+# `opus` or `sonnet` dispatch (~40x / ~20x Haiku) reaches $5 during tool
+# selection or the reliability layers and never starts M2; raise the cap on the
+# dispatch when you mean to pay for that.
+#
+# TOOL-SELECTION TRIALS AND TOOLSETS. Defaults are unchanged (1 trial, `bundle`),
+# because more of either costs the owner money. Relative to today's ~$0.10-0.15
+# Haiku `bundle` pass (tests/TOOL_SELECTION.md "Cost"):
+#   3 trials, bundle   ~2-3x (~$0.30): output and cache reads triple; the ten
+#                      tool blocks are still written once, trials run back to back.
+#   1 trial, all       ~$0.5-0.7 real. The one ~128k-token `all` block is past
+#                      Haiku 5.5's 100K-token price tier ($0.50/$2.50, per the
+#                      PRICING comment), which PRICING does not model, so the
+#                      summary's figure and the spend cap undercount this ~5x.
+#   3 trials, all      ~$1.5-2 real.
+# An `all` run is a different panel from the committed `bundle` baseline, so the
+# summary reports it against no baseline (controls still must pass).
 #
 # TRIGGERS. Weekly and workflow_dispatch only. Never pull_request: it would bill
 # on every push, and a fork PR gets no secrets anyway. The repository guard keeps
@@ -50,7 +88,7 @@ on:
   workflow_dispatch:
     inputs:
       suites:
-        description: "Comma list of layer_a,layer_b,layer_c,layer_d,tool_selection,m2, or all"
+        description: "Comma list of layer_a,layer_b,layer_c,layer_d,scenarios,tool_selection,m2, or all (all leaves out scenarios)"
         default: all
       model:
         description: "Model under test: opus / sonnet / haiku, or a full claude-... ID"
@@ -60,6 +98,17 @@ on:
         default: peg,flange,bracket,twopin,nslot4,nslot6,tchain6,tchainu_r,kin_gearbox3
       m2_trials:
         description: "M2 trials per toy and condition"
+        default: "5"
+      tool_selection_trials:
+        description: "Tool-selection queries per case (each extra trial costs ~1x today's tool-selection bill)"
+        default: "1"
+      tool_selection_toolsets:
+        description: "Tool-selection exposure: bundle (default) or all (harder; ~5x on Haiku, see the header)"
+        type: choice
+        options: [bundle, all]
+        default: bundle
+      spend_cap_usd:
+        description: "Stop the run once it has billed this many USD (list price). Raise it for an opus/sonnet run."
         default: "5"
 
 concurrency:
@@ -75,6 +124,11 @@ env:
   EVAL_MODEL: ${{ inputs.model || 'haiku' }}
   M2_PANEL: ${{ inputs.m2_toys || 'peg,flange,bracket,twopin,nslot4,nslot6,tchain6,tchainu_r,kin_gearbox3' }}
   M2_PANEL_TRIALS: ${{ inputs.m2_trials || '5' }}
+  TOOL_SELECTION_TRIALS: ${{ inputs.tool_selection_trials || '1' }}
+  TOOL_SELECTION_TOOLSETS: ${{ inputs.tool_selection_toolsets || 'bundle' }}
+  # Read by orchestration/spend_cap.py through claude_models.usage_dict in every
+  # harness. Each suite job also points ANKUSDRIVE_SPEND_LEDGER at its ledger.
+  ANKUSDRIVE_SPEND_CAP_USD: ${{ inputs.spend_cap_usd || '5' }}
 
 jobs:
   preflight:
@@ -98,14 +152,21 @@ jobs:
           set -euo pipefail
           model_id=$(python3 -c "import os, sys; sys.path.insert(0, '.'); from orchestration.claude_models import resolve_model; print(resolve_model(os.environ['EVAL_MODEL']))")
           all="layer_a,layer_b,layer_c,layer_d,tool_selection,m2"
+          known="$all,scenarios"   # scenarios is opt-in: not in `all` (see the header)
           if [ "$SUITES" = "all" ]; then expect=$all; else expect=$(echo "$SUITES" | tr -d ' '); fi
           IFS=, read -ra picked <<< "$expect"
           for s in "${picked[@]}"; do
-            case ",$all," in *",$s,"*) ;; *) echo "::error::unknown suite '$s' (known: $all)"; exit 1 ;; esac
+            case ",$known," in *",$s,"*) ;; *) echo "::error::unknown suite '$s' (known: $known)"; exit 1 ;; esac
           done
+          case "$TOOL_SELECTION_TRIALS" in
+            ''|*[!0-9]*|0) echo "::error::tool_selection_trials must be a whole number >= 1, not '$TOOL_SELECTION_TRIALS'"; exit 1 ;;
+          esac
+          case "$TOOL_SELECTION_TOOLSETS" in bundle|all) ;; *) echo "::error::tool_selection_toolsets must be bundle or all"; exit 1 ;; esac
+          python3 -c "import os, sys; v = float(os.environ['ANKUSDRIVE_SPEND_CAP_USD']); sys.exit(0 if v > 0 else 1)" \
+            || { echo "::error::spend_cap_usd must be a positive number of USD, not '$ANKUSDRIVE_SPEND_CAP_USD'"; exit 1; }
           echo "model_id=$model_id" >> "$GITHUB_OUTPUT"
           echo "expect=$expect" >> "$GITHUB_OUTPUT"
-          echo "Model under test: \`$model_id\`. Suites: $expect" >> "$GITHUB_STEP_SUMMARY"
+          echo "Model under test: \`$model_id\`. Suites: $expect. Spend cap: \$$ANKUSDRIVE_SPEND_CAP_USD." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Check the API key before any paid call
         env:
@@ -131,12 +192,82 @@ jobs:
             *) echo "::error::Anthropic API check returned HTTP $code."; exit 1 ;;
           esac
 
-  reliability:
-    name: Reliability layers A-D
+  # The suites run in sequence (see SPEND CAP in the header), cheapest first. Each
+  # job starts from the ledger total the previous one handed on (`spent`), and
+  # `!cancelled()` (not `always()`) so cancelling the run stops the paid jobs
+  # still queued, while one suite's failure does not keep the next from running.
+
+  tool-selection:
+    name: Tool selection
     needs: preflight
-    if: contains(needs.preflight.outputs.expect, 'layer_')
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && contains(needs.preflight.outputs.expect, 'tool_selection') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 20
+    outputs:
+      spent: ${{ steps.spent.outputs.usd }}
+    env:
+      RUN_RELIABILITY: "1"
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      TOOL_SELECTION_MODEL: ${{ needs.preflight.outputs.model_id }}
+      MODEL_ID: ${{ needs.preflight.outputs.model_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Start the spend ledger
+        # First suite: nothing billed yet.
+        run: |
+          echo "ANKUSDRIVE_SPEND_LEDGER=$RUNNER_TEMP/spend.jsonl" >> "$GITHUB_ENV"
+          python3 -m orchestration.spend_cap add "$RUNNER_TEMP/spend.jsonl" --usd 0 --note "run start"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Install AnkusDrive + the SDK
+        # tools/list is served by the MCP server alone; no FreeCAD needed.
+        run: python -m pip install -e ".[review]"
+
+      - name: Run the eval
+        run: |
+          set -uo pipefail
+          mkdir -p paid-eval-reports
+          if [ "$TOOL_SELECTION_TOOLSETS" = all ] && [ "${MODEL_ID#claude-haiku-5-5}" != "$MODEL_ID" ]; then
+            echo "::warning::toolsets=all sends a ~128k-token tool block, past Haiku 5.5's 100K-token price tier; the billed figure and the spend cap undercount it ~5x (see the workflow header)."
+          fi
+          code=0
+          python tests/test_tool_selection.py || code=$?   # the step shell runs with -e
+          if [ "$code" = 3 ]; then
+            python3 -m orchestration.spend_cap stub "$ANKUSDRIVE_SPEND_LEDGER" --cap "$ANKUSDRIVE_SPEND_CAP_USD" \
+              --stage stopped --out paid-eval-reports/tool_selection.json
+            exit 0
+          fi
+          [ "$code" = 0 ] || echo "::warning::test_tool_selection.py exited $code"
+          rep=$(ls tests/tool_selection_cache/report."$TOOL_SELECTION_TOOLSETS".*.json 2>/dev/null | head -1)
+          if [ -n "$rep" ]; then cp "$rep" paid-eval-reports/tool_selection.json; else echo "::error::no report"; fi
+
+      - name: Hand the spend total to the next suite
+        id: spent
+        if: always()
+        run: echo "usd=$(python3 -m orchestration.spend_cap total "$ANKUSDRIVE_SPEND_LEDGER")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: paid-eval-tool-selection
+          path: paid-eval-reports/
+          if-no-files-found: ignore
+          retention-days: 90
+
+  reliability:
+    name: Reliability layers A-D + scenarios
+    needs: [preflight, tool-selection]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && (contains(needs.preflight.outputs.expect, 'layer_') || contains(needs.preflight.outputs.expect, 'scenarios')) }}
+    runs-on: ubuntu-latest
+    # Layers A-D take well under an hour; the scenario panel starts a fresh server
+    # and FreeCAD worker per trial and solves the FEM scenario five times.
+    timeout-minutes: 120
+    outputs:
+      spent: ${{ steps.spent.outputs.usd }}
     defaults:
       run:
         shell: bash -el {0}   # login shell so the conda env stays activated
@@ -144,13 +275,19 @@ jobs:
       RUN_RELIABILITY: "1"
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       ANKUSDRIVE_EVAL_MODEL: ${{ needs.preflight.outputs.model_id }}   # Layers A-C
-      ANKUSDRIVE_MODELS: ${{ needs.preflight.outputs.model_id }}       # Layer D
+      ANKUSDRIVE_MODELS: ${{ needs.preflight.outputs.model_id }}       # Layer D + scenarios
       ANKUSDRIVE_TRIALS: "5"
       RELIABILITY_GRADER: judge
       RELIABILITY_JUDGE_MODEL: opus
       EXPECT: ${{ needs.preflight.outputs.expect }}
+      SPENT_BEFORE: ${{ needs.tool-selection.outputs.spent || '0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Carry the spend so far
+        run: |
+          echo "ANKUSDRIVE_SPEND_LEDGER=$RUNNER_TEMP/spend.jsonl" >> "$GITHUB_ENV"
+          python3 -m orchestration.spend_cap add "$RUNNER_TEMP/spend.jsonl" --usd "$SPENT_BEFORE" --note "earlier jobs"
 
       - name: Set up Miniforge (conda-forge)
         uses: conda-incubator/setup-miniconda@be893c923ea9cf1cf7cd510fbdde27c7e18cbdcb # v4.1.0
@@ -172,21 +309,44 @@ jobs:
       - name: Run the selected layers
         # A harness that exits 1 for missing its own bar still wrote its report;
         # the summary job grades the drop. One with no report crashed, and the
-        # summary job fails on that.
+        # summary job fails on that. Exit 3 is the spend cap (orchestration/
+        # spend_cap.py): that suite and every later one get a `spend_capped`
+        # stand-in report instead, which the summary reports as the cap's doing.
         run: |
           set -uo pipefail
           mkdir -p paid-eval-reports
+          capped=""
           run() {  # suite, script, report written by the script
             case ",$EXPECT," in *",$1,"*) ;; *) return 0 ;; esac
+            if [ -n "$capped" ] || ! python3 -m orchestration.spend_cap check "$ANKUSDRIVE_SPEND_LEDGER" --cap "$ANKUSDRIVE_SPEND_CAP_USD"; then
+              capped=1
+              python3 -m orchestration.spend_cap stub "$ANKUSDRIVE_SPEND_LEDGER" --cap "$ANKUSDRIVE_SPEND_CAP_USD" \
+                --stage not_started --out "paid-eval-reports/$1.json"
+              return 0
+            fi
             echo "::group::$1 ($2)"
-            python "tests/$2" || echo "::warning::$2 exited $? (its own accuracy bar; the summary compares against the baseline)"
+            code=0
+            python "tests/$2" || code=$?   # the step shell runs with -e
             echo "::endgroup::"
+            if [ "$code" = 3 ]; then
+              capped=1
+              python3 -m orchestration.spend_cap stub "$ANKUSDRIVE_SPEND_LEDGER" --cap "$ANKUSDRIVE_SPEND_CAP_USD" \
+                --stage stopped --out "paid-eval-reports/$1.json"
+              return 0
+            fi
+            [ "$code" = 0 ] || echo "::warning::$2 exited $code (its own accuracy bar; the summary compares against the baseline)"
             if [ -f "$3" ]; then cp "$3" "paid-eval-reports/$1.json"; else echo "::error::$2 wrote no report"; fi
           }
           run layer_a test_reliability.py            tests/reliability_cache/report.json
           run layer_b test_reliability_diff.py       tests/reliability_cache/report_diff.json
           run layer_c test_reliability_agent_loop.py tests/reliability_cache/report_agent_loop.json
           run layer_d test_reliability_tasks.py      tests/reliability_cache/report_tasks.json
+          run scenarios test_reliability_scenarios.py tests/reliability_cache/report_scenarios.json
+
+      - name: Hand the spend total to the next suite
+        id: spent
+        if: always()
+        run: echo "usd=$(python3 -m orchestration.spend_cap total "$ANKUSDRIVE_SPEND_LEDGER")" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -196,48 +356,10 @@ jobs:
           if-no-files-found: ignore
           retention-days: 90
 
-  tool-selection:
-    name: Tool selection
-    needs: preflight
-    if: contains(needs.preflight.outputs.expect, 'tool_selection')
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      RUN_RELIABILITY: "1"
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-      TOOL_SELECTION_MODEL: ${{ needs.preflight.outputs.model_id }}
-      TOOL_SELECTION_TOOLSETS: bundle
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.11"
-
-      - name: Install AnkusDrive + the SDK
-        # tools/list is served by the MCP server alone; no FreeCAD needed.
-        run: python -m pip install -e ".[review]"
-
-      - name: Run the eval
-        run: |
-          set -uo pipefail
-          mkdir -p paid-eval-reports
-          python tests/test_tool_selection.py || echo "::warning::test_tool_selection.py exited $?"
-          rep=$(ls tests/tool_selection_cache/report.bundle.*.json 2>/dev/null | head -1)
-          if [ -n "$rep" ]; then cp "$rep" paid-eval-reports/tool_selection.json; else echo "::error::no report"; fi
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: paid-eval-tool-selection
-          path: paid-eval-reports/
-          if-no-files-found: ignore
-          retention-days: 90
-
   m2:
     name: M2 multi-agent panel
-    needs: preflight
-    if: contains(needs.preflight.outputs.expect, 'm2')
+    needs: [preflight, tool-selection, reliability]
+    if: ${{ !cancelled() && needs.preflight.result == 'success' && contains(needs.preflight.outputs.expect, 'm2') }}
     runs-on: ubuntu-latest
     # 9 toys x 2 conditions x 5 trials = 90 agent runs, each a few to a dozen
     # turns against a live worker.
@@ -250,10 +372,31 @@ jobs:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       M2_MODEL: ${{ needs.preflight.outputs.model_id }}
       M2_FRESH: "1"
+      # The latest total handed on: reliability's when it ran, else tool selection's.
+      SPENT_BEFORE: ${{ needs.reliability.outputs.spent || needs.tool-selection.outputs.spent || '0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Carry the spend so far
+        run: |
+          echo "ANKUSDRIVE_SPEND_LEDGER=$RUNNER_TEMP/spend.jsonl" >> "$GITHUB_ENV"
+          python3 -m orchestration.spend_cap add "$RUNNER_TEMP/spend.jsonl" --usd "$SPENT_BEFORE" --note "earlier jobs"
+
+      - name: Stop here if the cap is already reached (free)
+        id: room
+        # Before the conda install, so a capped run does not spend 10 minutes
+        # provisioning FreeCAD for a panel it will not run.
+        run: |
+          mkdir -p paid-eval-reports
+          if python3 -m orchestration.spend_cap check "$ANKUSDRIVE_SPEND_LEDGER" --cap "$ANKUSDRIVE_SPEND_CAP_USD"; then
+            echo "go=1" >> "$GITHUB_OUTPUT"
+          else
+            python3 -m orchestration.spend_cap stub "$ANKUSDRIVE_SPEND_LEDGER" --cap "$ANKUSDRIVE_SPEND_CAP_USD" \
+              --stage not_started --out paid-eval-reports/m2.json
+          fi
+
       - name: Set up Miniforge (conda-forge)
+        if: steps.room.outputs.go == '1'
         uses: conda-incubator/setup-miniconda@be893c923ea9cf1cf7cd510fbdde27c7e18cbdcb # v4.1.0
         with:
           miniforge-version: latest
@@ -263,6 +406,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install FreeCAD 1.1 + CalculiX + the eval deps
+        if: steps.room.outputs.go == '1'
         run: |
           conda install -y "freecad>=1.1,<1.2" calculix
           python -m pip install -e ".[review]"
@@ -270,14 +414,21 @@ jobs:
 
       - name: Gates still catch every scripted negative (free)
         # Never bill agents against a gate that can't tell right from wrong.
+        if: steps.room.outputs.go == '1'
         run: M2_SELFTEST=1 M2_TOYS="$M2_PANEL" python tests/test_multiagent_m2.py
 
       - name: Run the panel
+        if: steps.room.outputs.go == '1'
         run: |
           set -uo pipefail
-          mkdir -p paid-eval-reports
-          M2_TOYS="$M2_PANEL" M2_TRIALS="$M2_PANEL_TRIALS" python tests/test_multiagent_m2.py \
-            || echo "::warning::test_multiagent_m2.py exited $?"
+          code=0
+          M2_TOYS="$M2_PANEL" M2_TRIALS="$M2_PANEL_TRIALS" python tests/test_multiagent_m2.py || code=$?
+          if [ "$code" = 3 ]; then
+            python3 -m orchestration.spend_cap stub "$ANKUSDRIVE_SPEND_LEDGER" --cap "$ANKUSDRIVE_SPEND_CAP_USD" \
+              --stage stopped --out paid-eval-reports/m2.json
+            exit 0
+          fi
+          [ "$code" = 0 ] || echo "::warning::test_multiagent_m2.py exited $code"
           if [ -f tests/multiagent_cache/report_m2.json ]; then
             cp tests/multiagent_cache/report_m2.json paid-eval-reports/m2.json
           else
@@ -319,6 +470,7 @@ jobs:
         run: |
           mkdir -p paid-eval-reports
           python3 scripts/paid_eval_report.py paid-eval-reports --expect "$EXPECT" \
+            --spend-cap "$ANKUSDRIVE_SPEND_CAP_USD" \
             --summary "$GITHUB_STEP_SUMMARY" --out paid-eval-summary.json
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

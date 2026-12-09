@@ -1,5 +1,57 @@
 {
-  "_doc": "Pass-rate baselines for the scheduled paid evals (.github/workflows/paid-evals.yml, #517). scripts/paid_eval_report.py fails a run when a suite's rate falls below its entry here by more than max(margin, 2 x the baseline's binomial standard error). Entries are keyed by suite, then by the full model ID that ran, so a new model generation starts with no baseline instead of being compared to the old one. Each run's job summary ends with a block built from that run: paste it under suites once its numbers look right. An entry may set its own margin. The m2 entry also records the panel (toys, conditions, trials) and only compares against a run of the same panel.",
+  "_doc": "Pass-rate baselines for the scheduled paid evals (.github/workflows/paid-evals.yml, #517). scripts/paid_eval_report.py fails a run when a suite's rate falls below its entry here by more than max(margin, 2 x the baseline's binomial standard error). Entries are keyed by suite, then by the full model ID that ran, so a new model generation starts with no baseline instead of being compared to the old one. Each run's job summary ends with a block built from that run: paste it under suites once its numbers look right. The margin is the entry's own margin if it sets one, else suite_margins for its suite, else the default margin: tool selection and M2 are big enough to hold 5 points, the 7-10 item vision layers and Layer D keep 0.15 (their standard-error term is wider anyway). must_pass_clusters lists, per suite, clusters where any single miss fails the run on any model, baseline or not: tool selection's controls are requests so plain that a miss means the harness or the system prompt is broken (tests/TOOL_SELECTION.md). The m2 entry also records the panel (toys, conditions, trials) and only compares against a run of the same panel, and so does the scenarios entry (tool surface and scenario ids, from paid-evals run 47831880987 on Dec 7 2026); a tool_selection entry with no panel was recorded on toolsets=bundle, loading=eager.",
   "margin": 0.15,
-  "suites": {}
+  "suite_margins": {
+    "tool_selection": 0.05,
+    "m2": 0.05
+  },
+  "must_pass_clusters": {
+    "tool_selection": ["controls"]
+  },
+  "suites": {
+    "layer_a": {
+      "claude-haiku-5-5": {
+        "rate": 0.7,
+        "n": 10
+      }
+    },
+    "layer_b": {
+      "claude-haiku-5-5": {
+        "rate": 0.7143,
+        "n": 7
+      }
+    },
+    "layer_c": {
+      "claude-haiku-5-5": {
+        "rate": 0.9,
+        "n": 10
+      }
+    },
+    "layer_d": {
+      "claude-haiku-5-5": {
+        "rate": 1.0,
+        "n": 20
+      }
+    },
+    "scenarios": {
+      "claude-haiku-5-5": {
+        "rate": 0.9667,
+        "n": 30,
+        "panel": "toolsets=bundle;scenarios=cantilever_fem,flange_bolt_circle,l_bracket,open_enclosure,plate_holes_fillet,spacer_drawing"
+      }
+    },
+    "tool_selection": {
+      "claude-haiku-5-5": {
+        "rate": 0.9683,
+        "n": 63
+      }
+    },
+    "m2": {
+      "claude-haiku-5-5": {
+        "rate": 0.9,
+        "n": 90,
+        "panel": "trials=5;bracket/partition,bracket/single,flange/partition,flange/single,kin_gearbox3/partition,kin_gearbox3/single,nslot4/partition,nslot4/single,nslot6/partition,nslot6/single,peg/partition,peg/single,tchain6/partition,tchain6/single,tchainu_r/partition,tchainu_r/single,twopin/partition,twopin/single"
+      }
+    }
+  }
 }

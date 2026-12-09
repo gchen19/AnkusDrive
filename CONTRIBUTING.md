@@ -81,10 +81,13 @@ specifically working on them:
 | `Test suite (hosted Windows, FreeCAD 1.1)` | hosted Windows | `pwsh tests\run_all.ps1` |
 | `Core install (hosted Windows, Python 3.x)` | hosted Windows | `pip install -e .`, then the MCP stdio boot |
 | `Heavy solver regressions` (lanes A–D) | hosted Linux amd64/arm64 + macOS, inside `ghcr.io/gchen19/ankusdrive-heavy` | `RUN_HEAVY_SOLVES=1 bash tests/run_all.sh` with the solvers installed; `tests/run_macos_heavy.sh` on a Mac |
+| `FreeCAD weekly / stable / 1.1.3 (AppImage, not required)` | hosted Linux; Thursdays, on demand, and on PRs that change the lane | `scripts/install-freecad-appimage.sh --appimage <FreeCAD AppImage>`, then `ANKUSDRIVE_EXPECT_FREECAD=any python3 tests/test_worker.py` (and `test_mating_dims.py`, `test_fillet_validation.py`, `test_reliability_scenarios.py`) |
 
 Every lane runs on a GitHub-hosted runner; the project uses no self-hosted machines
 (retired in #343). Branch protection requires the lint, secret-scan, hosted worker,
-hosted Linux and hosted Windows suites.
+hosted Linux and hosted Windows suites. The FreeCAD-weekly cells are left out on purpose: a broken FreeCAD
+weekly build must not block merges. The stable cell is also the only CI that runs FreeCAD 26.3, which the
+README lists as supported; see [Supported FreeCAD versions](README.md#supported-freecad-versions).
 
 Green CI is not "everything ran": a live test whose solver is absent SKIPs. What CI
 deliberately does **not** exercise, and what covers each gap instead, is listed in
@@ -102,11 +105,10 @@ Two separate mechanisms, and it is worth knowing which is which:
   them would re-introduce exactly the flakiness the split removed. They run on
   pushes to `main`, nightly, and on demand via `workflow_dispatch`.
 
-- **`Agent review` waits for a label.** Every PR gets an automated Claude review,
-  posted as one comment that is updated on each push. On a PR from outside the
-  maintainers it runs only after a maintainer adds `safe-to-review`, and a new push
-  removes the label again. Until then the check passes with a note saying it is
-  waiting. The review is advisory: a red result flags something for the maintainer
+- **`Agent review` skips fork PRs.** A maintainer's PR from a branch in this repo
+  gets an automated Claude review, posted as one comment that is updated on each
+  push. A PR from a fork gets no secrets, so the check passes with a note that it
+  was not reviewed, and a maintainer reads it by hand. The review is advisory: a red result flags something for the maintainer
   to look at, but it is not a required check and never approves a PR. A maintainer
   merges.
 
@@ -230,6 +232,14 @@ For the maintainer, recorded here so it is not folklore:
    API token to leak — then publishes `server.json` to the MCP Registry and builds
    `ankusdrive-X.Y.Z.mcpb`. Pushing a `vX.Y.Z` tag by hand still works the same way.
    `workflow_dispatch` with `target=testpypi` dry-runs the PyPI half.
+   **Before tagging, it checks the two lanes that never run on a PR:** the latest
+   completed `heavy-solves.yml` and `paid-evals.yml` runs on `main` must both have
+   succeeded (`scripts/release_gate.py`). If either is red, cancelled or missing,
+   nothing is tagged. Get the lane green (or re-run it), then run `release-tag.yml`
+   from the Actions tab on `main`. For an emergency release, dispatch it with
+   `skip_release_gate` checked and a `skip_reason`; the reason is written into the
+   run's log and summary. A `vX.Y.Z` tag pushed by hand goes straight to
+   `publish.yml` and is not gated.
 4. The GitHub release is created by that same run, with the changelog section as its
    notes and the `.mcpb` (plus its `.sha256`) attached. The changelog is the source; the
    release page is a copy of it, not a second draft. The run titles it `X.Y.Z` — add

@@ -50,10 +50,11 @@ _NAME_DIFFERS_OK = {
     "render_fem_results",            # calls "fem_field_surface" (#174), rasterizes host-side
     "granular_screen",               # public DFx screen → closed-form "granular_oracle" handler
     "visual_review",                 # calls "tessellate" (+ "get_object"), rasterizes host-side (#509)
+    "note_rationale",                # host-side note; calls "list_handles" only to check a handle
 }
 
 # Handlers intentionally NOT surfaced as an MCP tool (worker-internal only).
-_INTERNAL_HANDLERS = {"list_handles", "recompute_stress"}
+_INTERNAL_HANDLERS = {"recompute_stress"}   # list_handles: note_rationale checks a handle with it
 
 # Docstring ratchet: tools that predate the "document your return value" rule.
 # New tools are held to the standard (test_tools_document_return_value); these
@@ -683,8 +684,10 @@ def _encodingless_text_opens():
                     if fn.attr in ("read_text", "write_text"):
                         hit = not has_enc
                     elif fn.attr == "open":
+                        # os.open() returns a raw fd and never decodes: not a text open
+                        is_os = isinstance(fn.value, ast.Name) and fn.value.id == "os"
                         hit = (not has_enc and not _binary_mode(node)
-                               and not _is_pil_open(node))
+                               and not _is_pil_open(node) and not is_os)
                 if hit:
                     rel = f.relative_to(REPO).as_posix()
                     snippet = lines[node.lineno - 1].strip()
@@ -779,6 +782,42 @@ def test_mcp_dependency_is_ceiling_pinned():
     )
     for n, line in known.items():
         assert line in compat, f"_mcp_compat.py lost its mcp {n}.x import ({line!r})"
+
+
+# Test files no runner starts yet, each with its reason. Keep it short: an entry here
+# is a file whose assertions protect nothing until it is wired.
+_UNWIRED_TESTS: set[str] = set()   # a test file deliberately run nowhere; keep empty
+
+
+def test_every_test_file_is_started_by_a_runner():
+    """Every tests/test_*.py is named by a runner: run_all.sh, run_all.ps1, another
+    tests/*.sh, or a workflow under .github/workflows.
+
+    tests/test_cli.py and tests/test_warpage.py sat unreferenced (the latter named
+    only in heavy-solves.yml's paths filter), so their assertions ran nowhere while
+    every lane was green. A new test file has to be
+    wired (CONTRIBUTING.md); this makes forgetting it a red build instead of a
+    silent gap.
+    """
+    runners = [REPO / "tests" / "run_all.ps1", *sorted((REPO / "tests").glob("*.sh")),
+               *sorted((REPO / ".github" / "workflows").glob("*.yml"))]
+    # Comment lines and a workflow's `paths:` filter entries name files without
+    # running them (heavy-solves.yml listed test_warpage.py while nothing ran it).
+    not_a_run = re.compile(r"^\s*(#|-\s*[\"']?tests/)")
+    text = "\n".join(line for p in runners for line in p.read_text(encoding="utf-8").splitlines()
+                     if not not_a_run.match(line))
+    orphans = []
+    for f in sorted((REPO / "tests").glob("test_*.py")):
+        rel = f.relative_to(REPO).as_posix()
+        if rel in _UNWIRED_TESTS:
+            continue
+        if not re.search(rf"(?<![\w.]){re.escape(f.name)}\b", text):
+            orphans.append(rel)
+    assert not orphans, (
+        "these test files are started by no runner, so they never run in CI; add them to "
+        "tests/run_all.sh and tests/run_all.ps1 (or the workflow that owns them):\n  "
+        + "\n  ".join(orphans)
+    )
 
 
 # --- runner (mirrors tests/test_worker.py) ------------------------------------

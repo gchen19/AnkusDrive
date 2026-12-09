@@ -23,6 +23,14 @@ separately, so this file is the source and the release page is the copy.
 
 ## [Unreleased]
 
+0.6.0 is the release where AnkusDrive stops being lenient. It finishes the rename by
+deleting the DriftPin shims, turns arbitrary code execution off unless you ask for it,
+and makes a failed call leave nothing behind: the worker rolls it back, says what kind
+of failure it was, and a replay now checks the shapes each step built, not just the
+numbers it returned. It also runs on mcp 2.x and supports FreeCAD 26.3 alongside
+1.1.x. Three of these changes can break an existing setup; the paragraphs below say
+which and how to keep the old behaviour.
+
 0.6.0 deletes the DriftPin rename shims, as 0.5.0 promised. The old command, the
 `DRIFTPIN_*` environment variables, the old config file and the old solver directory
 are no longer read. Each of those now fails silently on a machine that never
@@ -30,6 +38,16 @@ migrated, so `ankusdrive doctor` names every one it finds and says how to move i
 The `DP_*` document properties are the exception and keep working: they live inside
 users' saved parts, and dropping them without a document migration would make an
 annotated part read back as a bare solid.
+
+0.6.0 also turns the `run_script` tool **off by default** for pip, pipx, uvx and clone
+installs, as the Claude Desktop extension already was. If your agent relies on it, set
+`ANKUSDRIVE_ALLOW_RUN_SCRIPT=true` in the MCP server's environment, or
+`allow_run_script = "true"` in `config.toml`, and restart the server.
+
+0.6.0 also sends renders as MCP image content instead of base64 text, so the model
+sees the picture and stops paying for a string it cannot read. A client or script that
+parses `png_base64` out of the JSON can set `ANKUSDRIVE_IMAGE_RESULTS=base64` to keep
+the old shape.
 
 ### Removed
 
@@ -44,6 +62,47 @@ annotated part read back as a bare solid.
 
 ### Changed
 
+- **A failed tool call says what kind of failure it was.** The error text keeps its
+  first line exactly as before (`Error executing tool <name>: <message>`) and adds a
+  last line of JSON, `{"error": {code, message, retryable, hint, tool, type}}`, on
+  both SDK lines. `code` is one of a fixed list in `ankusdrive/tool_errors.py`
+  (`invalid_arguments`, `invalid_value`, `unknown_handle`, `no_document`,
+  `geometry_failed`, `outcome_unknown`, `worker_unavailable`, `workspace_pool_full`
+  and others), `retryable` is true only when the same call may succeed if sent again,
+  and `hint` names the AnkusDrive tool to use next. A call the worker rolled back says
+  `rolled_back: true`, so the agent knows the model is as it was. A FreeCAD that
+  cannot be launched now reads as `worker_unavailable` rather than a bare
+  `FileNotFoundError`. The session journal records the code as `error_code` on each
+  failed call, and the release ledger carries it. Tool descriptions are unchanged.
+  (review item 11)
+- **Renders come back as images, not base64 text.** `render_view`, `render_views`,
+  `render_fem_results`, `render_photoreal` and `render_job` used to put each PNG in
+  the JSON as `png_base64`, which the model paid for in full as text it could not
+  look at (tens of thousands of characters for a 512x512 preview). Each PNG now goes
+  back as an MCP image content block, after a text block holding the same JSON with
+  `png_base64` replaced by `image`, the PNG's position among the image blocks
+  (`render_views` numbers one per view). Results without a PNG are unchanged. Set
+  `ANKUSDRIVE_IMAGE_RESULTS=base64` (or `image_results = "base64"` in `config.toml`)
+  to get the old JSON back; any other value stops the server from starting. The
+  Python functions and the session journal still carry `png_base64`, and the
+  journal's `result_digest` is over the PNG the client received. `setup_status` and
+  `ankusdrive doctor` report the mode. (review item 10)
+- **`run_script` is off unless you turn it on, in every install.** An unset
+  `ANKUSDRIVE_ALLOW_RUN_SCRIPT` used to mean allowed for pip, pipx, uvx and clone
+  installs. It now means off, so the tool is not offered and the worker refuses agent
+  code. The tool runs arbitrary Python with full file and process access, so a single
+  prompt-injected instruction could use it; FreeCAD's Addons "AI Agents" rules also
+  expect code execution to be opt-in. `true`/`false` behave as before, a typo still
+  stops the server from starting, and `setup_status` and `ankusdrive doctor` say how to
+  turn it on. Your own `ankusdrive run script.py`, feature templates and other
+  package-internal callers are not affected. A session transcript that used
+  `run_script` now needs the switch on to replay that step, and says so
+  ([#378](https://github.com/gchen19/AnkusDrive/issues/378)).
+- **`strict=True` failures no longer keep the degenerate object.** `boolean_op`,
+  `pocket` and `hole` used to leave the object they built in the document "for
+  inspection" when strict raised; it is now rolled back with the rest of the failed
+  call, so the document matches the session record. The error still carries the
+  volumes; to look at the degenerate result, repeat the call without `strict`.
 - `ankusdrive doctor` reports, as `IGNORED`, each `DRIFTPIN_*` variable still set,
   a pre-rename config file, a pre-rename solver directory that still exists, and a
   `driftpin` command still on `PATH`, each with its fix. `--json` carries them under
@@ -61,6 +120,258 @@ annotated part read back as a bare solid.
   2.x, sync tools run in a worker thread, so calls to different workspaces now
   execute at the same time instead of one after another
   ([#516](https://github.com/gchen19/AnkusDrive/issues/516)).
+- **A plain plate is no longer refused by `sheet_unfold`.** A constant-thickness solid
+  the sheet tools did not build is developed from its solid and labelled
+  `source: "recovered_from_solid"`; only a solid with no planar face is still
+  "not a sheet-metal part" ([#497](https://github.com/gchen19/AnkusDrive/issues/497)).
+- **A release is not tagged while the slow lanes are red.** `release-tag.yml` now
+  checks the latest completed `heavy-solves.yml` and `paid-evals.yml` runs on main
+  and tags only if both succeeded. Re-run it from the Actions tab once they are
+  green; `skip_release_gate` with a `skip_reason` overrides it, and the reason is
+  logged.
+- **The weekly paid evals gate harder.** Tool selection and M2 may drop 5 points
+  from their baseline instead of 15 (tool selection at 96.8% now fails at 90%; it
+  used to pass down to ~82%), never less than two standard errors of a run that
+  size. Any miss in tool selection's `controls` cluster fails the run. The suites
+  now run one after another instead of in parallel.
+
+### Added
+
+- **FreeCAD 26.3 is supported.** 1.1.x stays the reference version and runs the full
+  suite on every PR; 26.3 is supported and tested weekly from the Linux AppImage in
+  the new `freecad-weekly.yml` lane, alongside the 27.1 development builds (tested,
+  not supported) and a 1.1.3 control. Windows and macOS on 26.3 are not tested yet,
+  and 1.0 and older are not supported. The README has a supported-versions table. When
+  several FreeCADs are installed, auto-discovery picks the newest; set
+  `ANKUSDRIVE_FREECADCMD` to pin one
+  ([#553](https://github.com/gchen19/AnkusDrive/pull/553),
+  [#554](https://github.com/gchen19/AnkusDrive/pull/554)).
+- **`visual_review`: an opt-in second opinion from Claude's vision.** It renders the
+  standard views of a part and asks an independent Claude vision model, through the
+  Anthropic API, whether they match the stated intent or the part's `declare_intent`
+  contract, and returns `{matches_intent, confidence, observed_features,
+  discrepancies, notes}` with the model and token usage. It is advisory and does not
+  replace the geometric gates. It is off by default and sends nothing until you
+  install the `review` extra and set `ANKUSDRIVE_VISUAL_REVIEW=1` plus an Anthropic
+  key; PRIVACY.md says what is sent
+  ([#509](https://github.com/gchen19/AnkusDrive/issues/509),
+  [#513](https://github.com/gchen19/AnkusDrive/pull/513)).
+
+- **A transcript can say why each step was made.** `note_rationale(rationale,
+  req_ids=None, handle=None)` records the agent's reason for the change it is about
+  to make and the requirements it serves. The journal attaches it to the next
+  successful model change in that workspace as `rationale: {text, req_ids,
+  noted_at}`; reads, plumbing and failed calls leave it waiting. The exported script
+  prints it as `# Why:` and `# Requirements:` comments above that step, and both
+  ledgers (the on-disk journal's and the one saved in a `.FCStd`) carry it. A note
+  with `handle` is about an existing object and stays where it was made. It is one
+  tool in the `intent` family, not optional arguments on every mutating tool: those
+  would have added about 18k characters to the Claude Desktop bundle's tool list
+  (over its budget) and about 35k to a full install. `ANKUSDRIVE_JOURNAL_REDACT`
+  hashes the text and the ids.
+
+- **A replay now fails when a step builds a different shape.** After each mutating
+  call that succeeds, the worker fingerprints every shape the call built or changed:
+  solid, shell, face, edge and vertex counts, volume, area, edge length, and a hash of
+  the vertex positions. The journal keeps the fingerprints on the call's entry, and an
+  exported script checks them with `s.geometry(...)` right after the call. A box
+  moved, a hole drilled somewhere else, or a bar rebuilt in other proportions at the
+  same volume used to pass a replay, because it compared only the numbers a tool
+  returned. Tool results are unchanged: the fingerprints travel beside them. Both
+  ledgers carry a `geometry_digest` per call. `ANKUSDRIVE_GEOMETRY_FINGERPRINT=0`
+  records without them [#543](https://github.com/gchen19/AnkusDrive/pull/543).
+
+- **A dollar cap on the paid evals.** `paid-evals.yml` stops a run once it has
+  billed `spend_cap_usd` (default $5) at list price, metered per API call in
+  `orchestration/spend_cap.py` (`ANKUSDRIVE_SPEND_CAP_USD`), so an `opus` dispatch
+  can no longer bill ~40x the weekly run unnoticed. Tool selection's trials per case
+  (`TOOL_SELECTION_TRIALS`) and toolsets are now dispatch inputs; the defaults are
+  unchanged.
+
+- **`open_document` imports STEP, IGES and BREP.** It used to open FreeCAD documents
+  only; a STEP file died inside FreeCAD with "Invalid project file ... iostream
+  error". An import keeps the assembly structure (one `App::Part` per level, one
+  named leaf per part) and the reply gains an `imported` summary; the object listing
+  is capped at `max_objects`, because a real assembly holds thousands. STL is
+  refused by name ([#498](https://github.com/gchen19/AnkusDrive/issues/498)).
+- **The sheet tools work on parts they did not build.** `sheet_unfold`,
+  `sheet_flat_export` and `sheet_check` used to refuse any handle that did not come
+  from `sheet_base`. A FreeCAD SheetMetal-addon body or an imported bracket is now
+  developed from its solid: one skin is walked plane-bend-plane and unbent by rigid
+  motions, so mitres, reliefs, slots and holes survive, and non-circular cut-outs
+  reach the DXF. The addon's stored thickness and K-factor are read off the document
+  without importing the addon. Each result carries `volume_gate` — at K = 0.5
+  unfolding conserves volume, so the flat must hold the solid's material — and a
+  part that fails it is reported, not developed quietly. All 12 sheet-metal parts of
+  the OCP Discovery enclosure develop with a volume error under 0.06 %
+  ([#497](https://github.com/gchen19/AnkusDrive/issues/497)).
+- **A2plus assemblies open as assemblies.** A2plus keeps loose parts and constraint
+  objects with no container, so no assembly tool could take one. `open_document`
+  now groups the placed parts under a view container (in the open document only),
+  reports it as `a2plus`, names the parts whose cached shape is invalid, and
+  `bom_extract` identifies each part by the file it was imported from
+  ([#497](https://github.com/gchen19/AnkusDrive/issues/497)).
+- **Opt-in third-party fixtures.** `scripts/fetch-ocp-fixtures.sh` fetches two pinned,
+  MIT-licensed Open Compute Project designs into a cache outside the repo; the tests
+  that use them skip when it is absent. See
+  [`docs/OCP_FIXTURES.md`](docs/OCP_FIXTURES.md)
+  ([#497](https://github.com/gchen19/AnkusDrive/issues/497),
+  [#498](https://github.com/gchen19/AnkusDrive/issues/498)).
+- **Formal journal mode for design reviews.** `ANKUSDRIVE_JOURNAL_FORMAL=1` (or
+  `journal_formal = true`), with `ANKUSDRIVE_JOURNAL_DIR`, makes the durable journal a
+  record a review can cite: retention never deletes a session (by default ~50 MCP
+  client restarts erased the history), every line is fsync'd, and a call the journal
+  cannot record is refused before it runs — or, if the write fails after it ran, its
+  result carries `journal_error` and the entry is written first once the journal
+  recovers. `setup_status` / `ankusdrive doctor` report the journal's mode. The
+  default journal behaves as before.
+- **More reproducibility inputs in the record.** Each file a call opens
+  (`open_document`, an `add_part` part file, an `stl_path`, …) is journaled with the
+  SHA-256 of its content and listed with it under the transcript's Prerequisites; the
+  environment header names the AnkusDrive git commit and a dirty flag when running
+  from a clone; the worker's `version` (and its ready line, so the journal's worker
+  line) reports the OCCT kernel FreeCAD links, which provenance drift now compares.
+- **Recovered flat patterns are checked against the SheetMetal addon's own
+  unfolder.** The addon unfolds 7 of the 12 Discovery parts headless; on those,
+  blank area, flat size, outline length and every opening agree with
+  `sheet_unfold`. It produces nothing for the other five, and on three parts it
+  splits bend lines where AnkusDrive draws one. The addon's numbers are recorded in
+  `tests/fixtures/`; AnkusDrive still does not import the addon
+  ([#530](https://github.com/gchen19/AnkusDrive/issues/530)).
+
+### Fixed
+
+- **FEM solver setup works on FreeCAD 26.3.** 26.3 made CalculiX's geometric and
+  material nonlinearity settings booleans, so every write of `"linear"` or
+  `"nonlinear"` raised. Solver settings now accept either form on either version. The
+  TechDraw template lookup also finds the 27.1 dev layout, and its error lists what it
+  found ([#554](https://github.com/gchen19/AnkusDrive/pull/554)).
+
+- **`interference_check` with `budget_s=0` checks nothing, on Windows too.** The
+  budget was compared with a strict `>` on the wall clock, which on Windows ticks
+  about every 16 ms, so a zero budget could read as "0.0 s spent, not over" and run
+  one boolean before stopping. It now uses the monotonic clock and stops once the
+  budget is reached.
+- **A timed-out worker call no longer leaves the workspace answering the wrong
+  question.** On a timeout the reader thread stayed blocked on the worker's stdout and
+  the worker kept computing, so the next call could receive the late reply (`id
+  mismatch`) while the leaked thread swallowed its own; both operations had run in
+  FreeCAD but were journaled as failed, and the replay commented them out. Now a
+  timeout, an out-of-turn reply or junk on stdout kills the worker's process tree and
+  raises `WorkerTimeout` / `WorkerDesync` (subclasses of `WorkerDied`; the timeout is
+  also a `TimeoutError`), whose message says the call's outcome is unknown and the
+  workspace's documents are lost. The server drops that worker and the next call
+  spawns a fresh one. The journal records such a call as `ok: null` with
+  `outcome: "unknown"` (the only schema addition; absent on every other call) against
+  the worker it killed; `session_transcript` / `journal_export` flag it as a GAP in
+  the script header and at the step (new `outcome_unknown` key), and an attached
+  `.FCStd` record lists it in `scope.outcome_unknown` / `outcome_unknown_earlier`.
+- **The idle reaper killed workspaces in the middle of a call.** Idle time was counted
+  from the start of the last call, so a call longer than `ANKUSDRIVE_WORKSPACE_IDLE_S`
+  (900 s; `open_document` allows 7200 s) was reaped when another workspace spawned. A
+  workspace with a call in flight is never reaped now, and idle time counts from the
+  end of the last call.
+- **Concurrent calls to one workspace were journaled in the wrong order.** `seq` was
+  assigned when a tool call started, but calls queue on the worker afterwards, so two
+  overlapping calls could be recorded, exported and replayed in the reverse of the
+  order the worker ran them. `seq` is now taken when the call's first request holds
+  the worker's call lock; sequential sessions number exactly as before.
+  `tests/test_mcp_concurrency.py`, which guards this area, now runs in `run_all.sh`,
+  `run_all.ps1` and (its FreeCAD-free fake-worker tier) the fast checks.
+- **A failed call no longer leaves half its work behind.** Handlers raise wherever
+  they find a problem, often after they have already added an object, registered a
+  handle and hidden its inputs: `boolean_op(strict=True)` raised with its Cut built
+  and both operands hidden, `pocket`/`hole` strict with the feature in the Body as
+  its Tip. The journal, `session_transcript` and the provenance a saved `.FCStd`
+  carries all leave a failed call out of the record, so the next call built on state
+  the record never mentions, and a replay built a different part. The worker now
+  rolls back every failed call that can change a document: objects it created,
+  documents it opened, Body tips, visibility, the active document, and the handle
+  registry with its counters, so the next handle is the one a replay hands out. The
+  error says what was undone, in its message (the text the journal records) and as
+  `rolled_back` on `WorkerError`. Read-only tools and the document/transaction
+  plumbing are not snapshotted; a rollback inside `transaction_open` is part of the
+  transaction, so `transaction_abort` still restores the state at its open.
+- **A boolean the kernel could not compute is an error, not `volume: 0`.** FreeCAD
+  records a failed recompute on the object's `State` and `recompute()` does not
+  raise, so a fuse or common that failed returned `{volume: 0, removed_volume:
+  <base>}` with no warning. A call whose newly created shape-bearing object is left
+  `Invalid` now fails with `RecomputeFailed`, naming the object, its State and
+  FreeCAD's message (`failed_objects` on `WorkerError`), and is rolled back. Sketches
+  are exempt (a conflicting constraint is reported by `close_sketch`), as is
+  `run_script`.
+- **The provenance header recorded `run_script_allowed` backwards.** It read
+  `bool(ANKUSDRIVE_ALLOW_RUN_SCRIPT)`, so a default install (code execution on)
+  recorded `False` and `ANKUSDRIVE_ALLOW_RUN_SCRIPT=false` recorded `True`, and
+  `allow_run_script` in config.toml was ignored. It now uses the same resolution as
+  the server's switch; an invalid value records `null` plus `run_script_error`.
+- **`dfm_check` on an assembly answers instead of timing out.** An assembly handle's
+  shape is a compound of every placed part, and the screen runs three booleans per
+  face against the whole of it: 23 s per face on the 52-part, 11,123-face OCP
+  Discovery enclosure, so the call never returned. The handle is now refused at
+  once, naming the assembly and the parts to pass one at a time, each with its own
+  `pull_axis` and `process`. A container holding exactly one part is screened as that
+  part. `moldability_check` and `optics_moldability_check` share the per-face
+  routine and refuse the same way ([#529](https://github.com/gchen19/AnkusDrive/issues/529)).
+- **`interference_check` moved directly placed parts twice.** A part held directly by
+  an assembly (not through a Link) had its placement applied on top of a shape that
+  already carried it. Every instance of an imported assembly is placed that way: four
+  identical packages rotated 180° all landed on one spot and were reported as
+  clashing, and real clashes were missed. The same double placement is fixed in the
+  requirements gate's mass and centre-of-gravity roll-up
+  ([#498](https://github.com/gchen19/AnkusDrive/issues/498)).
+- **`interference_check` ran one boolean per pair of parts.** On a 3,773-part board
+  that is 7.1 million booleans and never finished. Pairs whose bounding boxes do not
+  overlap are now skipped, and the same board takes about a second. Each hit also
+  carries the parts' labels ([#498](https://github.com/gchen19/AnkusDrive/issues/498)).
+- **`interference_check` never finished inside a housing.** A housing's box encloses
+  every part in it, so the box filter kept 29,600 pairs on the 7,060-part Evenstar
+  unit and the call was stopped at 3 hours. A pair whose surfaces cannot meet now
+  costs no boolean, and a large part takes its small neighbours a group at a time:
+  the same assembly completes in 54 minutes with the same volumes. New `budget_s`
+  stops after about that many seconds and returns `{hits, complete, pairs_checked,
+  pairs_remaining, untested, ...}`, where `untested` names the pairs whose boolean
+  failed ([#528](https://github.com/gchen19/AnkusDrive/issues/528)).
+- **`bom_extract` gave an imported assembly one row per instance.** An importer makes
+  an object per placement; congruent instances now share a row
+  ([#498](https://github.com/gchen19/AnkusDrive/issues/498)).
+- **`release_package` returned `ok: true` even when its own verification failed.**
+  `ok` was a constant next to a `verify` block that could say the opposite. It is
+  now true only when the gate passes AND the written package verifies, with the
+  failure in `problems`. The package is also staged in a directory beside `out_dir`,
+  verified there, and only then published: a new `out_dir` is one rename, an existing
+  one has its files replaced with the manifest last, and a failure rolls back, so a
+  crash or a failed check no longer leaves a half-written release in `out_dir`. New
+  result keys: `committed` (whether `out_dir` now holds the new package) and
+  `document_changes`.
+- **A release into a directory holding an earlier release's files passed.**
+  `verify_package` checked only the files the manifest lists, so last revision's
+  drawing, or a kind this release no longer ships, sat in the package looking like
+  part of it. `verify_package` now reports such files as `unlisted` and fails, and
+  `release_package` refuses an `out_dir` that already holds any, writing nothing
+  (`unlisted_files`). Re-releasing the same item and revision into its own directory
+  still works; otherwise release into a new or empty directory.
+- **The ECO title-block stamp was an unrecorded edit to the open document.**
+  `release_package` stamps the ECO into the live title block, so the source print
+  agrees with the one shipped, but it neither saved nor reported the edit. The stamp
+  stays, still unsaved, and `document_changes` now lists each one (`document`,
+  `page`, `field`, `before`, `after`, `saved: false`); `save_document` persists it.
+  It is kept out of the manifest, so a re-release stays byte-identical. The manifest
+  is now written with `\n` line endings on every platform (Windows wrote `\r\n`).
+- **Two workspaces could hand out the same part number, and a crash could empty
+  `items.json`.** `items_new`, `lifecycle_transition`, `lifecycle_apply_change`,
+  `family_materialize` and `scaffold_project` rewrote the registry with a plain
+  read-modify-write: two worker processes allocating at once both read the same
+  counter, and a write cut short left a truncated file. Every registry write now runs
+  under an advisory cross-process lock (`items.json.lock` beside the registry,
+  released by the OS if its holder dies; waits up to 30 s, then fails naming the
+  lock) and is written atomically (temp file in the same directory, fsync,
+  `os.replace`), through the new FreeCAD-free `ankusdrive/atomic_io.py`.
+  `family_materialize` holds the lock for the whole family build. `assembly_lock`,
+  `project_resolve_manifest`, and the `out` files of `eco_create` and
+  `baseline_create` are written atomically too. The lock file is left in place, so
+  add `*.json.lock` to a project's `.gitignore`. Registries written on Windows now
+  use `\n` line endings, like everywhere else.
 
 ### Kept
 

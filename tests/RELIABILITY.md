@@ -184,9 +184,11 @@ Don't run it on every commit. Run it on every renderer change.
 `.github/workflows/paid-evals.yml` runs Layers A-D, the tool-selection eval and a
 fixed M2 panel every Monday at 09:00 UTC on the current Haiku, and on demand from
 the Actions tab (`workflow_dispatch` takes the suites, the model, the M2 toys and
-the M2 trial count). It needs an `ANTHROPIC_API_KEY` repository secret. A free
-preflight probes the key against the models endpoint and stops the run before any
-paid call if the key is missing or rejected.
+trial count, the tool-selection trials per case and toolsets, and the spend cap).
+It needs an `ANTHROPIC_API_KEY` repository secret. A free preflight probes the key
+against the models endpoint and stops the run before any paid call if the key is
+missing or rejected. The suites run one after another, cheapest first (tool
+selection, Layers A-D, M2), so the spend cap below sees the whole run.
 
 Each job runs on a fresh runner, so every answer is a new API call and nothing is
 graded from a stale cache. Layer A is graded by the judge
@@ -198,9 +200,17 @@ the run's summary, and it is the only gate:
 
 - **Red** when a suite crashed before writing its report, or its pass rate fell
   below `tests/paid_eval_baseline.json` by more than the allowed drop:
-  `max(margin, 2 × standard error of the baseline rate)`. The default margin is
-  0.15. An entry can set its own. The standard-error term keeps ordinary sampling
-  noise on the 7- and 10-item layers from going red.
+  `max(margin, 2 × standard error)`, the standard error of a run of this run's
+  size at the baseline rate (clipped off 0 and 1, so a 100% baseline still has
+  one). Margins are per suite: 0.05 for tool selection and M2 (`suite_margins`),
+  the default 0.15 for Layers A-D; an entry can set its own. The standard-error
+  term keeps ordinary sampling noise on the 7- and 10-item layers from going red,
+  and on the larger suites the margin decides: tool selection at 96.8% now goes
+  red at 90%, where the flat 0.15 let it fall to about 82%.
+- **Red** on any miss in a must-pass cluster (`must_pass_clusters`; today tool
+  selection's `controls`), on any model and with or without a baseline: those
+  requests are plain enough that a miss means the harness or prompt is broken.
+- **Red** when the spend cap stopped a suite or kept it from starting (below).
 - **Not red** when a harness misses its own bar (Layer A's 70% and so on). The
   exit code is logged as a warning and the number is in the table.
 - **No baseline yet**, a new model ID, or a different M2 panel: reported and
@@ -220,6 +230,7 @@ rounds' token counts:
 | Layers A-C | 27 single-image calls | under $0.02 |
 | Layer A judge (Opus) | 10 short text calls | ~$0.10-0.20 |
 | Layer D | 4 tasks × 5 trials, cached tool block | ~$0.05-0.10 |
+| Scenario panel (opt-in, not in `all`) | 6 scenarios × 5 trials, ~10-25 turns each, cached ~31k-token tool block | ~$0.20-0.50 |
 | Tool selection (`bundle`) | 63 cases, cached tool blocks | ~$0.10 |
 | M2 panel | 9 toys × 2 conditions × 5 trials = 90 agent runs | ~$0.90-1.50 |
 | **Total** | | **~$1-3 a week** |
@@ -229,6 +240,18 @@ The M2 figure scales the billed Haiku 4.5 rounds in
 a tenth of the price. Every run's summary has the real figure, so check the first
 one against this table. A manual run on `sonnet` costs about 20× as much, and on
 `opus` about 40×.
+
+**Spend cap.** `spend_cap_usd` (default $5) bounds the whole run. With
+`ANKUSDRIVE_SPEND_CAP_USD` set, `orchestration/spend_cap.py` costs every billed
+response at list price as it arrives (the hook is in `claude_models.usage_dict`,
+which every harness reads usage through) and adds it to a ledger the jobs hand
+on to each other. The call that crosses the cap ends that harness with exit
+code 3, later suites are not started, and the summary names the cap. A Haiku
+week fits with headroom; an `opus` or `sonnet` dispatch reaches $5 before M2
+starts, so raise the cap on the dispatch when you mean to pay for that. The
+`toolsets=all` tool-selection run is undercounted on Haiku (its ~128k-token
+block is past Haiku 5.5's 100K-token price tier, which `PRICING` does not
+model); the workflow header has the per-option cost of more trials or `all`.
 
 ---
 
@@ -296,6 +319,46 @@ Same gating as B/C: real runs need `RUN_RELIABILITY=1` + `ANTHROPIC_API_KEY`; th
 scripted `ScriptedClient` path runs free as the harness self-test / grader
 negative-control. Multi-trial (pass *rate*, not pass/fail) × multi-model
 (haiku/sonnet/opus), with per-miss tool-trace + oracle-reason capture.
+
+### Scenario panel — harder parts on the real tool surface (`tests/test_reliability_scenarios.py`)
+
+**Built December 2026 (review item 9); no paid run yet, so no baseline.** Layer D
+sits at 100% because it is too easy: four simple parts and a hand-written list of
+nine tools dispatched straight to the worker, so a change to the server's own tool
+descriptions, schemas or errors never reaches it. The scenario panel asks for six
+parts a user would ask for, in a user's words, and hands the model the server's
+real `tools/list`:
+
+| Scenario | Asks for | Graded on |
+|---|---|---|
+| `plate_holes_fillet` | 80×60×8 plate, 4× Ø6.6 holes 10 mm in, R5 vertical corners | size, hole positions, 4 R5 faces, volume |
+| `flange_bolt_circle` | Ø100×12 disc, Ø40 bore, 6× Ø9 on a Ø75 bolt circle | size, bore on axis, 6 holes at r 37.5 and 60° apart, volume |
+| `l_bracket` | 6 mm L-bracket, 60×40 base, 50 tall, 2× Ø8 base holes | one solid, size, hole positions, volume |
+| `open_enclosure` | 60×40×30 box, 2 mm walls and floor, open top, Ø10 drain | size, drain position, volume |
+| `spacer_drawing` | 60×40×10 spacer with Ø12 hole, 3-view drawing, dimensions, DXF | the part, ≥3 views, ≥2 dimensions, a DXF file written |
+| `cantilever_fem` | 120×12×8 steel bar, fixed at x=0, 50 N down at the tip, static FEM | max displacement within 15% of beam theory (0.268 mm) |
+
+- **Real surface.** Each trial starts `python -m ankusdrive mcp` over stdio
+  (`orchestration/mcp_stdio.py`) with the Claude Desktop bundle's families (core,
+  drawings, fem: 114 tools with `run_script` off) and sends every call through it.
+  `SCENARIO_TOOLSETS=all` offers every family instead, which is a different panel.
+- **Graded by geometry.** The checkers (`tests/reliability_scenarios.py`) look at
+  every solid in the document through the server's inspection tools and pass if
+  any one is the part, measured from its own bounding box, so names, placement and
+  the tools chosen don't matter. Tolerances: 0.3 mm on positions, 0.5% on volume.
+- **Free tier, every CI run.** Each scenario has a correct reference build and a
+  wrong one (a hole size, the bolt circle, the height, the wall, a missing export,
+  double the load). Both are replayed through the same agent loop and server the
+  paid run uses, with no model: the correct one must pass its checker and the wrong
+  one must fail it. Static and server checks also run in Fast checks.
+- **Paid tier.** `RUN_RELIABILITY=1`, `ANKUSDRIVE_MODELS` (default haiku),
+  `ANKUSDRIVE_TRIALS` (default 5), `SCENARIOS` to pick a subset. Up to 40 turns a
+  trial. Writes `tests/reliability_cache/report_scenarios.json` after every trial,
+  so a run the spend cap stops keeps what it paid for.
+- **In the scheduled workflow** it is the `scenarios` suite, run in the reliability
+  job after Layer D. It is **opt-in**: `all` leaves it out, so the weekly bill is
+  unchanged until it is named in `suites` on a dispatch. Once a calibration run has
+  set its baseline, add it to `all` to run it weekly.
 
 ---
 

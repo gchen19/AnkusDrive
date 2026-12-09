@@ -353,9 +353,14 @@ def scaffold(base_dir, name, components=None, instances=None,
     for item_id, rec in (items or {}).items():
         _items.new_item(reg, item_id, files=(rec or {}).get("files"),
                         metadata=(rec or {}).get("metadata"))
+    # Every sidecar is written atomically (temp + fsync + os.replace), and the
+    # registry under its cross-process lock: scaffolding over a live project must
+    # not interleave with another workspace's items_new, and a crash must not leave
+    # a truncated items.json — the part-number source of truth (atomic_io.py).
+    from ankusdrive import atomic_io
     reg_path = os.path.join(base_dir, proj["registry"])
-    with open(reg_path, "w", encoding="utf-8") as f:
-        json.dump(reg, f, indent=2, sort_keys=True)
+    with atomic_io.file_lock(reg_path):
+        atomic_io.atomic_write_json(reg_path, reg, indent=2, sort_keys=True)
 
     # seed assembly manifest (the ICD merge_assembly consumes)
     manifest = {
@@ -368,12 +373,10 @@ def scaffold(base_dir, name, components=None, instances=None,
     if shared_parameters:
         manifest["shared_parameters"] = shared_parameters
     mani_path = os.path.join(base_dir, proj["manifest"])
-    with open(mani_path, "w", encoding="utf-8") as f:
-        json.dump(manifest, f, indent=2)
+    atomic_io.atomic_write_json(mani_path, manifest, indent=2)
 
     proj_path = os.path.join(base_dir, "project.json")
-    with open(proj_path, "w", encoding="utf-8") as f:
-        json.dump(proj, f, indent=2, sort_keys=True)
+    atomic_io.atomic_write_json(proj_path, proj, indent=2, sort_keys=True)
 
     return {
         "project_file": proj_path,

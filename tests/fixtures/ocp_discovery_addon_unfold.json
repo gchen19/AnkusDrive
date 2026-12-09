@@ -1,0 +1,240 @@
+{
+ "_about": "Flat patterns produced by the FreeCAD SheetMetal addon's own unfolder (SheetMetalUnfolder.getUnfold, K=0.5 'ansi') for the 12 OCP Discovery enclosure parts. Regenerate with scripts/addon-unfold-reference.py. Issue #530.",
+ "addon": {
+  "repo": "https://github.com/shaise/FreeCAD_SheetMetal",
+  "commit": "fdb37c3",
+  "version": "0.8.30",
+  "license": "LGPL-2.1-or-later"
+ },
+ "freecad": "1.1.0",
+ "discovery_commit": "08f154a",
+ "k_factor": 0.5,
+ "k_standard": "ansi",
+ "parts": {
+  "Back_wall": {
+   "unfolded": false,
+   "root_faces_tried": [
+    12,
+    11,
+    44,
+    48,
+    40,
+    47
+   ],
+   "error": "Sheet thickness invalid for this face (addon error 13)",
+   "source_volume_mm3": 338612.607
+  },
+  "Bottom": {
+   "unfolded": true,
+   "root_face": 11,
+   "blank_area_mm2": 263031.659581,
+   "outer_perimeter_mm": 3042.315,
+   "openings": 12,
+   "opening_perimeter_mm": 233.7345,
+   "flat_size_mm": [
+    285.754,
+    1051.408
+   ],
+   "fold_edge_lengths_mm": [
+    51.45,
+    51.45,
+    51.45,
+    51.45,
+    177.9,
+    177.9,
+    545.8,
+    545.8
+   ],
+   "flat_solid_volume_mm3": 789094.979,
+   "flat_solid_valid": true,
+   "source_volume_mm3": 789094.979
+  },
+  "Door_metalsheet": {
+   "unfolded": true,
+   "root_face": 22,
+   "blank_area_mm2": 170800.997045,
+   "outer_perimeter_mm": 1815.8531,
+   "openings": 55,
+   "opening_perimeter_mm": 1255.3487,
+   "flat_size_mm": [
+    273.6467,
+    645.9956
+   ],
+   "fold_edge_lengths_mm": [
+    232.8,
+    232.8,
+    232.9,
+    232.9,
+    594.8,
+    595.0,
+    595.0
+   ],
+   "flat_solid_volume_mm3": 256201.496,
+   "flat_solid_valid": true,
+   "source_volume_mm3": 256201.496
+  },
+  "Horizontal_support_busbar": {
+   "unfolded": true,
+   "root_face": 18,
+   "blank_area_mm2": 17298.52459,
+   "outer_perimeter_mm": 748.9673,
+   "openings": 1,
+   "opening_perimeter_mm": 19.4779,
+   "flat_size_mm": [
+    82.5836,
+    237.9
+   ],
+   "fold_edge_lengths_mm": [
+    233.0,
+    233.0
+   ],
+   "flat_solid_volume_mm3": 51895.574,
+   "flat_solid_valid": true,
+   "source_volume_mm3": 51895.574
+  },
+  "PSU_Support": {
+   "unfolded": true,
+   "root_face": 12,
+   "blank_area_mm2": 65531.57598,
+   "outer_perimeter_mm": 1321.9734,
+   "openings": 9,
+   "opening_perimeter_mm": 568.6283,
+   "flat_size_mm": [
+    262.2489,
+    362.4248
+   ],
+   "fold_edge_lengths_mm": [
+    8.0,
+    8.0,
+    8.0,
+    8.46,
+    225.0,
+    225.0,
+    225.0,
+    225.0
+   ],
+   "flat_solid_volume_mm3": 98289.26,
+   "flat_solid_valid": false,
+   "source_volume_mm3": 98297.364
+  },
+  "Side_wall": {
+   "unfolded": true,
+   "root_face": 11,
+   "blank_area_mm2": 353177.996431,
+   "outer_perimeter_mm": 2409.8053,
+   "openings": 5,
+   "opening_perimeter_mm": 292.7876,
+   "flat_size_mm": [
+    590.7115,
+    606.0832
+   ],
+   "fold_edge_lengths_mm": [
+    537.8,
+    537.8,
+    552.0,
+    552.0
+   ],
+   "flat_solid_volume_mm3": 706355.993,
+   "flat_solid_valid": true,
+   "source_volume_mm3": 706355.993
+  },
+  "Top": {
+   "unfolded": true,
+   "root_face": 11,
+   "blank_area_mm2": 266834.1471,
+   "outer_perimeter_mm": 2974.6071,
+   "openings": 1,
+   "opening_perimeter_mm": 18.8496,
+   "flat_size_mm": [
+    285.754,
+    1052.408
+   ],
+   "fold_edge_lengths_mm": [
+    177.9,
+    177.9,
+    177.9,
+    177.9,
+    545.8,
+    545.8
+   ],
+   "flat_solid_volume_mm3": 800502.441,
+   "flat_solid_valid": true,
+   "source_volume_mm3": 800502.441
+  },
+  "support_power_board_sheet": {
+   "unfolded": true,
+   "root_face": 8,
+   "blank_area_mm2": 25320.836179,
+   "outer_perimeter_mm": 641.4248,
+   "openings": 12,
+   "opening_perimeter_mm": 453.1221,
+   "flat_size_mm": [
+    160.0,
+    160.7124
+   ],
+   "fold_edge_lengths_mm": [
+    20.0,
+    20.0,
+    20.0,
+    20.0,
+    90.0,
+    90.0
+   ],
+   "flat_solid_volume_mm3": 25320.836,
+   "flat_solid_valid": true,
+   "source_volume_mm3": 25320.836
+  },
+  "wall_back_left": {
+   "unfolded": false,
+   "root_faces_tried": [
+    6,
+    8,
+    101,
+    108,
+    46,
+    49
+   ],
+   "error": "Sheet thickness invalid for this face (addon error 13)",
+   "source_volume_mm3": 344346.914
+  },
+  "wall_back_right": {
+   "unfolded": false,
+   "root_faces_tried": [
+    6,
+    8,
+    101,
+    108,
+    46,
+    49
+   ],
+   "error": "Sheet thickness invalid for this face (addon error 13)",
+   "source_volume_mm3": 344346.914
+  },
+  "wall_front_left": {
+   "unfolded": false,
+   "root_faces_tried": [
+    8,
+    6,
+    84,
+    101,
+    43,
+    45
+   ],
+   "error": "Sheet thickness invalid for this face (addon error 13)",
+   "source_volume_mm3": 379911.388
+  },
+  "wall_front_right": {
+   "unfolded": false,
+   "root_faces_tried": [
+    8,
+    6,
+    72,
+    89,
+    31,
+    44
+   ],
+   "error": "Sheet thickness invalid for this face (addon error 13)",
+   "source_volume_mm3": 380308.512
+  }
+ }
+}

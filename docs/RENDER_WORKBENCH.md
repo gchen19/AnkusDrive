@@ -199,6 +199,9 @@ def render_photoreal(handle, renderer="Povray", view="iso",
                  material=material, width=width, height=height)
 ```
 
+(Since 0.6.0 the MCP client receives the PNG as an image content block, with `image`
+in place of `png_base64` in the JSON; see [RENDERING.md](RENDERING.md).)
+
 - **Worker-call timeout raised to 600 s for this (blocking) call.** `Worker.call`
   defaults to a 120 s timeout (`client.py`); an external render legitimately takes
   seconds to minutes, and hitting that default raises `WorkerDied` and respawns a

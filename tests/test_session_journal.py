@@ -15,7 +15,9 @@ when its prerequisite is missing:
     FastMCP returns what the unwrapped function returns and records it; a raising tool
     raises the same error and records it.
   * **worker** (needs FreeCAD) — a real build: handles in results, transaction depth,
-    and a new ``worker_pid`` after ``restart_worker``.
+    and a new ``worker_pid`` after ``restart_worker``; and in formal mode a real
+    ``open_document`` records the opened file's SHA-256 on disk, beside a worker line
+    that names OCCT.
 
 Run:  .venv/bin/python3 tests/test_session_journal.py
 """
@@ -456,6 +458,68 @@ def worker_test_real_build_records_handles_txn_and_restart():
         "restart_worker must show up as a new worker_pid"
 
 
+def worker_test_formal_journal_records_open_document_input_hash():
+    """A real FreeCAD session in formal mode: open_document of a saved .FCStd records
+    the file's SHA-256 (taken before the open) in memory and in the fsync'd on-disk
+    entry, and the worker line names the OCCT kernel FreeCAD links."""
+    import asyncio
+    import hashlib
+    import json
+    import shutil
+    import tempfile
+    os.environ.setdefault("ANKUSDRIVE_TOOLSETS", "all")
+    from ankusdrive import journal, journal_store, mcp_server
+    call = mcp_server.mcp._tool_manager.call_tool
+
+    def run(_tool, **args):
+        return asyncio.run(call(_tool, args))
+    tmp = tempfile.mkdtemp(prefix="formal_open_")
+    keys = ("ANKUSDRIVE_JOURNAL_DIR", "ANKUSDRIVE_JOURNAL_FORMAL")
+    saved = {k: os.environ.get(k) for k in keys}
+    os.environ["ANKUSDRIVE_JOURNAL_DIR"] = os.path.join(tmp, "journal")
+    os.environ["ANKUSDRIVE_JOURNAL_FORMAL"] = "1"
+    journal.clear()
+    journal_store._reset_for_tests()
+    fcstd = os.path.join(tmp, "input_part.FCStd")
+    try:
+        run("new_document", name="formal_src")
+        run("add_primitive", kind="box", w=12, d=8, h=3)
+        run("save_document", path=fcstd)
+        with open(fcstd, "rb") as fh:
+            want = "sha256:" + hashlib.sha256(fh.read()).hexdigest()
+        run("close_document", name="active")   # reopen from disk, not the live doc
+        run("open_document", path=fcstd)
+    finally:
+        mcp_server._cleanup()
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    try:
+        entries = journal.snapshot()["entries"]
+        opened = [e for e in entries if e["tool"] == "open_document"][0]
+        assert opened["ok"], opened
+        assert opened["input_files"] == [{"arg": "path", "path": fcstd, "sha256": want,
+                                          "bytes": os.path.getsize(fcstd)}], opened
+        saved_e = [e for e in entries if e["tool"] == "save_document"][0]
+        assert "input_files" not in saved_e, "save_document's path is an output"
+        journal_dir = os.path.join(tmp, "journal")
+        files = [f for f in os.listdir(journal_dir) if f.startswith("session-")]
+        assert len(files) == 1, files
+        with open(os.path.join(journal_dir, files[0]), encoding="utf-8") as fh:
+            lines = [json.loads(x) for x in fh if x.strip()]
+        assert lines[0]["journal"]["mode"] == "formal", lines[0]
+        disk = [x for x in lines if x["type"] == "call" and x["tool"] == "open_document"][0]
+        assert disk["input_files"][0]["sha256"] == want, disk
+        worker = [x for x in lines if x["type"] == "worker"][0]
+        assert worker["freecad"].get("occt"), ("the worker line names OCCT", worker)
+    finally:
+        journal_store._reset_for_tests()
+        journal.clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _freecad_available() -> bool:
     try:
         from ankusdrive import client
@@ -478,6 +542,8 @@ def _tests():
     else:
         out.append(("worker_test_real_build_records_handles_txn_and_restart",
                     worker_test_real_build_records_handles_txn_and_restart))
+        out.append(("worker_test_formal_journal_records_open_document_input_hash",
+                    worker_test_formal_journal_records_open_document_input_hash))
     return out
 
 

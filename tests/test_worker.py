@@ -9,6 +9,9 @@ Each test exercises ONE design property:
   - test_save_document            : disk-side effect, file size sanity
   - test_bad_method_survives      : unknown method is a recoverable error
   - test_handler_exception_survives: error mid-handler doesn't poison worker state
+  - test_failed_call_is_rolled_back: a handler that raises after building leaves nothing
+  - test_kernel_failed_boolean_is_not_a_success: a failed recompute is an error, not volume 0
+  - test_rollback_inside_a_user_transaction: rollback composes with transaction_abort
   - test_stdio_hygiene            : chatter-heavy ops don't corrupt stdout
   - test_graceful_shutdown        : shutdown exits cleanly, no zombie
   - test_fem_cantilever           : full FEM pipeline through IPC
@@ -17,6 +20,7 @@ Run:  /Applications/FreeCAD.app/Contents/Resources/bin/python tests/test_worker.
   or  python3 tests/test_worker.py   (host-side subprocess management is pure stdlib)
 """
 import os
+import re
 import sys
 import tempfile
 import time
@@ -32,19 +36,40 @@ from ankusdrive.client import WorkerDied  # noqa: E402
 from fem_scratch import fem_workdir  # noqa: E402
 
 
+# The FreeCAD build every lane pins: 1.1.x on Python 3.11. The FreeCAD-weekly lane
+# (.github/workflows/freecad-weekly.yml) runs this same suite on FreeCAD's newest
+# stable and weekly builds, whose version and bundled Python are the point of that
+# lane, so it sets ANKUSDRIVE_EXPECT_FREECAD=any and only that lane skips the pin.
+# Anything else (unset included) keeps the 1.1 / 3.11 assert.
+_PIN_FREECAD = os.environ.get("ANKUSDRIVE_EXPECT_FREECAD", "1.1") != "any"
+
+
 # --- individual tests ---------------------------------------------------------
 
 def test_ready_and_ping():
     with Worker() as w:
-        assert w.freecad_version[:2] == ["1", "1"], f"wrong version: {w.freecad_version}"
+        if _PIN_FREECAD:
+            assert w.freecad_version[:2] == ["1", "1"], f"wrong version: {w.freecad_version}"
         assert w.call("ping") == "pong"
 
 
 def test_version():
     with Worker() as w:
         v = w.call("version")
-        assert v["freecad"][:2] == ["1", "1"]
-        assert v["python"].startswith("3.11"), f"expected py 3.11, got {v['python']}"
+        if _PIN_FREECAD:
+            assert v["freecad"][:2] == ["1", "1"], f"wrong version: {v['freecad']}"
+            assert v["python"].startswith("3.11"), f"expected py 3.11, got {v['python']}"
+        else:
+            print(f"    (pin skipped) FreeCAD {'.'.join(map(str, v['freecad'][:3]))}"
+                  f" on Python {v['python']}, OCCT {v.get('occt')}")
+        # the OpenCASCADE kernel is part of the reproducibility record, live and in the
+        # ready line the durable journal's worker line is read from
+        assert re.match(r"^\d+\.\d+", v.get("occt") or ""), f"no OCCT version: {v}"
+        assert w.version_info.get("occt") == v["occt"], w.version_info
+        from ankusdrive import provenance
+        ident = provenance.freecad_identity(w.version_info, w.freecad_version,
+                                            w.worker_python)
+        assert ident["occt"] == v["occt"], ident
 
 
 def test_state_persists():
@@ -247,6 +272,109 @@ def test_handler_exception_survives():
             raise AssertionError("expected WorkerError for bad handle")
 
         assert w.call("ping") == "pong", "worker poisoned by handler exception"
+
+
+# --- a failed call changes nothing; a failed recompute is a failure (call_guard) ---
+
+def _object_names(w):
+    return [o["name"] for o in w.call("list_objects")]
+
+
+def _visibility(w, names):
+    """{name: Visibility} read straight off the active document."""
+    return w.call("run_script", auto_register=False, code=(
+        "__result__ = {n: bool(App.ActiveDocument.getObject(n).Visibility) "
+        f"for n in {list(names)!r}}}"))["result"]
+
+
+def test_failed_call_is_rolled_back():
+    """boolean_op(strict=True) raises AFTER it built the Cut, registered cut_N and
+    hid both operands. The journal and the .FCStd provenance leave a failed call out
+    of the record, so the dispatcher must put all of that back — and the next handle
+    must be the one a replay without the failed call would hand out."""
+    with Worker() as w:
+        w.call("new_document", name="rollback_strict")
+        base = w.call("add_primitive", kind="box", w=10, d=10, h=10)
+        tool = w.call("add_primitive", kind="box", w=40, d=40, h=40,
+                      placement=[-10, -10, -10])
+        names = _object_names(w)
+        handles = set(w.call("list_handles"))
+        try:
+            w.call("boolean_op", op="cut", base=base["handle"], tool=tool["handle"],
+                   strict=True)
+        except WorkerError as e:
+            err = e
+        else:
+            raise AssertionError("strict annihilation must raise")
+        assert "[strict=True]" in err.remote_message, err.remote_message
+        assert "rolled back:" in err.remote_message, err.remote_message   # the journal's text
+        rb = err.rolled_back
+        assert rb, "the error must say what was rolled back"
+        assert [o["type"] for o in rb["removed_objects"]] == ["Part::Cut"], rb
+        assert rb["handles_dropped"] == ["cut_1"], rb
+        assert {v["name"] for v in rb["visibility_restored"]} == {base["name"], tool["name"]}, rb
+        assert not rb.get("errors"), rb
+        # The document and the registry are exactly what they were.
+        assert _object_names(w) == names, (_object_names(w), names)
+        assert set(w.call("list_handles")) == handles
+        assert _visibility(w, names) == {n: True for n in names}
+        # Counters restored: the next cut is cut_1, as in a replay that skips the failure.
+        pin = w.call("add_primitive", kind="cylinder", r=2, h=10, placement=[5, 5, 0])
+        cut = w.call("boolean_op", op="cut", base=base["handle"], tool=pin["handle"])
+        assert cut["handle"] == "cut_1", cut
+
+
+def test_kernel_failed_boolean_is_not_a_success():
+    """A boolean whose recompute fails leaves the object Invalid with a null Shape,
+    and doc.recompute() does not raise; boolean_op then read the null Shape as
+    volume 0 and reported {volume: 0, removed_volume: base} as a success. An empty
+    PartDesign Body has a null Shape, so it is a tool the kernel cannot use. The
+    honest outcomes are: the call fails naming the object and its State (and is
+    rolled back), or the kernel really answered and the volume is the base's.
+    Never a silent zero."""
+    with Worker() as w:
+        w.call("new_document", name="failed_boolean")
+        box = w.call("add_primitive", kind="box", w=10, d=10, h=10)
+        empty = w.call("make_body")
+        names = _object_names(w)
+        for op in ("fuse", "cut"):
+            try:
+                r = w.call("boolean_op", op=op, base=box["handle"], tool=empty["handle"])
+            except WorkerError as e:
+                assert e.type == "RecomputeFailed", (op, e.type, e.remote_message)
+                bad = e.failed_objects
+                assert bad and bad[0]["type"] == f"Part::{op.capitalize()}", (op, bad)
+                assert {"Invalid", "Error"} & set(bad[0]["state"]), (op, bad)
+                assert bad[0]["name"] in e.remote_message, e.remote_message
+                assert _object_names(w) == names, (op, _object_names(w), names)
+            else:
+                assert abs(r["volume"] - 1000.0) < 1e-6, (
+                    f"{op} with an empty tool reported success with volume "
+                    f"{r['volume']} — a failed boolean presented as a result: {r}")
+
+
+def test_rollback_inside_a_user_transaction():
+    """A failed call inside transaction_open is rolled back within the transaction,
+    so transaction_abort still returns the document to its state at
+    transaction_open, and the worker's own transaction bookkeeping is untouched."""
+    with Worker() as w:
+        w.call("new_document", name="rollback_tx")
+        base = w.call("add_primitive", kind="box", w=10, d=10, h=10)
+        w.call("transaction_open", label="try a cutter")
+        tool = w.call("add_primitive", kind="box", w=40, d=40, h=40,
+                      placement=[-10, -10, -10])
+        try:
+            w.call("boolean_op", op="cut", base=base["handle"], tool=tool["handle"],
+                   strict=True)
+        except WorkerError as e:
+            assert e.rolled_back and e.rolled_back["removed_objects"], e.rolled_back
+        else:
+            raise AssertionError("strict annihilation must raise")
+        assert _object_names(w) == [base["name"], tool["name"]], _object_names(w)
+        assert w.call("transaction_abort")["depth"] == 0
+        assert _object_names(w) == [base["name"]], _object_names(w)
+        assert _visibility(w, [base["name"]]) == {base["name"]: True}
+        assert w.call("ping") == "pong"
 
 
 def test_stdio_hygiene():
@@ -2841,6 +2969,53 @@ def test_dfm_check_handle_matches_hand_built_descriptor():
         assert live["n_faces"] == 6, live
         assert live["wall_thickness_stats"]["n"] == 6, live
         assert abs(live["wall_thickness_stats"]["mean_mm"] - 20.0) < 0.01, live
+
+
+def test_dfm_check_refuses_an_assembly_by_name():
+    # issue #529: an assembly's Shape is a compound of every placed part, and the
+    # screen costs three booleans per face against the whole of it — on a real
+    # enclosure it never answered. One pull axis and one process do not describe an
+    # assembly's parts either, so the handle is refused, naming the parts to pass.
+    with Worker() as w:
+        w.call("new_document", name="dfm_asm")
+        boxes = [w.call("add_primitive", kind="box", w=10, d=10, h=10 + i)
+                 for i in range(3)]
+        asm = w.call("make_assembly", name="Rack")
+        for i, b in enumerate(boxes):
+            w.call("add_part", assembly=asm["handle"], source={"handle": b["handle"]},
+                   placement=[30 * i, 0, 0])
+        names = [o["name"] for o in w.call("list_assembly_parts",
+                                           assembly=asm["handle"])]
+        try:
+            w.call("dfm_check", handle=asm["handle"])
+            assert False, "an assembly handle must be refused"
+        except Exception as e:
+            msg = str(e)
+            assert "assembly of 3 parts" in msg and "Rack" in msg, msg
+            assert all(n in msg for n in names), (names, msg)
+            assert "register_handle" in msg, msg
+        # the moldability checks share the per-face routine: same refusal, own name
+        for tool, key, extra in (("moldability_check", "handle", {"alpha_per_k": 7e-5, "t_solidify_c": 100.0}),
+                                 ("optics_moldability_check", "model", {})):
+            try:
+                w.call(tool, **{key: asm["handle"]}, **extra)
+                assert False, f"{tool}: an assembly handle must be refused"
+            except Exception as e:
+                assert f"{tool} screens ONE part" in str(e) and "Rack" in str(e), str(e)
+            w.call(tool, **{key: boxes[0]["handle"]}, **extra)  # a part still answers
+        # the part it was told to pass is screened as before
+        one = w.call("dfm_check", handle=boxes[0]["handle"])
+        assert one["n_faces"] == 6 and len(one["draft_violations"]) == 4, one
+        # hand-built descriptors never touch the handle, assembly or not
+        hand = w.call("dfm_check", handle=asm["handle"],
+                      faces=[{"name": "top", "draft_deg": 90.0, "wall_mm": 2.0}])
+        assert hand["pass"] is True, hand
+        # a container holding exactly one part IS that part
+        solo = w.call("make_assembly", name="Solo")
+        w.call("add_part", assembly=solo["handle"], source={"handle": boxes[1]["handle"]},
+               placement=[0, 0, 50])
+        got = w.call("dfm_check", handle=solo["handle"])
+        assert got["n_faces"] == 6 and len(got["draft_violations"]) == 4, got
 
 
 def test_tolerance_stackup_handle_matches_hand_built_chain():

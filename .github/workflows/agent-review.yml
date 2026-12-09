@@ -6,19 +6,23 @@ name: Agent review
 # or auto-merge. It cannot approve or merge a PR either; merging stays a
 # maintainer's decision.
 #
-# Why pull_request_target: a fork PR's `pull_request` run gets no secrets, so the
-# review would never run on the PRs that most need it. pull_request_target runs
-# THIS file from main, with secrets, and checks out main, never the PR's code.
-# The PR reaches the agent only as text (`gh pr diff`), and nothing from the PR is
-# executed. Do not add a checkout of the head ref here.
+# Why `pull_request`, not `pull_request_target`: since 2026-12-02 GitHub blocks
+# pull_request_target in public repositories unless an Actions event policy allows
+# it, and every run here failed at startup from then on. A `pull_request` run from a
+# branch in this repo gets the secrets; a run from a fork gets none and a read-only
+# token, so fork PRs are not agent-reviewed (the gate says so and passes). A
+# maintainer can still read an outside PR and review it by hand.
+#
+# This workflow file comes from the PR's own branch, which only people with write
+# access can push to. The one checkout is the BASE commit, so the agent's working
+# tree and scripts/post_agent_review.py are main's copies, not the PR's. The PR
+# reaches the agent only as text (`gh pr diff`); nothing from the PR is executed.
 #
 # Who gets reviewed:
-#   - owner / members / collaborators: every push.
-#   - anyone else: only once a maintainer adds the `safe-to-review` label, which is
-#     removed again on each new push, so every outside revision is looked at by a
-#     human before it is sent to the API. Until then the check passes with a
-#     "waiting for label" notice. If this check is ever made required, turn those
-#     two exits back into failures: a passing gate would satisfy it unreviewed.
+#   - owner / members / collaborators, on a branch in this repo: every push.
+#   - fork PRs: not reviewed (no secrets); the check passes with a notice. If this
+#     check is ever made required, turn that exit into a failure: a passing gate
+#     would satisfy it unreviewed.
 #   - dependabot: passes without a review (SHA bumps; CI is the check that matters).
 #   - drafts: pass without a review; ready_for_review triggers one.
 #
@@ -35,8 +39,8 @@ name: Agent review
 #   ANTHROPIC_API_KEY        a Console API key (sk-ant-api...), billed per token.
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review, labeled]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 # A new push supersedes the review of the old one.
 concurrency:
@@ -53,7 +57,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
-      pull-requests: write   # the gate's label removal and the comment step only
+      pull-requests: write   # the review action and the comment step only
     env:
       GH_TOKEN: ${{ github.token }}
       PR: ${{ github.event.pull_request.number }}
@@ -64,11 +68,10 @@ jobs:
         # Event fields go through env, never ${{ }} inside the script: a branch name
         # or label is attacker-chosen text.
         env:
-          ACTION: ${{ github.event.action }}
           AUTHOR: ${{ github.event.pull_request.user.login }}
           ASSOC: ${{ github.event.pull_request.author_association }}
           DRAFT: ${{ github.event.pull_request.draft }}
-          LABELS: ${{ join(github.event.pull_request.labels.*.name, '\n') }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
           set -euo pipefail
           if [ "$AUTHOR" = "dependabot[bot]" ]; then
@@ -79,24 +82,16 @@ jobs:
             echo "::notice::Draft PR — reviewed when marked ready."
             echo "run=false" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          case "$ASSOC" in
-            OWNER|MEMBER|COLLABORATOR) trusted=true ;;
-            *) trusted=false ;;
-          esac
-          if [ "$trusted" = false ]; then
-            labelled=false
-            printf '%b\n' "$LABELS" | grep -qx 'safe-to-review' && labelled=true
-            if [ "$labelled" = true ] && [ "$ACTION" = "synchronize" ]; then
-              gh pr edit "$PR" -R "$REPO" --remove-label safe-to-review
-              echo "::notice::New commits since a maintainer last looked; not reviewed. A maintainer re-adds 'safe-to-review' to review this revision."
-              echo "run=false" >> "$GITHUB_OUTPUT"; exit 0
-            fi
-            if [ "$labelled" = false ]; then
-              echo "::notice::Not reviewed yet: waiting for a maintainer to add the 'safe-to-review' label. Outside PRs are read by a person before they are sent to the review agent."
-              echo "run=false" >> "$GITHUB_OUTPUT"; exit 0
-            fi
+          if [ "$HEAD_REPO" != "$REPO" ]; then
+            echo "::notice::Fork PR — no agent review (a fork's run gets no secrets). A maintainer reviews it by hand."
+            echo "run=false" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          echo "trusted=$trusted" >> "$GITHUB_OUTPUT"
+          case "$ASSOC" in
+            OWNER|MEMBER|COLLABORATOR) ;;
+            *)
+              echo "::notice::Author is not a maintainer ($ASSOC) — no agent review."
+              echo "run=false" >> "$GITHUB_OUTPUT"; exit 0 ;;
+          esac
           echo "run=true" >> "$GITHUB_OUTPUT"
 
       - name: Check the credential before the review
@@ -135,25 +130,23 @@ jobs:
             *) echo "::error::Anthropic API check returned HTTP $code."; exit 1 ;;
           esac
 
-      # Base branch only (the default for pull_request_target): the agent gets the
-      # repo's real context (CONTRIBUTING, neighbouring code) to judge the diff by.
+      # The base commit, not the PR: the agent judges the diff against the repo's
+      # real context (CONTRIBUTING, neighbouring code), as the prompt says.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.gate.outputs.run == 'true'
         with:
+          ref: ${{ github.event.pull_request.base.sha }}
           persist-credentials: false
 
       - name: Review
         id: review
         if: steps.gate.outputs.run == 'true'
-        uses: anthropics/claude-code-action@acfe7992852970efb4fee683d63d628e3e52df67 # v1.0.286
+        uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1.0.290
         with:
           # Exactly one credential: the subscription token when set, else the API key.
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           anthropic_api_key: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN == '' && secrets.ANTHROPIC_API_KEY || '' }}
           github_token: ${{ github.token }}
-          # Set only for an outside PR the gate let through (maintainer label). For a
-          # maintainer's own PR the action's write-permission check stays on.
-          allowed_non_write_users: ${{ steps.gate.outputs.trusted == 'false' && '*' || '' }}
           display_report: false
           prompt: |
             You are reviewing pull request #${{ github.event.pull_request.number }} in ${{ github.repository }}.

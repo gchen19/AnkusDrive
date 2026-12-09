@@ -21,8 +21,9 @@ process and a new worker), and the result compared with the original.
       at that step with ReplayError. Without this, passing checks could mean they never run.
   test_run_script_honest_under_switch
       A session that used run_script exports a warning. Replayed with
-      ANKUSDRIVE_ALLOW_RUN_SCRIPT=false it stops at that step naming the switch; with it on
-      it regenerates.
+      ANKUSDRIVE_ALLOW_RUN_SCRIPT=false, or with it unset (off since 0.6.0), it stops at
+      that step naming the switch; with it on it regenerates. The recording server opts
+      in, since run_script is off by default.
 
 The FEM half needs CalculiX. Without it the session is recorded CAD-only and the FEM
 assertions SKIP, saying so.
@@ -53,6 +54,9 @@ _state: dict = {}
 
 def _server():
     os.environ.setdefault("ANKUSDRIVE_TOOLSETS", "all")
+    # run_script is off by default (0.6.0); the run_script round trip needs a session
+    # that used it, so the recording server opts in. Replays set the switch themselves.
+    os.environ["ANKUSDRIVE_ALLOW_RUN_SCRIPT"] = "true"
     from ankusdrive import journal, mcp_server
     return journal, mcp_server
 
@@ -226,9 +230,10 @@ def test_run_script_honest_under_switch():
     assert any("ANKUSDRIVE_ALLOW_RUN_SCRIPT" in w for w in t["warnings"]), t["warnings"]
     assert "Read it before running this script" in t["script"], t["script"]
     with tempfile.TemporaryDirectory(prefix="ankusdrive_roundtrip_rs_") as work:
-        off = _replay(t["script"], work, {"ANKUSDRIVE_ALLOW_RUN_SCRIPT": "false"})
-        assert off.returncode != 0 and "run_script could not run in this install" in off.stderr, \
-            f"{off.stdout}\n{off.stderr}"
+        for value in ("false", ""):           # explicit off, and unset (the 0.6.0 default)
+            off = _replay(t["script"], work, {"ANKUSDRIVE_ALLOW_RUN_SCRIPT": value})
+            assert off.returncode != 0 and "run_script could not run in this install" in off.stderr, \
+                f"switch {value!r}:\n{off.stdout}\n{off.stderr}"
         on = _replay(t["script"], work, {"ANKUSDRIVE_ALLOW_RUN_SCRIPT": "true"})
         assert on.returncode == 0, f"{on.stdout}\n{on.stderr}\n--- script ---\n{t['script']}"
 

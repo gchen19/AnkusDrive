@@ -127,16 +127,52 @@ echo "== run_script gate: unregistered when off, worker refuses agent code (#378
 if [ -x "$VENV_PY" ]; then "$VENV_PY" tests/test_run_script_gate.py; else python3 tests/test_run_script_gate.py; fi
 
 echo
+echo "== Renders as MCP image content, not base64 text (review item 10) =="
+# Static, the real server module with a stubbed worker (image blocks, base64 mode, the
+# journal digest over what the client got), and a real FreeCAD box over stdio.
+if [ -x "$VENV_PY" ]; then "$VENV_PY" tests/test_image_results.py; else python3 tests/test_image_results.py; fi
+
+echo
+echo "== One structured error for every failed tool call (review item 11) =="
+# Static, the real server module with a stubbed worker (each failure's code over the
+# MCP call path, journal error_code), and real FreeCAD failures over stdio.
+if [ -x "$VENV_PY" ]; then "$VENV_PY" tests/test_structured_errors.py; else python3 tests/test_structured_errors.py; fi
+
+echo
 echo "== Session journal: every tool call recorded, no result changed (#407) =="
 # Static wrapper contract, every registered tool journaled through FastMCP, and a real
 # worker build (handles, transaction depth, a new worker pid after restart_worker).
 if [ -x "$VENV_PY" ]; then "$VENV_PY" tests/test_session_journal.py; else python3 tests/test_session_journal.py; fi
 
 echo
+echo "== Multi-agent safety + a lost worker call: concurrency, workspaces, timeouts (#167, #516) =="
+# Fake-worker tier (plain-Python stand-in for freecadcmd: a timed-out call kills and
+# replaces its worker, journal order = execution order), the server pool with that
+# fake (respawn after a timeout, the idle reaper spares a busy workspace), and the
+# real-FreeCAD tier. Was in no runner before; it guards exactly this area.
+if [ -x "$VENV_PY" ]; then "$VENV_PY" tests/test_mcp_concurrency.py; else python3 tests/test_mcp_concurrency.py; fi
+
+echo
 echo "== Replay: journal -> script that regenerates the session (#408) =="
 # Exporter on synthetic journals, Session against a stub server, and a real round trip:
 # record through the MCP tool layer, export, run in a fresh interpreter, compare.
 if [ -x "$VENV_PY" ]; then "$VENV_PY" tests/test_replay.py; else python3 tests/test_replay.py; fi
+
+echo
+echo "== Geometry fingerprints: a replay that builds another shape fails (review item 7) =="
+# Static tier (the fingerprint, the comparison, the client hook, the journal entry, the
+# exported s.geometry line, Session.geometry); the worker tier records a real session
+# and replays it unchanged (passes), with a hole moved and with a box reproportioned to
+# the same volume (both fail), and reports the cost per call.
+if [ -x "$VENV_PY" ]; then "$VENV_PY" tests/test_geometry_fp.py; else python3 tests/test_geometry_fp.py; fi
+
+echo
+echo "== Rationale and requirement ids on model changes (review item 8) =="
+# Static tier (validation, what a note explains, the journal's attachment rules, the
+# script comments, both ledgers, redaction, registration); the worker tier records a
+# real session with the on-disk journal on, replays the annotated script, and reads the
+# notes back from the journal file's ledger and from the saved .FCStd.
+if [ -x "$VENV_PY" ]; then "$VENV_PY" tests/test_rationale.py; else python3 tests/test_rationale.py; fi
 
 echo
 echo "== session_transcript tool: read-only, writes nothing, no replay-as-tool (#409) =="
@@ -195,6 +231,13 @@ echo "== Reviewer scenarios: docs/REVIEWER_GUIDE.md's three example prompts (#36
 # gate, driven over MCP in the extension's default configuration; the guide quotes
 # these numbers. Needs FreeCAD and the mcp SDK.
 if [ -x "$VENV_PY" ]; then "$VENV_PY" tests/test_reviewer_scenarios.py; else python3 tests/test_reviewer_scenarios.py; fi
+
+echo
+echo "== Scenario panel — harder parts on the real tool surface, replayed (free, review item 9) =="
+# Each scenario's correct build, replayed through the paid run's agent loop and the
+# real server, must PASS its geometry checker and a wrong build must FAIL it. No
+# model is called (RUN_RELIABILITY forced off). Needs FreeCAD and the mcp SDK.
+if [ -x "$VENV_PY" ]; then RUN_RELIABILITY= "$VENV_PY" tests/test_reliability_scenarios.py; else RUN_RELIABILITY= python3 tests/test_reliability_scenarios.py; fi
 
 echo
 echo "== Typed units / quantity layer (pure-Python; no FreeCAD) =="
@@ -420,6 +463,12 @@ echo "== Worker / FreeCAD-side tests =="
 python3 tests/test_worker.py
 
 echo
+echo "== CLI: python3 -m ankusdrive ping/version/box/export/run/fem/setup (spawns the worker) =="
+# Each command is a subprocess of the same interpreter, so it runs where test_worker
+# does; the `setup` tests need no FreeCAD, the rest SKIP only where freecadcmd is absent.
+python3 tests/test_cli.py
+
+echo
 echo "== Drawing-is-manufacturable gates (issue #85/#108 — completeness, legibility, curved/periodic) =="
 python3 tests/test_drawing_gate.py
 python3 tests/test_drawing_gate_worker.py
@@ -431,6 +480,15 @@ echo
 echo "== Sheet metal (issue #230 — K-factor unfold, flat pattern, layered DXF, press-brake screen) =="
 python3 tests/test_sheetmetal.py
 python3 tests/test_sheetmetal_worker.py
+
+echo
+echo "== Interchange import + assembly scaling (issue #498 — STEP/IGES/BREP import, placements, broad phase) =="
+python3 tests/test_step_import.py
+
+echo
+echo "== OCP third-party fixtures (issues #497/#498 — opt-in: scripts/fetch-ocp-fixtures.sh; skip when absent) =="
+python3 tests/test_ocp_discovery.py
+python3 tests/test_ocp_evenstar.py
 
 echo
 echo "== Inspection artifacts (issue #232 — balloons, inspection plan, AS9102-shaped FAI report) =="
@@ -454,6 +512,13 @@ python3 tests/test_orderable_worker.py
 echo
 echo "== Nonlinear structural FEM (plastic/elastica/Hertz oracles always; ccx gate when present) =="
 python3 tests/test_fem_nonlinear.py
+
+echo
+echo "== Injection-molding warpage (#113: free-plate bow / deck / .frd parser / gate always; live ccx thermo-elastic solve under RUN_HEAVY_SOLVES=1) =="
+# The live half builds its own hex mesh in pure Python (no FreeCAD) and runs ccx; it
+# is gated like the other live solves, so heavy-solves.yml (whose paths filter already
+# names this file) runs it and the per-push suite runs the oracle half.
+python3 tests/test_warpage.py
 
 echo
 echo "== fem_run_submit — CalculiX off the MCP channel (#308; slow-ccx wrapper proves the channel stays free) =="
@@ -568,6 +633,10 @@ echo "== Item model + part numbering (C1, #140 — items.json identity, no key, 
 python3 tests/test_items.py
 
 echo
+echo "== Atomic sidecar writes + cross-process registry lock (items.json can't tear or race; no key, no FreeCAD) =="
+python3 tests/test_atomic_io.py
+
+echo
 echo "== Part recipes (issue #136 — declared-input build templates: contract + door + determinism, no key) =="
 $VENV_PY tests/test_recipes.py
 
@@ -633,6 +702,10 @@ echo "== Paid-eval summary — scheduled run's gate: crash or drop past baseline
 python3 tests/test_paid_eval_report.py
 
 echo
+echo "== FreeCAD-weekly lane — build picker (free, no network) =="
+python3 tests/test_freecad_build.py
+
+echo
 if [[ "$RUN_PERF" == "1" ]]; then
     echo "== Perf baselines =="
     $VENV_PY tests/test_perf.py
@@ -653,6 +726,9 @@ if [[ "$RUN_RELIABILITY" == "1" ]]; then
     echo
     echo "== Reliability Layer D (LLM-drives-MCP, real models) =="
     $VENV_PY tests/test_reliability_tasks.py
+    echo
+    echo "== Scenario panel (harder parts, real tool surface, real models) =="
+    $VENV_PY tests/test_reliability_scenarios.py
     echo
     echo "== Tool selection (does each description make Claude pick its tool? #508) =="
     $VENV_PY tests/test_tool_selection.py

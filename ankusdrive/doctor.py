@@ -28,7 +28,7 @@ import time
 
 from pathlib import Path
 
-from . import install_kind, script_policy, solvers, toolsets
+from . import image_results, install_kind, script_policy, solvers, toolsets
 from .client import (
     _DEFAULT_FREECADCMD_CANDIDATES,
     _freecadcmd_candidates,
@@ -417,6 +417,15 @@ def _toolsets_report() -> dict:
         return {"error": str(e)}
 
 
+def _journal_report() -> dict:
+    """journal_store.status(), or the error text — doctor must not fail on it."""
+    try:
+        from ankusdrive import journal_store
+        return journal_store.status()
+    except Exception as e:
+        return {"mode": "unknown", "error": f"{type(e).__name__}: {e}"}
+
+
 def build_report(probe_version: bool = True, mcp_serve: bool = False,
                  verify_image: bool = False) -> dict:
     """Full doctor payload: platform, FreeCAD, config, MCP, and solver capabilities.
@@ -438,12 +447,35 @@ def build_report(probe_version: bool = True, mcp_serve: bool = False,
         "toolsets": _toolsets_report(),
         # Whether the run_script tool may execute agent-written code (#378).
         "run_script": script_policy.report(),
+        # How renders reach the client: image content blocks, or base64 JSON text.
+        "image_results": image_results.report(),
+        # Where tool calls are recorded: memory only, the durable journal, or formal
+        # mode — and, for formal, whether it can be written (calls are refused if not).
+        "journal": _journal_report(),
         "solvers": solvers.capabilities(),
         # Which image the solvers actually run from, when they run in a container
         # (#423). Reported so "what am I running your geometry through?" has an
         # answer a user can verify, instead of whatever the registry served that day.
         "container_image": _container_image_report(verify_image),
     }
+
+
+def _fmt_journal(jr: dict) -> list:
+    mode = jr.get("mode")
+    if jr.get("error"):
+        out = [f"{_MARK['missing']} journal: {mode} — {jr['error']}"]
+        if mode == "formal":
+            out.append("        tool calls are refused until the journal can be written")
+        return out
+    if mode == "formal":
+        return [f"journal: formal — every call fsync'd to {jr.get('dir')}; "
+                f"retention never deletes"]
+    if mode == "durable":
+        return [f"journal: durable — {jr.get('dir')} (keeps {jr.get('keep')} sessions / "
+                f"{jr.get('max_mb')} MB, best-effort writes)",
+                "        for design-review records set ANKUSDRIVE_JOURNAL_FORMAL=1"]
+    return [f"{_MARK['absent']} journal: memory only (ends with the server)",
+            "        keep a record: ANKUSDRIVE_JOURNAL_DIR=<dir> ANKUSDRIVE_JOURNAL_FORMAL=1"]
 
 
 # --- MCP server preflight (issue #278) -----------------------------------------
@@ -935,8 +967,21 @@ def render(report: dict) -> str:
         elif rs["allowed"]:
             out.append("run_script: allowed (executes agent-written Python)")
         else:
-            out.append(f"{_MARK['absent']} run_script: disabled")
+            out.append(f"{_MARK['absent']} run_script: off (the default since 0.6.0)")
             out.append(f"        enable: {rs['enable']}")
+        out.append("")
+    ir = report.get("image_results")
+    if ir:
+        if ir.get("error"):
+            out.append(f"{_MARK['missing']} renders: {ir['error']}")
+        elif ir["mode"] == "base64":
+            out.append(f"renders: base64 text in the JSON ({image_results.ENV}=base64)")
+        else:
+            out.append("renders: MCP image content (the default since 0.6.0)")
+        out.append("")
+    jr = report.get("journal")
+    if jr:
+        out += _fmt_journal(jr)
         out.append("")
     mcp = report.get("mcp")
     if mcp:

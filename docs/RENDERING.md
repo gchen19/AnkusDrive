@@ -7,6 +7,11 @@ how to install them, how to confirm they work, and the known limitations.
   ([`ankusdrive/render.py`](../ankusdrive/render.py), NumPy + Pillow). Deterministic, no
   external dependencies, flat shading. The right tool for "can the agent *see* what it
   built." Nothing to install beyond `Pillow`/`numpy` (regular pip deps).
+- **What a client receives** — every render tool sends its PNG as an MCP image content
+  block, after a JSON text block in which `image` gives the PNG's position (1 = first).
+  Set `ANKUSDRIVE_IMAGE_RESULTS=base64` (or `image_results = "base64"` in
+  `config.toml`) for the pre-0.6.0 shape, `png_base64` inside the JSON. The Python
+  functions and the raw worker always return `png_base64`.
 - **Photoreal** — `render_photoreal` (+ async `render_photoreal_submit` / `render_job`):
   materials, lighting, global illumination, perspective. Two backends behind one tool:
   - **Blender (recommended)** — full Blender run headless

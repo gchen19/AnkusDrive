@@ -14,7 +14,8 @@ Tiers, each skipping (and saying so) when its prerequisite is missing:
     zip without FreeCAD, and say so when a file has none.
   * **worker** (needs ``mcp`` and FreeCAD) — a real session through the MCP tools:
     saved with the flag, the file carries a record of that document's calls only (not
-    another document's, not another workspace's, not a failed call); saved without
+    another document's, not another workspace's, not a failed call — and a failed
+    call's half-built object is not in the file either); saved without
     it, none — and re-saving an attached file without it removes the record; FreeCAD
     reopening and re-saving the file keeps it; ``ANKUSDRIVE_JOURNAL_REDACT`` hashes the
     paths in it; a STEP path with the flag fails loudly.
@@ -40,6 +41,11 @@ sys.path.insert(0, str(REPO / "tests"))   # the shared _mcp_python helper
 from _mcp_python import HOST_DEPS, ensure_mcp_interpreter, mcp_skip_reason  # noqa: E402
 
 from ankusdrive import fcstd_provenance as fp, journal, journal_store  # noqa: E402
+
+# The worker tier re-saves through FreeCAD's own saveAs via the MCP run_script tool, which
+# is off by default since 0.6.0. Opt in before anything imports mcp_server (registration
+# happens at import). tests/test_run_script_gate.py covers the off path.
+os.environ["ANKUSDRIVE_ALLOW_RUN_SCRIPT"] = "true"
 
 CODE = "__result__ = {'k': 2.5}  # the load-bearing step\n"
 SECRET = "/srv/alice/client_x/bracket.FCStd"
@@ -218,6 +224,45 @@ def test_read_and_cli_without_freecad():
         journal.clear()
 
 
+def test_failed_calls_are_rolled_back_by_policy():
+    """The record's 'failed calls excluded' is sound only because the worker rolls a
+    failed call back (call_guard). The policy, statically: every method that can
+    change a document is covered, reads and whole-document plumbing are not, and a
+    rollback report reads as one line the journal can carry."""
+    from ankusdrive import call_guard as cg
+    from ankusdrive.tool_annotations import ADDITIVE, DESTRUCTIVE, READ_ONLY
+    for m in ("boolean_op", "pocket", "hole", "recipe", "run_script", "set_property"):
+        assert cg.guarded(m), m
+    assert not any(cg.guarded(m) for m in READ_ONLY)
+    assert all(cg.guarded(m) for m in (set(ADDITIVE) | set(DESTRUCTIVE)) - cg.PLUMBING)
+    assert cg.PLUMBING <= set(ADDITIVE) | set(DESTRUCTIVE), "plumbing names a non-tool"
+    assert cg.guarded("an_internal_handler"), "unknown methods default to covered"
+    assert cg.state_checked("boolean_op") and not cg.state_checked("run_script")
+    assert not cg.state_checked("list_objects")
+
+    assert cg.failed_states(["Touched", "Invalid"]) == ["Invalid"]
+    assert cg.failed_states(["Touched"]) == [] and cg.failed_states(None) == []
+    before = {"D": {"Box", "Box001"}, "E": {"Sphere"}}
+    after = {"D": ["Box", "Box001", "Cut", "Cut001"], "E": ["Sphere"], "New": ["Cyl"]}
+    assert cg.created(before, after) == {"D": ["Cut", "Cut001"]}
+    assert cg.opened(before, after) == ["New"]
+
+    assert cg.summary({}) == ""
+    line = cg.summary({
+        "removed_objects": [{"doc": "D", "name": "Cut", "type": "Part::Cut"}],
+        "handles_dropped": ["cut_1"],
+        "visibility_restored": [{"doc": "D", "name": "Box", "visible": True}],
+        "tips_restored": [{"doc": "D", "body": "Body", "tip": "Pad"}]})
+    assert "\n" not in line
+    for part in ("removed Cut (Part::Cut) from D", "dropped handle(s) cut_1",
+                 "restored visibility of Box", "restored Tip of Body"):
+        assert part in line, (part, line)
+    msg = cg.state_failure_message("boolean_op", [
+        {"doc": "D", "name": "Fuse", "type": "Part::Fuse", "state": ["Invalid"],
+         "status": "Tool shape is null"}])
+    assert "Fuse (Part::Fuse) in D is in State ['Invalid']: Tool shape is null" in msg, msg
+
+
 # --- worker (needs mcp + FreeCAD) ---------------------------------------------------
 
 def worker_test_real_save_and_reopen():
@@ -295,6 +340,44 @@ def worker_test_real_save_and_reopen():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def worker_test_failed_call_leaves_no_trace_in_the_file():
+    """The other side of 'failed calls excluded': a strict boolean that raised after
+    building its Cut must not leave that Cut in the saved file, or the file holds an
+    object its own provenance record never made."""
+    import asyncio
+    os.environ.setdefault("ANKUSDRIVE_TOOLSETS", "all")
+    os.environ.pop("ANKUSDRIVE_JOURNAL_REDACT", None)
+    from ankusdrive import mcp_server
+    call = mcp_server.mcp._tool_manager.call_tool
+
+    def run(_tool, **args):
+        return asyncio.run(call(_tool, args))
+    tmp = tempfile.mkdtemp(prefix="fcstd_prov_fail_")
+    journal.clear()
+    try:
+        run("new_document", name="ProvFail")
+        base = run("add_primitive", kind="box", w=10, d=10, h=10)
+        big = run("add_primitive", kind="box", w=40, d=40, h=40, placement=[-10, -10, -10])
+        try:
+            run("boolean_op", op="cut", base=base["handle"], tool=big["handle"], strict=True)
+        except Exception as e:
+            assert "rolled back:" in str(e), e
+        else:
+            raise AssertionError("strict annihilation must raise")
+        pin = run("add_primitive", kind="cylinder", r=2, h=10, placement=[5, 5, 0])
+        run("boolean_op", op="cut", base=base["handle"], tool=pin["handle"])
+        path = os.path.join(tmp, "f.FCStd")
+        run("save_document", path=path, attach_provenance=True)
+        rec = fp.read(path)
+        assert rec["script"].count("s.boolean_op(") == 1, rec["script"]
+        cuts = [o for o in run("list_objects") if o["type"] == "Part::Cut"]
+        assert len(cuts) == 1, f"the failed call's Cut survived into the file: {cuts}"
+    finally:
+        mcp_server._cleanup()
+        journal.clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _freecad_available() -> bool:
     try:
         from ankusdrive import client
@@ -314,6 +397,8 @@ def _tests():
         print("  SKIP worker tier — freecadcmd not resolvable")
         return out
     out.append(("worker_test_real_save_and_reopen", worker_test_real_save_and_reopen))
+    out.append(("worker_test_failed_call_leaves_no_trace_in_the_file",
+                worker_test_failed_call_leaves_no_trace_in_the_file))
     return out
 
 

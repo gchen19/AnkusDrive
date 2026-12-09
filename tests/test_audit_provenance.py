@@ -78,6 +78,93 @@ def test_header_and_freecad_version():
     assert prov.header(freecad={"freecad": "1.1.1"})["freecad"]["version"] == "1.1.1"
 
 
+def test_header_run_script_flag_follows_the_policy():
+    """The header must record what the server actually did: script_policy's resolution
+    (env, then config.toml, unset = OFF since 0.6.0), not "is the env var non-empty"."""
+    import tempfile
+    from ankusdrive import config, provenance as prov
+    saved = {k: os.environ.get(k) for k in ("ANKUSDRIVE_ALLOW_RUN_SCRIPT", "ANKUSDRIVE_CONFIG")}
+    tmp = tempfile.mkdtemp(prefix="prov_rs_")
+    cfg = os.path.join(tmp, "config.toml")
+    try:
+        os.environ.pop("ANKUSDRIVE_ALLOW_RUN_SCRIPT", None)
+        os.environ["ANKUSDRIVE_CONFIG"] = cfg          # absent: no config file either
+        assert prov.header()["run_script_allowed"] is False, "unset means off (0.6.0)"
+        for raw, want in (("true", True), ("1", True), ("false", False), ("0", False),
+                          ("off", False)):
+            os.environ["ANKUSDRIVE_ALLOW_RUN_SCRIPT"] = raw
+            assert prov.header()["run_script_allowed"] is want, (raw, prov.header())
+        os.environ.pop("ANKUSDRIVE_ALLOW_RUN_SCRIPT")
+        with open(cfg, "w", encoding="utf-8") as fh:
+            fh.write('allow_run_script = "true"\n')    # opting in: the off default can't fake it
+        config._cache.clear()
+        assert prov.header()["run_script_allowed"] is True, "config.toml is honoured"
+        os.environ["ANKUSDRIVE_ALLOW_RUN_SCRIPT"] = "maybe"   # the server refuses to start
+        head = prov.header()
+        assert head["run_script_allowed"] is None and "maybe" in head["run_script_error"], head
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        config._cache.clear()
+
+
+def test_git_commit_and_dirty_flag():
+    import shutil
+    import subprocess
+    import tempfile
+    from ankusdrive import provenance as prov
+    # this checkout (a clone or a linked worktree; CI's actions/checkout is a clone)
+    if (REPO / ".git").exists() and shutil.which("git"):
+        info = prov.git_info()
+        head = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"],
+                              capture_output=True, text=True).stdout.strip()
+        if head:
+            assert info["commit"] == head, (info, head)
+            status = subprocess.run(["git", "-C", str(REPO), "status", "--porcelain",
+                                     "--untracked-files=no"], capture_output=True,
+                                    text=True)
+            if status.returncode == 0:
+                assert info["dirty"] is bool(status.stdout.strip()), info
+            assert prov.header()["git"]["commit"] == head
+    else:
+        print("    (not a git checkout here; synthetic repositories only)")
+    tmp = Path(tempfile.mkdtemp(prefix="prov_git_"))
+    try:
+        assert prov.git_info(str(tmp)) is None, "not a checkout: no git record"
+        # a clone's layout, read without git: a loose ref, then a packed one
+        sha, sha2 = "a" * 40, "b" * 40
+        (tmp / "repo" / ".git" / "refs" / "heads").mkdir(parents=True)
+        (tmp / "repo" / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (tmp / "repo" / ".git" / "refs" / "heads" / "main").write_text(sha + "\n", encoding="utf-8")
+        saved_path = os.environ.get("PATH")
+        os.environ["PATH"] = str(tmp / "nowhere")        # no git binary at all
+        try:
+            info = prov.git_info(str(tmp / "repo"))
+        finally:
+            os.environ["PATH"] = saved_path or ""
+        assert info == {"ref": "refs/heads/main", "commit": sha, "dirty": None}, info
+        (tmp / "repo" / ".git" / "refs" / "heads" / "main").unlink()
+        (tmp / "repo" / ".git" / "packed-refs").write_text(
+            f"# pack-refs with: peeled\n{sha2} refs/heads/main\n", encoding="utf-8")
+        assert prov.git_info(str(tmp / "repo"))["commit"] == sha2
+        # a linked worktree: .git is a file naming its gitdir, refs live in commondir
+        wt = tmp / "repo" / ".git" / "worktrees" / "w"
+        wt.mkdir(parents=True)
+        (wt / "HEAD").write_text(sha + "\n", encoding="utf-8")   # detached
+        (wt / "commondir").write_text("../..\n", encoding="utf-8")
+        (tmp / "w").mkdir()
+        (tmp / "w" / ".git").write_text(f"gitdir: {wt}\n", encoding="utf-8")
+        assert prov.git_info(str(tmp / "w"))["commit"] == sha
+        # a parent's repository is not this code's: only the package root is looked at
+        (tmp / "repo" / "sub").mkdir()
+        assert prov.git_info(str(tmp / "repo" / "sub")) is None
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def test_home_is_collapsed_out_of_solver_paths():
     from ankusdrive import provenance as prov
     home = os.path.expanduser("~")

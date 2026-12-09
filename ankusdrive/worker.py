@@ -21,6 +21,7 @@ import math
 import os
 import re
 import sys
+import time
 import traceback
 
 # This file is launched as a bare script (`freecadcmd worker.py`), so the repo
@@ -199,7 +200,14 @@ def _h_ping(p):
 
 @handler("version")
 def _h_version(p):
-    return {"freecad": list(App.Version()), "python": sys.version.split()[0]}
+    out = {"freecad": list(App.Version()), "python": sys.version.split()[0]}
+    # The OpenCASCADE kernel this FreeCAD links: the same FreeCAD release ships against
+    # different OCCT versions per platform/packager, and every boolean, fillet and STEP
+    # read is OCCT's, so a reproducibility record needs it beside FreeCAD's own.
+    occ = getattr(Part, "OCC_VERSION", None)
+    if occ:
+        out["occt"] = str(occ)
+    return out
 
 
 @handler("new_document")
@@ -3206,9 +3214,16 @@ def _h_boolean_op(p):
         removed nothing at all.
     Default is warn, not fail: cutting everything away is legitimate in some
     workflows (interference subtraction checks). strict=True (default False)
-    upgrades both cases to a RuntimeError for scripted/recipe use — the boolean
-    object is still created, so the document keeps the degenerate result for
-    inspection."""
+    upgrades both cases to a RuntimeError for scripted/recipe use. Like every
+    failed call, a strict failure is rolled back by the dispatcher (call_guard):
+    the boolean object is removed, its handle dropped and the operands shown
+    again, so the document is exactly what the session record says it is. The
+    error carries the volumes; to inspect the degenerate result itself, repeat
+    the call without strict.
+
+    A boolean the kernel could not compute (the object's State is Invalid) is an
+    error, not a {volume: 0} result: the dispatcher fails the call and rolls it
+    back, naming the object and its State."""
     doc = App.ActiveDocument
     op = p["op"]
     type_map = {"cut": "Part::Cut", "fuse": "Part::Fuse", "common": "Part::Common"}
@@ -3440,13 +3455,203 @@ def _set_provenance_meta(doc, record):
     doc.Meta = meta
 
 
+# What open_document can IMPORT (as opposed to _INTERCHANGE_EXT, which is what the
+# save/export side can write). STL is deliberately absent: it is a triangle soup with
+# no faces, edges or solids, so nothing downstream of a handle would work on it.
+_IMPORT_EXT = {".step", ".stp", ".iges", ".igs", ".brep", ".brp"}
+# The datum clutter every imported App::Part drags in — never something a caller
+# wants listed, and on a real assembly it is most of the object count.
+_IMPORT_DATUM_TYPES = {"App::Origin", "App::Line", "App::Plane", "App::Point"}
+_IMPORT_MAX_OBJECTS = 200
+# Documents that came from an interchange file. An importer makes one object per
+# INSTANCE, so identity-by-object (right for parts AnkusDrive built) would give a
+# BOM with a row per instance; bom_extract groups these by geometry instead.
+_imported_docs = set()
+# ...and the mark that survives a save: importing 200 MB of STEP takes 40 minutes,
+# reopening the saved .FCStd takes 5 seconds, so "import once, save, reopen" is the
+# real workflow and the reopened document must still read as imported.
+_IMPORTED_META_KEY = "AnkusDriveImportedFrom"
+_INSTANCE_SUFFIX = re.compile(r"(_\d+|(?<=\D)\d{3})$")
+
+
+def _congruence_key(shape):
+    """Cheap congruence key for an imported instance: equal for copies of one
+    part, different for different parts. Placement-invariant. A mirror-image pair
+    shares it — a BOM that merges a left and a right bracket is the known cost."""
+    return (round(shape.Volume, 3), round(shape.Area, 3), len(shape.Faces),
+            len(shape.Edges), len(shape.Vertexes))
+
+
+def _import_interchange(path, ext, p):
+    """Import a STEP / IGES / BREP file into a NEW document (#498).
+
+    STEP and IGES go through FreeCAD's OCAF reader (`Import.insert`), which keeps
+    the product structure: every assembly level becomes an App::Part and every leaf
+    a Part::Feature carrying its STEP name, so the assembly tools
+    (list_assembly_parts, interference_check, bom_extract) see a real tree rather
+    than one fused lump. It runs headless — no FreeCADGui.
+
+    A real assembly holds thousands of objects, so the listing is capped at
+    `max_objects` (leaf parts and assemblies first, datum clutter never) and the
+    rest is summarised in `imported`: counts by type, the root objects to register
+    a handle on, and how long the read took."""
+    import time
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"open_document: no such file {path!r}")
+    stem = re.sub(r"\W", "_", os.path.splitext(os.path.basename(path))[0]) or "Imported"
+    if stem[0].isdigit():
+        stem = "_" + stem
+    doc = App.newDocument(stem[:60])
+    started = time.time()
+    try:
+        if ext in (".brep", ".brp"):
+            shape = Part.Shape()
+            shape.read(path)
+            obj = doc.addObject("Part::Feature", stem[:60])
+            obj.Shape = shape
+        else:
+            import Import
+            Import.insert(path, doc.Name)
+    except Exception:
+        App.closeDocument(doc.Name)
+        raise
+    doc.recompute()
+    seconds = time.time() - started
+    App.setActiveDocument(doc.Name)
+    _imported_docs.add(doc.Name)
+    meta = dict(doc.Meta)
+    meta[_IMPORTED_META_KEY] = os.path.basename(path)
+    doc.Meta = meta
+
+    objs = [o for o in doc.Objects if o.TypeId not in _IMPORT_DATUM_TYPES]
+    shaped = [o for o in objs if o.TypeId != "App::Part" and _has_part_shape(o)]
+    if not shaped:
+        App.closeDocument(doc.Name)
+        raise RuntimeError(
+            f"open_document: {path!r} imported no geometry (0 shaped objects) — "
+            "the file is empty, or holds only entities this reader skips")
+    roots = [o for o in objs if not any(
+        u.TypeId not in _IMPORT_DATUM_TYPES for u in o.InList)]
+    counts = {}
+    for o in objs:
+        counts[o.TypeId] = counts.get(o.TypeId, 0) + 1
+    limit = int(p.get("max_objects", _IMPORT_MAX_OBJECTS))
+    # assemblies first, then leaves: a truncated listing still shows the structure
+    ordered = [o for o in objs if o.TypeId == "App::Part"] + \
+        [o for o in objs if o.TypeId != "App::Part"]
+    out = {
+        "doc": doc.Name,
+        "objects": [{"name": o.Name, "type": o.TypeId, "label": o.Label}
+                    for o in ordered[:limit]],
+        "imported": {
+            "format": ext, "size": os.path.getsize(path),
+            "seconds": round(seconds, 2),
+            "object_count": len(objs), "counts": counts,
+            "parts": len(shaped),
+            "solids": sum(len(o.Shape.Solids) for o in shaped),
+            "assemblies": counts.get("App::Part", 0),
+            "roots": [{"name": o.Name, "type": o.TypeId, "label": o.Label}
+                      for o in roots[:limit]],
+        },
+    }
+    if len(ordered) > limit:
+        out["objects_truncated"] = True
+    return out
+
+
 @handler("open_document")
 def _h_open_document(p):
-    doc = App.openDocument(p["path"])
+    """Open a FreeCAD document, or IMPORT a STEP / IGES / BREP file into a new one.
+
+    A .FCStd opens natively. An interchange file is imported with its assembly
+    structure kept (see _import_interchange) and the reply gains an `imported`
+    block; register_handle on a root (or any listed object) brings it into the
+    tool surface. Anything else is refused by name rather than left to FreeCAD's
+    bare "Invalid project file ... iostream error"."""
+    path = p["path"]
+    ext = os.path.splitext(path)[1].lower()
+    if ext in _IMPORT_EXT:
+        return _import_interchange(path, ext, p)
+    if ext not in ("", ".fcstd", ".fcstd1", ".fcbak"):
+        raise ValueError(
+            f"open_document: unsupported extension {ext!r}; open a .FCStd document "
+            f"or import one of {sorted(_IMPORT_EXT)}"
+            + (" (STL is a triangle mesh with no faces or solids — convert it to "
+               "STEP in the tool that made it)" if ext == ".stl" else ""))
+    doc = App.openDocument(path)
     App.setActiveDocument(doc.Name)
-    return {
+    out = {
         "doc": doc.Name,
         "objects": [{"name": o.Name, "type": o.TypeId} for o in doc.Objects],
+    }
+    source = dict(doc.Meta).get(_IMPORTED_META_KEY)
+    if source:
+        _imported_docs.add(doc.Name)
+        out["imported_from"] = source
+    a2p = _a2plus_adopt(doc)
+    if a2p:
+        out["a2plus"] = a2p
+    return out
+
+
+_A2PLUS_VIEW = "AnkusDriveA2plusView"
+
+
+def _a2plus_source(obj):
+    """The part file an A2plus-imported object came from, as a bare stem — or None
+    when `obj` is not one. A2plus (an unbundled FreeCAD assembly addon) stores each
+    placed part as a Part::FeaturePython holding a CACHED shape and `sourceFile`,
+    the path it was imported from (as its author's OS wrote it, so both separators
+    are split on). Read off the properties; the addon is never imported."""
+    try:
+        props = obj.PropertiesList
+        if "sourceFile" not in props or "a2p_Version" not in props:
+            return None
+        src = str(obj.sourceFile or "")
+    except Exception:
+        return None
+    stem = os.path.splitext(re.split(r"[\\/]", src)[-1])[0]
+    return stem or None
+
+
+def _a2plus_adopt(doc):
+    """Make an A2plus assembly usable by the assembly tools (#497).
+
+    A2plus keeps no container: its parts sit loose in the document beside the
+    constraint objects, so there is nothing to hand list_assembly_parts,
+    bom_extract or interference_check. This groups the placed parts under one
+    App::Part (identity placement, so nothing moves) and reports it. The container
+    exists in the open document only — it is a view, and is not written back
+    unless the caller saves.
+
+    Returns None for a document with no A2plus parts, else {assembly, parts,
+    constraints, sources, invalid_shapes}. `invalid_shapes` names the parts whose
+    CACHED shape fails isValid(): A2plus fuses a multi-solid source part into one
+    solid with several shells, which OCC rejects — booleans on those are
+    unreliable, so interference results involving them should not be trusted."""
+    parts = [o for o in doc.Objects if _a2plus_source(o) and _has_part_shape(o)]
+    if not parts:
+        return None
+    view = doc.getObject(_A2PLUS_VIEW)
+    if view is None:
+        view = doc.addObject("App::Part", _A2PLUS_VIEW)
+        view.Label = "A2plus assembly (AnkusDrive view)"
+        for o in parts:
+            if not any(u.TypeId == "App::Part" for u in o.InList):
+                view.addObject(o)
+    sources = {}
+    for o in parts:
+        stem = _a2plus_source(o)
+        sources[stem] = sources.get(stem, 0) + 1
+    constraints = [o for o in doc.Objects
+                   if o.TypeId == "App::FeaturePython" and "Type" in o.PropertiesList
+                   and "Object1" in o.PropertiesList]
+    return {
+        "assembly": view.Name,
+        "parts": len(parts),
+        "constraints": len(constraints),
+        "sources": dict(sorted(sources.items())),
+        "invalid_shapes": sorted(o.Label for o in parts if not o.Shape.isValid()),
     }
 
 
@@ -4081,7 +4286,8 @@ def _annotate_subtractive(out, base_volume, direction, what, strict=False):
     nothing.
 
     strict=True raises on the warned cases instead of annotating, exactly as
-    boolean_op does (#287); the feature stays in the document for inspection.
+    boolean_op does (#287); like any failed call it is then rolled back, the
+    feature removed from the Body and the Tip put back.
 
     `direction='away_from_body'` is an explicit request for a feature that
     removes no material, so the miss warning would be noise there, not news —
@@ -4122,8 +4328,8 @@ def _h_pocket(p):
     when the pocket removed the entire body or removed nothing at all — the
     key is absent otherwise (see boolean_op for the same pair of degenerate
     outcomes, #282). strict=True (default False) raises a RuntimeError on
-    those cases instead, like boolean_op's strict (#287); the pocket stays in
-    the document for inspection. A pocket asked for with
+    those cases instead, like boolean_op's strict (#287), and the pocket is
+    rolled back with the failed call. A pocket asked for with
     direction='away_from_body' is meant to remove nothing, so it is neither
     warned about nor raised under strict."""
     doc = _active_doc()
@@ -4474,8 +4680,8 @@ def _h_hole(p):
     when the hole consumed the entire body or removed nothing at all — the key
     is absent otherwise (same degenerate pair as boolean_op's cut, #282).
     strict=True (default False) raises a RuntimeError on those cases instead,
-    like boolean_op's strict (#287); the hole stays in the document for
-    inspection. A hole asked for with direction='away_from_body' is meant to
+    like boolean_op's strict (#287), and the hole is rolled back with the
+    failed call. A hole asked for with direction='away_from_body' is meant to
     remove nothing, so it is neither warned about nor raised under strict."""
     doc = _active_doc()
     sketch = _resolve_sketch(p["sketch"])
@@ -7101,8 +7307,8 @@ def _h_assembly_lock(p):
     lock = {"manifest": _os.path.basename(manifest_path),
             "schema": man.get("schema", _MANIFEST_SCHEMA),
             "manifest_hash": _manifest_content_hash(man), "components": state}
-    with open(lockfile, "w", encoding="utf-8") as f:
-        _json.dump(lock, f, indent=2, sort_keys=True)
+    from ankusdrive import atomic_io as _aio
+    _aio.atomic_write_json(lockfile, lock, indent=2, sort_keys=True)  # no torn baseline
     return {"lockfile": lockfile, "components": state,
             "schema": lock["schema"], "manifest_hash": lock["manifest_hash"]}
 
@@ -7268,7 +7474,10 @@ def _world_shape(obj):
         if _has_part_shape(base):
             return base.Shape.transformed(obj.Placement.Matrix)
     if _has_part_shape(obj):
-        return obj.Shape.transformed(obj.Placement.Matrix)
+        # obj.Shape already carries obj.Placement. Applying the placement again
+        # moves the part a second time (#498) — invisible while every placed part
+        # was a Link, wrong for any directly placed feature, e.g. an imported one.
+        return obj.Shape.copy()
     return None
 
 
@@ -7278,44 +7487,261 @@ def _leaf_world_shapes(group, parent_matrix, acc, prefix=""):
     subassembly is checked leaf-by-leaf — intra-subassembly clashes count too,
     not just the merged compound."""
     for o in group:
-        m = parent_matrix.multiply(o.Placement.Matrix)
-        base = (o.LinkedObject if (o.isDerivedFrom("App::Link")
-                                   and o.LinkedObject is not None) else o)
+        is_link = o.isDerivedFrom("App::Link") and o.LinkedObject is not None
+        base = o.LinkedObject if is_link else o
         label = prefix + o.Name
+        # Each placement applies exactly ONCE (#498). A Link places its target, so
+        # link placement and target placement both count. A directly held object is
+        # its own target: an App::Part contributes its placement to its children,
+        # and a shaped feature's Shape already carries its placement — applying it
+        # again sent every instance of an imported STEP part to the wrong place.
         if base.isDerivedFrom("App::Part"):
-            _leaf_world_shapes(base.Group, m.multiply(base.Placement.Matrix),
-                               acc, prefix=label + "/")
+            m = parent_matrix.multiply(o.Placement.Matrix)
+            if is_link:
+                m = m.multiply(base.Placement.Matrix)
+            _leaf_world_shapes(base.Group, m, acc, prefix=label + "/")
         elif _has_part_shape(base):
+            m = parent_matrix.multiply(o.Placement.Matrix) if is_link \
+                else parent_matrix
             acc.append((label, base.Shape.transformed(m)))
+
+
+# interference_check narrow-phase tuning (#528). A BATCH is one boolean of a large
+# part against a compound of small parts whose boxes are pairwise disjoint.
+_CLASH_BATCH_MIN_CANDIDATES = 16   # a part with fewer candidates is tested pair by pair
+_CLASH_BATCH_MIN_GROUP = 4         # a smaller group is not worth a batch
+_CLASH_BATCH_MAX_FACES = 200       # a "small" part with more faces is tested on its own
+_CLASH_BOX_EPS = 1e-4              # mm; boxes this close count as overlapping
+_CLASH_MIN_MM3 = 1e-6
+
+
+def _clash_face_boxes(shape):
+    """(n, 6) array of a shape's per-face boxes: xmin ymin zmin xmax ymax zmax."""
+    import numpy as np
+    return np.array([[b.XMin, b.YMin, b.ZMin, b.XMax, b.YMax, b.ZMax]
+                     for b in (f.BoundBox for f in shape.Faces)], dtype=float
+                    ).reshape(-1, 6)
+
+
+def _clash_faces_near(fb, box):
+    """Does any face box in `fb` overlap `box`?"""
+    e = _CLASH_BOX_EPS
+    return bool(((fb[:, 0] <= box.XMax + e) & (fb[:, 3] >= box.XMin - e)
+                 & (fb[:, 1] <= box.YMax + e) & (fb[:, 4] >= box.YMin - e)
+                 & (fb[:, 2] <= box.ZMax + e) & (fb[:, 5] >= box.ZMin - e)).any())
+
+
+def _clash_point_inside(shape, fb, pt):
+    """Is `pt` inside the material of `shape`? Exact, and cheap in the common case:
+    a point that can see out of the shape along any axis without passing a face box
+    is outside it, which settles a part sitting in an open housing half without
+    asking OCC. Only a point boxed in on all six sides reaches the classifier."""
+    e = _CLASH_BOX_EPS
+    x, y, z = pt.x, pt.y, pt.z
+    in_x = (fb[:, 0] - e <= x) & (x <= fb[:, 3] + e)
+    in_y = (fb[:, 1] - e <= y) & (y <= fb[:, 4] + e)
+    in_z = (fb[:, 2] - e <= z) & (z <= fb[:, 5] + e)
+    for blocked in ((in_y & in_z & (fb[:, 3] >= x)), (in_y & in_z & (fb[:, 0] <= x)),
+                    (in_x & in_z & (fb[:, 4] >= y)), (in_x & in_z & (fb[:, 1] <= y)),
+                    (in_x & in_y & (fb[:, 5] >= z)), (in_x & in_y & (fb[:, 2] <= z))):
+        if not blocked.any():
+            return False
+    return any(sol.isInside(pt, 1e-7, False) for sol in shape.Solids)
+
+
+def _clash_boxes_disjoint(a, b):
+    m = 10 * _CLASH_BOX_EPS
+    return (a.XMax + m < b.XMin or b.XMax + m < a.XMin
+            or a.YMax + m < b.YMin or b.YMax + m < a.YMin
+            or a.ZMax + m < b.ZMin or b.ZMax + m < a.ZMin)
+
+
+def _clash_box_within(inner, outer):
+    e = _CLASH_BOX_EPS
+    return (outer.XMin - e <= inner.XMin and inner.XMax <= outer.XMax + e
+            and outer.YMin - e <= inner.YMin and inner.YMax <= outer.YMax + e
+            and outer.ZMin - e <= inner.ZMin and inner.ZMax <= outer.ZMax + e)
 
 
 @handler("interference_check")
 def _h_interference_check(p):
     """Pairwise interference: compute volume of intersection between every pair of
     parts in the assembly (flattened to leaves through any subassemblies). Returns
-    overlapping pairs ordered by descending interference volume."""
+    overlapping pairs ordered by descending interference volume.
+
+    budget_s (optional): stop starting new booleans after this many seconds and
+    return {hits, complete, candidate_pairs, pairs_checked, pairs_remaining,
+    untested, seconds} instead of the bare list. `untested` names the pairs whose
+    boolean FAILED, which the bare list cannot say. A boolean already running is not
+    interrupted, so the call can overrun the budget by one boolean."""
     asm = _resolve(p["assembly"])
+    budget = p.get("budget_s")
+    budget = float(budget) if budget is not None else None
+    # monotonic, and ">=" below: Windows' clock ticks every ~16 ms, so with
+    # budget_s=0 a strict "elapsed > budget" could read 0.0 > 0 and run a boolean.
+    started = time.monotonic()
     shapes = []
     _leaf_world_shapes(asm.Group, App.Matrix(), shapes)
 
+    # Broad phase (#498): two parts whose bounding boxes do not overlap cannot
+    # intersect, so only box-overlapping pairs go further. Without it this is one
+    # boolean per PAIR — 7 million of them for a 3,773-part board, which never
+    # finishes. The sweep along X keeps the pairing itself near-linear. OCC's
+    # analytic box is an upper bound on the shape, so nothing is missed.
+    boxes = [s.BoundBox for _, s in shapes]
+    order = sorted(range(len(shapes)), key=lambda i: boxes[i].XMin)
+    candidates = []
+    active = []
+    for i in order:
+        bi = boxes[i]
+        active = [j for j in active if boxes[j].XMax >= bi.XMin]
+        for j in active:
+            bj = boxes[j]
+            if (bj.YMax < bi.YMin or bi.YMax < bj.YMin
+                    or bj.ZMax < bi.ZMin or bi.ZMax < bj.ZMin):
+                continue
+            candidates.append((i, j) if i < j else (j, i))
+        active.append(i)
+
     overlaps = []
-    for i in range(len(shapes)):
-        for j in range(i + 1, len(shapes)):
-            name_a, sa = shapes[i]
-            name_b, sb = shapes[j]
+    untested = []
+    checked = 0
+
+    def _out_of_time():
+        return budget is not None and time.monotonic() - started >= budget
+
+    def _record(a, c, vol):
+        if vol <= _CLASH_MIN_MM3:
+            return
+        if a > c:
+            a, c = c, a
+        name_a, name_b = shapes[a][0], shapes[c][0]
+        hit = {"a": name_a, "b": name_b, "interference_mm3": vol}
+        # an imported part's Name is "Part__Feature121"; its Label is the name the
+        # designer gave it
+        for side, name in (("a_label", name_a), ("b_label", name_b)):
+            obj = asm.Document.getObject(name.rsplit("/", 1)[-1])
+            if obj is not None and obj.Label != obj.Name:
+                hit[side] = obj.Label
+        overlaps.append(hit)
+
+    def _pair(a, c):
+        try:
+            _record(a, c, shapes[a][1].common(shapes[c][1]).Volume)
+        except Exception as e:
+            lo, hi = (a, c) if a < c else (c, a)
+            untested.append({"a": shapes[lo][0], "b": shapes[hi][0],
+                             "error": str(e)[:200]})
+
+    # Middle phase (#528). A housing's box encloses everything inside it, so the
+    # broad phase cannot separate a part from the housing it sits in: 29,600 pairs
+    # survive on the 7,060-part Evenstar unit, most of them one small component
+    # against one large machined part. But if NO FACE of the larger part comes near
+    # the smaller part's box, their surfaces cannot cross, and the smaller part is
+    # then either wholly outside the larger one's material (no interference) or
+    # wholly inside it (its whole volume). One point decides which, exactly.
+    try:
+        import numpy  # noqa: F401
+        have_numpy = True
+    except Exception:
+        have_numpy = False
+    n_faces = {}
+    face_boxes = {}
+
+    def _faces(i):
+        if i not in n_faces:
+            n_faces[i] = len(shapes[i][1].Faces)
+        return n_faces[i]
+
+    by_big = {}
+    remaining = len(candidates)
+    for a, c in candidates:
+        if _out_of_time():
+            break
+        big, small = (a, c) if _faces(a) >= _faces(c) else (c, a)
+        if not have_numpy:
+            by_big.setdefault(big, []).append(small)
+            continue
+        if big not in face_boxes:
+            face_boxes[big] = _clash_face_boxes(shapes[big][1])
+        fb = face_boxes[big]
+        if _clash_faces_near(fb, boxes[small]):
+            by_big.setdefault(big, []).append(small)
+            continue
+        try:
+            vol = 0.0
+            if shapes[big][1].Solids:
+                for sol in shapes[small][1].Solids:
+                    if _clash_point_inside(shapes[big][1], fb, sol.Vertexes[0].Point):
+                        vol += sol.Volume
+            _record(big, small, vol)
+        except Exception as e:
+            lo, hi = (big, small) if big < small else (small, big)
+            untested.append({"a": shapes[lo][0], "b": shapes[hi][0],
+                             "error": str(e)[:200]})
+        checked += 1
+        remaining -= 1
+
+    # Narrow phase. What is left really does need a boolean, and a boolean against
+    # a 24,514-face circuit board costs seconds however small the other part is.
+    # So a large part with many small candidates takes them a GROUP at a time: one
+    # boolean against a compound of parts whose boxes are pairwise disjoint, each
+    # resulting piece then belonging to the one part whose box holds it. Same
+    # volumes, one pass over the large part instead of hundreds.
+    for big in sorted(by_big):
+        smalls = by_big[big]
+        groups = []
+        if len(smalls) >= _CLASH_BATCH_MIN_CANDIDATES:
+            for sm in sorted(smalls, key=lambda q: (boxes[q].XMin, q)):
+                if _faces(sm) > _CLASH_BATCH_MAX_FACES or not shapes[sm][1].Solids:
+                    continue
+                for g in groups:
+                    if all(_clash_boxes_disjoint(boxes[sm], boxes[o]) for o in g):
+                        g.append(sm)
+                        break
+                else:
+                    groups.append([sm])
+            groups = [g for g in groups if len(g) >= _CLASH_BATCH_MIN_GROUP]
+        grouped = {sm for g in groups for sm in g}
+        for g in groups:
+            if _out_of_time():
+                break
             try:
-                common = sa.common(sb)
-                vol = common.Volume
+                common = shapes[big][1].common(
+                    Part.makeCompound([shapes[sm][1] for sm in g]))
+                vols = {}
+                for piece in common.Solids:
+                    if piece.Volume <= _CLASH_MIN_MM3:
+                        continue
+                    owners = [sm for sm in g
+                              if _clash_box_within(piece.BoundBox, boxes[sm])]
+                    if len(owners) != 1:
+                        raise RuntimeError("piece not attributable")
+                    vols[owners[0]] = vols.get(owners[0], 0.0) + piece.Volume
+                for sm, vol in vols.items():
+                    _record(big, sm, vol)
             except Exception:
-                vol = 0.0
-            if vol > 1e-6:
-                overlaps.append({
-                    "a": name_a,
-                    "b": name_b,
-                    "interference_mm3": vol,
-                })
-    overlaps.sort(key=lambda x: -x["interference_mm3"])
-    return overlaps
+                # never guess: fall back to one boolean per pair for this group
+                for sm in g:
+                    _pair(big, sm)
+            checked += len(g)
+            remaining -= len(g)
+        for sm in smalls:
+            if sm in grouped:
+                continue
+            if _out_of_time():
+                break
+            _pair(big, sm)
+            checked += 1
+            remaining -= 1
+
+    overlaps.sort(key=lambda x: (-x["interference_mm3"], x["a"], x["b"]))
+    if budget is None:
+        return overlaps
+    return {"hits": overlaps, "complete": remaining == 0,
+            "candidate_pairs": len(candidates), "pairs_checked": checked,
+            "pairs_remaining": remaining, "untested": untested,
+            "seconds": round(time.monotonic() - started, 1)}
 
 
 # --- orderable standard parts (issue #234) ------------------------------------
@@ -7419,6 +7845,10 @@ def _h_bom_extract(p):
     consumables = {}
 
     def _add(base):
+        # A shapeless FeaturePython is bookkeeping, never a part: A2plus constraint
+        # objects ride into the group with the parts they constrain (#497).
+        if base.TypeId == "App::FeaturePython" and not _has_part_shape(base):
+            return
         fname = getattr(getattr(base, "Document", None), "FileName", "") or ""
         if fname:
             key = (fname, base.Name)
@@ -7426,8 +7856,21 @@ def _h_bom_extract(p):
         else:
             key = (None, base.Name)
             part = base.Label or base.Name
+        a2p = _a2plus_source(base)
+        if a2p:
+            # an A2plus-placed part (#497): its identity is the file it was
+            # imported from, not the assembly document it now sits in
+            key = ("a2plus", a2p.lower())
+            part = a2p
         # volume is invariant under the placement chain, so the local shape is fine
         s = base.Shape if (_has_part_shape(base)) else None
+        if (not a2p and s is not None
+                and getattr(base.Document, "Name", None) in _imported_docs):
+            # an imported instance (#498): one object per placement, so the object
+            # is not the part. Congruent geometry is.
+            key = ("geometry", _congruence_key(s))
+            part = base.Label or base.Name
+            part = _INSTANCE_SUFFIX.sub("", part) or part
         v = s.Volume if s is not None else 0.0
         row = counts.get(key)
         if row is None:
@@ -9076,36 +9519,75 @@ def _h_merge_assembly(p):
     return report
 
 
+def _builtin_drawing_template():
+    """Path of FreeCAD's built-in A4 landscape TechDraw template.
+
+    The file names changed between 0.21, 1.0 and 1.1, and the FreeCAD 27.1
+    development builds no longer keep them directly in Mod/TechDraw/Templates
+    (found by .github/workflows/freecad-weekly.yml). So search each templates root
+    and the folders under it, and take the first landscape template in a stable
+    order: A4_Landscape_TD itself, then other A4 sheets, title-block sheets
+    before blank ones, shallower folders before deeper, then by name.
+    """
+    import os as _os
+    roots = []
+    for base in (App.getResourceDir(), App.getHomePath()):
+        for rel in (("Mod", "TechDraw", "Templates"),
+                    ("share", "Mod", "TechDraw", "Templates"),
+                    ("Mod", "TechDraw", "Resources", "templates")):
+            r = _os.path.normpath(_os.path.join(base, *rel))
+            if r not in roots:
+                roots.append(r)
+    found = []
+    for root in roots:
+        if not _os.path.isdir(root):
+            continue
+        for dirpath, _dirs, files in _os.walk(root):
+            depth = _os.path.relpath(dirpath, root).count(_os.sep) + \
+                (0 if dirpath == root else 1)
+            for fn in files:
+                low = fn.lower()
+                if low.endswith(".svg") and "landscape" in low:
+                    found.append((low != "a4_landscape_td.svg", "a4" not in low,
+                                  "blank" in low, depth, low,
+                                  _os.path.join(dirpath, fn)))
+        if found:
+            return min(found)[-1]
+    # Last resort: any folder named like "templates" anywhere under the resource
+    # dir (a few thousand files at most, well under a second).
+    for dirpath, _dirs, files in _os.walk(App.getResourceDir()):
+        if "template" not in _os.path.basename(dirpath).lower():
+            continue
+        for fn in files:
+            low = fn.lower()
+            if low.endswith(".svg") and "landscape" in low:
+                found.append((low != "a4_landscape_td.svg", "a4" not in low,
+                              "blank" in low, dirpath.count(_os.sep), low,
+                              _os.path.join(dirpath, fn)))
+    if found:
+        return min(found)[-1]
+    td = _os.path.join(App.getResourceDir(), "Mod", "TechDraw")
+    try:
+        seen = sorted(_os.listdir(td))[:20]
+    except OSError:
+        seen = "missing"
+    raise RuntimeError(
+        f"no built-in TechDraw template found under {roots}; "
+        f"{td} holds: {seen}. Pass template= with an .svg path."
+    )
+
+
 @handler("make_drawing_page")
 def _h_make_drawing_page(p):
     """Create a TechDraw page using a built-in template (A4_Landscape_TD by
     default). Returns handle."""
     import TechDraw  # noqa: F401
-    import os as _os
     doc = _active_doc()
     page = doc.addObject("TechDraw::DrawPage", p.get("name", "Page"))
     template = doc.addObject("TechDraw::DrawSVGTemplate", "Template")
-    fc_resource = App.getResourceDir()
     template_path = p.get("template")
     if template_path is None:
-        # FreeCAD's template names changed between 0.21 / 1.0 / 1.1; search.
-        roots = [
-            _os.path.join(fc_resource, "Mod", "TechDraw", "Templates"),
-            _os.path.join(fc_resource, "share", "Mod", "TechDraw", "Templates"),
-        ]
-        for root in roots:
-            if not _os.path.isdir(root):
-                continue
-            for fn in _os.listdir(root):
-                if fn.lower().endswith(".svg") and "landscape" in fn.lower():
-                    template_path = _os.path.join(root, fn)
-                    break
-            if template_path:
-                break
-        if template_path is None:
-            raise RuntimeError(
-                f"no built-in TechDraw template found under {roots}"
-            )
+        template_path = _builtin_drawing_template()
     template.Template = template_path
     page.Template = template
     doc.recompute()
@@ -13083,6 +13565,25 @@ _CCX_TUNABLES = {
 }
 
 
+# CalculiX's two nonlinearity switches were enumerations ("linear" / "nonlinear")
+# through FreeCAD 1.1 and are booleans from FreeCAD 26.3, where the old string write
+# raises "type must be bool, not str" (found by .github/workflows/freecad-weekly.yml).
+# Every write of a solver property goes through here, so callers and agents can pass
+# either form on either FreeCAD.
+_NONLINEAR_WORDS = {"linear": False, "nonlinear": True}
+
+
+def _set_solver_prop(solver, prop, value):
+    kind = solver.getTypeIdOfProperty(prop)
+    if kind == "App::PropertyBool" and isinstance(value, str) \
+            and value.strip().lower() in _NONLINEAR_WORDS:
+        value = _NONLINEAR_WORDS[value.strip().lower()]
+    elif kind == "App::PropertyEnumeration" and isinstance(value, bool) \
+            and prop.endswith("Nonlinearity"):
+        value = "nonlinear" if value else "linear"
+    setattr(solver, prop, value)
+
+
 @handler("fem_set_solver")
 def _h_fem_set_solver(p):
     """Add a solver to an analysis. kind='ccx' (CalculiX) | 'elmer'.
@@ -13112,7 +13613,7 @@ def _h_fem_set_solver(p):
                 f"solver has no property {prop!r}; "
                 f"available: {sorted(p for p in solver.PropertiesList if not p.startswith('_'))[:20]}"
             )
-        setattr(solver, prop, value)
+        _set_solver_prop(solver, prop, value)
 
     analysis.addObject(solver)
     doc.recompute()
@@ -13796,7 +14297,7 @@ def _h_contact_setup(p):
         try:
             solver = _solver_of(analysis)
             if "GeometricalNonlinearity" in solver.PropertiesList:
-                solver.GeometricalNonlinearity = "nonlinear"
+                _set_solver_prop(solver, "GeometricalNonlinearity", "nonlinear")
                 nonlinear = True
             # Store only the final converged increment (see fem_set_nonlinear_material):
             # a contact run is nonlinear and would otherwise write a many-frame .frd.
@@ -13895,11 +14396,11 @@ def _h_fem_set_nonlinear_material(p):
     try:
         solver = _solver_of(analysis)
         if "MaterialNonlinearity" in solver.PropertiesList:
-            solver.MaterialNonlinearity = "nonlinear"
+            _set_solver_prop(solver, "MaterialNonlinearity", "nonlinear")
             mat_nl = True
         if p.get("geometric_nonlinearity", False) and \
                 "GeometricalNonlinearity" in solver.PropertiesList:
-            solver.GeometricalNonlinearity = "nonlinear"
+            _set_solver_prop(solver, "GeometricalNonlinearity", "nonlinear")
             geo_nl = True
         # Ramp the load over several increments so ccx's plastic return-mapping
         # converges (one-shot loading past first yield routinely diverges).
@@ -14360,6 +14861,7 @@ def _h_close_document(p):
     doc = App.getDocument(name)
     closed_object_names = {o.Name for o in doc.Objects}
     App.closeDocument(name)
+    _imported_docs.discard(name)
     # Drop any handles that pointed into the closed doc.
     invalidated = []
     for hname in list(_handles.keys()):
@@ -14456,7 +14958,7 @@ def _h_fem_cantilever(p):
 
     analysis = ObjectsFem.makeAnalysis(doc, "Analysis")
     solver = ObjectsFem.makeSolverCalculiXCcxTools(doc, "CcxTools")
-    solver.GeometricalNonlinearity = "linear"
+    _set_solver_prop(solver, "GeometricalNonlinearity", "linear")
     solver.ThermoMechSteadyState = True
     solver.MatrixSolverType = "default"
     solver.IterationsControlParameterTimeUse = False
@@ -15061,6 +15563,10 @@ def _h_dfm_check(p):
     implementation of those rules, so dfm_check and sheet_check cannot disagree
     about the same part.
 
+    An ASSEMBLY handle is refused by name (#529, `_dfm_part_shape`): the screen is
+    one part against one pull axis and one process, and it costs three booleans per
+    face against the whole shape it is given.
+
     Args: faces OR handle/model; pull_axis ('+z'/… or [x,y,z]), process, min_wall_mm,
     min_draft_deg, sheet. Returns the dfx.dfm_check verdict (with wall_thickness_stats
     and n_faces added on the handle path, and `sheet` on the sheet-metal path)."""
@@ -15075,7 +15581,7 @@ def _h_dfm_check(p):
             "interferences": _sheet_interferences(model),
         }
     if handle and not p.get("faces"):
-        _, shape = _shape_of(handle)
+        shape = _dfm_part_shape(handle)
         pull_axis = p.get("pull_axis", "+z")
         pull = _pull_vector(pull_axis)
         min_draft = float(p.get("min_draft_deg", 1.0))
@@ -15726,6 +16232,42 @@ def _ray_hits_solid(shape, start, direction, reach):
     return common.Length > 1e-6
 
 
+def _dfm_part_shape(handle, tool="dfm_check"):
+    """The ONE part a `dfm_check` handle names, or a refusal that says what to pass.
+    `tool` names the caller in the message: the moldability checks share the
+    per-face routine and the same exposure.
+
+    An assembly is not a part (#529). Its Shape is a compound of every placed part,
+    and the screen runs three OCC booleans per face against the whole shape it is
+    given: on the OCP Discovery enclosure (52 parts, 11,123 faces) that measured
+    23 s per FACE, about three days for the call, so it never answered. Screening
+    each part in turn is not the answer either: draft and undercut are relative to
+    ONE pull axis and scored for ONE process, and an enclosure's parts share
+    neither. So an assembly holding more than one part is refused, naming its parts;
+    a container holding exactly one part is that part."""
+    obj = _resolve(handle)
+    target = obj
+    if obj.isDerivedFrom("App::Link") and obj.LinkedObject is not None:
+        target = obj.LinkedObject
+    if not target.isDerivedFrom("App::Part"):
+        return _shape_of(handle)[1]
+    leaves = []
+    _leaf_world_shapes(target.Group, App.Matrix(), leaves)
+    if len(leaves) == 1:
+        return leaves[0][1]
+    label = obj.Label or obj.Name
+    if not leaves:
+        raise ValueError(f"{tool}: assembly {label!r} holds no part to screen")
+    names = [n for n, _ in leaves]
+    shown = ", ".join(names[:12]) + (f", … (+{len(names) - 12} more)"
+                                     if len(names) > 12 else "")
+    raise ValueError(
+        f"{tool} screens ONE part against one pull axis and process; {label!r} is "
+        f"an assembly of {len(names)} parts. Pass a part instead: register_handle("
+        f"object=<part>) then {tool}(...), once per part with that part's "
+        f"own pull_axis and process. Parts: {shown}. list_assembly_parts names them all.")
+
+
 def _dfm_face_descriptors(shape, pull, min_draft_deg=1.0):
     """Derive per-face DfM descriptors {name, draft_deg, wall_mm?} off a LIVE
     solid, using the same face-classification geometry as the moldability tools:
@@ -15800,7 +16342,7 @@ def _h_optics_moldability_check(p):
     handle = p.get("model") or p.get("handle")
     if not handle:
         raise ValueError("optics_moldability_check needs a `model` handle")
-    _, shape = _shape_of(handle)
+    shape = _dfm_part_shape(handle, "optics_moldability_check")
     pull = _pull_vector(p.get("pull_axis", "+z"))
     min_draft = float(p.get("min_draft_deg", 1.0))
 
@@ -15842,7 +16384,7 @@ def _h_moldability_check(p):
     handle = p.get("model") or p.get("handle")
     if not handle:
         raise ValueError("moldability_check needs a `model` handle")
-    _, shape = _shape_of(handle)
+    shape = _dfm_part_shape(handle, "moldability_check")
 
     bbox = shape.BoundBox
     reach = bbox.DiagonalLength * 2.0 + 1.0
@@ -20457,21 +20999,21 @@ def _h_items_resolve(p):
 def _h_items_new(p):
     """Allocate a non-significant sequential part number and register a new item in
     an items.json sidecar (created if absent), writing it back. params: registry
-    (path), item (id), files?, metadata?. Returns {part_number, item, registry}."""
-    import json as _json
-    import os as _os
+    (path), item (id), files?, metadata?. Returns {part_number, item, registry}.
+
+    The read-allocate-write runs under the registry's cross-process lock and is
+    written back atomically (items.update_registry): two workspaces allocating at
+    once get distinct numbers, and a crash mid-write cannot truncate items.json."""
     from ankusdrive import items as _items
     path = p["registry"]
-    if _os.path.exists(path):
-        reg = _items.load_registry(path)
-    else:
-        reg = _items.empty_registry()
-    _items.new_item(reg, p["item"], files=p.get("files"),
-                    metadata=p.get("metadata"))
-    with open(path, "w", encoding="utf-8") as f:
-        _json.dump(reg, f, indent=2, sort_keys=True)
-    return {"part_number": reg["items"][p["item"]]["part_number"],
-            "item": p["item"], "registry": path}
+
+    def _allocate(reg):
+        _items.new_item(reg, p["item"], files=p.get("files"),
+                        metadata=p.get("metadata"))
+        return reg["items"][p["item"]]["part_number"]
+
+    pn = _items.update_registry(path, _allocate, create=True)
+    return {"part_number": pn, "item": p["item"], "registry": path}
 
 
 @handler("items_check_manifest")
@@ -20566,8 +21108,8 @@ def _h_project_resolve_manifest(p):
     reg = _items.load_registry(_os.path.join(base_dir, proj.get("registry", "items.json")))
     lowered = _proj.lower_item_refs(manifest, reg)
     out = p.get("out") or (_os.path.splitext(mpath)[0] + ".resolved.json")
-    with open(out, "w", encoding="utf-8") as f:
-        _json.dump(lowered, f, indent=2)
+    from ankusdrive import atomic_io as _aio
+    _aio.atomic_write_json(out, lowered, indent=2)      # never a half-written manifest
     return {"path": out, "lowered": lowered}
 # --- design tables / variant families (issue #138, B1, append-only) -----------
 # A FAMILY is a row x column design table (row = a variant, column = a parameter /
@@ -20597,26 +21139,27 @@ def _h_family_materialize(p):
     one sequential part number. params: table (path), registry? (path, created if
     absent and written back), mode? (instances|configurations override). Builds into
     the active document. Returns {schema, family, recipe, mode, key, count, rows,
-    registry}."""
-    import json as _json
-    import os as _os
+    registry}.
+
+    With a registry path, the whole materialize runs under the registry's
+    cross-process lock (items.update_registry): the rows' part numbers are allocated
+    as the parts are built, so releasing the lock between the read and the write
+    would let another workspace hand out the same numbers. A failed build writes
+    nothing, as before."""
     from ankusdrive import families as _fam
     from ankusdrive import items as _items
     table = _fam.load_table(p["table"])
     reg_path = p.get("registry")
-    if reg_path and _os.path.exists(reg_path):
-        registry = _items.load_registry(reg_path)
-    else:
-        registry = _items.empty_registry()
 
     def _call(_tool, **kw):
         return HANDLERS[_tool](kw)
 
-    result = _fam.materialize(table, _call, registry=registry, mode=p.get("mode"))
+    def _run(registry):
+        return _fam.materialize(table, _call, registry=registry, mode=p.get("mode"))
+
     if reg_path:
-        with open(reg_path, "w", encoding="utf-8") as f:
-            _json.dump(registry, f, indent=2, sort_keys=True)
-    return result
+        return _items.update_registry(reg_path, _run, create=True)
+    return _run(_items.empty_registry())
 # --- Liskov-substitutability gate (issue #147, T1; DESIGN_HIERARCHY §7.1) -----
 # Append-only registration of the Form/Fit/Function-as-code swap gate. All logic
 # lives in the owned, FreeCAD-free module ankusdrive/gates/substitutability.py; this
@@ -20658,6 +21201,31 @@ def _h_substitutability_check(p):
 # (C1) handlers above. Read-only handlers (editable / classify) do not write back;
 # mutating handlers (transition / apply_change) persist the registry.
 
+class _RegistryRefused(Exception):
+    """A lifecycle rule refused the change: abort the registry write, report it."""
+
+
+def _registry_change(path, change, refusals):
+    """Apply ``change(registry)`` through items.update_registry (cross-process lock,
+    atomic write-back) and turn a REFUSAL — one of the exception types in
+    ``refusals``, raised by the change itself — into {ok: False, problems}, with
+    nothing written. Only the change's own exceptions are translated: an unreadable
+    or corrupt registry (a JSONDecodeError is a ValueError) still fails loudly, as
+    it did when load_registry ran outside the try."""
+    from ankusdrive import items as _items
+
+    def _guarded(reg):
+        try:
+            return change(reg)
+        except refusals as e:
+            raise _RegistryRefused(str(e)) from e
+
+    try:
+        return _items.update_registry(path, _guarded)
+    except _RegistryRefused as e:
+        return {"ok": False, "problems": [str(e)]}
+
+
 @handler("lifecycle_editable")
 def _h_lifecycle_editable(p):
     """The cheap "is this editable?" check a builder runs before writing (issue
@@ -20677,21 +21245,17 @@ def _h_lifecycle_transition(p):
     (issue #141 / C2): an illegal edge (e.g. skip review in_work->released) is
     rejected loudly; releasing stamps the first revision and freezes the item.
     params: registry (path), item (id), to (state), actor?, note?. Persists the
-    registry. Returns {ok, state, rev} or {ok:false, problems}."""
-    import json as _json
-    from ankusdrive import items as _items
+    registry (locked + atomic, items.update_registry). Returns {ok, state, rev} or
+    {ok:false, problems}."""
     from ankusdrive import lifecycle as _lc
-    path = p["registry"]
-    reg = _items.load_registry(path)
-    try:
+
+    def _move(reg):
         _lc.transition(reg, p["item"], p["to"], actor=p.get("actor"),
                        note=p.get("note"))
-    except (_lc.LifecycleError, KeyError) as e:
-        return {"ok": False, "problems": [str(e)]}
-    with open(path, "w", encoding="utf-8") as f:
-        _json.dump(reg, f, indent=2, sort_keys=True)
-    rec = reg["items"][p["item"]]
-    return {"ok": True, "state": rec["lifecycle"], "rev": rec.get("rev", "-")}
+        rec = reg["items"][p["item"]]
+        return {"ok": True, "state": rec["lifecycle"], "rev": rec.get("rev", "-")}
+
+    return _registry_change(p["registry"], _move, (_lc.LifecycleError, KeyError))
 
 
 @handler("lifecycle_classify_change")
@@ -20715,23 +21279,21 @@ def _h_lifecycle_apply_change(p):
     original released item is never silently mutated. params: registry (path),
     item (id), after (metadata object), new_item? (id), extra_f3?, actor?, note?.
     Persists the registry. Returns {ok, disposition, item, part_number, rev, ...}
-    or {ok:false, problems}."""
-    import json as _json
-    from ankusdrive import items as _items
+    or {ok:false, problems}. The registry is persisted locked + atomically
+    (items.update_registry) — an F3-breaking change allocates a part number, so it
+    must not race another workspace's allocation."""
     from ankusdrive import lifecycle as _lc
-    path = p["registry"]
-    reg = _items.load_registry(path)
-    try:
+
+    def _apply(reg):
         res = _lc.apply_change(reg, p["item"], p["after"],
                                new_item_id=p.get("new_item"),
                                extra_f3=p.get("extra_f3"),
                                actor=p.get("actor"), note=p.get("note"))
-    except (_lc.LifecycleError, KeyError, ValueError) as e:
-        return {"ok": False, "problems": [str(e)]}
-    with open(path, "w", encoding="utf-8") as f:
-        _json.dump(reg, f, indent=2, sort_keys=True)
-    res["ok"] = True
-    return res
+        res["ok"] = True
+        return res
+
+    return _registry_change(p["registry"], _apply,
+                            (_lc.LifecycleError, KeyError, ValueError))
 
 
 # --- feature templates (issue #139, B2 — append-only registration) ------------
@@ -20890,8 +21452,8 @@ def _h_eco_create(p):
     if p.get("lockfile"):
         eco = _chg.eco_with_impact(eco, _chg.load_lockfile(p["lockfile"]))
     if p.get("out"):
-        with open(p["out"], "w", encoding="utf-8") as f:
-            f.write(_chg.serialize_eco(eco))
+        from ankusdrive import atomic_io as _aio
+        _aio.atomic_write_text(p["out"], _chg.serialize_eco(eco))   # never a torn record
     return eco
 
 
@@ -20912,8 +21474,8 @@ def _h_baseline_create(p):
     baseline = _chg.create_baseline(p["label"], reg, base_dir=base_dir,
                                     items=p.get("items"), note=p.get("note"))
     if p.get("out"):
-        with open(p["out"], "w", encoding="utf-8") as f:
-            f.write(_chg.serialize_baseline(baseline))
+        from ankusdrive import atomic_io as _aio
+        _aio.atomic_write_text(p["out"], _chg.serialize_baseline(baseline))
     return baseline
 
 
@@ -20948,9 +21510,13 @@ def _h_baseline_verify(p):
 # Two structural rules the code below enforces literally:
 #   * NOTHING is written until release_gate passes. A refused release must not
 #     leave a half-populated directory a build script could mistake for a package.
-#   * Every artifact is produced into a scratch directory first and only moved into
-#     out_dir once the whole set exists, so an exporter that blows up half way
-#     through does not leave a partial bundle either.
+#   * Every artifact is produced in memory (via a scratch directory for the
+#     exporters that only write files), then the whole set is STAGED beside out_dir,
+#     verified against its manifest, and only then published into out_dir
+#     (release.write_package). An exporter that blows up half way, a staged file
+#     that fails verification, or a crash mid-write never leaves a partial bundle
+#     in out_dir — and an out_dir already holding files the new manifest would not
+#     list is refused, because verify_package now treats those as a failure too.
 
 
 def _release_pages(doc, refs):
@@ -21065,11 +21631,23 @@ def _h_release_package(p):
     all) are scrubbed to a fixed epoch, so a re-released package is diffable by
     checksum.
 
+    Writing: the package is staged in a directory beside out_dir, verified there,
+    and only then published (a new out_dir is one atomic rename; an existing one
+    has its files replaced, manifest last). An out_dir that already holds files the
+    new manifest does not list is refused before anything is written
+    (`unlisted_files`) — a stale artifact from an earlier revision would otherwise
+    sit in the package looking like part of it.
+
     Returns {ok, dir, item, part_number, rev, lifecycle, eco, draft, flavor, kinds,
     dropped_kinds, implied_kinds, pages, files:[{name,kind,bytes,blake2b}],
-    manifest, manifest_path, verify, problems}. ok=False means the gate refused and
-    NOTHING was written — `problems` carries a code, a reason, and expected/actual
-    for every disagreement."""
+    manifest, manifest_path, committed, verify, document_changes, problems}.
+    ok=False means the gate refused, or verification failed, and `problems`
+    carries a code, a reason, and expected/actual for every disagreement; unless
+    `committed` is True, NOTHING in out_dir was changed. ok is True only when the
+    gate passed AND verify_package passed on the published directory.
+    `document_changes` lists the ECO title-block stamps made in the live document
+    ({document, page, field, before, after, saved: False}) — unsaved;
+    save_document persists them."""
     import shutil
     import tempfile
 
@@ -21113,7 +21691,8 @@ def _h_release_package(p):
                 "item": item_id, "part_number": ident["part_number"],
                 "rev": ident["rev"], "lifecycle": ident["lifecycle"],
                 "eco": ident["eco"], "draft": draft,
-                "flavor": "rfq" if p.get("rfq") else "release"}
+                "flavor": "rfq" if p.get("rfq") else "release",
+                "committed": False, "document_changes": []}
 
     watermark = verdict["watermark"]
     pn, rev = ident["part_number"], ident["rev"]
@@ -21122,10 +21701,27 @@ def _h_release_package(p):
     # into the title block, so the print names the same change order the manifest
     # does. Only onto a block that already exists — an absent title block is a gate
     # failure above, never something we quietly invent.
+    #
+    # The stamp lands in the LIVE document and is deliberately kept there rather
+    # than applied to a throwaway copy: the shipped print names the ECO, so a
+    # source drawing that did not would disagree with what the vendor holds, and
+    # the next release would have to stamp it all over again. But it is NOT saved
+    # — a release writes its package, never the user's .FCStd behind their back —
+    # so the result says so in `document_changes` (document, page, field,
+    # before, after, saved=False): the caller knows the document is now modified
+    # and that save_document is what persists the stamp. It is reported in the
+    # result only, not in the manifest: a second release of the same revision
+    # finds the block already stamped and changes nothing, and a manifest that
+    # recorded the difference would break the byte-identical re-release.
+    document_changes = []
     if ident["eco"]:
         for pg in pages:
             fields = _page_title_fields(pg)
             if fields is not None and fields.get("eco") != ident["eco"]:
+                document_changes.append({
+                    "document": doc.Name, "page": pg.Name, "field": "eco",
+                    "before": fields.get("eco"), "after": ident["eco"],
+                    "saved": False})
                 fields = dict(fields)
                 fields["eco"] = ident["eco"]
                 _stamp_title_block(pg, fields)
@@ -21230,27 +21826,30 @@ def _h_release_package(p):
         ident, [_rel.describe_file(n, k, d) for n, k, d in blobs],
         kinds=kinds, draft=draft, rfq=rfq_block, pages=[pg.Name for pg in pages],
         dropped=resolved["dropped"], implied=resolved["implied"])
-    man_name = _rel.artifact_name(pn, rev, _rel.MANIFEST_JSON)
-
-    os.makedirs(out_dir, exist_ok=True)
-    for name, _kind, data in blobs:
-        with open(os.path.join(out_dir, name), "wb") as f:
-            f.write(data)
-    man_path = os.path.join(out_dir, man_name)
-    with open(man_path, "w", encoding="utf-8") as f:
-        f.write(_rel.serialize_manifest(manifest))
+    # Stage beside out_dir, verify the stage, publish (atomically where the
+    # platform allows), then verify what landed — release.write_package. ok is the
+    # verification's verdict, not a constant: a package whose bytes do not match
+    # its own manifest, or whose directory also holds files the manifest does not
+    # list, is not a release, and it says so in `problems`.
+    written = _rel.write_package(out_dir, blobs, manifest)
 
     return {
-        "ok": True, "problems": [], "dir": out_dir, "item": item_id,
+        "ok": written["ok"], "problems": written["problems"], "dir": out_dir,
+        "item": item_id,
         "part_number": pn, "rev": rev, "lifecycle": ident["lifecycle"],
         "eco": ident["eco"], "material": ident["material"], "draft": draft,
         "watermark": watermark, "flavor": manifest["flavor"], "kinds": kinds,
         "dropped_kinds": resolved["dropped"], "implied_kinds": resolved["implied"],
-        "pages": [pg.Name for pg in pages], "files": manifest["files"],
-        "manifest": manifest, "manifest_path": man_path,
-        # self-check: re-read what we just wrote so the manifest can never claim a
+        "pages": [pg.Name for pg in pages],
+        # files are claimed only once they are really in out_dir, exactly like
+        # the gate refusal above
+        "files": manifest["files"] if written["committed"] else [],
+        "manifest": manifest, "manifest_path": written["manifest_path"],
+        "committed": written["committed"],
+        # self-check: re-read what was written so the manifest can never claim a
         # checksum the bytes on disk don't have
-        "verify": _rel.verify_package(manifest, out_dir),
+        "verify": written["verify"],
+        "document_changes": document_changes,
     }
 # --- sheet metal (issue #230) -------------------------------------------------
 #
@@ -21623,9 +22222,44 @@ def _point_in_polygon(q, poly):
     return inside
 
 
+def _sheet_recovered(handle, p):
+    """Develop a sheet part AnkusDrive did not author (#497) from its solid.
+
+    A handle that is not in the feature-model registry — an opened .FCStd body
+    built with FreeCAD's SheetMetal addon, an imported STEP bracket — has no bend
+    tree to replay, so its flat pattern is recovered by walking one skin of the
+    solid (`ankusdrive.sheet_recover`). The addon's stored thickness / radius /
+    K-factor are read off the document WITHOUT importing the addon and held against
+    what the solid shows."""
+    from ankusdrive import sheet_recover as sr
+    obj, shape = _shape_of(handle)
+    if len(shape.Solids) != 1:
+        raise ValueError(
+            f"{handle!r} is not a sheet-metal part: it holds {len(shape.Solids)} "
+            "solids, and a flat pattern is developed from exactly one")
+    declared = sr.addon_declared(obj)
+    try:
+        flat = sr.recover(shape, thickness=p.get("thickness_mm"),
+                          k=p.get("k_factor"), material=p.get("material"),
+                          declared=declared)
+    except ValueError as exc:
+        raise ValueError(
+            f"{handle!r} is not a sheet-metal part AnkusDrive can develop: {exc}")
+    if p.get("bend_table"):
+        flat["warnings"].append(
+            "bend_table was ignored: a part recovered from its solid is developed "
+            "with one K per bend (pass k_factor)")
+        flat["ok"] = False
+    model = {"thickness": flat["thickness"], "material": flat["material"],
+             "recovered": True}
+    return model, flat
+
+
 def _sheet_flat(handle, p):
     """Develop a sheet part, folding in any holes read off its solid."""
     from ankusdrive import sheetmetal as sm
+    if handle not in _sheet_models:
+        return _sheet_recovered(handle, p)
     model = _sheet_model(handle)
     _, shape = _shape_of(handle)
     model = json.loads(json.dumps(model))
@@ -21695,6 +22329,13 @@ def _sheet_flat_solid(flat, origin=(0.0, 0.0, 0.0)):
             App.Vector(hole["x"] + ox, hole["y"] + oy, oz - flat["thickness"]),
             App.Vector(0, 0, 1))
         solid = solid.cut(drill)
+    punches = []
+    for loop in flat.get("cutouts", []):
+        ring = [App.Vector(x + ox, y + oy, oz - flat["thickness"]) for x, y in loop]
+        punches.append(Part.Face(Part.makePolygon(ring + [ring[0]])).extrude(
+            App.Vector(0, 0, flat["thickness"] * 3.0)))
+    if punches:
+        solid = solid.cut(punches)
     if not solid.isValid() or solid.Volume <= 0:
         raise RuntimeError("flat pattern did not produce a valid solid")
     return solid.removeSplitter()
@@ -21728,6 +22369,11 @@ def _h_sheet_refold(p):
         if handle is None:
             raise ValueError("sheet_refold needs `handle` or `flat`")
         model, flat = _sheet_flat(handle, p)
+        if model.get("recovered"):
+            raise ValueError(
+                f"{handle!r} was developed from its solid, not from a feature "
+                "model, so there is no bend tree to refold. Its round-trip check "
+                "is `volume_gate` in the sheet_unfold report")
         base = model["regions"][0]
         base_placement = {"origin3": base["origin3"], "e1_3": base["e1_3"],
                           "e2_3": base["e2_3"]}
@@ -21800,8 +22446,10 @@ def _h_sheet_flat_export(p):
             # write — the caller checksums and ships the file, not our intent.
             "size": os.path.getsize(path),
             "layers": list(sm.DXF_LAYERS),
-            "entities": {"polylines": 1, "circles": len(flat["holes"]),
+            "entities": {"polylines": 1 + len(flat.get("cutouts", [])),
+                         "circles": len(flat["holes"]),
                          "bend_lines": len(flat["bend_lines"])},
+            "source": flat.get("source", "feature_model"),
             "flat_size": flat["flat_size"],
             "blank_area_mm2": flat["blank_area_mm2"],
             "bends": [{"name": b["name"], "angle_deg": b["angle_deg"],
@@ -21873,8 +22521,323 @@ def _h_sheet_check(p):
     for key in ("min_flange_t", "hole_to_bend_t"):
         if p.get(key) is not None:
             kw[key] = float(p[key])
+    if model.get("recovered"):
+        # No feature model to refold, and the solid is already the folded part: a
+        # real self-collision would have failed to build it.
+        result = sm.check(model, flat=flat, interferences=[], **kw)
+        result["source"] = flat["source"]
+        result["volume_gate"] = flat["volume_gate"]
+        return result
     return sm.check(model, flat=flat, interferences=_sheet_interferences(model), **kw)
 
+
+
+# --- the dispatcher's contract: a failed call changes nothing --------------------
+# The journal, the transcript and the provenance a saved .FCStd carries all leave a
+# failed call out of the record (or keep it as a comment, not replayed). Handlers
+# raise wherever they find a problem — often after adding an object, registering a
+# handle and hiding its inputs — so that is only true if the dispatcher makes it
+# true: snapshot before every call that can change a document, put it back when the
+# call raises, and say what was put back. And FreeCAD records a kernel failure on the
+# object's State rather than raising from recompute(), so a handler that reads a null
+# Shape's volume as 0.0 reports a boolean that never happened as a success; the
+# dispatcher fails that call too. The policy (which methods, which objects, what is
+# and is not restored, and why) is in ankusdrive/call_guard.py, FreeCAD-free so the
+# fast lane can test it; this is the half that touches FreeCAD.
+from ankusdrive import call_guard as _call_guard  # noqa: E402
+from ankusdrive import geometry_fp as _geometry_fp  # noqa: E402
+
+
+class RecomputeFailed(RuntimeError):
+    """A call returned, but an object it created failed to recompute. Carries the
+    objects so the error payload can name them (`failed_objects`)."""
+
+    def __init__(self, message, failed_objects):
+        super().__init__(message)
+        self.failed_objects = failed_objects
+
+
+def _call_snapshot():
+    """What a rollback needs: per open document each object's Visibility and each
+    Body's Tip; the active document; and copies of the per-handle registries.
+    O(objects) attribute reads — a few ms on a document of thousands."""
+    docs = {}
+    for dname, d in App.listDocuments().items():
+        objs, tips = {}, {}
+        for o in d.Objects:
+            try:
+                name = o.Name
+                objs[name] = getattr(o, "Visibility", None)
+                if o.TypeId == "PartDesign::Body":
+                    tips[name] = o.Tip.Name if o.Tip is not None else None
+            except Exception:                         # noqa: BLE001 - a half-dead object
+                continue
+        docs[dname] = {"objects": objs, "tips": tips}
+    return {
+        "shapes": _shapes_now() if _geometry_fp.enabled() else None,
+        "docs": docs,
+        "active": App.ActiveDocument.Name if App.ActiveDocument is not None else None,
+        # Every registry a handler adds to under a new handle. The counters matter as
+        # much as the handles: restored, the next handle gets the name it would have
+        # had, which is the name a replay that skips the failed call gives it.
+        "handles": dict(_handles), "counters": dict(_counters),
+        "sheet_models": dict(_sheet_models), "imported_docs": set(_imported_docs),
+    }
+
+
+def _shapes_now():
+    """{doc: {name: Shape}} for every Part::Feature: what _changed_geometry compares
+    against. A Shape copy shares its TShape, so this is O(objects) handle copies."""
+    out = {}
+    for dname, d in App.listDocuments().items():
+        shapes = {}
+        for o in d.Objects:
+            try:
+                if o.isDerivedFrom("Part::Feature"):
+                    shapes[o.Name] = o.Shape
+            except Exception:                         # noqa: BLE001 - a half-dead object
+                continue
+        out[dname] = shapes
+    return out
+
+
+def _changed_geometry(snap):
+    """``{objects: {"Doc/Name": fingerprint}, omitted}`` for each Part::Feature whose
+    Shape this call created or changed (not ``isSame`` as before), within
+    geometry_fp's bounds; ``None`` when off or nothing changed. Never raises."""
+    before = snap.get("shapes")
+    if before is None:
+        return None
+    t0 = time.monotonic()
+    objects, omitted = {}, 0
+    try:
+        for dname, d in App.listDocuments().items():
+            prior = before.get(dname, {})
+            for o in d.Objects:
+                try:
+                    if not o.isDerivedFrom("Part::Feature"):
+                        continue
+                    shp = o.Shape
+                    old = prior.get(o.Name)
+                    if shp.isNull() or (old is not None and old.isSame(shp)):
+                        continue
+                    if len(objects) >= _geometry_fp.MAX_OBJECTS or \
+                            time.monotonic() - t0 > _geometry_fp.BUDGET_S:
+                        omitted += 1
+                        continue
+                    objects[f"{dname}/{o.Name}"] = _geometry_fp.fingerprint(shp)
+                except Exception:                     # noqa: BLE001 - never fail the call
+                    continue
+    except Exception:                                 # noqa: BLE001
+        return None
+    if not objects and not omitted:
+        return None
+    out = {"objects": objects}
+    if omitted:
+        out["omitted"] = omitted
+    return out
+
+
+# The geometry the request being answered changed (_dispatch sets it, _serve sends it
+# beside the result). One request at a time runs on this thread.
+_last_geometry = None
+
+
+def _object_names_now():
+    return {dn: [o.Name for o in d.Objects] for dn, d in App.listDocuments().items()}
+
+
+def _before_names(snap):
+    return {d: set(v["objects"]) for d, v in snap["docs"].items()}
+
+
+def _failed_recomputes(snap):
+    """[{doc, name, type, state, status}] for each shape-bearing Part::Feature this
+    call CREATED (in a document open before it) whose State says its recompute
+    failed. Sketches are exempt — see call_guard for why the scope is this narrow."""
+    bad = []
+    for dname, names in _call_guard.created(_before_names(snap), _object_names_now()).items():
+        doc = App.getDocument(dname)
+        for n in names:
+            o = doc.getObject(n)
+            if o is None or not o.isDerivedFrom("Part::Feature") \
+                    or o.isDerivedFrom("Part::Part2DObject"):
+                continue
+            if not isinstance(getattr(o, "Shape", None), Part.Shape):
+                continue
+            states = _call_guard.failed_states(getattr(o, "State", None))
+            if not states:
+                continue
+            try:
+                status = str(o.getStatusString() or "")
+            except Exception:                         # noqa: BLE001
+                status = ""
+            bad.append({"doc": dname, "name": n, "type": o.TypeId,
+                        "state": list(o.State), "status": status})
+    return bad
+
+
+def _remove_created(doc, dname, names, report):
+    """Remove the objects `names` (creation order) from `doc`, newest first, so a
+    feature goes before what it was built on. Two passes: a container's removal
+    takes its own children with it (a Body its Origin), so a child that refused to
+    go first is simply gone by the second pass."""
+    pending, failed = list(reversed(names)), []
+    for _attempt in (1, 2):
+        failed = []
+        for n in pending:
+            o = doc.getObject(n)
+            if o is None:
+                continue
+            typ = o.TypeId
+            try:
+                # Out of its Body/Part first: Body.removeObject also moves the Tip
+                # back and re-links the next feature's BaseFeature, which a bare
+                # doc.removeObject leaves dangling.
+                for parent in list(o.InList):
+                    grp = getattr(parent, "Group", None)
+                    if grp is not None and hasattr(parent, "removeObject") and o in grp:
+                        parent.removeObject(o)
+                doc.removeObject(n)
+                report["removed_objects"].append({"doc": dname, "name": n, "type": typ})
+            except Exception as e:                    # noqa: BLE001
+                failed.append((n, e))
+        pending = [n for n, _ in failed]
+        if not failed:
+            break
+    for n, e in failed:
+        if doc.getObject(n) is not None:
+            report["errors"].append(f"remove {n} from {dname}: {e}")
+
+
+def _restore_tips_and_visibility(doc, dname, saved, report):
+    """Put each pre-existing Body's Tip back, then each pre-existing object's
+    Visibility (last: restoring a Tip can toggle feature visibility itself).
+    Returns True when a Tip moved, so the document needs a recompute."""
+    moved = False
+    for bname, tip_name in saved["tips"].items():
+        body = doc.getObject(bname)
+        if body is None:
+            continue
+        cur = body.Tip.Name if body.Tip is not None else None
+        if cur == tip_name:
+            continue
+        tip = doc.getObject(tip_name) if tip_name else None
+        if tip_name and tip is None:
+            report["errors"].append(f"Tip of {bname}: {tip_name} is gone")
+            continue
+        try:
+            body.Tip = tip
+            report["tips_restored"].append({"doc": dname, "body": bname, "tip": tip_name})
+            moved = True
+        except Exception as e:                        # noqa: BLE001
+            report["errors"].append(f"Tip of {bname}: {e}")
+    for oname, vis in saved["objects"].items():
+        o = doc.getObject(oname) if vis is not None else None
+        if o is None or bool(getattr(o, "Visibility", vis)) == bool(vis):
+            continue
+        if _set_visibility(o, vis):
+            report["visibility_restored"].append(
+                {"doc": dname, "name": oname, "visible": bool(vis)})
+    return moved
+
+
+def _rollback(snap):
+    """Undo what a failed call left behind (call_guard's list). Never raises: a
+    cleanup that throws would replace the error that says what actually went wrong,
+    so every step is best-effort and a step that could not be undone is reported
+    under `errors`. Returns the report, empty keys dropped.
+
+    Inside a user transaction (transaction_open) the removals are recorded in it like
+    any other edit, so a later transaction_abort still returns the document to its
+    state at transaction_open, and a commit keeps the rolled-back state."""
+    report = {"removed_objects": [], "closed_documents": [], "handles_dropped": [],
+              "tips_restored": [], "visibility_restored": [], "active_document": None,
+              "errors": []}
+    recompute = set()
+    try:
+        before = _before_names(snap)
+        for dname, names in _call_guard.created(before, _object_names_now()).items():
+            _remove_created(App.getDocument(dname), dname, names, report)
+            recompute.add(dname)
+        for dname in _call_guard.opened(before, App.listDocuments()):
+            try:
+                App.closeDocument(dname)
+                report["closed_documents"].append(dname)
+            except Exception as e:                    # noqa: BLE001
+                report["errors"].append(f"close {dname}: {e}")
+        open_now = App.listDocuments()
+        for dname, saved in snap["docs"].items():
+            if dname in open_now and _restore_tips_and_visibility(
+                    App.getDocument(dname), dname, saved, report):
+                recompute.add(dname)
+        active = snap["active"]
+        cur = App.ActiveDocument.Name if App.ActiveDocument is not None else None
+        if active is not None and active != cur and active in open_now:
+            App.setActiveDocument(active)
+            report["active_document"] = active
+        for dname in sorted(recompute):
+            if dname in open_now:
+                try:
+                    App.getDocument(dname).recompute()
+                except Exception as e:                # noqa: BLE001
+                    report["errors"].append(f"recompute {dname}: {e}")
+    except Exception as e:                            # noqa: BLE001 - never mask the cause
+        report["errors"].append(f"rollback stopped: {type(e).__name__}: {e}")
+    finally:
+        # Registries last and unconditionally: plain containers, so this cannot fail,
+        # and a handle must never outlive the object a rollback removed.
+        report["handles_dropped"] = sorted(set(_handles) - set(snap["handles"]))
+        for live, saved in ((_handles, snap["handles"]), (_counters, snap["counters"]),
+                            (_sheet_models, snap["sheet_models"]),
+                            (_imported_docs, snap["imported_docs"])):
+            live.clear()
+            live.update(saved)
+    return {k: v for k, v in report.items() if v}
+
+
+def _dispatch(method, params):
+    """Run one request's handler under the contract above. Read-only methods and the
+    document/transaction plumbing run bare (call_guard.guarded)."""
+    global _last_geometry
+    fn = HANDLERS[method]
+    if not _call_guard.guarded(method):
+        return fn(params)
+    snap = _call_snapshot()
+    try:
+        result = fn(params)
+        if _call_guard.state_checked(method):
+            bad = _failed_recomputes(snap)
+            if bad:
+                raise RecomputeFailed(_call_guard.state_failure_message(method, bad), bad)
+        _last_geometry = _changed_geometry(snap)
+        return result
+    except BaseException as e:
+        report = _rollback(snap)
+        if report:
+            try:
+                e.ankusdrive_rolled_back = report
+            except Exception:                         # noqa: BLE001 - slotted exception
+                pass
+        raise
+
+
+def _error_payload(e):
+    """The error a failed request answers with: type/message/traceback, plus what the
+    rollback undid (`rolled_back`, and a one-line summary on the message, which is the
+    text the journal records) and, for a failed recompute, `failed_objects`."""
+    err = {"type": type(e).__name__, "message": str(e),
+           "traceback": traceback.format_exc()}
+    rolled = getattr(e, "ankusdrive_rolled_back", None)
+    if rolled:
+        err["rolled_back"] = rolled
+        line = _call_guard.summary(rolled)
+        if line:
+            err["message"] += f" [rolled back: {line}]"
+    failed = getattr(e, "failed_objects", None)
+    if failed:
+        err["failed_objects"] = failed
+    return err
 
 
 def _main():
@@ -21899,6 +22862,7 @@ def _main():
 
 
 def _serve(mainthread):
+    global _last_geometry
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -21936,13 +22900,15 @@ def _serve(mainthread):
             # thread's: a synchronous solve's deck is recorded during it and attached
             # to its result here, and nothing carries over to the next request (#437).
             _cases.forget()
-            _respond({"id": mid, "result": _cases.attach(HANDLERS[method](params))})
+            _last_geometry = None
+            reply = {"id": mid, "result": _cases.attach(_dispatch(method, params))}
+            # Beside the result, not in it: the tool's result (and its tokens) stay
+            # as they were; client.on_geometry hands this to the journal.
+            if _last_geometry:
+                reply["geometry"] = _last_geometry
+            _respond(reply)
         except Exception as e:
-            _respond({"id": mid, "error": {
-                "type": type(e).__name__,
-                "message": str(e),
-                "traceback": traceback.format_exc(),
-            }})
+            _respond({"id": mid, "error": _error_payload(e)})
 
 
 _main()

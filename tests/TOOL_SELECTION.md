@@ -60,6 +60,7 @@ The grade is the **first `tool_use` block's name**. It is `pass` if that name is
 | `TOOL_SELECTION_MODEL` | alias (`opus`/`sonnet`/`haiku`) or full ID; default `sonnet` (via `orchestration/claude_models.resolve_model`) |
 | `TOOL_SELECTION_TOOLSETS` | `bundle` (default) or `all`. See below |
 | `TOOL_SELECTION_CASES` | comma list of case ids and/or cluster names |
+| `TOOL_SELECTION_TRIALS` | queries per case (default 1); n = cases × trials, each trial its own cache entry. Costs roughly trials × the output and cache reads |
 | `TOOL_SELECTION_LOADING` | `eager` (default), `search_bm25`, `search_regex` or `client_search`. See [Deferred loading](#deferred-loading-514) |
 | `TOOL_SELECTION_MIN` | exit 1 if overall accuracy is below this (e.g. `0.8`) |
 | `TOOL_SELECTION_REFRESH=1` | ignore cached responses |
@@ -183,10 +184,93 @@ The run prints the following, and writes the same data to
    is in the report's `cases[].text`. That usually points at the request, not the
    description: the request was ambiguous, so rewrite the case.
 4. A miss in `controls` means the harness or the system prompt is wrong. Fix that
-   before you trust any other number.
+   before you trust any other number. The scheduled run (`paid-evals.yml`) fails on
+   any `controls` miss, whatever the overall rate (`must_pass_clusters` in
+   `tests/paid_eval_baseline.json`).
 5. Rerun. Only the clusters whose tool block changed are re-queried. Check that
    `test_toolsets_budget.py` still passes, because longer descriptions spend the
    bundle's token budget.
 6. When a new confusable pair turns up, add a cluster and two or more cases to the
    corpus. Write each request as a user would. Don't use the tool's name or copy
    its description's wording.
+
+## Naming check, December 2026
+
+The December 2026 review suggested renaming tools whose names look alike, keeping
+the old names as aliases for one minor version. The pairs it named:
+
+- `fillet_edges` / `chamfer_edges` (Part) against `partdesign_fillet` /
+  `partdesign_chamfer` (PartDesign);
+- `molding_screen`, `moldability_screen`, `moldability_check` and
+  `optics_moldability_check`;
+- `fem_results` against `fem_modal_results`, `fem_buckling_results` and
+  `fem_thermal_results`;
+- the `verify_*` tools against `check_shape` and the other `*_check` tools.
+
+A rename is a breaking change: agents, prompts and docs call tools by name, and
+journals record the name of every call, so a replay of an old journal depends on
+it. So the pairs were measured before anything was renamed.
+
+**Runs.** Both on Haiku 5.5 with eager loading, graded as above. Every figure in
+this section comes from the "Tool selection" job log of the run named in the
+table: the per-case lines, the per-cluster table, the confusion list and the cost
+line. The 12-07 run was dispatched by hand with `suites=tool_selection`,
+`model=haiku`, `tool_selection_trials=3`, `tool_selection_toolsets=all` and
+`spend_cap_usd=5`. GitHub keeps Actions logs for 90 days by default, so the
+numbers are copied here in full.
+
+| Run | Exposure | Trials | n | Accuracy | Misses |
+|---|---|---|---|---|---|
+| 2026-12-01, [`paid-evals.yml` run 46576170510](https://github.com/gchen19/AnkusDrive/actions/runs/46576170510) | `bundle` | 1 | 63 | 96.8% (61/63) | `cat_browse`, `fdm_quick` |
+| 2026-12-07, [`paid-evals.yml` run 47782325903](https://github.com/gchen19/AnkusDrive/actions/runs/47782325903) | `all` (every family, about 128k tokens) | 3 | 189 | 96.8% (183/189) | `fdm_quick` ×3, `chamfer_part` ×2, `modal_psd` ×1 |
+
+The 12-07 run is the hard case: every tool from every family on screen, three
+samples per request. The 12-01 run is the lean surface most users get.
+
+**The named pairs.** On the 12-07 run, every case that separates the named pairs
+passed:
+
+| Cluster | 12-07 result |
+|---|---|
+| `molding` | 9/9 |
+| `fem_run_results` | 9/9 |
+| `shape_checks` | 6/6 |
+| `buckling` | 6/6 |
+| `fillet_chamfer` | 10/12; no Part/PartDesign mix-up (see below) |
+| `modal` | 11/12; no tool mix-up (see below) |
+
+The model never picked a PartDesign tool for a Part request or the other way round,
+and never mixed up the molding screens, the FEM result readers, or the
+verify and check tools.
+
+**The six misses.** None is a naming confusion:
+
+- `fdm_quick` (×3 on 12-07, ×1 on 12-01) picked `mass_properties`, not
+  `slice_estimate`. `slice_estimate` takes `volume_mm3` and `bbox_mm`, not a
+  handle, and the request names the object 'Bracket'. `mass_properties` is the only
+  tool that returns that volume and bounding box, so it is the necessary first
+  call. The grade looks at the first call only, so it counts as a miss.
+- `chamfer_part` (×2) picked `list_edges`, not `chamfer_edges`. `chamfer_edges`
+  needs edge tags, and the request says "the outer edges" without naming them, so
+  listing the edges first is the right move. The third trial called
+  `chamfer_edges` straight away.
+- `modal_psd` (×1) answered in text with no tool call; the other two trials
+  called `random_vibration`.
+- `cat_browse` missed once on 12-01 (`catalog_nearest`) and passed 3/3 on 12-07.
+
+**Decision.** No rename. The evidence does not show agents confusing the named
+tools, and a rename would break existing agents and journal replays for no
+measured gain.
+
+**Follow-ups, not done here:**
+
+- `fdm_quick` and `chamfer_part` score a correct first step as a miss. Either
+  rewrite the requests to supply what the tool needs (a volume and box; edge tags),
+  or let `slice_estimate` take a handle. Either one changes the `bundle` baseline
+  and needs a paid run to re-baseline.
+- Rerun this check when a tool family is added or a description in these clusters
+  is rewritten.
+
+**Cost.** The 12-07 run reported $0.43 at list prices. The `all` tool block is past
+Haiku 5.5's 100K-token price tier, which the cost figure does not model, so the real
+bill is up to about 5× that, around $2 (see the `paid-evals.yml` header).

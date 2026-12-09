@@ -771,9 +771,18 @@ def serialize_manifest(manifest):
     return json.dumps(manifest, indent=2, sort_keys=True) + "\n"
 
 
-def verify_package(manifest, out_dir):
+def manifest_file_name(manifest):
+    """The file name a manifest is written under in its own package
+    (``<part number>_<rev>_manifest.json``), derived from the identity it carries —
+    so a verifier needs nothing but the manifest to know which directory entry is
+    the index rather than an artifact."""
+    return artifact_name(manifest.get("part_number"), manifest.get("rev"),
+                         MANIFEST_JSON)
+
+
+def verify_package(manifest, out_dir, *, manifest_name=None):
     """Re-read every file the manifest pins and check it still has the recorded
-    size and checksum.
+    size and checksum — and that the directory holds NOTHING ELSE.
 
     This is what makes a released package auditable months later with nothing but
     the directory: a corrupted, truncated or quietly re-exported artifact is caught
@@ -781,11 +790,21 @@ def verify_package(manifest, out_dir):
     output before returning, so a package never claims a checksum its bytes don't
     have.
 
-    Returns ``{ok, checked, missing, mismatched}`` where each ``mismatched`` entry
-    is ``{name, field, expected, actual}``."""
+    An entry the manifest does not list is a FAILURE (``unlisted``), not a footnote.
+    Checking only the listed files let a file left behind by an earlier release —
+    last revision's drawing, a kind this release no longer ships — sit in the
+    directory looking exactly like part of the package, and a vendor handed the
+    folder cannot tell it apart. The manifest itself is the one expected extra:
+    ``manifest_name`` (default :func:`manifest_file_name`). A directory that is
+    absent verifies as everything ``missing``.
+
+    Returns ``{ok, checked, missing, mismatched, unlisted}`` where each
+    ``mismatched`` entry is ``{name, field, expected, actual}``."""
     missing, mismatched = [], []
     checked = 0
+    listed = set()
     for entry in manifest.get("files", []):
+        listed.add(entry["name"])
         path = os.path.join(out_dir, entry["name"])
         if not os.path.isfile(path):
             missing.append(entry["name"])
@@ -800,5 +819,158 @@ def verify_package(manifest, out_dir):
         if got != entry.get("blake2b"):
             mismatched.append({"name": entry["name"], "field": "blake2b",
                                "expected": entry.get("blake2b"), "actual": got})
-    return {"ok": not missing and not mismatched, "checked": checked,
-            "missing": sorted(missing), "mismatched": mismatched}
+    listed.add(manifest_name or manifest_file_name(manifest))
+    try:
+        present = os.listdir(out_dir)
+    except FileNotFoundError:
+        present = []
+    unlisted = sorted(n for n in present if n not in listed)
+    return {"ok": not missing and not mismatched and not unlisted,
+            "checked": checked, "missing": sorted(missing),
+            "mismatched": mismatched, "unlisted": unlisted}
+
+
+# --- writing a package: stage, verify, then publish ---------------------------
+
+def _write_synced(path, data):
+    with open(path, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def write_package(out_dir, blobs, manifest):
+    """Write a package so that ``out_dir`` only ever holds a verified one.
+
+    ``blobs`` is ``[(name, kind, bytes)]`` (the manifest's own entries describe
+    them); the manifest is serialized with :func:`serialize_manifest` and written
+    as :func:`manifest_file_name`. The bytes are written exactly as given — this
+    changes WHERE they go and WHEN they become visible, never what they are, so the
+    byte-identical-release guarantee is untouched.
+
+    1. **Refuse to mix.** If ``out_dir`` already exists and holds anything the new
+       manifest will not list, nothing is written: a package directory that also
+       carries an earlier revision's files fails :func:`verify_package` forever
+       after, and silently deleting someone's files is not this function's call.
+       Re-releasing the same identity into its own directory is fine — every name
+       there is one the new manifest lists, and is replaced.
+    2. **Stage.** Every file goes into a fresh directory BESIDE ``out_dir`` (same
+       filesystem, so the moves below are renames), fsynced.
+    3. **Verify the stage.** :func:`verify_package` must pass there. If it does not,
+       the stage is deleted and ``out_dir`` is exactly as it was.
+    4. **Publish.** A new ``out_dir`` is the stage renamed into place — one atomic
+       rename, on POSIX and Windows alike. An existing ``out_dir`` cannot be
+       swapped atomically on Windows (no rename over a non-empty directory, and an
+       open file pins its directory), so its files are replaced one by one with
+       ``os.replace``, the manifest LAST: a crash mid-way leaves the OLD manifest
+       indexing a mix, which :func:`verify_package` reports, never a new manifest
+       vouching for files that are not there yet. A failed replace (a file held
+       open on Windows) rolls back the ones already moved.
+    5. **Verify what landed**, from ``out_dir`` itself.
+
+    Returns ``{ok, committed, problems, verify, manifest_path}``: ``committed`` is
+    whether ``out_dir`` now holds the new package; ``verify`` is the last
+    verification run (the stage's when nothing was published, None when refused at
+    step 1); ``manifest_path`` is None unless committed."""
+    import shutil
+    import tempfile
+
+    man_name = manifest_file_name(manifest)
+    files = [(name, data) for name, _kind, data in blobs]
+    files.append((man_name, serialize_manifest(manifest).encode("utf-8")))
+    names = {n for n, _ in files}
+    target = os.path.abspath(out_dir)
+    refused = {"ok": False, "committed": False, "verify": None,
+               "manifest_path": None}
+
+    if os.path.lexists(target) and not os.path.isdir(target):
+        return dict(refused, problems=[_problem(
+            "out_dir_not_a_directory",
+            f"{out_dir!r} exists and is not a directory", where=out_dir)])
+    existed = os.path.isdir(target)
+    if existed:
+        stale = sorted(n for n in os.listdir(target) if n not in names)
+        if stale:
+            return dict(refused, problems=[_problem(
+                "unlisted_files",
+                "out_dir already holds files this release's manifest does not "
+                "list (an earlier revision's or kind's?). They would sit in the "
+                "package indistinguishable from it, so nothing was written: "
+                "release into an empty or new directory, or remove them.",
+                where=out_dir, expected=[], actual=stale)])
+
+    parent = os.path.dirname(target)
+    os.makedirs(parent, exist_ok=True)
+    base = os.path.basename(target)
+    stage = tempfile.mkdtemp(prefix=f".{base}.staging-", dir=parent)
+    try:
+        for name, data in files:
+            _write_synced(os.path.join(stage, name), data)
+        staged = verify_package(manifest, stage, manifest_name=man_name)
+        if not staged["ok"]:
+            return dict(refused, verify=staged, problems=[_problem(
+                "verify_failed",
+                "the staged package does not match its own manifest; nothing "
+                "was published and out_dir is unchanged",
+                where=out_dir, expected="every file verifies", actual=staged)])
+
+        published = False
+        if not existed:
+            try:
+                os.rename(stage, target)
+                published = True
+            except OSError:
+                existed = os.path.isdir(target)   # someone created it meanwhile
+                if not existed:
+                    raise
+        if not published:
+            # artifacts first, the manifest last (see 4. above)
+            order = sorted(names - {man_name}) + [man_name]
+            backup = tempfile.mkdtemp(prefix=f".{base}.previous-", dir=parent)
+            aside, placed = [], []
+            try:
+                for name in order:
+                    dst = os.path.join(target, name)
+                    if os.path.lexists(dst):
+                        os.replace(dst, os.path.join(backup, name))
+                        aside.append(name)
+                    os.replace(os.path.join(stage, name), dst)
+                    placed.append(name)
+            except OSError as exc:
+                leftovers = []
+                for name in reversed(placed):
+                    try:
+                        if name in aside:
+                            os.replace(os.path.join(backup, name),
+                                       os.path.join(target, name))
+                        else:
+                            os.unlink(os.path.join(target, name))
+                    except OSError:
+                        leftovers.append(name)
+                for name in aside:
+                    if name not in placed:
+                        try:
+                            os.replace(os.path.join(backup, name),
+                                       os.path.join(target, name))
+                        except OSError:
+                            leftovers.append(name)
+                if not leftovers:
+                    shutil.rmtree(backup, ignore_errors=True)
+                reason = (f"publishing into out_dir failed ({exc}); "
+                          + ("the files already moved were rolled back, so "
+                             "out_dir is unchanged" if not leftovers else
+                             f"rollback was incomplete for {sorted(leftovers)} — "
+                             f"the previous copies are in {backup}"))
+                return dict(refused, verify=staged, problems=[_problem(
+                    "publish_failed", reason, where=out_dir,
+                    expected=sorted(names), actual=sorted(placed))])
+            shutil.rmtree(backup, ignore_errors=True)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)   # gone already after a rename
+
+    final = verify_package(manifest, target, manifest_name=man_name)
+    problems = [] if final["ok"] else [_problem(
+        "verify_failed", "the published package does not match its manifest",
+        where=out_dir, expected="every file verifies", actual=final)]
+    return {"ok": final["ok"], "committed": True, "problems": problems,
+            "verify": final, "manifest_path": os.path.join(out_dir, man_name)}

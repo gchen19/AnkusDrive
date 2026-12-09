@@ -19,7 +19,18 @@ record is cut down to the calls that built *this* document:
   excluded, as are ``close_document`` and workspace switches. Tools act on the active document, so this is
   what they could have touched. A cross-document operation (an assembly linking a part
   saved from another document) records only this document's side;
-* **successful** calls only. A failed call changed nothing a replay needs.
+* **successful** calls only. A failed call changed nothing a replay needs: the
+  worker's dispatcher rolls a failed call back — objects it created, documents it
+  opened, Body tips, visibility, handles (``call_guard``) — and its error says what it
+  undid. Not restored: a property a handler had already edited on an object that
+  existed before the call (``call_guard`` says why).
+* except a call whose **outcome is unknown** (journal ``outcome: "unknown"``: it reached
+  the worker, got no trustworthy reply, and the worker was killed). It may have changed
+  something, so it is never dropped as a failure: in scope it is kept, flagged by the
+  replay script as a gap, and listed in ``scope.outcome_unknown`` (``scope.gap`` true).
+  Since such a call kills its worker, it normally precedes the saving worker; those are
+  listed in ``scope.outcome_unknown_earlier``, because a file the call was writing may
+  be the one this document was later opened from.
 
 **Where.** In the document's own ``Meta`` map (``App::PropertyMap``), under
 :data:`META_KEY`, as compact JSON. It is plain XML in ``Document.xml``, so it survives
@@ -47,7 +58,8 @@ FORMAT = "ankusdrive-fcstd-provenance/1"
 META_KEY = "AnkusDriveProvenance"
 RULE = ("calls in the saving workspace's current worker, from the new_document/"
         "open_document that produced this document (else the worker's first call), "
-        "made while it was the active document; failed calls excluded")
+        "made while it was the active document; failed calls excluded, calls with an "
+        "unknown outcome kept and flagged as a gap")
 
 _OPENERS = ("new_document", "open_document")
 # Never part of a document's record: closing documents, and moving between workspaces
@@ -75,10 +87,18 @@ def select(entries: list, doc: str, worker_pid=None) -> tuple:
     start = anchor["seq"] if anchor else (mine[0]["seq"] if mine else 0)
     active, out = doc, []
     failed = other = 0
+    unknown = []
     for e in mine:
         if e["seq"] < start:
             continue
         tool = e.get("tool")
+        if e.get("outcome") == "unknown":
+            if active == doc:              # it may have touched this document
+                unknown.append(e["seq"])
+                out.append(e)
+            else:
+                other += 1
+            continue
         if not e.get("ok"):
             failed += 1
             continue
@@ -95,7 +115,13 @@ def select(entries: list, doc: str, worker_pid=None) -> tuple:
              "calls": len(out), "excluded_failed": failed,
              "excluded_other_document": other,
              "excluded_earlier": sum(1 for e in entries if e["seq"] < start
-                                     or e.get("worker_pid") != worker_pid)}
+                                     or e.get("worker_pid") != worker_pid),
+             "outcome_unknown": unknown, "gap": bool(unknown),
+             "outcome_unknown_earlier": [e["seq"] for e in entries
+                                         if e.get("outcome") == "unknown"
+                                         and e["seq"] not in unknown
+                                         and (e["seq"] < start
+                                              or e.get("worker_pid") != worker_pid)]}
     return out, scope
 
 
@@ -131,9 +157,16 @@ def build(entries: list, *, doc: str, workspace: str, worker_pid=None,
     ledger = []
     for e in selected:
         row = {"seq": e["seq"], "tool": e.get("tool")}
-        for k in ("result_digest", "code_sha256"):
+        if e.get("outcome") == "unknown":
+            row["outcome"] = "unknown"
+        for k in ("result_digest", "code_sha256", "input_files"):
             if e.get(k):
                 row[k] = e[k]
+        gd = journal_store._geometry_digest(e.get("geometry"))
+        if gd:
+            row["geometry_digest"] = gd
+        if isinstance(e.get("rationale"), dict):
+            row["rationale"] = e["rationale"]
         ledger.append(row)
     rec = {"format": FORMAT,
            "saved": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

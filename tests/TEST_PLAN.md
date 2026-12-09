@@ -17,7 +17,7 @@ section is independently shippable.
 
 ---
 
-## Coverage map (updated 2026-04-25)
+## Coverage map (cross-slice rows from 2026-04-25; reliability rows updated 2026-12-06)
 
 | Slice | Within-slice tests | Cross-slice coverage |
 |---|---|---|
@@ -28,13 +28,21 @@ section is independently shippable.
 | 5: assembly + drawings | 5 in `test_worker.py` | assembly of PartDesign body in `test_integration.py`; drawing survives geometry edit (`test_edit_stability.py`) |
 | Negative paths | — | one per slice + unknown method (`test_negative_paths.py`) |
 | Performance | — | 7 budgets across all slices (`test_perf.py`, gated `RUN_PERF=1`) |
-| Reliability A (classification) | scaffolded, gated | 10 shapes; needs API key |
-| Reliability B (diff detection) | scaffolded, gated | 7 paired shapes; needs API key |
-| Reliability C (agent-loop) | scaffolded, gated | 5 spec/wrong-build pairs with ground-truth checkers; needs API key |
+| Reliability A (classification) | paid only; its judge is checked free (`test_reliability_judge.py`) | 10 shapes, judge-graded; weekly in `paid-evals.yml` |
+| Reliability B (diff detection) | paid only | 7 paired shapes; weekly in `paid-evals.yml` |
+| Reliability C (agent-loop) | paid only | 5 spec/wrong-build pairs with ground-truth checkers; weekly in `paid-evals.yml` |
+| Reliability D (agent drives the tools) | grader + scripted stub every run (`run_all`) | 4 tasks × 5 trials; weekly in `paid-evals.yml` |
+| Tool selection (#508) | corpus + paid path vs a fake client, fast-checks | 63 cases incl. a must-pass `controls` cluster; weekly in `paid-evals.yml` |
+| M2 multi-agent panel | dry run + gate selftest (`run_all`) | 9 toys × 2 conditions × 5 trials; weekly in `paid-evals.yml` |
 
-**58 tests pass in ~14s today** (with `RUN_PERF=1`; 51 in ~12s without).
-**All 6 tiers scaffolded.** Tiers 1–5 are running; tier 6 (reliability A/B/C)
-is gated behind `RUN_RELIABILITY=1` and an API key.
+The pass counts this section used to quote (58 tests in ~14s) date from April
+and are long out of date; `bash tests/run_all.sh` prints the current ones. Tiers
+1–5 run on every push. Tier 6, the paid layers, runs every Monday on the current
+Haiku in `.github/workflows/paid-evals.yml` (also on demand from the Actions
+tab), behind a dollar cap; `scripts/paid_eval_report.py` gates it against
+`tests/paid_eval_baseline.json` (see `RELIABILITY.md`, "Scheduled run"), and a
+release is not tagged unless its last run was green (`release-tag.yml`).
+Locally they stay gated behind `RUN_RELIABILITY=1` and an API key.
 
 ---
 
@@ -488,7 +496,9 @@ it from a log.
 | The FreeCAD **Render workbench** add-on renderers other than POV-Ray (appleseed, LuxCore, Cycles, OSPRay, pbrt) — 5 tests in `test_render_photoreal.py` | every lane | hand-fetched builds of hundreds of MB each; the heavy image bundles the add-on + POV-Ray only (#421) | the add-on path itself (import, scene export, material cards, `render_photoreal_submit` → `render_job`) runs through POV-Ray on both heavy image lanes, and the preflight fails if the add-on or POV-Ray stops resolving. Per-renderer: by hand, `scripts/install-renderers.sh` + `tests/test_render_photoreal.py` |
 | `test_engrave_text` | every lane | no system TrueType font on the hosted images | nothing; the engrave path is otherwise unit-tested |
 | The Linux-only solver families (OpenFOAM, YADE, openEMS, bempp, preCICE) | the Windows lane | no native Windows build; `tests/run_all.ps1` skips those modules outright rather than running them to crash | the Linux lanes |
-| Perf baselines and the paid reliability layers | every lane | noisy / cost API credits | run by hand: `RUN_PERF=1`, `RUN_RELIABILITY=1` |
+| Perf baselines | every lane | noisy | run by hand: `RUN_PERF=1` |
+| FreeCAD builds other than 1.1.x: the newest stable (26.3) and the weekly development build | every per-push lane | the 1.1 pin keeps a broken upstream build from blocking merges | `.github/workflows/freecad-weekly.yml`, Thursdays and on demand, not required: the worker suite, mating dimensions, fillet validation and the eval scenario replays on the newest weekly, the newest stable and a 1.1.3 control, each through the documented AppImage install |
+| The paid reliability layers, tool selection and M2 | every per-push lane | cost API credits | weekly (Mondays) and on demand in `.github/workflows/paid-evals.yml`, gated by `scripts/paid_eval_report.py` against `tests/paid_eval_baseline.json`; `release-tag.yml` refuses to tag while its latest run on main is not green. Locally: `RUN_RELIABILITY=1` |
 
 If you add a heavy family, add its solver to `REQUIRED` in `scripts/ci-linux-preflight.sh`.
 Otherwise its live tests can go absent and **nothing turns red** — the whole point of that

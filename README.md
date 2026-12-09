@@ -29,10 +29,25 @@ FreeCAD exposes almost everything it does through a Python API — create docume
 
 ## Target environment
 
-- FreeCAD 1.1.x. The `freecadcmd` binary is auto-discovered per-OS (macOS `.app` bundle, Linux `/usr/bin` etc., **Windows** `C:\Program Files\FreeCAD 1.1\bin\freecadcmd.exe` — version-globbed); override via `$ANKUSDRIVE_FREECADCMD` or rely on PATH. Run `ankusdrive doctor` to see exactly what resolved.
+- FreeCAD 1.1.x or 26.3 (see [Supported FreeCAD versions](#supported-freecad-versions)). The `freecadcmd` binary is auto-discovered per-OS (macOS `.app` bundle, Linux `/usr/bin` etc., **Windows** `C:\Program Files\FreeCAD 1.1\bin\freecadcmd.exe` — version-globbed); override via `$ANKUSDRIVE_FREECADCMD` or rely on PATH. Run `ankusdrive doctor` to see exactly what resolved.
 - Bundled Python, `ccx` (CalculiX), and `gmsh` already ship **inside every FreeCAD install** — the macOS `.app`, the Linux package, and the Windows `bin\` — so core CAD + structural FEM work on all three with no extra install.
 - Host-side rendering needs `Pillow` and `numpy`; both are installed by AnkusDrive as regular pip deps.
 - **One optional exception:** drawing **PDF/SVG** export (`export_drawing`) renders inside FreeCAD's *bundled* Python, so it needs `reportlab` + `svglib` installed **there** — see [Drawing export (PDF/SVG)](#drawing-export-pdfsvg). DXF export and everything else leave FreeCAD's Python untouched.
+
+### Supported FreeCAD versions
+
+| FreeCAD | Status | What CI runs against it |
+|---|---|---|
+| **1.1.x** (1.1.3 tested) | Supported, the reference version | The full test suite on every push and PR: Linux (conda FreeCAD 1.1) and Windows (1.1.3 portable). Plus the 1.1.3 AppImage control cell in the weekly lane below. |
+| **26.3** (current stable) | Supported, Linux tested | Weekly (Thursdays) and on demand in `.github/workflows/freecad-weekly.yml`, from the official Linux AppImage: the worker suite (150 tests), mating dimensions, fillet validation and the 12 eval scenario replays. Not run per PR, so a 26.3-only break can land and show up in the next weekly run. Windows and macOS on 26.3 are not tested. |
+| **Weekly development builds** (27.1 dev) | Tested, not supported | Same weekly lane as 26.3. A failure there is an early warning, not a bug in a supported setup, and can happen any week. |
+| **1.0 and older** | Not supported | Not tested. |
+
+When more than one FreeCAD is installed, auto-discovery picks the newest
+versioned install (so `FreeCAD 26.3` beats `FreeCAD 1.1` on Windows); set
+`$ANKUSDRIVE_FREECADCMD` to pin one. `ankusdrive doctor` prints the version it
+found. The weekly lane is not a required check, so an upstream break never
+blocks a merge; see [CONTRIBUTING.md](CONTRIBUTING.md) for the CI table.
 
 ## Setup
 
@@ -42,7 +57,7 @@ along with the install. `freecadcmd` is launched as a subprocess and uses its
 own bundled Python — AnkusDrive doesn't touch it.
 
 ```bash
-# 1. Install FreeCAD 1.1.x from https://www.freecad.org/
+# 1. Install FreeCAD 1.1.x or 26.3 from https://www.freecad.org/
 #    (macOS: drag to /Applications; Linux: distro package or AppImage;
 #     Windows: run the installer — default C:\Program Files\FreeCAD 1.1)
 
@@ -352,13 +367,17 @@ and off: `core` (always on), `drawings`, `fem`, `components`, `sheet_metal`, `as
 `setup_status` lists the families that are off and exactly how to enable each one.
 
 **`run_script`** executes Python the agent writes, with full access to your files and
-processes. It's controlled by `ANKUSDRIVE_ALLOW_RUN_SCRIPT` (env, or `allow_run_script`
-in `config.toml`):
-- **pip / pipx / uvx / clone:** allowed unless set to `false`.
-- **Claude Desktop extension:** **off by default**; turn it on in the extension's
-  settings.
+processes. It is **off by default in every install** (since 0.6.0; until 0.5.x pip, pipx,
+uvx and clone installs had it on). Turn it on only if you need a FreeCAD feature no typed
+tool covers:
+- **pip / pipx / uvx / clone:** set `ANKUSDRIVE_ALLOW_RUN_SCRIPT=true` in the MCP
+  server's environment, or `allow_run_script = "true"` in `config.toml`, then restart
+  the server.
+- **Claude Desktop extension:** turn on "Allow run_script" in the extension's settings.
 
-When it's off, the tool isn't offered at all, and `setup_status` says how to enable it.
+When it's off, the tool isn't offered at all, and `setup_status` and `ankusdrive doctor`
+say how to enable it. `ankusdrive run script.py` (your own script, from your shell) is
+not affected.
 
 ## Simulation solvers & review-video demos
 
@@ -522,7 +541,7 @@ every day.
 
 | Domain | What's covered |
 |---|---|
-| Document lifecycle | `new_document`, `open_document`, `save_document`, `list_documents`, `set_active_document`, `close_document`, `restart_worker` |
+| Document lifecycle | `new_document`, `open_document` (a `.FCStd`, or a STEP / IGES / BREP import that keeps the assembly tree; an A2plus assembly is adopted as one), `save_document`, `list_documents`, `set_active_document`, `close_document`, `restart_worker` |
 | Geometry primitives | `add_primitive` (box/cyl/sphere), `boolean_op`, `export_shape` (STEP/IGES/BREP/STL) |
 | Selection (stable refs) | `list_faces`, `list_edges`, `query_faces`, `resolve_face`, `resolve_edge`, `register_handle`, `verify_feature` |
 | PartDesign | `make_body`, `make_datum_plane`, `make_sketch`, `add_sketch_geometry`, `add_sketch_constraint`, `add_sketch_external`, `close_sketch`, `pad`, `pocket`, `revolve`, `hole`, `loft`, `sweep`, `helix`, `partdesign_fillet`, `partdesign_chamfer`, `linear_pattern`, `polar_pattern`, `mirrored`, `thickness`, `draft` |
@@ -530,7 +549,7 @@ every day.
 | Parametric components | `add_gear`, `add_rack`, `add_sprocket`, `add_pulley`, `add_spring`, `add_fastener`, `add_bearing`, `add_thread`, `list_thread_options` |
 | Metrology & inspection | `measure_distance`, `measure_angle`, `bounding_box`, `check_shape`, `section_view`, `min_clearance`, `envelope_check`, `interference_check` |
 | Generic property access | `get_object`, `set_property` |
-| Functional intent & invariants | `annotate_face`, `list_face_roles`, `classify_face_sides`, `check_airtight_path`, `declare_intent`, `verify_intent` |
+| Functional intent & invariants | `annotate_face`, `list_face_roles`, `classify_face_sides`, `check_airtight_path`, `declare_intent`, `verify_intent`, `note_rationale` (why the next change is made and which requirements it serves, carried into the transcript and ledgers) |
 | Performance contracts | `declare_performance`, `verify_performance` — a quantitative spec ("Cd ≤ 0.30 at 30 m/s", "Δp ≤ 50 Pa", "first mode ≥ 200 Hz") persisted on the part and re-proved after every edit, with a three-state verdict: a measurement whose uncertainty band straddles the limit is `indeterminate` (escalate), never a pass. The contract is consulted at the gates (#261): `merge_assembly`, `substitutability_check` and `component_contract_check` read the last recorded verdict, so an unmet spec blocks a merge and an *unverified* one is reported as its own outcome rather than passing silently |
 | Design-space studies (DOE) | `study_submit` — sweep recipe/tool parameters over a full grid or a Latin hypercube and keep the WHOLE search as a table, not just the last point. A response is any AnkusDrive tool + a metric path (including a whole `verify_performance` verdict, so points stay comparable across fidelity tiers); screening responses evaluate inline, solver responses fan out concurrently behind one collector job. Sampling is deterministic from `seed`, so re-submitting a crashed or widened study re-runs only the new points and reports the rest as cache hits |
 | Optimize to a spec | `optimize_submit` — vary bounded parameters until every constraint passes, then report whether it was **proven**. A bounded Nelder-Mead (derivative-free; there is no adjoint through a CFD solve) over the same objective/constraint mapping the contract layer uses, with a screen→solver fidelity ladder. Two rules come from the contract layer: an `indeterminate` constraint is a measurement problem, not a failed step (it neither attracts nor repels the search), and convergence is not proof — a margin narrower than its own uncertainty band is reported unproven, however tidily the simplex converged |
@@ -545,7 +564,7 @@ every day.
 | Simulation families (external solvers, async) | screens + full solves that shell out to OpenFOAM/Elmer/CalculiX/openEMS/YADE/KrakenOS, most via a submit→poll job pattern: thermal/CHT (`cht_channel_submit`, `cht_graetz_submit`, `thermal_transient_submit`, `thermal_radiation_submit`), CFD (`cfd_pipe_flow`, `cfd_body_drag`, `cfd_internal_flow_submit`, `cfd_external_flow_submit` — including the virtual wind tunnel: hand it a solid and get Cd/Cl/Cm from an integrated force, gated against the sphere drag curve; every steady solve carries a trust block (convergence, checkMesh, measured y+) and `cfd_mesh_independence_submit`/`grid_convergence` put a Richardson/GCI error band on geometry with no analytic twin), EM (`em_skin_depth`, `em_dc_resistance`, `em_field`, `em_conduction_submit`, `em_induction_submit`, `em_fullwave_submit`), acoustics (`acoustic_screen`, `acoustic_fem_submit`, `acoustic_radiation_submit`), FSI (`fsi_*`), molding (`molding_screen`, `molding_fill_submit`, `molding_warpage_submit`), drop/impact (`drop_impact`, `bar_impact`, `impact_dynamics_submit` — the meshed part flown into a rigid floor, flat / edge / corner, gated against the exact St-Venant bar), granular/DEM (`granular_screen`, `dem_pack_submit`, `dem_flow_submit`), optics (`optics_lens_design`, `optics_lens_optimize`, `optics_raytrace`, `optics_solid_trace`), multibody (`mechanism_kinematics`, `mechanism_simulate_submit`), topology (`topology_optimize_submit`, `topology_to_solid`) |
 | Async jobs | `job_status`, `job_result`, `job_list` — poll/collect any `*_submit` long-running solve; `solve_capabilities` reports which solvers currently resolve |
 | Materials & fluids | `material_list`, `material_get`, `material_select`, `fluid_props` — mechanical-property / molding / CoolProp thermophysical corpora behind a typed lookup |
-| Sheet metal | `sheet_base` (base flange), `sheet_flange` / `sheet_tab` / `sheet_hem` (bends placed by stable edge tag), `sheet_unfold` (K-factor flat pattern + per-bend allowance/deduction, with the K in force and its source echoed into every result), `sheet_refold` (round-trip verification against the folded solid), `sheet_flat_export` (layered DXF — CUT / BEND_UP / BEND_DOWN, the file a laser/brake shop quotes from), `sheet_check` (min bend radius by material, min flange, hole-to-bend, refold collision) |
+| Sheet metal | `sheet_base` (base flange), `sheet_flange` / `sheet_tab` / `sheet_hem` (bends placed by stable edge tag), `sheet_unfold` (K-factor flat pattern + per-bend allowance/deduction, with the K in force and its source echoed into every result), `sheet_refold` (round-trip verification against the folded solid), `sheet_flat_export` (layered DXF — CUT / BEND_UP / BEND_DOWN, the file a laser/brake shop quotes from), `sheet_check` (min bend radius by material, min flange, hole-to-bend, refold collision). `sheet_unfold` / `sheet_flat_export` / `sheet_check` also take a part they did not build — a FreeCAD SheetMetal-addon body or an imported bracket — and develop it from its solid, gated by volume conservation ([`docs/OCP_FIXTURES.md`](docs/OCP_FIXTURES.md)) |
 | Manufacturing & Design-for-X | `dfm_check` (also runs the sheet-metal press-brake rules when handed a sheet part), `dfa_check`, `moldability_check`, `optics_moldability_check`, `pack_check`, `cost_estimate`, `slice_estimate`, `slice_gcode_submit`, `laminate_properties`, `drop_impact` |
 | CNC (machinability + machining time) | `cnc_machinability_check` (setups from the tool-approach census, undercuts, tool L/D, sharp/small internal corners, thin walls — pure geometry, no CAM engine), `cnc_time_estimate` (material-removal-rate model: removed volume / MRR plus finishing area, ±50 % against the flat table's ±100 %; feeds `cost_estimate(machine_time_hr=…)`) |
 | Tolerance ↔ cost | `tolerance_cost_check` (per-dimension IT grade, the cheapest process that holds it naturally, a relative cost index, and a flag when a dimension is tighter than the declared process can hold without a secondary operation), `suggest_loosening` (*the loosest tolerance that works* — greedy loosening, every step re-verified against `tolerance_stackup`'s cpk); `cost_estimate(tolerance_class=…)` puts the same curve in the rollup |
@@ -557,6 +576,23 @@ All tools return JSON; geometry-creating tools return a `handle` (e.g.
 `pad_1`) that subsequent calls reference. The heavy simulation families return
 a `{ok: false, reason, install}` dict (rather than crashing) when their solver
 isn't installed — see [Simulation solvers](#simulation-solvers--review-video-demos).
+
+A call that fails comes back as an MCP error whose first line is the message
+(`Error executing tool fillet_edges: BlendCheckFailed: ...`) and whose last line is
+one JSON object the agent can act on:
+
+```json
+{"error": {"code": "geometry_failed", "message": "...", "retryable": false,
+           "hint": "FreeCAD could not build valid geometry. Change the dimensions or references and call again.",
+           "tool": "fillet_edges", "type": "BlendCheckFailed", "rolled_back": true}}
+```
+
+`code` comes from a fixed list (`ankusdrive/tool_errors.py`): `invalid_arguments`,
+`invalid_value`, `unknown_handle`, `not_found`, `no_document`, `file_error`,
+`geometry_failed`, `solver_failed`, `outcome_unknown`, `worker_unavailable`,
+`workspace_pool_full` and a few more. `retryable` is true only when the same call may
+succeed if sent again, and `rolled_back: true` means the model is as it was before the
+call. The journal keeps the same code on the call as `error_code`.
 
 ### Layer 2 — generic property reflection
 
@@ -573,7 +609,7 @@ Loft, internal tunables on a CCX solver).
 
 ### Layer 3 — `run_script` (the universal escape hatch)
 
-For features that have **no first-class MCP tool at all** — e.g. Path
+Off by default: turn it on with `ANKUSDRIVE_ALLOW_RUN_SCRIPT=true` (see above). For features that have **no first-class MCP tool at all** — e.g. Path
 workbench (CAM toolpaths), Surface workbench, Arch/BIM, Spreadsheet,
 TechDraw dimensions, contact/spring FEM constraints, B-spline sketcher
 operations, expression-engine bindings, anything in a workbench AnkusDrive
@@ -638,9 +674,30 @@ Save it and run `python transcript.py [WORKDIR]` to rebuild the session in a fre
 worker. `ankusdrive.replay.Session` calls the same functions the MCP server serves,
 so a transcript can call no tool the server doesn't have. `run_script` stays behind
 its switch, and a missing solver stops the run at that step. Each `s.check()` stops
-the run at the first result that differs from the recording. The script's header
+the run at the first result that differs from the recording. After each step that
+built or changed a shape, `s.geometry(...)` compares that shape with the recording:
+sub-shape counts, volume, area, edge length and vertex positions. So a hole drilled
+somewhere else stops the run even when every returned volume still matches
+(`ANKUSDRIVE_GEOMETRY_FINGERPRINT=0` records without these checks). The script's header
 lists what it can't reproduce: failed calls, `run_script` code, and files the session
 read, which you copy into `WORKDIR` first.
+
+The script can also say *why* a step was made. An agent that calls `note_rationale`
+(in the `intent` family) right before a change records its reason and the
+requirements it serves, and the note lands on the next change that succeeds:
+
+```python
+    # Why: Clear the M6 head; the wall stays at least 2 mm
+    # Requirements: REQ-12, REQ-7
+    s.step = 7
+    r7 = s.add_primitive(kind='cylinder', r=3.3, h=10.0, placement=[10.0, 10.0, 0.0])
+```
+
+A failed or read-only call leaves the note waiting, so it never explains an attempt
+that rolled back. The note also reaches the call ledger in the on-disk journal and in a
+`.FCStd` saved with `attach_provenance=True`. It is one tool rather than an argument on
+every mutating tool: those arguments would cost every session about 4k to 9k tokens of tool
+definitions, whether or not it ever records a reason.
 
 ### Auditing an analysis
 
@@ -693,8 +750,43 @@ directory: a header with the environment (AnkusDrive / Python / platform / subst
 the FreeCAD each worker booted, and one line per call — arguments whole (`run_script`
 code verbatim with its SHA-256), the trimmed result, the solver each solve resolved
 to, and `result_digest`, a SHA-256 over the **full** result, so a result the journal
-had to trim is still pinned. Writes are best-effort: a journal that cannot be written
-logs a warning and never fails or changes a tool call.
+had to trim is still pinned. Each file the session opened (`open_document`, an
+`add_part` part file, an `stl_path` …) is recorded with the SHA-256 of its content at
+the moment it was read, and the header names the AnkusDrive git commit (plus whether
+the checkout had uncommitted changes) when it runs from a clone; each worker line
+names the FreeCAD build and the OCCT kernel it links. Writes are best-effort: a
+journal that cannot be written logs a warning and never fails or changes a tool call
+— unless you turn on formal mode.
+
+#### Formal mode: a record a design review can cite
+
+The default journal is a convenience record: retention (below) deletes the oldest
+sessions — and every MCP client restart is a new session, so about 50 restarts erase
+the history — and a failed write is only logged. **For work a formal design review
+will reference, turn on formal mode as well** — it is the recommended setting
+whenever the journal is the record of how a design was made:
+
+```bash
+export ANKUSDRIVE_JOURNAL_DIR=~/ankusdrive-journal
+export ANKUSDRIVE_JOURNAL_FORMAL=1                      # or journal_formal = true in config.toml
+```
+
+In formal mode:
+
+- **nothing is ever deleted** — the session-count and size caps are off; you delete
+  formal records yourself, deliberately;
+- **every line is durable** — flushed and `fsync`'d before the tool call returns (and
+  the directory, when a session file is created);
+- **a call that cannot be recorded does not happen silently.** If the session's
+  journal file cannot be opened or written (no directory set, unwritable, disk full),
+  the tool call is refused *before it runs* with an error naming the cause. If a write
+  fails *after* a call already ran, the call's result carries a `journal_error`
+  (a result that is not a dict raises instead, saying the call ran); the unwritten
+  entry is held in memory and written first once the journal recovers, so the file
+  has no gap. `setup_status` keeps working throughout, and it and `ankusdrive doctor`
+  report the journal's mode, directory and any error.
+
+The default (no `ANKUSDRIVE_JOURNAL_FORMAL`) behaves exactly as before.
 
 After the server has exited, the file turns back into what `session_transcript`
 would have returned — replay script, recorded environment, ordered call ledger with
@@ -707,8 +799,8 @@ ankusdrive journal export latest -o transcript.py      # --json for the whole re
 
 or, from an agent, `journal_export(session="latest")` (omit `session` to list).
 
-Retention is stated, not left to the OS: at most 50 session files and 512 MB
-(`ANKUSDRIVE_JOURNAL_KEEP`, `ANKUSDRIVE_JOURNAL_MAX_MB`), oldest first, never the live
+Retention (outside formal mode) is stated, not left to the OS: at most 50 session
+files and 512 MB (`ANKUSDRIVE_JOURNAL_KEEP`, `ANKUSDRIVE_JOURNAL_MAX_MB`), oldest first, never the live
 session's file or one written in the last hour (`ANKUSDRIVE_JOURNAL_GRACE_S`); one
 session past 64 MB (`ANKUSDRIVE_JOURNAL_FILE_MAX_MB`) keeps arguments and digests but
 drops result bodies. `ANKUSDRIVE_JOURNAL_REDACT=1` hashes paths and names (document
@@ -876,7 +968,7 @@ versioned interfaces, projects).
 - **Multi-agent orchestration** — AnkusDrive ships the thin merge primitives + gates (`publish_interface`, `merge_assembly`, `interface_align_check`, `envelope_check`, `assembly_lock`/`_check`); the host-side reference coordinator (`orchestration/`) decomposes a brief, fans out per-component builders, merges, gates, and renegotiates. See [Multi-agent design](#multi-agent-design) and [`docs/MULTI_AGENT.md`](https://github.com/gchen19/AnkusDrive/blob/main/docs/MULTI_AGENT.md).
 - **Phase 3 intent-encoding additions** — `direction='into_body'|'away_from_body'` and `through='wall'|'body'` on pocket/hole (ray-cast wall depth handles hollow shells correctly); `intended_for='print'|'machine'|'drawing'` on hole drives ModelThread; `verify_feature` diffs actual-vs-expected volume change to catch silent failures; visibility hygiene at save hides consumed inputs; `register_handle` + `run_script` auto_register close the escape-hatch one-way trapdoor; `list_thread_options` surfaces the coupled ThreadType/ThreadSize enums dynamically; revolve has an OCCT pre-check that flags axis-coincident edges with an actionable error.
 - **Selection layer** — `list_faces` / `list_edges` / `query_faces` / `resolve_*` produce stable geometric tags that survive edits; FEM constraints take tags directly.
-- **Rendering** — host-side software rasterizer (`ankusdrive/render.py`) with per-pixel z-buffer (`render_view` / `render_views` return PNGs as MCP `ImageContent`), plus photoreal `render_photoreal` via the FreeCAD Render addon + an external renderer (POV-Ray / LuxCore / Appleseed / Cycles / OSPRay / PBRT). Support matrix, install, and limitations: [`docs/RENDERING.md`](https://github.com/gchen19/AnkusDrive/blob/main/docs/RENDERING.md).
+- **Rendering** — host-side software rasterizer (`ankusdrive/render.py`) with per-pixel z-buffer (`render_view`, `render_views`, `render_fem_results` and the photoreal renders return PNGs as MCP image content; `ANKUSDRIVE_IMAGE_RESULTS=base64` returns the old `png_base64` JSON for a client that drops images), plus photoreal `render_photoreal` via the FreeCAD Render addon + an external renderer (POV-Ray / LuxCore / Appleseed / Cycles / OSPRay / PBRT). Support matrix, install, and limitations: [`docs/RENDERING.md`](https://github.com/gchen19/AnkusDrive/blob/main/docs/RENDERING.md).
 - **Simulation surface** — engineering-analysis oracles (machine elements, structural, durability, thermal, tolerance/GD&T) plus external-solver families that shell out to OpenFOAM / Elmer / CalculiX / openEMS / YADE / KrakenOS, discovered at runtime by [`ankusdrive/solvers.py`](https://github.com/gchen19/AnkusDrive/blob/main/ankusdrive/solvers.py) and degrading cleanly when absent. Long solves use an async submit→poll job pattern (`*_submit` + `job_status`/`job_result`/`job_list`). Catalog and result schemas: [`docs/SIMULATION_TOOLS.md`](https://github.com/gchen19/AnkusDrive/blob/main/docs/SIMULATION_TOOLS.md); proof harness: [`docs/SIMULATION_EXAMPLES.md`](https://github.com/gchen19/AnkusDrive/blob/main/docs/SIMULATION_EXAMPLES.md). Materials/fluids back these via `material_*` and `fluid_props` (mechanical-property / molding / CoolProp corpora).
 - **Design-control (PLM) layer** — recipes + a relations DAG (parametric regen), feature templates, variant families from a design table, item/part-number identity, a lifecycle/revision state machine, ECO change records with where-used/impact + baselines, a versioned interface registry + Liskov substitutability gate, and project containers with reference-integrity guards. Scoping + rationale: [`docs/DESIGN_HIERARCHY.md`](https://github.com/gchen19/AnkusDrive/blob/main/docs/DESIGN_HIERARCHY.md). See [Designs, not just parts](#designs-not-just-parts--the-design-control-layer).
 - **Tests** — ~980 test functions across ~90 files (worker / MCP / CLI / render / determinism / edit stability / negative paths / perf / multi-agent / simulation families / molding / PLM layer), runnable via `tests/run_all.sh` (Linux/macOS) or `tests/run_all.ps1` (Windows — single-interpreter, skips the Linux-only solver families; see [`docs/WINDOWS.md`](https://github.com/gchen19/AnkusDrive/blob/main/docs/WINDOWS.md)). Reliability harness (Layer A classification, B diff-detection, C agent-loop closure) is gated behind `RUN_RELIABILITY=1`; see [`tests/RELIABILITY.md`](https://github.com/gchen19/AnkusDrive/blob/main/tests/RELIABILITY.md).

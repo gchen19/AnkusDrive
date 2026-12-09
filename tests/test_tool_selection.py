@@ -29,6 +29,11 @@ one ``messages.create`` per case, graded on the first ``tool_use`` block's name.
   TOOL_SELECTION_TOOLSETS  'bundle' (default: bundle default + the families of the
                            case's cluster) or 'all' (every family, the pip default)
   TOOL_SELECTION_CASES     comma list of case ids or cluster names to run
+  TOOL_SELECTION_TRIALS    queries per case (default 1). Each trial is a fresh
+                           sample of the same request, so n = cases x trials and a
+                           case the model gets right only sometimes shows up as a
+                           partial pass instead of a coin flip. Costs ~trials x
+                           the output tokens; the cached tool block is shared.
   TOOL_SELECTION_LOADING   'eager' (default: every schema up front), 'search_bm25' /
                            'search_regex' (every tool deferred behind Anthropic's
                            server-side tool search) or 'client_search' (deferred
@@ -135,9 +140,11 @@ def static_registry() -> dict:
 
 
 def live_tools_list() -> list:
-    """The real ``tools/list`` with every family enabled, from the server over stdio."""
+    """The real ``tools/list`` with every family enabled, from the server over stdio.
+    ``run_script`` is switched on too (off by default since 0.6.0), so this is the whole
+    surface the static registry describes."""
     from test_toolsets_budget import _tools_list
-    return _tools_list("all")
+    return _tools_list("all", allow_run_script=True)
 
 
 # --- what the paid run exposes ------------------------------------------------
@@ -291,9 +298,14 @@ def request_key(req: dict, loading: str = "eager") -> str:
     return hashlib.sha256(json.dumps(keyed, sort_keys=True).encode()).hexdigest()
 
 
-def cache_path(case: dict, req: dict, cache_dir: Path | None = None, loading: str = "eager") -> Path:
-    key = request_key(req, loading)[:16]
-    return (cache_dir or CACHE_DIR) / response_cache_name(f"{case['id']}.{key}", req["model"], "json")
+def cache_path(case: dict, req: dict, cache_dir: Path | None = None, trial: int = 0,
+               loading: str = "eager") -> Path:
+    """Trial 0 keeps the name it always had, so existing caches stay valid; a later
+    trial is its own entry, or every trial would replay trial 0's answer. A deferred
+    loading mode also keys on the code that runs the later turns (see request_key)."""
+    tag = f".t{trial}" if trial else ""
+    return (cache_dir or CACHE_DIR) / response_cache_name(
+        f"{case['id']}{tag}.{request_key(req, loading)[:16]}", req["model"], "json")
 
 
 # --- one response -> a grade ---------------------------------------------------
@@ -411,11 +423,14 @@ def converse(client, req: dict, loading: str) -> dict:
 
 def run_cases(client_factory, tools_list: list, model: str, cases: list, mode: str = "bundle",
               cache_dir: Path | None = None, refresh: bool = False, log=print,
-              loading: str = "eager") -> list:
-    """Query (or read from cache) and grade every case. ``client_factory`` is called
-    at most once, and only if some case is not cached, so a fully cached rerun needs
-    no API key. Cases are ordered so those sharing a tool block run back to back,
-    inside the 5-minute cache window."""
+              loading: str = "eager", trials: int = 1) -> list:
+    """Query (or read from cache) and grade every case, ``trials`` times each.
+    ``client_factory`` is called at most once, and only if some case is not cached,
+    so a fully cached rerun needs no API key. Cases are ordered so those sharing a
+    tool block run back to back, inside the 5-minute cache window; a case's trials
+    run back to back too, so extra trials read the block instead of rewriting it."""
+    if trials < 1:
+        raise ValueError(f"trials must be at least 1, not {trials}")
     cache_dir = cache_dir or CACHE_DIR
     cache_dir.mkdir(parents=True, exist_ok=True)
     order = {c: i for i, c in enumerate(CLUSTERS)}
@@ -426,22 +441,25 @@ def run_cases(client_factory, tools_list: list, model: str, cases: list, mode: s
         if fams not in tool_blocks:
             tool_blocks[fams] = to_anthropic(tools_list, fams, loading)
         req = build_request(case, tool_blocks[fams], model, loading)
-        path = cache_path(case, req, cache_dir, loading)
-        if path.exists() and not refresh:
-            rec, cached = json.loads(path.read_text(encoding="utf-8")), True
-        else:
-            if client is None:
-                client = client_factory()
-            rec, cached = converse(client, req, loading), False
-            path.write_text(json.dumps(rec, indent=1), encoding="utf-8")
-        g = grade(case, rec, loading)
-        g["from_cache"] = cached
-        g["n_tools"] = len(req["tools"])
-        results.append(g)
-        mark = {"pass": "ok  "}.get(g["outcome"], "MISS")
-        seen = "" if g["surfaced"] is None else f"  surfaced={g['surfaced']} searches={len(g['searches'])}"
-        log(f"  {mark} {case['id']:20s} {g['outcome']:10s} picked={g['picked']}{seen}"
-            f"{'' if cached else '  (fresh)'}")
+        for trial in range(trials):
+            path = cache_path(case, req, cache_dir, trial, loading)
+            if path.exists() and not refresh:
+                rec, cached = json.loads(path.read_text(encoding="utf-8")), True
+            else:
+                if client is None:
+                    client = client_factory()
+                rec, cached = converse(client, req, loading), False
+                path.write_text(json.dumps(rec, indent=1), encoding="utf-8")
+            g = grade(case, rec, loading)
+            g["from_cache"] = cached
+            g["n_tools"] = len(req["tools"])
+            g["trial"] = trial
+            results.append(g)
+            mark = {"pass": "ok  "}.get(g["outcome"], "MISS")
+            seen = "" if g["surfaced"] is None else f"  surfaced={g['surfaced']} searches={len(g['searches'])}"
+            tag = f" #{trial + 1}" if trials > 1 else ""
+            log(f"  {mark} {case['id'] + tag:20s} {g['outcome']:10s} picked={g['picked']}{seen}"
+                f"{'' if cached else '  (fresh)'}")
     return results
 
 
@@ -473,7 +491,7 @@ def discovery(results: list) -> dict | None:
                                    sorted(per.items(), key=lambda kv: (kv[1][1] / kv[1][0], kv[0]))}}
 
 
-def summarize(results: list, model: str, mode: str, loading: str = "eager") -> dict:
+def summarize(results: list, model: str, mode: str, loading: str = "eager", trials: int = 1) -> dict:
     n = len(results)
     outcomes = Counter(r["outcome"] for r in results)
     per = defaultdict(lambda: {"n": 0, "pass": 0})
@@ -499,7 +517,7 @@ def summarize(results: list, model: str, mode: str, loading: str = "eager") -> d
     uncached = {"in_tokens": usage["in_tokens"] + usage["cache_write"] + usage["cache_read"],
                 "out_tokens": usage["out_tokens"]}
     no_cache_cost = cost_of(uncached, model)
-    return {"model": model, "toolsets": mode, "loading": loading, "n": n,
+    return {"model": model, "toolsets": mode, "loading": loading, "trials": trials, "n": n,
             "discovery": discovery(results),
             "accuracy": round(outcomes["pass"] / n, 4) if n else 0.0,
             "outcomes": dict(outcomes), "per_cluster": per_cluster, "confusion": confusion,
@@ -734,6 +752,36 @@ def test_selftest_response_cache_keying():
         assert len(fake.calls) == len(cases)
         names = {p.name for p in tmp.iterdir()}
         assert any(".claude-haiku-5-5." in n for n in names) and any(".claude-sonnet-5-5." in n for n in names)
+
+
+def test_selftest_trials():
+    """TOOL_SELECTION_TRIALS=3: each case is asked three times, each trial is its own
+    cache entry (or trials 2 and 3 would replay trial 1), trial 0 keeps the
+    single-trial cache name, and the report counts every trial."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        cases, tools, script = _selftest_fixture(tmp)
+        one = _FakeClient(script)
+        run_cases(lambda: one, tools, "claude-sonnet-5-5", cases, cache_dir=tmp, log=lambda *_: None)
+        single = {p.name for p in tmp.iterdir()}
+        fake = _FakeClient(script)
+        res = run_cases(lambda: fake, tools, "claude-sonnet-5-5", cases, cache_dir=tmp,
+                        log=lambda *_: None, trials=3)
+        assert len(fake.calls) == 2 * len(cases), "trial 0 is served from the single-trial cache"
+        assert single <= {p.name for p in tmp.iterdir()}
+        assert len(list(tmp.iterdir())) == 3 * len(cases)
+        assert [r["trial"] for r in res[:3]] == [0, 1, 2] and res[0]["id"] == res[2]["id"]
+        rep = summarize(res, "claude-sonnet-5-5", "bundle", trials=3)
+        assert rep["n"] == 12 and rep["trials"] == 3 and rep["outcomes"]["pass"] == 3
+        assert rep["per_cluster"]["modal"] == {"n": 12, "pass": 3, "accuracy": 0.25}
+        assert rep["fresh_calls"] == 8
+        try:
+            run_cases(lambda: fake, tools, "claude-sonnet-5-5", cases, cache_dir=tmp, trials=0)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("zero trials must be refused, not report an empty pass rate")
 
 
 def test_selftest_case_selection():
@@ -1082,15 +1130,17 @@ def paid_main():
     mode = os.environ.get("TOOL_SELECTION_TOOLSETS", "bundle").strip() or "bundle"
     loading = check_loading(os.environ.get("TOOL_SELECTION_LOADING", "eager").strip() or "eager")
     cases = select_cases(os.environ.get("TOOL_SELECTION_CASES"))
-    print(f"tool selection: {len(cases)} cases, model {model}, toolsets {mode}, loading {loading}")
+    trials = int(os.environ.get("TOOL_SELECTION_TRIALS", "1").strip() or "1")
+    print(f"tool selection: {len(cases)} cases x {trials} trial(s), model {model}, "
+          f"toolsets {mode}, loading {loading}")
 
     def client():
         import anthropic
         return anthropic.Anthropic(max_retries=4)
 
     results = run_cases(client, live_tools_list(), model, cases, mode=mode, loading=loading,
-                        refresh=os.environ.get("TOOL_SELECTION_REFRESH") == "1")
-    rep = summarize(results, model, mode, loading)
+                        refresh=os.environ.get("TOOL_SELECTION_REFRESH") == "1", trials=trials)
+    rep = summarize(results, model, mode, loading, trials)
     print_report(rep)
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     stem = f"report.{mode}" if loading == "eager" else f"report.{mode}.{loading}"

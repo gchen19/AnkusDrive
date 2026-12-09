@@ -639,6 +639,156 @@ def test_manifest_checksums_catch_a_tampered_package():
         _check("not silently ok", gone["ok"], False)
 
 
+def test_a_file_the_manifest_does_not_list_fails_verification():
+    print("test_a_file_the_manifest_does_not_list_fails_verification")
+    with tempfile.TemporaryDirectory() as td:
+        man = _manifest()
+        for name, _kind, data in _blobs():
+            Path(td, name).write_bytes(data)
+        Path(td, rel.manifest_file_name(man)).write_text(
+            rel.serialize_manifest(man), encoding="utf-8")
+        good = rel.verify_package(man, td)
+        _check("the package plus its own manifest verifies", good["ok"], True)
+        _check("the manifest is the one expected extra", good["unlisted"], [])
+
+        # last revision's drawing, left behind: it carries the identity in its
+        # name and looks exactly like part of the package
+        Path(td, "DP-001001_A_Page.dxf").write_bytes(b"0\nSECTION\n")
+        stale = rel.verify_package(man, td)
+        _check("a file the manifest does not list fails verification",
+               stale["ok"], False)
+        _check("and is named", stale["unlisted"], ["DP-001001_A_Page.dxf"])
+        _check("while every listed file still checks out",
+               (stale["missing"], stale["mismatched"]), ([], []))
+
+
+# --- write_package: stage, verify, publish ------------------------------------
+
+def _snapshot(d):
+    """{name: bytes} of a directory, or None when it does not exist."""
+    if not os.path.isdir(d):
+        return None
+    return {n: Path(d, n).read_bytes() for n in sorted(os.listdir(d))}
+
+
+def test_write_package_publishes_a_new_directory_whole():
+    print("test_write_package_publishes_a_new_directory_whole")
+    with tempfile.TemporaryDirectory() as td:
+        out = os.path.join(td, "pkg")
+        man = _manifest()
+        res = rel.write_package(out, _blobs(), man)
+        _check("published", (res["ok"], res["committed"], res["problems"]),
+               (True, True, []))
+        _check("and verified from out_dir itself", res["verify"]["ok"], True)
+        _check("holding exactly the artifacts and the manifest",
+               sorted(os.listdir(out)),
+               sorted([n for n, _k, _d in _blobs()] + [rel.manifest_file_name(man)]))
+        _check("the manifest bytes are serialize_manifest's, LF on every OS",
+               Path(res["manifest_path"]).read_bytes(),
+               rel.serialize_manifest(man).encode("utf-8"))
+        _check("no staging directory is left beside it", os.listdir(td), ["pkg"])
+
+        # re-releasing the same identity into its own directory is the normal
+        # case: every name there is one the new manifest lists
+        again = rel.write_package(out, _blobs(), man)
+        _check("a re-release into the same directory is accepted",
+               (again["ok"], again["committed"]), (True, True))
+        _check("and leaves no backup or staging dir", os.listdir(td), ["pkg"])
+
+
+def test_write_package_refuses_a_directory_with_stale_files():
+    print("test_write_package_refuses_a_directory_with_stale_files")
+    with tempfile.TemporaryDirectory() as td:
+        out = os.path.join(td, "pkg")
+        os.makedirs(out)
+        Path(out, "DP-001001_A.step").write_bytes(b"last revision's model")
+        before = _snapshot(out)
+        res = rel.write_package(out, _blobs(), _manifest())
+        _check("refused", (res["ok"], res["committed"]), (False, False))
+        _check("for the stale file", [p["code"] for p in res["problems"]],
+               ["unlisted_files"])
+        _check("naming it", res["problems"][0]["actual"], ["DP-001001_A.step"])
+        _check("and out_dir is exactly as it was", _snapshot(out), before)
+        _check("nothing staged is left behind", os.listdir(td), ["pkg"])
+
+
+def test_a_failed_verification_publishes_nothing():
+    print("test_a_failed_verification_publishes_nothing")
+    real = rel._write_synced
+
+    def corrupting(path, data):
+        # a write that went wrong on the way to disk: same length, one bit off
+        if path.endswith(".step"):
+            data = data[:-1] + bytes([data[-1] ^ 1])
+        real(path, data)
+
+    with tempfile.TemporaryDirectory() as td:
+        new_out = os.path.join(td, "fresh")
+        old_out = os.path.join(td, "existing")
+        man = _manifest()
+        rel.write_package(old_out, _blobs(), man)       # a good earlier package
+        before = _snapshot(old_out)
+        rel._write_synced = corrupting
+        try:
+            fresh = rel.write_package(new_out, _blobs(), man)
+            over = rel.write_package(old_out, _blobs(), man)
+        finally:
+            rel._write_synced = real
+        for label, res in (("into a new directory", fresh),
+                           ("over an existing package", over)):
+            _check(f"ok is False {label}", res["ok"], False)
+            _check(f"nothing was committed {label}", res["committed"], False)
+            _check(f"the reason is verification {label}",
+                   [p["code"] for p in res["problems"]], ["verify_failed"])
+            _check(f"naming the corrupted file {label}",
+                   [m["name"] for m in res["verify"]["mismatched"]],
+                   ["DP-001001_B.step"])
+            _check(f"no manifest is claimed {label}", res["manifest_path"], None)
+        _check("the new directory was never created", _snapshot(new_out), None)
+        _check("the existing package is byte-for-byte untouched",
+               _snapshot(old_out), before)
+        _check("and no staging directory is left", sorted(os.listdir(td)),
+               ["existing"])
+
+
+def test_a_publish_that_fails_part_way_rolls_back():
+    print("test_a_publish_that_fails_part_way_rolls_back")
+    with tempfile.TemporaryDirectory() as td:
+        out = os.path.join(td, "pkg")
+        man = _manifest()
+        rel.write_package(out, _blobs(), man)
+        before = _snapshot(out)
+        changed = [(n, k, d + b"!") for n, k, d in _blobs()]
+        man2 = rel.build_manifest(
+            _ident(), [rel.describe_file(n, k, d) for n, k, d in changed],
+            kinds=["step", "bom_csv", "manifest_json"], pages=["Page"])
+
+        real = os.replace
+        moved = []
+
+        def flaky(src, dst):
+            # Windows refuses to replace a file another process has open: let the
+            # first artifact through, then fail like that on the next one
+            if os.path.dirname(os.path.abspath(dst)) == os.path.abspath(out):
+                moved.append(os.path.basename(dst))
+                if len(moved) == 2:
+                    raise PermissionError(13, "file is open in another process")
+            return real(src, dst)
+        os.replace = flaky
+        try:
+            res = rel.write_package(out, changed, man2)
+        finally:
+            os.replace = real
+        _check("reported as a failed publish", [p["code"] for p in res["problems"]],
+               ["publish_failed"])
+        _check("not ok, not committed", (res["ok"], res["committed"]), (False, False))
+        _check("the file already moved was rolled back: out_dir is unchanged",
+               _snapshot(out), before)
+        _check("the old package still verifies",
+               rel.verify_package(man, out)["ok"], True)
+        _check("no staging or backup directory is left", os.listdir(td), ["pkg"])
+
+
 def test_the_manifest_is_not_in_its_own_file_list():
     print("test_the_manifest_is_not_in_its_own_file_list")
     # it is the document you verify the OTHERS against; a self-checksum is either
@@ -684,6 +834,11 @@ def main():
         test_a_draft_manifest_says_so_in_a_field_a_parser_sees,
         test_an_rfq_manifest_declares_its_flavour_and_its_fidelity,
         test_manifest_checksums_catch_a_tampered_package,
+        test_a_file_the_manifest_does_not_list_fails_verification,
+        test_write_package_publishes_a_new_directory_whole,
+        test_write_package_refuses_a_directory_with_stale_files,
+        test_a_failed_verification_publishes_nothing,
+        test_a_publish_that_fails_part_way_rolls_back,
         test_the_manifest_is_not_in_its_own_file_list,
     ):
         fn()

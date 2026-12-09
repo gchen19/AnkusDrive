@@ -27,10 +27,12 @@ audit record that is missing one field is useful, one that failed to be written 
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import platform
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -242,10 +244,13 @@ def from_entries(entries: list, freecad: dict | None = None) -> dict:
 
 def header(freecad: dict | None = None) -> dict:
     """The session's environment: ``{ankusdrive, python, platform, install, substrate,
-    run_script_allowed, freecad}``.
+    run_script_allowed, git, freecad}``.
 
     ``freecad`` is the worker's own ``version`` result when the caller has one (only
-    the worker knows which FreeCAD it booted); omitted otherwise rather than guessed."""
+    the worker knows which FreeCAD it booted); omitted otherwise rather than guessed.
+    ``git`` (:func:`git_info`) only when AnkusDrive runs from a git checkout.
+    ``run_script_allowed`` is :func:`script_policy.current`; an invalid switch value
+    records ``None`` and ``run_script_error`` instead of raising."""
     from ankusdrive import __version__ as ver
     out: dict = {
         "ankusdrive": ver,
@@ -262,22 +267,171 @@ def header(freecad: dict | None = None) -> dict:
         out["substrate"] = _solvers().substrate()
     except Exception:
         pass
-    out["run_script_allowed"] = bool(os.environ.get("ANKUSDRIVE_ALLOW_RUN_SCRIPT"))
+    # The same resolution the server used to decide whether run_script is registered:
+    # env, then config.toml, unset meaning ALLOWED. Reading the bare env var recorded
+    # False for a default install that had code execution on, and True for
+    # ANKUSDRIVE_ALLOW_RUN_SCRIPT=false — exactly backwards for an audit record.
+    try:
+        from ankusdrive import script_policy
+        out["run_script_allowed"] = script_policy.current()
+    except Exception as e:                 # an invalid switch value: say so, don't guess
+        out["run_script_allowed"] = None
+        out["run_script_error"] = f"{type(e).__name__}: {e}"
+    git = git_info()
+    if git:
+        out["git"] = git
     if freecad:
         out["freecad"] = _freecad_version(freecad)
     return out
 
 
+# --- the AnkusDrive checkout ----------------------------------------------------------
+#
+# ``ankusdrive 0.9.0`` names a release, but a clone or an editable install runs
+# whatever is checked out — possibly with local edits. For a record a design review
+# cites, the commit (and whether the tree had uncommitted changes) is the version.
+
+_PKG_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_SHA = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
+
+
+def _read(path: str) -> str | None:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def _git_dirs(root: str) -> tuple | None:
+    """``(gitdir, commondir)`` when ``root`` itself is a git checkout, else ``None``.
+    Only ``root`` is looked at, never its parents: a wheel unpacked into a venv that
+    happens to sit inside some unrelated repository is not that repository's code. A
+    linked worktree's ``.git`` is a file naming its gitdir, whose ``commondir`` holds
+    the shared refs."""
+    dotgit = os.path.join(root, ".git")
+    if os.path.isdir(dotgit):
+        gitdir = dotgit
+    elif os.path.isfile(dotgit):
+        text = (_read(dotgit) or "").strip()
+        if not text.startswith("gitdir:"):
+            return None
+        gitdir = os.path.normpath(os.path.join(root, text[len("gitdir:"):].strip()))
+    else:
+        return None
+    common = (_read(os.path.join(gitdir, "commondir")) or "").strip()
+    commondir = os.path.normpath(os.path.join(gitdir, common)) if common else gitdir
+    return gitdir, commondir
+
+
+def _resolve_ref(gitdir: str, commondir: str, ref: str) -> str | None:
+    for base in (gitdir, commondir):
+        sha = (_read(os.path.join(base, *ref.split("/"))) or "").strip()
+        if _SHA.match(sha):
+            return sha
+    for line in (_read(os.path.join(commondir, "packed-refs")) or "").splitlines():
+        parts = line.strip().split(" ", 1)
+        if len(parts) == 2 and parts[1] == ref and _SHA.match(parts[0]):
+            return parts[0]
+    return None
+
+
+def _git_dirty(root: str) -> bool | None:
+    """Whether tracked files differ from HEAD (``git describe --dirty``'s rule:
+    untracked files do not count). ``None`` when git is not installed or will not
+    answer (a "dubious ownership" refusal, a timeout) — unknown, never guessed."""
+    git = shutil.which("git")
+    if not git:
+        return None
+    try:
+        proc = subprocess.run(
+            [git, "-C", root, "status", "--porcelain", "--untracked-files=no"],
+            capture_output=True, text=True, errors="replace", timeout=10,
+            stdin=subprocess.DEVNULL,
+            # read-only: never take the index lock another git process might hold
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+            creationflags=0x08000000 if os.name == "nt" else 0)   # CREATE_NO_WINDOW
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return bool(proc.stdout.strip())
+
+
+def git_info(root: str | None = None) -> dict | None:
+    """``{commit, ref?, dirty}`` for the AnkusDrive checkout that is running, or
+    ``None`` when it is not a git checkout (a wheel install). The commit is read from
+    the repository's files — no subprocess, works without git installed; only
+    ``dirty`` runs ``git status``, and is ``None`` when it cannot. Never raises."""
+    try:
+        root = root or _PKG_ROOT
+        dirs = _git_dirs(root)
+        if dirs is None:
+            return None
+        gitdir, commondir = dirs
+        head = (_read(os.path.join(gitdir, "HEAD")) or "").strip()
+        out: dict = {}
+        if head.startswith("ref:"):
+            ref = head[len("ref:"):].strip()
+            out["ref"] = ref
+            sha = _resolve_ref(gitdir, commondir, ref)
+        else:
+            sha = head if _SHA.match(head) else None    # a detached HEAD
+        out["commit"] = sha
+        out["dirty"] = _git_dirty(root)
+        return out
+    except Exception as e:
+        return {"commit": None, "error": f"{type(e).__name__}: {e}"}
+
+
+# --- input files ----------------------------------------------------------------------
+#
+# A path in the journal says which file a session opened, not what was in it: the
+# STEP a supplier sends next week has the same name. The content hash is what lets a
+# review show the model was built from *this* revision of an input.
+
+HASH_MAX_BYTES = 16 * 1024 ** 3        # past this, say so rather than read for minutes
+_CHUNK = 1024 * 1024
+
+
+def file_digest(path: str) -> dict:
+    """``{sha256: "sha256:<hex>", bytes}`` of the file at ``path``, streamed in 1 MiB
+    chunks (memory stays flat for a 200 MB STEP; hashing runs at ~1 GB/s, against
+    seconds to minutes for OCC to read the same file). ``{error}`` when it cannot be
+    read, ``{bytes, skipped}`` past :data:`HASH_MAX_BYTES`. Never raises."""
+    try:
+        size = os.path.getsize(path)
+        if size > HASH_MAX_BYTES:
+            return {"bytes": size, "skipped": f"larger than {HASH_MAX_BYTES} bytes; "
+                                              f"not hashed"}
+        h = hashlib.sha256()
+        n = 0
+        with open(path, "rb") as fh:
+            while True:
+                chunk = fh.read(_CHUNK)
+                if not chunk:
+                    break
+                h.update(chunk)
+                n += len(chunk)
+        return {"sha256": "sha256:" + h.hexdigest(), "bytes": n}
+    except OSError as e:
+        return {"error": f"{type(e).__name__}: {e}"}
+
+
 def _freecad_version(payload: dict) -> dict:
-    """The worker's ``version`` result as ``{version, build, python}``.
+    """The worker's ``version`` result as ``{version, build, python, occt}``.
 
     FreeCAD reports its version as the raw ``App.Version()`` list — major, minor,
     patch, build string, then the git branch and hash. Flattened here, hash kept:
-    two FreeCAD 1.1.0 builds from different commits are different FreeCADs."""
+    two FreeCAD 1.1.0 builds from different commits are different FreeCADs. ``occt``
+    is the OpenCASCADE kernel the build links (``Part.OCC_VERSION``): every boolean,
+    fillet and STEP read is OCCT's, and the same FreeCAD version ships against
+    different OCCT releases per platform and packager. A worker from before it was
+    reported simply has no ``occt``."""
     out: dict = {}
     raw = payload.get("freecad")
     if isinstance(raw, dict):               # already flattened (a durable worker line, #458)
-        return {k: str(raw[k]) for k in ("version", "build", "python") if raw.get(k)}
+        return {k: str(raw[k]) for k in _FREECAD_KEYS if raw.get(k)}
     if isinstance(raw, (list, tuple)) and len(raw) >= 3:
         out["version"] = ".".join(str(x) for x in raw[:3])
         rest = [str(x) for x in raw[3:] if x and str(x) != "Unknown"]
@@ -289,7 +443,12 @@ def _freecad_version(payload: dict) -> dict:
         out["version"] = str(payload["version"])
     if payload.get("python"):
         out["python"] = str(payload["python"])
+    if payload.get("occt"):
+        out["occt"] = str(payload["occt"])
     return out
+
+
+_FREECAD_KEYS = ("version", "build", "python", "occt")
 
 
 def freecad_identity(version_info: Any = None, freecad: Any = None,
@@ -333,6 +492,16 @@ def drift(recorded: dict, current: dict | None = None) -> list:
     now_fc = ((cur.get("env") or {}).get("freecad") or {}).get("version")
     if was_fc and now_fc and was_fc != now_fc:
         lines.append(f"freecad: recorded {was_fc}, now {now_fc}")
+    was_occ = ((recorded.get("env") or {}).get("freecad") or {}).get("occt")
+    now_occ = ((cur.get("env") or {}).get("freecad") or {}).get("occt")
+    if was_occ and now_occ and was_occ != now_occ:
+        lines.append(f"occt: recorded {was_occ}, now {now_occ}")
+    was_git = ((recorded.get("env") or {}).get("git") or {})
+    now_git = ((cur.get("env") or {}).get("git") or {})
+    if was_git.get("commit") and now_git.get("commit") and \
+            was_git["commit"] != now_git["commit"]:
+        lines.append(f"ankusdrive commit: recorded {was_git['commit'][:12]}, "
+                     f"now {now_git['commit'][:12]}")
     for name, rec in sorted((recorded.get("solvers") or {}).items()):
         now = (cur.get("solvers") or {}).get(name) or {}
         if not now.get("available"):

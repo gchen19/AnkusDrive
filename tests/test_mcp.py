@@ -61,7 +61,10 @@ SERVER_PARAMS = StdioServerParameters(
     # Windows, where the wiring exists ONLY as env vars, was the first machine
     # honest enough to fail. Forward them the way a real MCP host's config does.
     env={**get_default_environment(),
-         **{k: v for k, v in os.environ.items() if k.startswith("ANKUSDRIVE_")}},
+         **{k: v for k, v in os.environ.items() if k.startswith("ANKUSDRIVE_")},
+         # run_script is off by default since 0.6.0; this suite lists and calls it, so
+         # it opts in the way a user would. tests/test_run_script_gate.py covers off.
+         "ANKUSDRIVE_ALLOW_RUN_SCRIPT": "true"},
 )
 
 

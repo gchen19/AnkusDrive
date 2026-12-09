@@ -109,10 +109,21 @@ Test-Module 'MCP stdio boot without FreeCAD (#279)' 'test_mcp_boot.py'
 Test-Module 'Toolset token budget (#377)' 'test_toolsets_budget.py'
 # run_script only where ANKUSDRIVE_ALLOW_RUN_SCRIPT allows it: static, server and worker tiers (#378).
 Test-Module 'run_script gate (#378)' 'test_run_script_gate.py'
+# Renders as MCP image content, not base64 text: static, stubbed-server and real FreeCAD tiers (review item 10).
+Test-Module 'Image results (review item 10)' 'test_image_results.py'
+# One structured error for every failed tool call: static, stubbed-server and real FreeCAD tiers (review item 11).
+Test-Module 'Structured errors (review item 11)' 'test_structured_errors.py'
 # Every tool call journaled for session export, no result changed: static, server, worker tiers (#407).
 Test-Module 'Session journal (#407)' 'test_session_journal.py'
+# Concurrent calls, workspace isolation, and a lost (timed-out / desynced) worker call:
+# fake-worker, server-pool and real-FreeCAD tiers (#167, #516).
+Test-Module 'Multi-agent safety + lost worker calls (#167)' 'test_mcp_concurrency.py'
 # Journal -> replay script; the worker tier records, exports and re-runs a real session (#408).
 Test-Module 'Replay (#408)' 'test_replay.py'
+# Geometry fingerprints: a replay that builds another shape fails (review item 7).
+Test-Module 'Geometry fingerprints on replay' 'test_geometry_fp.py'
+# Rationale and requirement ids on model changes (review item 8).
+Test-Module 'Rationale and requirement ids' 'test_rationale.py'
 # session_transcript within the directory policy: read-only, writes nothing, no replay-as-tool (#409).
 Test-Module 'session_transcript tool (#409)' 'test_session_transcript.py'
 # The opt-in durable journal: on-disk record, retention, redaction, export (#433).
@@ -133,6 +144,12 @@ Test-Module 'Regeneration round trip (#410)' 'test_regeneration_roundtrip.py'
 Test-Module 'MCP tool suite driving the worker (#288)' 'test_mcp.py'
 # docs/REVIEWER_GUIDE.md's three example prompts, run in the extension's default configuration (#368).
 Test-Module 'Reviewer scenarios (#368)' 'test_reviewer_scenarios.py'
+# Review item 9's scenario panel, free tier: each correct build replayed through the
+# paid run's agent loop must pass its geometry checker, each wrong one must fail.
+$savedRel = $env:RUN_RELIABILITY
+$env:RUN_RELIABILITY = ''
+Test-Module 'Scenario panel - replayed builds vs geometry checkers (free)' 'test_reliability_scenarios.py'
+$env:RUN_RELIABILITY = $savedRel
 
 # --- static contracts + pure-Python toys (all cross-platform, no FreeCAD) -------
 Test-Module 'Static contracts (registry parity + docstrings + determinism coverage)' 'test_contracts.py'
@@ -204,6 +221,8 @@ Test-Module 'Advanced cross-family toys (numpy)'         'test_toys_advanced.py'
 
 # --- FreeCAD worker / geometry (spawns freecadcmd.exe; CalculiX bundled) --------
 Test-Module 'Worker / FreeCAD-side tests'                'test_worker.py'
+# `python -m ankusdrive <cmd>` as a subprocess of the venv interpreter, driving freecadcmd.exe.
+Test-Module 'CLI: ping/version/box/export/run/fem/setup' 'test_cli.py'
 Test-Module 'Drawing gate: completeness'                 'test_drawing_gate.py'
 Test-Module 'Drawing gate: worker'                       'test_drawing_gate_worker.py'
 Test-Module 'Drawing gate: curved/periodic'              'test_drawing_gate_curved.py'
@@ -211,6 +230,9 @@ Test-Module 'Drawing gate: thumbnail section'            'test_drawing_thumbnail
 Test-Module 'Drawing gate: legibility regression'        'test_drawing_legibility_regression.py'
 Test-Module 'Sheet metal: bends/unfold/DXF (pure core)'   'test_sheetmetal.py'
 Test-Module 'Sheet metal: bends/unfold/DXF (worker)'      'test_sheetmetal_worker.py'
+Test-Module 'Interchange import + assembly scaling'       'test_step_import.py'
+Test-Module 'OCP Discovery fixture (opt-in, skips)'       'test_ocp_discovery.py'
+Test-Module 'OCP Evenstar fixture (opt-in, skips)'        'test_ocp_evenstar.py'
 Test-Module 'Inspection: balloons/plan/FAI (pure core)'  'test_inspection.py'
 Test-Module 'Inspection: balloons/plan/FAI (worker)'     'test_inspection_worker.py'
 Test-Module 'CNC machinability + tolerance-cost (worker)' 'test_machining_worker.py'
@@ -219,6 +241,8 @@ Test-Module 'Release package: vendor/RFQ bundle (worker)' 'test_release_package_
 Test-Module 'Orderable parts: designations + catalog'    'test_orderable.py'
 Test-Module 'Orderable parts: catalog (worker)'          'test_orderable_worker.py'
 Test-Module 'Nonlinear structural FEM (oracles; ccx.exe bundled)' 'test_fem_nonlinear.py'
+# Oracle/deck/parser/gate always; the live ccx.exe solve only under RUN_HEAVY_SOLVES=1.
+Test-Module 'Injection-molding warpage (#113; live ccx gated)' 'test_warpage.py'
 Test-Module 'fem_run_submit (#308; wrapper legs POSIX-only)' 'test_fem_run_submit.py'
 Test-Module 'Laminate / composite stack (oracles; layered FEM gated)' 'test_laminate.py'
 Test-Module 'Golden fixtures (issue #19)'                'test_golden_issue19.py'
@@ -243,6 +267,7 @@ Test-Module 'Requirements gates (mass / CG)'             'test_requirements_gate
 Test-Module 'Merge-time physics gate (FEM modal, live ccx.exe)' 'test_merge_modal_gate.py'
 Test-Module 'Manifest schema + validation'               'test_manifest_schema.py'
 Test-Module 'Item model + part numbering'                'test_items.py'
+Test-Module 'Atomic sidecar writes + registry lock'      'test_atomic_io.py'
 Test-Module 'Part recipes'                               'test_recipes.py'
 Test-Module 'Interface-type registry + conformance'      'test_iface_registry.py'
 Test-Module 'Project / workspace container'              'test_project_container.py'
@@ -271,6 +296,7 @@ $env:RUN_RELIABILITY = ''
 Test-Module 'Reliability Layer D - harness validator (free stub)' 'test_reliability_tasks.py'
 Test-Module 'Tool selection - corpus + paid path vs fake client (free, #508)' 'test_tool_selection.py'
 Test-Module 'Paid-eval summary - crash or drop past baseline (free, #517)' 'test_paid_eval_report.py'
+Test-Module 'FreeCAD-weekly lane - build picker (free, no network)' 'test_freecad_build.py'
 $env:RUN_RELIABILITY = $savedRel
 
 # The OpenFOAM-backed suites run on Windows since #193 (launches route through the
@@ -303,6 +329,7 @@ if ($env:RUN_RELIABILITY -eq '1') {
     Test-Module 'Reliability Layer B (diff detection)' 'test_reliability_diff.py'
     Test-Module 'Reliability Layer C (agent-loop closure)' 'test_reliability_agent_loop.py'
     Test-Module 'Reliability Layer D (LLM-drives-MCP)' 'test_reliability_tasks.py'
+    Test-Module 'Scenario panel (harder parts, real tool surface)' 'test_reliability_scenarios.py'
     Test-Module 'Tool selection (description disambiguation, #508)' 'test_tool_selection.py'
 } else {
     Write-Host '(Skipping reliability suites - set RUN_RELIABILITY=1 to enable.)'

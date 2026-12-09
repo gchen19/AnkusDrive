@@ -7,7 +7,7 @@ same function the MCP server serves: 273 of the 282 tools pass straight through 
 worker, so a script replays through the public surface with no MCP protocol.
 Only tools the annotation registry knows are callable, so a script can't reach
 internals. ``run_script`` still sends ``origin="mcp"`` and the worker still refuses it
-when ``ANKUSDRIVE_ALLOW_RUN_SCRIPT`` is off. :meth:`Session.wait` polls a job to its
+when ``ANKUSDRIVE_ALLOW_RUN_SCRIPT`` is off, which is the default. :meth:`Session.wait` polls a job to its
 end, and :meth:`Session.check` fails at the first result that drifted. A result that
 says a solver is missing or a tool is disabled raises instead of passing quietly.
 
@@ -15,7 +15,8 @@ says a solver is missing or a tool is disabled raises instead of passing quietly
 that script. It is pure Python (no FreeCAD, no ``mcp``):
 
 * **Handles are linked by value.** Worker handles are per-prefix counters, which drift
-  after a failed call, a ``run_script`` auto-register, or a restart. A result string
+  after an aborted transaction, a ``run_script`` auto-register, or a restart (a failed
+  call is rolled back, counters included). A result string
   under ``handle`` / ``*_handle`` / ``*handles`` / ``job_id`` / ``doc`` / ``analysis``
   becomes a variable, and a later argument equal to it uses the variable. A result
   that only echoes one of its own arguments binds nothing.
@@ -75,6 +76,7 @@ import keyword
 import math
 import pprint
 import re
+import textwrap
 import time
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
@@ -91,6 +93,11 @@ class ReplayError(RuntimeError):
 def _known_tools() -> frozenset:
     from ankusdrive import tool_annotations as ta
     return frozenset(ta.READ_ONLY) | frozenset(ta.ADDITIVE) | frozenset(ta.DESTRUCTIVE)
+
+
+def _merge_geometry(into: dict, more) -> None:
+    from ankusdrive import geometry_fp
+    geometry_fp.merge(into, more)
 
 
 class Session:
@@ -113,6 +120,12 @@ class Session:
         self._known = _known_tools()
         self.strict = strict
         self.step = None
+        self._geometry = None           # what the last call's replies fingerprinted
+        try:
+            from ankusdrive import client
+            self._geo_var = client.on_geometry
+        except Exception:
+            self._geo_var = None
 
     def __enter__(self):
         return self
@@ -133,10 +146,17 @@ class Session:
 
         @functools.wraps(fn)
         def call(**kwargs):
+            got: dict = {}
+            token = self._geo_var.set(lambda g: _merge_geometry(got, g)) \
+                if self._geo_var is not None else None
             try:
                 result = fn(**kwargs)
             except Exception as e:
                 raise ReplayError(f"{self._where()}{name} failed: {e}") from e
+            finally:
+                if token is not None:
+                    self._geo_var.reset(token)
+            self._geometry = got or None
             if self.strict:
                 self._refuse_if_unavailable(name, result)
             return result
@@ -190,6 +210,22 @@ class Session:
             raise ReplayError(f"{self._where()}{'.'.join(map(str, keys))} = {got!r}, "
                               f"recorded {expected!r} (rel {rel})")
         return got
+
+    def geometry(self, recorded: dict) -> None:
+        """Assert the shapes the last call built match their recorded fingerprints
+        (``ankusdrive.geometry_fp``): exact sub-shape counts, volume / area / edge
+        length within 1e-6, the same vertex positions. Catches what a returned volume
+        cannot — a solid of the same volume in another shape or place."""
+        from ankusdrive import geometry_fp
+        if self._geometry is None:
+            off = "" if geometry_fp.enabled() else f" ({geometry_fp.ENV} is off)"
+            raise ReplayError(f"{self._where()}no geometry came back for this step{off}; "
+                              f"recorded {len(recorded.get('objects') or {})} shape(s)")
+        diffs = geometry_fp.compare(recorded, self._geometry)
+        if diffs:
+            more = f" (+{len(diffs) - 6} more)" if len(diffs) > 6 else ""
+            raise ReplayError(f"{self._where()}geometry differs from the recording: "
+                              + "; ".join(diffs[:6]) + more)
 
     def expect(self, result: Any, path, recorded) -> Any:
         """Assert ``result[path]`` still equals ``recorded`` exactly; return it.
@@ -274,6 +310,7 @@ SKIP_TOOLS = {
     "session_transcript": "the transcript tool itself",
     "save_transcript": "the transcript tool itself",
     "journal_export": "the transcript tool itself",
+    "note_rationale": "design note (a comment at the step it explains)",
 }
 _JOB_FETCH = {"job_result", "render_job"}
 _LINK_KEYS = {"handle", "job_id", "doc", "analysis"}
@@ -574,9 +611,16 @@ def _provenance_lines(rec: dict) -> list:
     env = rec.get("env") or {}
     plat = env.get("platform") or {}
     fc = (env.get("freecad") or {}).get("version")
-    bits = [f"ankusdrive {env.get('ankusdrive', '?')}", f"Python {env.get('python', '?')}"]
+    occt = (env.get("freecad") or {}).get("occt")
+    git = env.get("git") or {}
+    ankus = f"ankusdrive {env.get('ankusdrive', '?')}"
+    if git.get("commit"):
+        dirty = {True: ", uncommitted changes", None: ", dirty state unknown"}.get(
+            git.get("dirty"), "")
+        ankus += f" (git {git['commit'][:12]}{dirty})"
+    bits = [ankus, f"Python {env.get('python', '?')}"]
     if fc:
-        bits.append(f"FreeCAD {fc}")
+        bits.append(f"FreeCAD {fc}" + (f" (OCCT {occt})" if occt else ""))
     bits.append(" ".join(x for x in (plat.get("system"), plat.get("machine")) if x) or "?")
     if env.get("substrate"):
         bits.append(f"solvers via {env['substrate']}")
@@ -600,15 +644,20 @@ def _provenance_lines(rec: dict) -> list:
 def export(entries: list, *, workspace: str = "default", include_read_only: bool = False,
            checkpoints: bool = True, prune_aborted: bool = False, workdir: str | None = None,
            truncated: bool = False, generator: str | None = None,
-           provenance: dict | None = None) -> dict:
+           provenance: dict | None = None, geometry: bool = True) -> dict:
     """Turn journal entries for one workspace into a replay script.
 
     ``provenance`` is the environment record (:func:`ankusdrive.provenance.from_entries`)
     to carry with the script; omit it for a script with no environment header.
+    ``geometry`` (with ``checkpoints``) checks each step's recorded shape fingerprints
+    with ``s.geometry(...)`` (``ankusdrive.geometry_fp``).
 
-    Returns ``{script, calls, exported, skipped, warnings, prerequisites}``: ``calls``
-    is how many entries came in, ``exported`` how many became live calls, ``skipped``
-    ``[{seq, tool, reason}]``."""
+    Returns ``{script, calls, exported, skipped, warnings, prerequisites,
+    outcome_unknown}``: ``calls`` is how many entries came in, ``exported`` how many
+    became live calls, ``skipped`` ``[{seq, tool, reason}]``, ``outcome_unknown`` the
+    steps whose outcome the session never learned (journal ``outcome: "unknown"``) —
+    each a gap the script cannot close, flagged in its header and at the step."""
+    from ankusdrive import rationale as _rationale
     entries = sorted(entries, key=lambda e: e["seq"])
     read_only = _read_only()
     analysis = analysis_tools()
@@ -619,7 +668,7 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
                         "so the script stops short of the end of the session")
 
     # 1. what each entry is ------------------------------------------------------------
-    kind = {}                                   # seq -> call|fetch|fail|skip|prune
+    kind = {}                                   # seq -> call|fetch|fail|unknown|skip|prune
     job_waited = set()
     for e in entries:
         tool, seq = e["tool"], e["seq"]
@@ -631,6 +680,11 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
         elif tool in SKIP_TOOLS:
             kind[seq] = "skip"
             skipped.append({"seq": seq, "tool": tool, "reason": SKIP_TOOLS[tool]})
+        elif e.get("outcome") == "unknown":
+            # Reached the worker, never got a trustworthy reply, and the worker was
+            # killed (client.WorkerLost). Not a failure: it may have run. Emitted as a
+            # flagged gap, never as a quiet "failed" comment.
+            kind[seq] = "unknown"
         elif not e.get("ok"):
             kind[seq] = "fail"
         elif tool in _JOB_FETCH:
@@ -678,14 +732,14 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
             if v in binder:
                 used[v] = binder[v]
         refs[seq] = used
-        if kind[seq] in ("skip", "fail"):
+        if kind[seq] in ("skip", "fail", "unknown"):
             continue
         for v, _path in _bindings(e):
             binder[v] = seq
     live = {"call", "fetch"}
     for e in reversed(entries):
         seq = e["seq"]
-        if kind[seq] in live or kind[seq] == "fail":
+        if kind[seq] in live or kind[seq] in ("fail", "unknown"):
             for b in refs[seq].values():
                 if kind.get(b) == "prune":
                     kind[b] = "call"
@@ -694,12 +748,15 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
             skipped.append({"seq": e["seq"], "tool": e["tool"], "reason": "read-only"})
 
     # 4. paths -------------------------------------------------------------------------
-    emitted = [e for e in entries if kind[e["seq"]] in live | {"fail"}]
+    emitted = [e for e in entries if kind[e["seq"]] in live | {"fail", "unknown"}]
     paths = _Paths(_collect_paths(emitted), workdir)
     produced = _produced_paths(entries)
     prerequisites, written = [], set()
+    # the content each input had when the session read it (journal ``input_files``):
+    # a prerequisite named by path alone could be next week's revision of the file
+    input_sha: dict = {}
     for e in emitted:
-        if kind[e["seq"]] == "fail":
+        if kind[e["seq"]] in ("fail", "unknown"):
             continue
         for k, v in (e.get("args") or {}).items():
             if not (isinstance(v, str) and _is_path(v)):
@@ -721,6 +778,10 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
                     "temp dir), so re-point this argument by hand before running")
             elif rel not in prerequisites:
                 prerequisites.append(rel)
+                for f in e.get("input_files") or []:
+                    if f.get("path") == v and f.get("sha256"):
+                        input_sha[rel] = f["sha256"]
+                        break
 
     # 5. emit --------------------------------------------------------------------------
     names: dict[str, str] = {}                  # linked value -> variable
@@ -728,7 +789,9 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
     need_result = {b for used in refs.values() for b in used.values()}
     submitted: dict[str, tuple] = {}            # job_id -> (seq, variable) not yet waited
     body: list[str] = []
-    last_pid, n_exported = None, 0
+    last_pid, n_exported, n_geometry = None, 0, 0
+    unknown: list = []                          # steps whose outcome is unknown
+    lost = False                                # the worker was killed at the last one
     dirs_needed: set = set()
     geometry_tol, job_tol = 1e-6, 1e-3
 
@@ -755,23 +818,51 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
             body.append(f"s.wait({var})  # submitted but never fetched in the session")
             submitted.pop(jid)
 
-    for e in emitted:
+    # note_rationale (ankusdrive.rationale): a note the journal attached to a step that
+    # is in the script is printed above that step; any other note (about a handle, no
+    # change followed, or its change is not in the script) stays where it was made
+    shown = {e["rationale"].get("noted_at") for e in emitted
+             if kind[e["seq"]] in live and isinstance(e.get("rationale"), dict)}
+    notes = [e for e in entries if e["tool"] == _rationale.TOOL and e.get("ok")
+             and not e.get("rejected") and isinstance(e.get("rationale"), dict)
+             and e["seq"] not in shown]
+    n_notes = len(shown - {None}) + len(notes)
+    stream = sorted(emitted + notes, key=lambda x: x["seq"])
+
+    for e in stream:
         seq, tool, args = e["seq"], e["tool"], e.get("args") or {}
+        if tool == _rationale.TOOL and kind[seq] == "skip":
+            note = e["rationale"]
+            body.append("")
+            body += _rationale.comment_lines(
+                note, about=f"about {note['handle']}" if note.get("handle")
+                else "no model change in this script followed this note")
+            continue
         pid = e.get("worker_pid")
-        if pid is not None and last_pid is not None and pid != last_pid and tool != "restart_worker":
+        replaced = pid is not None and last_pid is not None and pid != last_pid
+        if (replaced or lost) and tool != "restart_worker":
             flush_jobs()
             body.append("")
-            body.append("# The original worker was replaced here (idle reap, crash, or a closed and")
-            body.append("# reused workspace); its documents and handles were gone.")
+            if lost:
+                # the outcome-unknown call killed its worker; the session went on in a
+                # fresh one, and so must the replay
+                body.append("# The worker was killed after the outcome-unknown step above; the")
+                body.append("# session continued in a fresh worker with no documents or handles.")
+            else:
+                body.append("# The original worker was replaced here (idle reap, crash, or a closed and")
+                body.append("# reused workspace); its documents and handles were gone.")
+                warnings.append(f"step {seq}: a fresh worker replaced the old one without a "
+                                "restart_worker call; the script restarts it explicitly")
             body.append("s.restart_worker()")
-            warnings.append(f"step {seq}: a fresh worker replaced the old one without a "
-                            "restart_worker call; the script restarts it explicitly")
         if tool == "restart_worker":
             flush_jobs()
+        lost = False
         if pid is not None:
             last_pid = pid
 
         body.append("")
+        if kind[seq] in live and isinstance(e.get("rationale"), dict):
+            body += _rationale.comment_lines(e["rationale"])
         body.append(f"s.step = {seq}")
         if kind[seq] == "fail":
             call = _call_text(tool, args, expr)
@@ -782,10 +873,26 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
             body.append("# " + " ".join(call.split()))
             warnings.append(f"step {seq}: {tool} failed in the session and is left as a comment")
             continue
+        if kind[seq] == "unknown":
+            call = _call_text(tool, args, expr)
+            err = " ".join(str(e.get("error", "")).split())
+            if len(err) > 240:
+                err = err[:239] + "…"
+            body.append("# GAP: OUTCOME UNKNOWN in the session, not replayed. The worker gave no")
+            body.append("# trustworthy reply and was killed: this step may have run, partly or")
+            body.append("# fully, and whatever it did (in the model, or to a file) is not")
+            body.append(f"# reproduced here. {err}")
+            body.append("# " + " ".join(call.split()))
+            warnings.append(f"step {seq}: GAP — {tool}'s outcome is unknown (its worker timed "
+                            "out or lost sync and was killed); the script cannot reproduce "
+                            "whatever it did, and any file it wrote may or may not exist")
+            unknown.append(seq)
+            lost = True
+            continue
 
         if tool == "run_script":
             warnings.append(f"step {seq}: run_script replays agent-written code, and needs "
-                            "ANKUSDRIVE_ALLOW_RUN_SCRIPT on")
+                            "ANKUSDRIVE_ALLOW_RUN_SCRIPT=true (off by default)")
             body.append("# run_script: agent-written code. Read it before running this script.")
             if e.get("code_sha256"):
                 body.append(f"# code {e['code_sha256']}")
@@ -809,7 +916,17 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
         expects = _expects(result) if (checkpoints and wide) else []
         decks = _decks(result) if checkpoints else []
         job_binds = [v for v, p in binds if p and p[-1] == "job_id"]
+        geo = e.get("geometry") if (checkpoints and geometry and kind[seq] == "call") else None
+        if geo and geo.get("objects"):
+            n_geometry += 1
+        else:
+            geo = None
 
+        # right after the call, so a shape that drifted is named before any number
+        # derived from it fails a check below
+        geo_lines = ("s.geometry(" + pprint.pformat({"objects": geo["objects"]}, width=84,
+                                                   sort_dicts=True) + ")").splitlines() \
+            if geo else []
         if used_binds or checks or expects or decks or job_binds:
             rv = f"r{seq}"
             body.append(f"{rv} = {call}")
@@ -822,6 +939,7 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
                 var_of_binder[(seq, v)] = var
                 if v in job_binds:
                     submitted[v] = (seq, var)
+            body += geo_lines
             # the deck first: when a check below fails, what the solver was handed
             # has already been compared and printed right above it
             for path, m in decks:
@@ -837,6 +955,7 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
                 body.append(f"s.expect({rv}, {keyexpr}, {v!r})")
         else:
             body.append(call)
+            body += geo_lines
         n_exported += 1
     flush_jobs()
 
@@ -861,11 +980,25 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
         "Needs AnkusDrive and FreeCAD, plus any solver the recorded simulations used.",
         "Each s.check() fails the run at the first result that drifted from the recording.",
     ]
+    if n_geometry:
+        head += [f"Each s.geometry() ({n_geometry} step(s)) fails it at the first shape that "
+                 "differs from the recording."]
+    if n_notes:
+        head += textwrap.wrap(f"Each '# Why:' comment ({n_notes}) is the agent's own note "
+                              "(note_rationale): what it said the step was for, and the "
+                              "requirements it cited.", width=88)
+    if unknown:
+        head += [""] + textwrap.wrap(
+            f"GAP: {len(unknown)} call(s) with an UNKNOWN outcome (steps "
+            f"{', '.join(str(x) for x in unknown)}). Each reached the worker and got no "
+            "trustworthy reply; the worker was killed. This script is not a complete "
+            "record of how the session's result was reached.", width=88)
     if provenance:
         head += _provenance_lines(provenance)
     if prerequisites:
         head += ["", "Prerequisites (copy into WORKDIR at these relative paths):"]
-        head += [f"  - {p}" for p in prerequisites]
+        head += [f"  - {p}" + (f"  ({input_sha[p]} when recorded)" if p in input_sha else "")
+                 for p in prerequisites]
     if warnings:
         head += ["", "Warnings:"]
         head += [f"  - {w}" for w in warnings]
@@ -887,7 +1020,8 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
         body.insert(0, "s.provenance(PROVENANCE)")
     script = "\n".join(head + [("    " + line) if line else "" for line in body]) + "\n"
     return {"script": script, "calls": len(entries), "exported": n_exported,
-            "skipped": skipped, "warnings": warnings, "prerequisites": prerequisites}
+            "skipped": skipped, "warnings": warnings, "prerequisites": prerequisites,
+            "outcome_unknown": unknown}
 
 
 def _generator() -> str:

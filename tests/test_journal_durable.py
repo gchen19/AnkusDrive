@@ -16,10 +16,16 @@ its prerequisite is missing:
     config file's ``journal_dir`` / ``[journal] dir`` spellings; and a journal file
     exports to exactly the script the in-memory journal would have produced — also
     through the CLI.
+    Formal mode (``ANKUSDRIVE_JOURNAL_FORMAL``): retention deletes nothing across more
+    than KEEP restarts, every line is fsync'd, an unwritable journal refuses the call
+    before it runs (and a write that fails after it ran is in its result), with no gap
+    once the directory recovers; input files are hashed into their entry; OCCT rides
+    the FreeCAD identity.
   * **server** (needs ``mcp``) — ``journal_export`` is registered READ_ONLY in ``core``
-    with no write-target parameter; calls made through FastMCP land on disk; and for
+    with no write-target parameter; calls made through FastMCP land on disk; for
     the live session, ``journal_export`` returns the same script as
-    ``session_transcript``.
+    ``session_transcript``; and the real server in formal mode keeps every session,
+    fsyncs, reports the mode in ``setup_status`` and refuses an unjournalable call.
 
 Run:  .venv/bin/python3 tests/test_journal_durable.py
 """
@@ -53,7 +59,7 @@ FREECAD_ID = {"version": "1.1.0", "build": "34a9716668b1", "python": "3.11.14"}
 
 _VARS = ("ANKUSDRIVE_JOURNAL_DIR", "ANKUSDRIVE_JOURNAL_REDACT", "ANKUSDRIVE_JOURNAL_KEEP",
          "ANKUSDRIVE_JOURNAL_MAX_MB", "ANKUSDRIVE_JOURNAL_FILE_MAX_MB",
-         "ANKUSDRIVE_JOURNAL_GRACE_S", "ANKUSDRIVE_CONFIG")
+         "ANKUSDRIVE_JOURNAL_GRACE_S", "ANKUSDRIVE_JOURNAL_FORMAL", "ANKUSDRIVE_CONFIG")
 
 
 class _Env:
@@ -482,6 +488,249 @@ def test_journal_py_itself_still_writes_nothing():
             assert name not in {"open", "write_text", "write_bytes", "dump", "mkdir"}, name
 
 
+# --- formal mode: a record a design review can cite ---------------------------------
+
+class _FsyncSpy:
+    """Count ``os.fsync`` calls (the real one still runs) for the duration."""
+
+    def __enter__(self):
+        self.real, self.fds = os.fsync, []
+
+        def spy(fd):
+            self.fds.append(fd)
+            return self.real(fd)
+        os.fsync = spy
+        return self
+
+    def __exit__(self, *exc):
+        os.fsync = self.real
+
+
+def _session_files(where):
+    return sorted(f for f in os.listdir(where) if f.startswith("session-"))
+
+
+def test_formal_retention_never_deletes_across_restarts():
+    """Every MCP client restart is a new session file. With the default caps, restart
+    number KEEP+1 deleted the oldest record; in formal mode none is ever reaped."""
+    with _Env(ANKUSDRIVE_JOURNAL_FORMAL="1", ANKUSDRIVE_JOURNAL_GRACE_S="0") as env:
+        old = _fake_sessions(env.dir, 3, age_s=10 * 86400)
+        stub = _cad_stub()
+        restarts = journal_store.KEEP + 5
+        for _ in range(restarts):
+            journal_store._reset_for_tests()   # a new server process: a new session id
+            stub.call("add_primitive")         # opens its file, which runs retention
+        files = _session_files(env.dir)
+        assert len(files) == restarts + 3, f"formal retention deleted sessions: {len(files)}"
+        assert all(os.path.exists(p) for p in old), "an old formal record was reaped"
+        r = journal_store.reap(env.dir, keep=1, max_mb=0.0001, grace_s=0)
+        assert r["removed"] == 0 and r["formal"] is True, r
+        assert len(_session_files(env.dir)) == restarts + 3
+        head = json.loads(Path(env.file()).read_text(encoding="utf-8").splitlines()[0])
+        assert head["journal"]["mode"] == "formal" and head["journal"]["keep"] is None, head
+        st = journal_store.status()
+        assert st["mode"] == "formal" and st["fsync"] and "never" in st["retention"], st
+    # the default is untouched: the same restarts are capped at KEEP
+    with _Env(ANKUSDRIVE_JOURNAL_GRACE_S="0", ANKUSDRIVE_JOURNAL_KEEP="4") as env:
+        stub = _cad_stub()
+        for _ in range(7):
+            journal_store._reset_for_tests()
+            stub.call("add_primitive")
+        assert len(_session_files(env.dir)) == 4, _session_files(env.dir)
+        assert journal_store.mode() == "durable"
+
+
+def test_formal_fsyncs_every_line():
+    with _Env(ANKUSDRIVE_JOURNAL_FORMAL="1") as env, _FsyncSpy() as spy:
+        stub = _cad_stub()
+        stub.call("add_primitive")             # header + worker + call, and the new dir
+        first = len(spy.fds)
+        assert first >= 2, ("the file's first write and its directory are fsync'd", spy.fds)
+        for i in range(5):
+            stub.call("mass_properties", handle="h1")
+            assert len(spy.fds) == first + i + 1, "every journal line is fsync'd"
+        calls = [x for x in env.lines() if x["type"] == "call"]
+        assert [c["seq"] for c in calls] == list(range(1, 7)), calls
+    with _Env() as env, _FsyncSpy() as spy:     # the default stays a plain append
+        stub = _cad_stub()
+        for _ in range(3):
+            stub.call("add_primitive")
+        assert spy.fds == [], "the default (non-formal) journal must not fsync"
+
+
+def _blocked_dir(env):
+    blocker = os.path.join(env.tmp, "a_file")
+    with open(blocker, "w", encoding="utf-8") as fh:
+        fh.write("not a directory")
+    return os.path.join(blocker, "journal")
+
+
+def test_formal_unwritable_journal_refuses_calls_loudly():
+    """A path under a file is unwritable even for root (chmod is not)."""
+    with _Env(on=False, ANKUSDRIVE_JOURNAL_FORMAL="1") as env:
+        os.environ["ANKUSDRIVE_JOURNAL_DIR"] = _blocked_dir(env)
+        ran = []
+        stub = _Stub(add_primitive=lambda **kw: ran.append(kw) or {"handle": "h1"},
+                     setup_status=lambda **kw: {"journal": journal_store.status()})
+        stub.apply()
+        try:
+            stub.call("add_primitive", kind="box")
+        except journal.JournalUnavailable as e:
+            assert "NOT run" in str(e) and "a_file" in str(e), str(e)
+        else:
+            raise AssertionError("formal mode ran a call it could not journal")
+        assert ran == [], "the tool must not run when its call cannot be recorded"
+        status = stub.call("setup_status")       # exempt: the agent can still diagnose
+        assert status["journal"]["mode"] == "formal" and status["journal"]["last_error"]
+        mem = journal.snapshot()["entries"]
+        assert mem[0]["tool"] == "add_primitive" and mem[0]["rejected"] is True, mem
+        # the directory comes back: the next call runs, and the refused call's line,
+        # held in memory, lands first — no gap in the record
+        os.environ["ANKUSDRIVE_JOURNAL_DIR"] = env.dir
+        assert stub.call("add_primitive", kind="box") == {"handle": "h1"} and len(ran) == 1
+        calls = [x for x in env.lines() if x["type"] == "call"]
+        assert sorted(c["seq"] for c in calls) == [1, 2, 3], calls
+        assert calls[0]["rejected"] is True and "NOT run" in calls[0]["error"], calls[0]
+        assert journal_store.load(env.file())["gaps"] == []
+    with _Env(on=False, ANKUSDRIVE_JOURNAL_FORMAL="1") as env:   # formal, no directory
+        stub = _cad_stub()
+        try:
+            stub.call("add_primitive")
+        except journal.JournalUnavailable as e:
+            assert "ANKUSDRIVE_JOURNAL_DIR" in str(e), str(e)
+        else:
+            raise AssertionError("formal mode without a directory ran a call")
+        assert "ANKUSDRIVE_JOURNAL_DIR" in journal_store.status()["error"]
+
+
+def test_formal_write_failure_after_the_call_ran_is_surfaced():
+    with _Env(ANKUSDRIVE_JOURNAL_FORMAL="1") as env:
+        ran = []
+        stub = _Stub(add_primitive=lambda **kw: ran.append("a") or {"handle": "h1"},
+                     list_objects=lambda **kw: ran.append("l") or ["Box"])
+        stub.apply()
+        stub.call("add_primitive")              # the session file is open and fine
+        real = journal_store._write_locked
+
+        def full_disk(*a, **kw):
+            raise OSError(28, "No space left on device")
+        journal_store._write_locked = full_disk
+        try:
+            out = stub.call("add_primitive")    # passes preflight; its write fails
+            assert out["handle"] == "h1" and ran == ["a", "a"], (out, ran)
+            assert "RAN" in out["journal_error"] and "No space" in out["journal_error"], out
+            try:
+                stub.call("list_objects")       # refused: the held line cannot land
+            except journal.JournalUnavailable:
+                pass
+            else:
+                raise AssertionError("a call ran while an earlier entry was unwritten")
+            assert ran == ["a", "a"]
+        finally:
+            journal_store._write_locked = real
+        assert stub.call("list_objects") == ["Box"], "recovered: the call runs again"
+        calls = [x for x in env.lines() if x["type"] == "call"]
+        assert sorted(c["seq"] for c in calls) == [1, 2, 3, 4], calls
+        assert journal_store.load(env.file())["gaps"] == [], "no hole in the record"
+        # a non-dict result has nowhere to carry the warning: the call raises instead
+        journal_store._write_locked = full_disk
+        try:
+            stub.call("list_objects")
+        except journal.JournalWriteError as e:
+            assert "RAN" in str(e), str(e)
+        else:
+            raise AssertionError("an unjournaled list result came back silently")
+        finally:
+            journal_store._write_locked = real
+
+
+def test_formal_records_a_lost_worker_call_as_outcome_unknown():
+    """#538 x formal mode: a call whose worker was lost mid-call (``client.WorkerLost``,
+    duck-typed on ``outcome_unknown``) may have changed the model, so the formal journal
+    keeps it on disk as ``ok: null`` / ``outcome: "unknown"``, never as a failure, and
+    the ledger carries the marker."""
+    class Lost(RuntimeError):
+        outcome_unknown = True
+
+    def boom(**kw):
+        raise Lost("worker timed out; outcome unknown")
+    with _Env(ANKUSDRIVE_JOURNAL_FORMAL="1") as env:
+        stub = _Stub(add_primitive=lambda **kw: {"handle": "h1"}, pocket=boom)
+        stub.apply()
+        stub.call("add_primitive")
+        try:
+            stub.call("pocket", depth=2)
+        except Lost:
+            pass
+        else:
+            raise AssertionError("the lost call's error must reach the caller")
+        stub.call("add_primitive")             # the journal is still writable after it
+        calls = {c["tool"] + str(c["seq"]): c for c in env.lines() if c["type"] == "call"}
+        lost = next(c for c in calls.values() if c["tool"] == "pocket")
+        assert lost["ok"] is None and lost["outcome"] == "unknown", lost
+        assert "outcome unknown" in lost["error"], lost
+        loaded = journal_store.load(env.file())
+        row = next(r for r in loaded["ledger"] if r["tool"] == "pocket")
+        assert row["outcome"] == "unknown" and row["ok"] is None, row
+        assert loaded["gaps"] == [], loaded["gaps"]
+
+
+def test_input_files_are_hashed_into_the_entry():
+    with _Env() as env:
+        part = os.path.join(env.tmp, "supplier", "bracket.step")
+        os.makedirs(os.path.dirname(part))
+        data = b"ISO-10303-21;\n" + os.urandom(3 * 1024 * 1024)      # > one chunk
+        with open(part, "wb") as fh:
+            fh.write(data)
+        want = "sha256:" + hashlib.sha256(data).hexdigest()
+        stub = _Stub(open_document=lambda path, max_objects=200: {"doc": "bracket"},
+                     add_part=lambda **kw: {"name": "Part"},
+                     save_document=lambda path, **kw: {"saved": path})
+        stub.apply()
+        stub.call("open_document", path=part)
+        stub.call("add_part", assembly="A", source={"path": part})
+        stub.call("save_document", path=part + ".FCStd")   # `path` here is an output
+        stub.call("open_document", path=os.path.join(env.tmp, "missing.FCStd"))
+        mem = journal.snapshot()["entries"]
+        assert mem[0]["input_files"] == [{"arg": "path", "path": part, "sha256": want,
+                                          "bytes": len(data)}], mem[0]
+        assert mem[1]["input_files"][0]["arg"] == "source.path" and \
+            mem[1]["input_files"][0]["sha256"] == want, mem[1]
+        assert "input_files" not in mem[2] and "input_files" not in mem[3], mem[2:]
+        calls = [x for x in env.lines() if x["type"] == "call"]
+        assert calls[0]["input_files"][0]["sha256"] == want, "the hash is on disk too"
+        ledger = journal_store.load(env.file())["ledger"]
+        assert ledger[0]["input_files"][0]["sha256"] == want, ledger[0]
+        script = journal_store.export("latest", provenance=False)["script"]
+        assert want in script, "the transcript's Prerequisites carry each input's hash"
+    with _Env(ANKUSDRIVE_JOURNAL_REDACT="1") as env:
+        part = os.path.join(env.tmp, "secret_client.step")
+        Path(part).write_bytes(b"x")
+        stub = _Stub(open_document=lambda path, max_objects=200: {"doc": "d"})
+        stub.apply()
+        stub.call("open_document", path=part)
+        rec = [x for x in env.lines() if x["type"] == "call"][0]["input_files"][0]
+        assert rec["path"].startswith("redacted:sha256:") and \
+            rec["sha256"] == "sha256:" + hashlib.sha256(b"x").hexdigest(), rec
+
+
+def test_occt_rides_the_freecad_identity():
+    boot = {**FREECAD, "occt": "7.8.1"}
+    ident = provenance.freecad_identity(boot)
+    assert ident == {**FREECAD_ID, "occt": "7.8.1"}, ident
+    assert provenance._freecad_version({"freecad": ident}) == ident, "worker line passthrough"
+    rec = {"env": {"freecad": ident}, "solvers": {}}
+    now = {"env": {"freecad": {**ident, "occt": "7.9.0"}}, "solvers": {}}
+    assert any("occt: recorded 7.8.1, now 7.9.0" in x for x in provenance.drift(rec, now))
+    with _Env() as env:
+        stub = _Stub(add_primitive=lambda **kw: {"handle": "h1"})
+        journal.apply(stub, workspace_of=lambda: "default", worker_pid_of=lambda _ws: 7,
+                      freecad_of=lambda _ws: provenance.freecad_identity(boot))
+        stub.call("add_primitive")
+        worker = [x for x in env.lines() if x["type"] == "worker"][0]
+        assert worker["freecad"]["occt"] == "7.8.1", worker
+
+
 # --- server (needs mcp) -------------------------------------------------------------
 
 def server_test_journal_export_registered_read_only_core():
@@ -531,6 +780,46 @@ def server_test_live_session_export_matches_session_transcript():
         assert rej["seq"] == 4 and rej["ok"] is False and rej["rejected"] is True, rej
         assert rej["args"] == bad and "characteristic_mm" in rej["error"], rej
         assert "h_estimate" not in got["script"], "a rejected call is not replayed"
+
+
+def server_test_formal_real_server_session_survives_restarts():
+    """The real mcp_server in formal mode: every call through FastMCP is fsync'd to its
+    session file, more than KEEP server sessions all survive, setup_status reports the
+    mode, and an unwritable journal makes the real tool call fail before it runs."""
+    import asyncio
+    os.environ.setdefault("ANKUSDRIVE_TOOLSETS", "all")
+    from ankusdrive import mcp_server
+    call = mcp_server.mcp._tool_manager.call_tool
+    with _Env(ANKUSDRIVE_JOURNAL_FORMAL="1", ANKUSDRIVE_JOURNAL_GRACE_S="0") as env:
+        with _FsyncSpy() as spy:
+            assert mcp_server._journal.start_session() == {"journal_mode": "formal"}
+            asyncio.run(call("list_workspaces", {}))
+            asyncio.run(call("list_workspaces", {}))
+        lines = env.lines()
+        assert lines[0]["type"] == "header" and lines[0]["journal"]["mode"] == "formal"
+        assert [x["tool"] for x in lines if x["type"] == "call"] == ["list_workspaces"] * 2
+        assert len(spy.fds) >= 3, ("header and both calls fsync'd", spy.fds)
+        for _ in range(journal_store.KEEP + 3):    # each a new server session
+            journal_store._reset_for_tests()
+            journal.clear()
+            mcp_server._journal.start_session()
+            asyncio.run(call("list_workspaces", {}))
+        assert len(_session_files(env.dir)) == journal_store.KEEP + 4, \
+            "formal sessions were reaped"
+        report = asyncio.run(call("setup_status", {}))
+        text = json.dumps(report, default=str)
+        assert '"mode": "formal"' in text and '"fsync": true' in text, text[:400]
+        os.environ["ANKUSDRIVE_JOURNAL_DIR"] = _blocked_dir(env)
+        journal_store._reset_for_tests()
+        err = mcp_server._journal.start_session()
+        assert err["journal_mode"] == "formal" and "a_file" in err["journal_error"], err
+        try:
+            asyncio.run(call("use_workspace", {"name": "formal_probe"}))
+        except Exception as e:
+            assert "NOT run" in str(e), e
+        else:
+            raise AssertionError("the real server ran a call formal mode could not record")
+        assert mcp_server._current_workspace != "formal_probe", "the refused call ran"
 
 
 def _tests():
