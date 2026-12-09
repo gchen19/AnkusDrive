@@ -22,7 +22,8 @@ name: Publish to PyPI
 #     target=pypi. A tag pushed with the workflow token cannot trigger `push` here.
 #   - By hand, still supported: push a `vX.Y.Z` tag that matches __version__.
 #   - Either way the real PyPI upload runs only on a v* tag ref (checked below),
-#     then the MCP Registry listing and the MCPB release.
+#     then the MCP Registry listing and the MCPB release, and last a dispatch
+#     that makes www.ankusdrive.com rebuild (needs SITE_DISPATCH_TOKEN; optional).
 #   - Run the workflow manually with target=testpypi to dry-run against
 #     TestPyPI without cutting a tag.
 
@@ -230,4 +231,35 @@ jobs:
             gh release create "$tag" "$asset" "${asset}.sha256" \
               --verify-tag --title "${version}" --notes-file notes.md
             echo "::notice::Created ${tag} titled '${version}' — add the descriptive half of the title by hand if wanted."
+          fi
+
+  notify-site:
+    # Tells www.ankusdrive.com (repo gchen19/ankusdrive.com) that a release is up,
+    # so its Pages build runs now and picks up the new version, notes, .mcpb name,
+    # supported FreeCAD/Python versions and tool counts. Runs after the GitHub
+    # release exists, because the site reads it. The workflow token cannot reach
+    # another repo, so this needs the SITE_DISPATCH_TOKEN secret: a fine-grained
+    # personal access token limited to gchen19/ankusdrive.com with Contents: Read
+    # and write. Without it, or if the call fails, this only warns: the release is
+    # already out, and the site's hourly check catches up within the hour.
+    name: Tell ankusdrive.com to rebuild
+    needs: release-mcpb
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions: {}
+    env:
+      GH_TOKEN: ${{ secrets.SITE_DISPATCH_TOKEN }}
+    steps:
+      - name: Send repository_dispatch
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::SITE_DISPATCH_TOKEN is not set, so ankusdrive.com was not told about ${GITHUB_REF_NAME}. Its hourly check will pick it up."
+            exit 0
+          fi
+          if gh api repos/gchen19/ankusdrive.com/dispatches \
+               -f event_type=ankusdrive-release \
+               -f "client_payload[tag]=${GITHUB_REF_NAME}"; then
+            echo "::notice::Asked ankusdrive.com to rebuild for ${GITHUB_REF_NAME}."
+          else
+            echo "::warning::The dispatch to ankusdrive.com failed (token expired or missing access?). Its hourly check will pick up ${GITHUB_REF_NAME}."
           fi
