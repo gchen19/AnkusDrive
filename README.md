@@ -919,6 +919,13 @@ merge gates and a single-agent baseline — see
 [`tests/MULTI_AGENT_EVAL.md`](https://github.com/gchen19/AnkusDrive/blob/main/tests/MULTI_AGENT_EVAL.md). Early experiments have
 partition performing at or above the single-agent baseline on the harder toys.
 
+For a worked example with real agents, see
+[`examples/multi_agent_assembly/`](https://github.com/gchen19/AnkusDrive/tree/main/examples/multi_agent_assembly):
+a lead agent splits a six-part NEMA 17 drive end into builder briefs, six builder
+agents build one part each in parallel, and the lead merges them with every gate
+passing. Each builder needed 16k to 32k tokens of context; one agent building the
+whole thing needed 86k.
+
 ## Designs, not just parts — the design-control layer
 
 Multi-agent orchestration partitions *one* product across a team. A separate

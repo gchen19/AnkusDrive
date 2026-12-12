@@ -1,0 +1,90 @@
+{
+  "schema": "ankusdrive.builder_brief/1",
+  "component": "motor",
+  "assembly": "drive_end",
+  "owner": "builder-motor",
+  "task": "Build the NEMA 17 STEPPER MOTOR stand-in (simplified solid; material steel 1C45 is a placeholder). Local frame: Z along the motor shaft pointing out of the front face, origin at the centre of the front face. BODY: square block X -21.15..+21.15, Y -21.15..+21.15, Z -40..0 (42.3 x 42.3 x 40 mm; front face at Z=0). PILOT BOSS: cylinder \u00d821.95 mm, Z 0..2, centred on the Z axis. SHAFT: cylinder \u00d84.992 mm (\u00d85 g6, must stay within 4.988-4.996), Z 0..24, centred on the Z axis (tip at Z=24). Body, boss and shaft fused into ONE solid. FRONT-FACE HOLES: four \u00d82.5 mm blind holes (M3 tap drill, representing M3 tapped holes), 4 mm deep (Z -4..0), centred at (X,Y) = (15.5,15.5), (-15.5,15.5), (-15.5,-15.5), (15.5,-15.5) (31 mm square). No shaft flat, no body chamfers. Interfaces, all z_axis [0,0,1], x_axis [1,0,0]: front_face at (0,0,0); hole_1 at (15.5,15.5,0); coupler_seat at (0,0,8) (where the coupler's motor-side end face sits, on the shaft axis). GENERAL RULES: model in the part's own local frame exactly as given (keep the PartDesign Body's own Placement at identity; do not move or rotate the finished body). The result must be ONE clean watertight solid (check_shape). Model holes as plain cylindrical cuts (no thread geometry, no cosmetic threads); add NO fillets and NO chamfers anywhere. Publish every interface with publish_interface on the body handle using exactly the origin, z_axis AND x_axis listed (x_axis matters for the mate even though the self-check does not test it). Run component_contract_check against this brief, fix any failure, then save_document to the output path.",
+  "output": "run/multi/components/motor.FCStd",
+  "envelope": {
+    "min": [
+      -21.65,
+      -21.65,
+      -40.5
+    ],
+    "max": [
+      21.65,
+      21.65,
+      24.5
+    ]
+  },
+  "interfaces": {
+    "front_face": {
+      "origin": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "z_axis": [
+        0,
+        0,
+        1
+      ],
+      "x_axis": [
+        1,
+        0,
+        0
+      ],
+      "tol_mm": 0.01,
+      "angle_tol_deg": 0.1
+    },
+    "hole_1": {
+      "origin": [
+        15.5,
+        15.5,
+        0.0
+      ],
+      "z_axis": [
+        0,
+        0,
+        1
+      ],
+      "x_axis": [
+        1,
+        0,
+        0
+      ],
+      "tol_mm": 0.01,
+      "angle_tol_deg": 0.1
+    },
+    "coupler_seat": {
+      "origin": [
+        0.0,
+        0.0,
+        8.0
+      ],
+      "z_axis": [
+        0,
+        0,
+        1
+      ],
+      "x_axis": [
+        1,
+        0,
+        0
+      ],
+      "tol_mm": 0.01,
+      "angle_tol_deg": 0.1
+    }
+  },
+  "shared_parameters": {
+    "units": "mm",
+    "fit_shaft_holes": "H7/g6",
+    "note": "values are already resolved by the lead; use them literally"
+  },
+  "material": "1C45",
+  "constraints": {
+    "process": "cnc_milling",
+    "single_solid": true,
+    "no_fillets_or_chamfers": true
+  }
+}

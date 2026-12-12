@@ -1,0 +1,101 @@
+{
+  "method": "Write run/metrics.json and run/renders/context_per_agent.png from the measured numbers.\n\nsubagent_tokens is the final context size each Claude Code subagent reported at the\nend of its run (checked: it is the end-of-run context, not a running total). Every\nagent here started from the same fixed harness overhead, measured with an agent\nthat made no tool calls. Work context = subagent_tokens - that overhead.",
+  "harness_baseline_tokens": 137645,
+  "calibration": {
+    "no_tools": 137645,
+    "read_40kB_file_3x": 190600
+  },
+  "agents": [
+    {
+      "agent": "lead_plan",
+      "role": "multi",
+      "final_context_tokens": 207568,
+      "work_context_tokens": 69923,
+      "agent_tool_uses": 16,
+      "ankusdrive_calls": 2,
+      "wall_s": 277
+    },
+    {
+      "agent": "builder_base_plate",
+      "role": "multi",
+      "final_context_tokens": 169846,
+      "work_context_tokens": 32201,
+      "agent_tool_uses": 7,
+      "ankusdrive_calls": 33,
+      "wall_s": 48
+    },
+    {
+      "agent": "builder_motor_bracket",
+      "role": "multi",
+      "final_context_tokens": 168464,
+      "work_context_tokens": 30819,
+      "agent_tool_uses": 7,
+      "ankusdrive_calls": 30,
+      "wall_s": 45
+    },
+    {
+      "agent": "builder_motor",
+      "role": "multi",
+      "final_context_tokens": 165447,
+      "work_context_tokens": 27802,
+      "agent_tool_uses": 5,
+      "ankusdrive_calls": 26,
+      "wall_s": 36
+    },
+    {
+      "agent": "builder_coupler",
+      "role": "multi",
+      "final_context_tokens": 154125,
+      "work_context_tokens": 16480,
+      "agent_tool_uses": 6,
+      "ankusdrive_calls": 14,
+      "wall_s": 37
+    },
+    {
+      "agent": "builder_drive_shaft",
+      "role": "multi",
+      "final_context_tokens": 153850,
+      "work_context_tokens": 16205,
+      "agent_tool_uses": 8,
+      "ankusdrive_calls": 13,
+      "wall_s": 42
+    },
+    {
+      "agent": "builder_pillow_block",
+      "role": "multi",
+      "final_context_tokens": 164282,
+      "work_context_tokens": 26637,
+      "agent_tool_uses": 6,
+      "ankusdrive_calls": 20,
+      "wall_s": 42
+    },
+    {
+      "agent": "lead_assemble",
+      "role": "multi",
+      "final_context_tokens": 159476,
+      "work_context_tokens": 21831,
+      "agent_tool_uses": 9,
+      "ankusdrive_calls": 11,
+      "wall_s": 45
+    },
+    {
+      "agent": "single_agent",
+      "role": "single",
+      "final_context_tokens": 223466,
+      "work_context_tokens": 85821,
+      "agent_tool_uses": 32,
+      "ankusdrive_calls": 217,
+      "wall_s": 290
+    }
+  ],
+  "summary": {
+    "single_agent_work_context": 85821,
+    "largest_multi_agent_work_context": 69923,
+    "largest_builder_work_context": 32201,
+    "sum_of_multi_agent_work_contexts": 241898,
+    "multi_ankusdrive_calls": 149,
+    "single_ankusdrive_calls": 217,
+    "multi_wall_s_critical_path": 370,
+    "single_wall_s": 290
+  }
+}

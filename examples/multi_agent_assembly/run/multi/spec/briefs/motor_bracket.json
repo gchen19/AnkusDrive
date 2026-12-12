@@ -1,0 +1,109 @@
+{
+  "schema": "ankusdrive.builder_brief/1",
+  "component": "motor_bracket",
+  "assembly": "drive_end",
+  "owner": "builder-motor_bracket",
+  "task": "Build the MOTOR BRACKET, an aluminium L-bracket (6061). Local frame: Z up, X along the drive-shaft direction, origin at the bottom of the upright's motor-side face, on the bracket's centre plane (Y=0). Two boxes fused into one solid: UPRIGHT X 0..6, Y -25..+25, Z 0..65 (6 mm thick plate standing vertically; its X=0 face is the motor face); FLANGE X 0..30, Y -25..+25, Z 0..6 (foot lying on the base plate, extending toward +X). Motor face features, all cut through the upright along X (axes parallel to X, through X 0..6): a \u00d822.02 mm pilot bore centred at (Y=0, Z=40) (NEMA 17 \u00d822 H7 pilot; must stay within \u00d822.00-22.06); four \u00d83.2 mm M3 clearance holes centred at (Y,Z) = (-15.5,24.5), (15.5,24.5), (-15.5,55.5), (15.5,55.5) (31 mm square pattern about the pilot centre, bolt radius 21.92 mm; hole \u00d8 must stay within 2.8-3.3). Flange features: two \u00d84.5 mm M4 clearance holes, vertical (along Z) through the 6 mm flange, centred at (X,Y) = (20,-17) and (20,17). No other holes or round features on the upright (any extra circular edge on the motor face can confuse the NEMA 17 conformance gate); no gussets. Interfaces: mount_a at (20,-17,0) and mount_b at (20,17,0) (flange bottom face at each M4 hole), both z_axis +Z [0,0,1], x_axis +X [1,0,0]; nema17_face at (0,0,40) (pilot centre on the motor-side face) with z_axis [1,0,0] (along the shaft, away from the motor) and x_axis [0,0,1] (up); nema_hole_1 at (0,-15.5,55.5) with z_axis [1,0,0], x_axis [0,0,1]. GENERAL RULES: model in the part's own local frame exactly as given (keep the PartDesign Body's own Placement at identity; do not move or rotate the finished body). The result must be ONE clean watertight solid (check_shape). Model holes as plain cylindrical cuts (no thread geometry, no cosmetic threads); add NO fillets and NO chamfers anywhere. Publish every interface with publish_interface on the body handle using exactly the origin, z_axis AND x_axis listed (x_axis matters for the mate even though the self-check does not test it). Run component_contract_check against this brief, fix any failure, then save_document to the output path.",
+  "output": "run/multi/components/motor_bracket.FCStd",
+  "envelope": {
+    "min": [
+      -0.5,
+      -25.5,
+      -0.5
+    ],
+    "max": [
+      30.5,
+      25.5,
+      65.5
+    ]
+  },
+  "interfaces": {
+    "mount_a": {
+      "origin": [
+        20.0,
+        -17.0,
+        0.0
+      ],
+      "z_axis": [
+        0,
+        0,
+        1
+      ],
+      "x_axis": [
+        1,
+        0,
+        0
+      ],
+      "tol_mm": 0.01,
+      "angle_tol_deg": 0.1
+    },
+    "mount_b": {
+      "origin": [
+        20.0,
+        17.0,
+        0.0
+      ],
+      "z_axis": [
+        0,
+        0,
+        1
+      ],
+      "x_axis": [
+        1,
+        0,
+        0
+      ],
+      "tol_mm": 0.01,
+      "angle_tol_deg": 0.1
+    },
+    "nema17_face": {
+      "origin": [
+        0.0,
+        0.0,
+        40.0
+      ],
+      "z_axis": [
+        1,
+        0,
+        0
+      ],
+      "x_axis": [
+        0,
+        0,
+        1
+      ],
+      "tol_mm": 0.01,
+      "angle_tol_deg": 0.1
+    },
+    "nema_hole_1": {
+      "origin": [
+        0.0,
+        -15.5,
+        55.5
+      ],
+      "z_axis": [
+        1,
+        0,
+        0
+      ],
+      "x_axis": [
+        0,
+        0,
+        1
+      ],
+      "tol_mm": 0.01,
+      "angle_tol_deg": 0.1
+    }
+  },
+  "shared_parameters": {
+    "units": "mm",
+    "fit_shaft_holes": "H7/g6",
+    "note": "values are already resolved by the lead; use them literally"
+  },
+  "material": "AL6061-T6",
+  "constraints": {
+    "process": "cnc_milling",
+    "single_solid": true,
+    "no_fillets_or_chamfers": true
+  }
+}

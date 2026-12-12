@@ -1,0 +1,41 @@
+{
+ "rows": [
+  {
+   "component": "base_plate",
+   "density_kg_mm3": 2.7e-06,
+   "volume_mm3": 126829.2,
+   "mass_kg": 0.3424
+  },
+  {
+   "component": "motor_bracket",
+   "density_kg_mm3": 2.7e-06,
+   "volume_mm3": 25818.7,
+   "mass_kg": 0.0697
+  },
+  {
+   "component": "pillow_block",
+   "density_kg_mm3": 2.7e-06,
+   "volume_mm3": 35314.7,
+   "mass_kg": 0.0953
+  },
+  {
+   "component": "motor",
+   "density_kg_mm3": 2e-06,
+   "volume_mm3": 72674.1,
+   "mass_kg": 0.1453
+  },
+  {
+   "component": "coupler",
+   "density_kg_mm3": 2.7e-06,
+   "volume_mm3": 8466.2,
+   "mass_kg": 0.0229
+  },
+  {
+   "component": "drive_shaft",
+   "density_kg_mm3": 7.85e-06,
+   "volume_mm3": 5215.2,
+   "mass_kg": 0.0409
+  }
+ ],
+ "total_mass_kg": 0.7166
+}

@@ -1,0 +1,90 @@
+{
+  "schema": "ankusdrive.builder_brief/1",
+  "component": "pillow_block",
+  "assembly": "drive_end",
+  "owner": "builder-pillow_block",
+  "task": "Build the PILLOW BLOCK, aluminium 6061. Local frame: Z up, X along the shaft direction, origin at the centre of the bottom face. Two boxes fused into one solid: BASE FLANGE X -10..+10, Y -30..+30, Z 0..10; UPRIGHT X -10..+10, Y -15..+15, Z 10..54. Plain bore \u00d88.008 mm (\u00d88 H7, must stay within 8.000-8.015) along X, straight through the full 20 mm (X -10..+10), centred at (Y=0, Z=40). Two \u00d84.5 mm M4 clearance holes, vertical (along Z), through the 10 mm flange only, centred at (X,Y) = (0,-22) and (0,22). No bushings, grease holes or chamfers. Interfaces: mount_a at (0,-22,0) and mount_b at (0,22,0) (bottom face at each bolt hole), both z_axis [0,0,1], x_axis [1,0,0]; bore_axis at (0,0,40) with z_axis [1,0,0] and x_axis [0,0,1]. GENERAL RULES: model in the part's own local frame exactly as given (keep the PartDesign Body's own Placement at identity; do not move or rotate the finished body). The result must be ONE clean watertight solid (check_shape). Model holes as plain cylindrical cuts (no thread geometry, no cosmetic threads); add NO fillets and NO chamfers anywhere. Publish every interface with publish_interface on the body handle using exactly the origin, z_axis AND x_axis listed (x_axis matters for the mate even though the self-check does not test it). Run component_contract_check against this brief, fix any failure, then save_document to the output path.",
+  "output": "run/multi/components/pillow_block.FCStd",
+  "envelope": {
+    "min": [
+      -10.5,
+      -30.5,
+      -0.5
+    ],
+    "max": [
+      10.5,
+      30.5,
+      54.5
+    ]
+  },
+  "interfaces": {
+    "mount_a": {
+      "origin": [
+        0.0,
+        -22.0,
+        0.0
+      ],
+      "z_axis": [
+        0,
+        0,
+        1
+      ],
+      "x_axis": [
+        1,
+        0,
+        0
+      ],
+      "tol_mm": 0.01,
+      "angle_tol_deg": 0.1
+    },
+    "mount_b": {
+      "origin": [
+        0.0,
+        22.0,
+        0.0
+      ],
+      "z_axis": [
+        0,
+        0,
+        1
+      ],
+      "x_axis": [
+        1,
+        0,
+        0
+      ],
+      "tol_mm": 0.01,
+      "angle_tol_deg": 0.1
+    },
+    "bore_axis": {
+      "origin": [
+        0.0,
+        0.0,
+        40.0
+      ],
+      "z_axis": [
+        1,
+        0,
+        0
+      ],
+      "x_axis": [
+        0,
+        0,
+        1
+      ],
+      "tol_mm": 0.01,
+      "angle_tol_deg": 0.1
+    }
+  },
+  "shared_parameters": {
+    "units": "mm",
+    "fit_shaft_holes": "H7/g6",
+    "note": "values are already resolved by the lead; use them literally"
+  },
+  "material": "AL6061-T6",
+  "constraints": {
+    "process": "cnc_milling",
+    "single_solid": true,
+    "no_fillets_or_chamfers": true
+  }
+}

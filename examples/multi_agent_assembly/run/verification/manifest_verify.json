@@ -1,0 +1,231 @@
+{
+  "schema": "ankusdrive.manifest/1",
+  "name": "drive_end",
+  "root": "run/multi/assembly/drive_end_verify.FCStd",
+  "shared_parameters": {
+    "world_frame": "base plate frame: X along long side, Z up, plate top at Z=8",
+    "shaft_axis": "y=0, z=48, along +X",
+    "motor_front_face_x": 50.0,
+    "pillow_block_centre_x": 140.0,
+    "coupler_x": [
+      58.0,
+      88.0
+    ],
+    "drive_shaft_x": [
+      76.0,
+      180.0
+    ],
+    "motor_shaft_tip_x": 74.0,
+    "modelled_diameters": {
+      "d5_bore": 5.006,
+      "d5_shaft": 4.992,
+      "d8_bore": 8.008,
+      "d8_shaft": 7.99,
+      "pilot_bore": 22.02,
+      "pilot_boss": 21.95
+    },
+    "materials": {
+      "base_plate": "AL6061-T6",
+      "motor_bracket": "AL6061-T6",
+      "motor": "1C45",
+      "coupler": "AL6061-T6",
+      "drive_shaft": "1C45",
+      "pillow_block": "AL6061-T6"
+    }
+  },
+  "components": {
+    "base_plate": {
+      "owner": "builder-base_plate",
+      "file": "run/multi/components/base_plate.FCStd",
+      "envelope": {
+        "min": [
+          -0.5,
+          -40.5,
+          -0.5
+        ],
+        "max": [
+          200.5,
+          40.5,
+          8.5
+        ]
+      }
+    },
+    "motor_bracket": {
+      "owner": "builder-motor_bracket",
+      "file": "run/multi/components/motor_bracket.FCStd",
+      "envelope": {
+        "min": [
+          49.5,
+          -25.5,
+          7.5
+        ],
+        "max": [
+          80.5,
+          25.5,
+          73.5
+        ]
+      }
+    },
+    "motor": {
+      "owner": "builder-motor",
+      "file": "run/multi/components/motor.FCStd",
+      "envelope": {
+        "min": [
+          9.5,
+          -21.65,
+          26.35
+        ],
+        "max": [
+          74.5,
+          21.65,
+          69.65
+        ]
+      }
+    },
+    "coupler": {
+      "owner": "builder-coupler",
+      "file": "run/multi/components/coupler.FCStd",
+      "envelope": {
+        "min": [
+          57.5,
+          -10.5,
+          37.5
+        ],
+        "max": [
+          88.5,
+          10.5,
+          58.5
+        ]
+      }
+    },
+    "drive_shaft": {
+      "owner": "builder-drive_shaft",
+      "file": "run/multi/components/drive_shaft.FCStd",
+      "envelope": {
+        "min": [
+          75.5,
+          -4.495,
+          43.505
+        ],
+        "max": [
+          180.5,
+          4.495,
+          52.495
+        ]
+      }
+    },
+    "pillow_block": {
+      "owner": "builder-pillow_block",
+      "file": "run/multi/components/pillow_block.FCStd",
+      "envelope": {
+        "min": [
+          129.5,
+          -30.5,
+          7.5
+        ],
+        "max": [
+          150.5,
+          30.5,
+          62.5
+        ]
+      }
+    }
+  },
+  "instances": [
+    {
+      "component": "base_plate",
+      "name": "base_plate",
+      "placement": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "component": "motor_bracket",
+      "name": "motor_bracket",
+      "mate": {
+        "child_iface": "mount_a",
+        "parent": "base_plate",
+        "parent_iface": "bracket_hole_a",
+        "verify_align": {
+          "child_iface": "mount_b",
+          "parent_iface": "bracket_hole_b"
+        }
+      }
+    },
+    {
+      "component": "motor",
+      "name": "motor",
+      "mate": {
+        "child_iface": "front_face",
+        "parent": "motor_bracket",
+        "parent_iface": "nema17_face",
+        "verify_align": {
+          "child_iface": "hole_1",
+          "parent_iface": "nema_hole_1"
+        }
+      }
+    },
+    {
+      "component": "coupler",
+      "name": "coupler",
+      "mate": {
+        "child_iface": "motor_end",
+        "parent": "motor",
+        "parent_iface": "coupler_seat"
+      }
+    },
+    {
+      "component": "drive_shaft",
+      "name": "drive_shaft",
+      "mate": {
+        "child_iface": "coupler_end",
+        "parent": "coupler",
+        "parent_iface": "drive_seat"
+      }
+    },
+    {
+      "component": "pillow_block",
+      "name": "pillow_block",
+      "mate": {
+        "child_iface": "mount_a",
+        "parent": "base_plate",
+        "parent_iface": "pillow_hole_a",
+        "verify_align": {
+          "child_iface": "mount_b",
+          "parent_iface": "pillow_hole_b"
+        }
+      }
+    }
+  ],
+  "checks": [
+    {
+      "kind": "bore_fit",
+      "pin": "motor",
+      "bore": "coupler",
+      "fit_class": "H7/g6",
+      "basic_size_mm": 5.0
+    },
+    {
+      "kind": "bore_fit",
+      "pin": "drive_shaft",
+      "bore": "coupler",
+      "fit_class": "H7/g6",
+      "basic_size_mm": 8.0
+    },
+    {
+      "kind": "bore_fit",
+      "pin": "drive_shaft",
+      "bore": "pillow_block",
+      "fit_class": "H7/g6",
+      "basic_size_mm": 8.0
+    },
+    {
+      "kind": "interface_conformance",
+      "part": "motor_bracket",
+      "type": "nema17_face@1",
+      "iface": "nema17_face"
+    }
+  ]
+}
