@@ -3638,6 +3638,48 @@ def test_min_clearance():
         assert "overlap_volume_mm3" not in r, r
 
 
+
+def test_merge_assembly_twice_in_one_session():
+    """#565: a second merge_assembly in the same session used to fail with
+    "child has no published interface ... (has [])". The first merge's App::Link
+    put itself in each part Body's InList, so add_part treated the Body as consumed
+    and linked the file's last feature instead. Both merges must link the Bodies
+    and pass."""
+    import json
+    with tempfile.TemporaryDirectory() as tmp, Worker() as w:
+        w.call("new_document", name="merge_twice_base")
+        base = _build_pad_cube(w, side=40.0, height=10.0)
+        w.call("publish_interface", handle=base["body"], name="top",
+               frame={"origin": [20, 20, 10], "z_axis": [0, 0, 1]})
+        w.call("save_document", path=os.path.join(tmp, "base.FCStd"))
+
+        w.call("new_document", name="merge_twice_lid")
+        lid = _build_pad_cube(w, side=20.0, height=5.0)
+        w.call("publish_interface", handle=lid["body"], name="seat",
+               frame={"origin": [10, 10, 0], "z_axis": [0, 0, 1]})
+        w.call("save_document", path=os.path.join(tmp, "lid.FCStd"))
+
+        reports = []
+        for root in ("first.FCStd", "second.FCStd"):
+            manifest = {
+                "name": "merge_twice", "root": root,
+                "components": {"base": {"file": "base.FCStd"},
+                               "lid": {"file": "lid.FCStd"}},
+                "instances": [
+                    {"component": "base", "name": "base", "placement": [0, 0, 0]},
+                    {"component": "lid", "name": "lid",
+                     "mate": {"child_iface": "seat", "parent": "base",
+                              "parent_iface": "top"}}],
+            }
+            mpath = os.path.join(tmp, root.replace(".FCStd", ".json"))
+            with open(mpath, "w", encoding="utf-8") as f:
+                json.dump(manifest, f)
+            reports.append(w.call("merge_assembly", manifest=mpath))
+
+        for rep in reports:
+            assert rep["ok"] is True, rep
+            assert [p["linked"] for p in rep["placed"]] == ["Body", "Body"], rep
+
 def test_check_shape():
     with Worker() as w:
         w.call("new_document", name="checkshape")
