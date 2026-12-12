@@ -1,7 +1,7 @@
 """Render the merged drive end from per-part STL exports.
 
-Makes a coloured still (one colour per builder) and a GIF of the parts
-arriving in merge order. Needs numpy, matplotlib and Pillow only; no FreeCAD.
+Makes coloured stills, one colour per builder. Needs numpy, matplotlib and
+Pillow only; no FreeCAD. make_parallel_gif.py draws the animation.
 
     python render_assembly.py run/stl renders/
 
@@ -116,19 +116,6 @@ def main(stl_dir: str, out_dir: str) -> None:
     draw(meshes, keys, out / "assembly_colour_iso.png",
          "Merged drive end: one colour per builder agent")
     draw(meshes, keys, out / "assembly_colour_front.png", "Front view", elev=0, azim=-90)
-
-    from PIL import Image
-
-    frames = []
-    tmp = out / "_frame.png"
-    for i in range(1, len(keys) + 1):
-        name = PARTS[i - 1][1]
-        draw(meshes, keys[:i], tmp, f"Lead agent merges part {i} of {len(keys)}: {name}")
-        frames.append(Image.open(tmp).convert("P", palette=Image.ADAPTIVE, colors=128))
-    tmp.unlink()
-    durations = [900] * (len(frames) - 1) + [2500]
-    frames[0].save(out / "assembly_merge.gif", save_all=True, append_images=frames[1:],
-                   duration=durations, loop=0, optimize=True)
 
 
 if __name__ == "__main__":

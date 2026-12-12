@@ -16,7 +16,14 @@ Everything here is from one real run (AnkusDrive 0.6.0, FreeCAD 1.1, Claude Code
 subagents as the agents), with every AnkusDrive call logged. The same product was
 also built by one agent doing all of it, as a baseline.
 
-![The lead agent merging the six parts, one colour per builder](run/renders/assembly_merge.gif)
+![The lead agent plans, six builder agents build their parts side by side, then the lead merges and checks them](run/renders/multi_agent_build.gif)
+
+Each builder panel shows the real geometry that agent had built at that point,
+replayed from its logged calls, with the call it was on and the context it had
+used (the orange mark is what one agent needed for all six parts). The logs keep
+each call's order but not its time, so each agent's calls are spread evenly over
+its measured run time. An [MP4](run/renders/multi_agent_build.mp4) of the same
+animation is beside it.
 
 ## The product
 
@@ -134,17 +141,22 @@ are typed `bore_fit` checks in the manifest, and the bracket carries an
 
 ## Problems found in AnkusDrive along the way
 
+All three are fixed in their own pull requests; the run above used AnkusDrive
+as it was before those fixes.
+
 - **A second `pocket` with `through: "wall"` in one body fails** with
   `AttributeError: 'Part.Compound' object has no attribute 'CenterOfMass'`, and
   the call is rolled back. It happened on both the base plate (call 14) and the
   bracket (call 15). The builders worked around it with an explicit depth or
-  `through_all`.
+  `through_all`. Issue [#564](https://github.com/gchen19/AnkusDrive/issues/564), fixed in [#567](https://github.com/gchen19/AnkusDrive/pull/567).
 - **Calling `merge_assembly` a second time in the same server session fails**
   with `KeyError: "child has no published interface 'mount_a' (has [])"`. A fresh
   server merges the same manifest fine. See
   [`run/logs/verification_merge.jsonl`](run/logs/verification_merge.jsonl).
+  Issue [#565](https://github.com/gchen19/AnkusDrive/issues/565), fixed in [#568](https://github.com/gchen19/AnkusDrive/pull/568).
 - **`check_shape` reports `shape_type: "Compound"`** for the motor stand-in, which
-  is one valid, closed solid (`solids: 1`, `watertight_solid: true`).
+  is one valid, closed solid (`solids: 1`, `watertight_solid: true`). Issue
+  [#566](https://github.com/gchen19/AnkusDrive/issues/566), fixed in [#569](https://github.com/gchen19/AnkusDrive/pull/569).
 
 The agents' own slips, like calling `fit_class` with `nominal` instead of
 `basic_size`, are in the logs too.
@@ -160,6 +172,12 @@ the `mcp` package, and `ANKUSDRIVE_FREECADCMD` pointing at `freecadcmd`.
 python examples/multi_agent_assembly/replay.py /tmp/drive_end
 ```
 
+On AnkusDrive as it was for the run, the two `pocket` calls that failed live fail
+again, and so does one `fit_class` call with a wrong argument name. Once the
+pocket fix ([#567](https://github.com/gchen19/AnkusDrive/pull/567)) is in, those
+two pockets succeed, the bracket builder's later retry is the call that errors
+(it cuts holes that are already there), and the merge still passes every gate.
+
 **Run it live** with any agent host that can start subagents and give them a
 shell:
 
@@ -170,7 +188,10 @@ shell:
    `lead_assemble.md`. For the baseline, run `single_agent.md` on its own.
 
 **Redraw the pictures** with `python render_assembly.py run/stl run/renders` and
-`python make_metrics.py`. They need numpy, matplotlib and Pillow only.
+`python make_metrics.py`, which need numpy, matplotlib and Pillow only. The
+animation needs FreeCAD for its first step:
+`python make_parallel_gif.py snapshot /tmp/anim`, then
+`python make_parallel_gif.py render /tmp/anim`.
 
 ## Files
 
@@ -180,11 +201,12 @@ shell:
 | [`prompts/`](prompts/) | Prompt templates for the lead, the builders and the single agent |
 | [`bridge.py`](bridge.py), [`render_prompt.py`](render_prompt.py) | Per-agent MCP bridge with call logging, and the prompt filler |
 | [`replay.py`](replay.py) | Rebuilds the run from the logs, no LLM |
-| [`render_assembly.py`](render_assembly.py), [`make_metrics.py`](make_metrics.py) | Draw the GIF, the colour renders and the context chart |
+| [`make_parallel_gif.py`](make_parallel_gif.py) | Replays each builder to capture its part after every feature, then draws the animation |
+| [`render_assembly.py`](render_assembly.py), [`make_metrics.py`](make_metrics.py) | Draw the colour renders and the context chart |
 | `run/multi/spec/` | The lead's manifest, the six builder briefs, its generator script and the lock file |
 | `run/multi/scripts/` | Helper scripts the agents wrote to batch their calls |
 | `run/logs/` | Every AnkusDrive call, one file per agent, with private paths removed |
-| `run/multi/renders/`, `run/renders/` | AnkusDrive's own renders of the merge, and the colour renders, GIF and chart |
+| `run/multi/renders/`, `run/renders/` | AnkusDrive's own renders of the merge, and the animation, colour renders and chart |
 | `run/single/` | The single-agent baseline's spec, scripts and renders |
 | `run/stl/` | World-placed STL of each part from the verified merge |
 | [`run/metrics.json`](run/metrics.json) | Context, calls and timing per agent, with the method |
