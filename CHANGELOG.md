@@ -21,6 +21,14 @@ Only the latest release is patched; there are no maintenance branches. See
 GitHub release notes are generated from the sections below rather than written
 separately, so this file is the source and the release page is the copy.
 
+## [Unreleased]
+
+### Changed
+
+- When `render_photoreal` through the Render add-on writes no image, the error now
+  ends with the renderer's own last lines and its exit code, in place of a pointer
+  to a FreeCAD report log that a headless run never shows. (#560)
+
 ## [0.6.0] — 2026-12-09
 
 0.6.0 is the release where AnkusDrive stops being lenient. It finishes the rename by

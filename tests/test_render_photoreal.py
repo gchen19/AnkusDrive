@@ -205,7 +205,7 @@ def test_photoreal_failed_render_reports_renderer_output():
     marker = "ANKUSDRIVE-FAKE-POVRAY: Parse Error: deliberate test failure"
     tmpdir = tempfile.mkdtemp(prefix="ankusdrive_fakepov_")
     fake = os.path.join(tmpdir, "povray")
-    with open(fake, "w") as f:
+    with open(fake, "w", encoding="utf-8") as f:
         f.write(f"#!/bin/sh\necho '{marker}' >&2\nexit 3\n")
     os.chmod(fake, 0o755)
     old = os.environ.get("ANKUSDRIVE_POVRAY_PATH")
