@@ -1347,11 +1347,10 @@ def check_shape(handle: str) -> dict:
 
     Returns {valid (OCC topology/geometry sound), watertight_solid (one solid AND
     valid AND closed — the 'safe to keep building' verdict), shape_type ('Solid',
-    'Shell', 'Compound', ...; a compound wrapping one solid and nothing else, as a
-    PartDesign Body often is, reads 'Solid' with wrapped_in 'Compound'), closed (no
-    free edges), solids (want 1), shells,
-    faces, edges, volume_mm3 (0 for open/2D), is_null, check (only when invalid;
-    diagnostics in the worker log), check_error (only if diagnostics raised)}.
+    'Shell', 'Compound'; a Body wrapping one solid is 'Solid' with wrapped_in),
+    closed (no free edges), solids (want 1), shells, faces, edges, volume_mm3,
+    is_null, check (only when invalid; diagnostics in the worker log), check_error
+    (only if diagnostics raised)}.
     """
     return _call("check_shape", handle=handle)
 
