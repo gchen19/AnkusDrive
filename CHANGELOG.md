@@ -36,6 +36,9 @@ separately, so this file is the source and the release page is the copy.
 - The PyPI, MCP registry, Smithery and Claude Desktop bundle listings now give
   [www.ankusdrive.com](https://www.ankusdrive.com) as the project homepage, and the
   README links to it. (#561)
+- When `render_photoreal` through the Render add-on writes no image, the error now
+  ends with the renderer's own last lines and its exit code, in place of a pointer
+  to a FreeCAD report log that a headless run never shows. (#560)
 
 ### Fixed
 

@@ -13132,6 +13132,80 @@ def _h_render_photoreal(p):
     return _addon_photoreal(dict(p, renderer=choice["renderer"]), choice)
 
 
+class _RenderConsoleTap:
+    """Stands in for FreeCAD.Console inside the Render add-on's modules while one
+    blocking render runs. Every Print* call still reaches the real console (and so
+    the worker's stderr); the text is also kept, so a render that writes no image
+    can say why. The add-on pipes the renderer's own stdout+stderr through
+    PrintMessage line by line and ends with "Exiting rendering - Return code: N".
+    Before this, nothing kept that text and the error said "see the FreeCAD report
+    log", which a headless run (CI, an MCP client) never shows."""
+
+    _KEPT = ("PrintMessage", "PrintWarning", "PrintError", "PrintLog", "PrintCritical")
+
+    def __init__(self, console):
+        self._console = console
+        self.lines = []
+
+    def __getattr__(self, name):
+        real = getattr(self._console, name)
+        if name not in self._KEPT:
+            return real
+
+        def tap(text, *a, **kw):
+            self.lines.append(str(text))
+            return real(text, *a, **kw)
+        return tap
+
+    def tail(self, max_lines=25, max_chars=2000):
+        text = "".join(self.lines)
+        out = "\n".join(ln.rstrip() for ln in text.splitlines()[-max_lines:] if ln.strip())
+        return out[-max_chars:]
+
+
+class _RenderAppTap:
+    """FreeCAD module stand-in whose Console is a _RenderConsoleTap; everything
+    else is the real module."""
+
+    def __init__(self, app, console):
+        self._app = app
+        self.Console = console
+
+    def __getattr__(self, name):
+        return getattr(self._app, name)
+
+
+@contextlib.contextmanager
+def _tap_render_console(renderer=None):
+    """Swap the `App` global of every loaded Render.* module for a tap for the
+    duration of a BLOCKING render, then put the real module back. The add-on looks
+    `App.Console.Print*` up at call time (rdrexecutor binds them when its worker
+    thread starts, inside proj.Proxy.render), so this catches the renderer's output.
+    Only the blocking path uses it: the dispatcher is single-threaded, so no other
+    render can start while the swap is in place, and an async job's thread bound
+    the real console before this ran. The renderer's plugin module is imported first
+    (the add-on otherwise imports it inside render(), after the swap), so its own
+    warnings and errors are kept on the first render too."""
+    if renderer:
+        import importlib
+        try:
+            importlib.import_module(f"Render.renderers.{renderer}")
+        except Exception:
+            pass                                     # render() reports it properly
+    tap = _RenderConsoleTap(App.Console)
+    proxy = _RenderAppTap(App, tap)
+    swapped = []
+    for name, mod in list(sys.modules.items()):
+        if (name == "Render" or name.startswith("Render.")) and getattr(mod, "App", None) is App:
+            mod.App = proxy
+            swapped.append(mod)
+    try:
+        yield tap
+    finally:
+        for mod in swapped:
+            mod.App = App
+
+
 def _addon_photoreal(p, choice):
     """The Render-workbench path (one shape, one library card)."""
     import base64
@@ -13144,12 +13218,16 @@ def _addon_photoreal(p, choice):
     tmp = App.newDocument("ankusdrive_render")
     try:
         proj = _setup_render_project(tmp, req)
-        out = proj.Proxy.render(wait_for_completion=True)
+        with _tap_render_console(req["renderer"]) as console:
+            out = proj.Proxy.render(wait_for_completion=True)
         if not out or not os.path.isfile(out):
+            said = console.tail()
             raise RuntimeError(
                 f"renderer {req['renderer']!r} (exec {req['exec_path']!r}) produced "
                 "no output image. Check that the renderer runs headless on this "
-                "platform (see the FreeCAD report log)."
+                "platform. "
+                + (f"Renderer output (last lines):\n{said}" if said else
+                   "The renderer printed nothing.")
             )
         with open(out, "rb") as f:
             data = f.read()
