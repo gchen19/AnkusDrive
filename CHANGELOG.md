@@ -46,6 +46,13 @@ separately, so this file is the source and the release page is the copy.
   rolled back. `hole` with `through="wall"` shares the probe. The probe now takes the
   centroid from the solids
   ([#564](https://github.com/gchen19/AnkusDrive/issues/564)).
+- **`merge_assembly` works a second time in the same session.** The first merge's
+  links counted as users of each part's Body, even though they live in the assembly's
+  document, so the second merge treated the Body as consumed and linked the file's
+  last feature instead. It failed with `child has no published interface ... (has [])`.
+  Only users in a part's own document now count, which also keeps an open assembly
+  from changing what `export_shape` picks in a part file
+  ([#565](https://github.com/gchen19/AnkusDrive/issues/565)).
 
 ## [0.6.0] — 2026-12-09
 
