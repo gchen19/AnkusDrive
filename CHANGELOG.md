@@ -29,7 +29,7 @@ separately, so this file is the source and the release page is the copy.
   drive end. A lead agent writes the contract, six builder agents each build one
   part in their own context, and the lead merges and gates the result. It ships
   every logged call, a replay that rebuilds the run without an LLM, and the
-  measured context per agent against one agent doing everything. (#PRNUM)
+  measured context per agent against one agent doing everything. (#563)
 
 ### Changed
 
