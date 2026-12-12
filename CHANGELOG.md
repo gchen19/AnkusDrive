@@ -29,6 +29,16 @@ separately, so this file is the source and the release page is the copy.
   [www.ankusdrive.com](https://www.ankusdrive.com) as the project homepage, and the
   README links to it. (#561)
 
+### Fixed
+
+- **A second `through="wall"` pocket in a Body no longer fails.** After the first
+  pocket, FreeCAD hands back the Body's shape as a compound wrapping one solid, and
+  the wall-depth probe read its `CenterOfMass`, which a compound does not have. The
+  call failed with `'Part.Compound' object has no attribute 'CenterOfMass'` and was
+  rolled back. `hole` with `through="wall"` shares the probe. The probe now takes the
+  centroid from the solids
+  ([#564](https://github.com/gchen19/AnkusDrive/issues/564)).
+
 ## [0.6.0] — 2026-12-09
 
 0.6.0 is the release where AnkusDrive stops being lenient. It finishes the rename by
