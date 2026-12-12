@@ -1,0 +1,53 @@
+{
+  "components": {
+    "base_plate": {
+      "depends_on": [],
+      "file": "run/multi/components/base_plate.FCStd",
+      "file_hash": "ead032d3bb1722ea631aff65",
+      "interfaces_hash": "9440360f9ffed908b097a2c1"
+    },
+    "coupler": {
+      "depends_on": [
+        "motor"
+      ],
+      "file": "run/multi/components/coupler.FCStd",
+      "file_hash": "014a27398e1e405d9a1febf5",
+      "interfaces_hash": "9237975d1899af956e9defb6"
+    },
+    "drive_shaft": {
+      "depends_on": [
+        "coupler"
+      ],
+      "file": "run/multi/components/drive_shaft.FCStd",
+      "file_hash": "b07b4ba7defd51a9b936d83c",
+      "interfaces_hash": "6eb8500a646561cfb084051c"
+    },
+    "motor": {
+      "depends_on": [
+        "motor_bracket"
+      ],
+      "file": "run/multi/components/motor.FCStd",
+      "file_hash": "a6af048bd1ca84e40c0db106",
+      "interfaces_hash": "4cd942018b5b8c8c1a998f7d"
+    },
+    "motor_bracket": {
+      "depends_on": [
+        "base_plate"
+      ],
+      "file": "run/multi/components/motor_bracket.FCStd",
+      "file_hash": "d1ecec4b5bbd4486f5d1dff8",
+      "interfaces_hash": "c939ac3989d34f5785a8ec71"
+    },
+    "pillow_block": {
+      "depends_on": [
+        "base_plate"
+      ],
+      "file": "run/multi/components/pillow_block.FCStd",
+      "file_hash": "771cb2bdbf6d63b9a1e48651",
+      "interfaces_hash": "7bc63a9e3b4190ceccd38ce0"
+    }
+  },
+  "manifest": "manifest.json",
+  "manifest_hash": "c72f1b9ae5f28ba358d7f348",
+  "schema": "ankusdrive.manifest/1"
+}

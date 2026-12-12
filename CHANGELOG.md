@@ -23,6 +23,14 @@ separately, so this file is the source and the release page is the copy.
 
 ## [Unreleased]
 
+### Added
+
+- `examples/multi_agent_assembly/`: a worked multi-agent build of a six-part NEMA 17
+  drive end. A lead agent writes the contract, six builder agents each build one
+  part in their own context, and the lead merges and gates the result. It ships
+  every logged call, a replay that rebuilds the run without an LLM, and the
+  measured context per agent against one agent doing everything. (#PRNUM)
+
 ### Changed
 
 - The PyPI, MCP registry, Smithery and Claude Desktop bundle listings now give

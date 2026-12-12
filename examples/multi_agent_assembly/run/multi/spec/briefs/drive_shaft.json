@@ -1,0 +1,52 @@
+{
+  "schema": "ankusdrive.builder_brief/1",
+  "component": "drive_shaft",
+  "assembly": "drive_end",
+  "owner": "builder-drive_shaft",
+  "task": "Build the DRIVE SHAFT, steel (1C45). Local frame: Z along the shaft axis, origin at the centre of the coupler-side end face. Plain cylinder \u00d87.990 mm (\u00d88 g6, must stay within 7.986-7.995), Z 0..104, on the Z axis. Flat square-cut ends, no chamfers, flats, grooves or keyways. Interface: coupler_end at (0,0,0), z_axis [0,0,1], x_axis [1,0,0]. GENERAL RULES: model in the part's own local frame exactly as given (keep the PartDesign Body's own Placement at identity; do not move or rotate the finished body). The result must be ONE clean watertight solid (check_shape). Model holes as plain cylindrical cuts (no thread geometry, no cosmetic threads); add NO fillets and NO chamfers anywhere. Publish every interface with publish_interface on the body handle using exactly the origin, z_axis AND x_axis listed (x_axis matters for the mate even though the self-check does not test it). Run component_contract_check against this brief, fix any failure, then save_document to the output path.",
+  "output": "run/multi/components/drive_shaft.FCStd",
+  "envelope": {
+    "min": [
+      -4.495,
+      -4.495,
+      -0.5
+    ],
+    "max": [
+      4.495,
+      4.495,
+      104.5
+    ]
+  },
+  "interfaces": {
+    "coupler_end": {
+      "origin": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "z_axis": [
+        0,
+        0,
+        1
+      ],
+      "x_axis": [
+        1,
+        0,
+        0
+      ],
+      "tol_mm": 0.01,
+      "angle_tol_deg": 0.1
+    }
+  },
+  "shared_parameters": {
+    "units": "mm",
+    "fit_shaft_holes": "H7/g6",
+    "note": "values are already resolved by the lead; use them literally"
+  },
+  "material": "1C45",
+  "constraints": {
+    "process": "cnc_milling",
+    "single_solid": true,
+    "no_fillets_or_chamfers": true
+  }
+}
