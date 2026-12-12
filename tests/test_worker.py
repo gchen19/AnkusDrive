@@ -3657,6 +3657,35 @@ def test_check_shape():
         assert "check_error" not in r, r
 
 
+
+def test_check_shape_reports_a_wrapped_body_solid_as_solid():
+    """#566: after a pocket, FreeCAD hands back a Body's shape as a compound
+    wrapping one solid, and check_shape used to report shape_type 'Compound' for
+    it. It must say 'Solid', keep the raw type in wrapped_in, and leave a real
+    multi-solid compound alone."""
+    with Worker() as w:
+        w.call("new_document", name="checkshape_body")
+        h = _build_pad_cube(w, side=30.0, height=10.0)
+        sk = w.call("make_sketch", body=h["body"], plane="XY")
+        w.call("add_sketch_geometry", sketch=sk["handle"],
+               items=[{"type": "circle", "center": [15, 15], "radius": 4}])
+        w.call("close_sketch", sketch=sk["handle"])
+        w.call("pocket", sketch=sk["handle"], through="body")
+        r = w.call("check_shape", handle=h["body"])
+        assert r["shape_type"] == "Solid", r
+        assert r["solids"] == 1 and r["watertight_solid"] is True, r
+        assert r.get("wrapped_in") == "Compound", r
+
+        # Two separate boxes fused into one compound stay a Compound.
+        a = w.call("add_primitive", kind="box", w=5, d=5, h=5)
+        b = w.call("add_primitive", kind="box", w=5, d=5, h=5,
+                   placement=[20, 0, 0])
+        fused = w.call("boolean_op", op="fuse", base=a["handle"], tool=b["handle"])
+        r2 = w.call("check_shape", handle=fused["handle"])
+        assert r2["solids"] == 2, r2
+        assert r2["shape_type"] != "Solid", r2
+        assert "wrapped_in" not in r2, r2
+
 def test_section_view():
     """Slice solids with a plane and check measured cross-section areas.
       cylinder r=5 cut on XY at mid-height -> area = pi*25 ~= 78.5398 mm^2

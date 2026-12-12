@@ -29,6 +29,15 @@ separately, so this file is the source and the release page is the copy.
   [www.ankusdrive.com](https://www.ankusdrive.com) as the project homepage, and the
   README links to it. (#561)
 
+### Fixed
+
+- **`check_shape` calls a Body that is one solid a `Solid`.** FreeCAD hands back a
+  Body's shape as a compound wrapping its one solid after a pocket or fillet, and
+  `check_shape` reported that raw type, `Compound`, which reads as several bodies. A
+  compound that holds one solid and nothing else now reports `shape_type: "Solid"`,
+  with the raw type in a new `wrapped_in` key. A compound of two or more solids still
+  reports `Compound` ([#566](https://github.com/gchen19/AnkusDrive/issues/566)).
+
 ## [0.6.0] — 2026-12-09
 
 0.6.0 is the release where AnkusDrive stops being lenient. It finishes the rename by
