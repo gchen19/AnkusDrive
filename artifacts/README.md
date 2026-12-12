@@ -25,6 +25,7 @@ in the top-level [`README.md`](../README.md).
 | [`gearbox/`](gearbox/) | Multi-speed and 3-speed gearboxes assembled from agent-built parts — STEP/STL exports, static renders, and the spin/shift animations. | `scratch/gearbox_multispeed.py`, `scratch/functional_gearbox.py`, `scratch/render_gearbox.py`, `scratch/gearbox_animate.py`, `scratch/gearbox_shift_animate.py` |
 | [`gear_mesh/`](gear_mesh/) | A two-gear mesh turning by *contact* rather than by an imposed ratio, with the measured-vs-ideal ratio plotted. The point of the pair is that the ratio is an outcome, not an assumption. | `scratch/gearbox_animate.py`, `scratch/meshing_gears_video.py` |
 | [`drawings/`](drawings/) | Headless TechDraw exports (`.pdf`/`.svg`/`.dxf`) for four parts — the goldens behind the drawing completeness and legibility gates. | `scratch/drawing_demo.py` |
+| [`claude_demo/`](claude_demo/) | Claude driving AnkusDrive over MCP from one prompt: a 6061-T6 shelf bracket modeled, FEM-checked and thickened 3 → 4.5 → 5 mm until its safety factor clears 2. The video, the GIF used in the README, the renders the tools returned, and the full call-by-call `transcript.jsonl` (local paths scrubbed). | `scratch/claude_demo_bridge.py` (records the session), `scratch/claude_demo_pass.py` (one design pass), `scratch/claude_demo_video.py` (frames from the transcript) |
 
 ## Simulation — solvers standing next to their oracle
 

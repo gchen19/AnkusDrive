@@ -3691,8 +3691,20 @@ def _has_part_shape(obj):
 def _top_level_shaped(objs):
     """The objects no other shaped object references. A Cut, Body, Link or
     Mirror consumes what it references; an FEM mesh, material or drawing view
-    only points at it, so it must not demote the part (#414)."""
-    return [o for o in objs if not any(_has_part_shape(u) for u in o.InList)]
+    only points at it, so it must not demote the part (#414).
+
+    Only users in the object's own document count. An App::Link in another
+    document (an assembly that merge_assembly built from this file) shows in the
+    target's InList too, but it does not consume the part inside its own file: a
+    second merge in the same session used to skip the linked Body and fall back to
+    its last feature, which carries no published interfaces (#565)."""
+    def _consumes(user, obj):
+        try:
+            same_doc = user.Document.Name == obj.Document.Name
+        except Exception:
+            same_doc = True
+        return same_doc and _has_part_shape(user)
+    return [o for o in objs if not any(_consumes(u, o) for u in o.InList)]
 
 
 def _default_export_object(doc):
@@ -4126,11 +4138,14 @@ def _into_body_direction(sketch, body):
     """Unit vector in world coords pointing FROM the sketch plane INTO the
     body's existing material. Decides between +normal and -normal by which
     half-space contains the body's centroid. Used for wall-depth ray casting,
-    independent of any feature's Reversed convention."""
+    independent of any feature's Reversed convention.
+
+    After a pocket (or a fillet) FreeCAD 1.1 hands back the Body's shape as a
+    Part.Compound wrapping one solid, and a compound has no CenterOfMass, so the
+    centroid comes from _shape_com, which weights over the solids (#564)."""
     origin, normal = _sketch_plane_world(sketch)
     n = App.Vector(normal).normalize()
-    shape = body.Shape
-    com = shape.CenterOfMass
+    com = _shape_com(body.Shape)
     to_body = com - origin
     return n if to_body.dot(n) > 0 else App.Vector(-n.x, -n.y, -n.z)
 

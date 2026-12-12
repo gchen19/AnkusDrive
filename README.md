@@ -21,6 +21,19 @@ A CLI + MCP server that drives [FreeCAD](https://www.freecad.org/) through its P
 
 **Website:** [www.ankusdrive.com](https://www.ankusdrive.com), an MCP server for mechanical engineering in FreeCAD, with install steps, worked examples and the build-and-test blog.
 
+### See it work
+
+Claude designs an aluminum shelf bracket from one prompt, checks it with FEM, finds the
+3 mm version fails (safety factor 0.93), and thickens it until it passes: 4.5 mm still
+falls short at 1.81, and 5 mm passes at 2.22. Every tool call and number in the clip is
+from a real run of AnkusDrive 0.6.0 on FreeCAD 1.1.3 with CalculiX; playback is sped
+up. [Watch the 60-second video (MP4)](https://github.com/gchen19/AnkusDrive/blob/main/artifacts/claude_demo/ankusdrive-claude-demo.mp4),
+or read the [call-by-call transcript](https://github.com/gchen19/AnkusDrive/blob/main/artifacts/claude_demo/transcript.jsonl).
+
+<p align="center">
+  <a href="https://github.com/gchen19/AnkusDrive/blob/main/artifacts/claude_demo/ankusdrive-claude-demo.mp4"><img src="https://raw.githubusercontent.com/gchen19/AnkusDrive/main/artifacts/claude_demo/ankusdrive-claude-demo.gif" alt="Claude driving AnkusDrive: a shelf bracket is modeled, fails FEM at 3 mm, and passes at 5 mm" width="800"></a>
+</p>
+
 ## Why
 
 FreeCAD exposes almost everything it does through a Python API — create documents, build sketches, extrude solids, mesh them, run CalculiX/Elmer FEM solves, read back stress/displacement fields. But that API lives inside FreeCAD's embedded Python (`freecadcmd`), which is awkward to call from anywhere else. AnkusDrive wraps it behind two surfaces:
@@ -905,6 +918,13 @@ How well partition+merge holds up is measured by a dedicated eval ladder
 merge gates and a single-agent baseline — see
 [`tests/MULTI_AGENT_EVAL.md`](https://github.com/gchen19/AnkusDrive/blob/main/tests/MULTI_AGENT_EVAL.md). Early experiments have
 partition performing at or above the single-agent baseline on the harder toys.
+
+For a worked example with real agents, see
+[`examples/multi_agent_assembly/`](https://github.com/gchen19/AnkusDrive/tree/main/examples/multi_agent_assembly):
+a lead agent splits a six-part NEMA 17 drive end into builder briefs, six builder
+agents build one part each in parallel, and the lead merges them with every gate
+passing. Each builder needed 16k to 32k tokens of context; one agent building the
+whole thing needed 86k.
 
 ## Designs, not just parts — the design-control layer
 

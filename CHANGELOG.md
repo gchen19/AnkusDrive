@@ -23,6 +23,14 @@ separately, so this file is the source and the release page is the copy.
 
 ## [Unreleased]
 
+### Added
+
+- `examples/multi_agent_assembly/`: a worked multi-agent build of a six-part NEMA 17
+  drive end. A lead agent writes the contract, six builder agents each build one
+  part in their own context, and the lead merges and gates the result. It ships
+  every logged call, a replay that rebuilds the run without an LLM, and the
+  measured context per agent against one agent doing everything. (#563)
+
 ### Changed
 
 - The PyPI, MCP registry, Smithery and Claude Desktop bundle listings now give
@@ -31,6 +39,20 @@ separately, so this file is the source and the release page is the copy.
 
 ### Fixed
 
+- **A second `through="wall"` pocket in a Body no longer fails.** After the first
+  pocket, FreeCAD hands back the Body's shape as a compound wrapping one solid, and
+  the wall-depth probe read its `CenterOfMass`, which a compound does not have. The
+  call failed with `'Part.Compound' object has no attribute 'CenterOfMass'` and was
+  rolled back. `hole` with `through="wall"` shares the probe. The probe now takes the
+  centroid from the solids
+  ([#564](https://github.com/gchen19/AnkusDrive/issues/564)).
+- **`merge_assembly` works a second time in the same session.** The first merge's
+  links counted as users of each part's Body, even though they live in the assembly's
+  document, so the second merge treated the Body as consumed and linked the file's
+  last feature instead. It failed with `child has no published interface ... (has [])`.
+  Only users in a part's own document now count, which also keeps an open assembly
+  from changing what `export_shape` picks in a part file
+  ([#565](https://github.com/gchen19/AnkusDrive/issues/565)).
 - **`check_shape` calls a Body that is one solid a `Solid`.** FreeCAD hands back a
   Body's shape as a compound wrapping its one solid after a pocket or fillet, and
   `check_shape` reported that raw type, `Compound`, which reads as several bodies. A
