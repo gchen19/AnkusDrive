@@ -40,7 +40,7 @@ async def serve(run: Path):
             lock = asyncio.Lock()
 
             async def handle(reader, writer):
-                req = json.loads((await reader.read(10_000_000)).decode())
+                req = json.loads((await reader.read()).decode())  # client shuts down its write side, so read to EOF
                 if req.get("op") == "tools":
                     want = req.get("names") or []
                     if want:
@@ -57,7 +57,18 @@ async def serve(run: Path):
                 async with lock:
                     n[0] += 1
                     t0 = time.time()
-                    res = await s.call_tool(req["tool"], req.get("args", {}))
+                    try:
+                        res = await s.call_tool(req["tool"], req.get("args", {}))
+                    except Exception as e:  # report it instead of closing with no reply
+                        out = {"n": n[0], "tool": req["tool"], "args": req.get("args", {}),
+                               "is_error": True, "result": f"{type(e).__name__}: {e}",
+                               "images": [], "elapsed_s": round(time.time() - t0, 2)}
+                        with log.open("a") as f:
+                            f.write(json.dumps(out) + "\n")
+                        writer.write(json.dumps(out).encode())
+                        await writer.drain()
+                        writer.close()
+                        return
                     blocks, imgs = [], []
                     for i, c in enumerate(res.content):
                         if getattr(c, "type", "") == "image":
