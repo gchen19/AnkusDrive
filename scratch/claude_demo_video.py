@@ -128,13 +128,13 @@ hold(card([("Design a shelf bracket that passes FEM", F("b", 44), CAD), ("Claude
 hold(prompt_card(), 7.0)
 img = lambda n: byn[n]["images"][0]
 FAIL, PASS = RED, OK
-def run_calls(lo, hi, img0, badge, cap, step=0.22, img_at=None, verdict=None):
+def run_calls(lo, hi, img0, badge, cap, step=0.22):
     cur_img = img0
     for n in range(lo, hi + 1):
         if byn[n]["images"]: cur_img = byn[n]["images"][0]
         vis = [byn[k] for k in range(1, n + 1)]
         dur = max(step, min(1.2, byn[n]["elapsed_s"] * 0.25)) if byn[n]["tool"] in ("fem_run", "fem_mesh") else step
-        frames.append((frame_main(vis, n, cur_img, badge, cap, verdict=None), dur))
+        frames.append((frame_main(vis, n, cur_img, badge, cap), dur))
     return cur_img
 vis_to = lambda n: [byn[k] for k in range(1, n + 1)]
 # pass 1
