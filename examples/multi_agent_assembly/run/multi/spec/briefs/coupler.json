@@ -1,0 +1,71 @@
+{
+  "schema": "ankusdrive.builder_brief/1",
+  "component": "coupler",
+  "assembly": "drive_end",
+  "owner": "builder-coupler",
+  "task": "Build the RIGID SHAFT COUPLER, aluminium 6061. Local frame: Z along the coupler axis, origin at the centre of the motor-side end face. Outer cylinder \u00d820 mm, Z 0..30, on the Z axis. Stepped through bore on the Z axis: \u00d85.006 mm (\u00d85 H7, must stay within 5.000-5.012) from Z=0 to Z=17, then \u00d88.008 mm (\u00d88 H7, must stay within 8.000-8.015) from Z=17 to Z=30, so the bore is open at both ends with a flat annular step at Z=17. Flat-bottomed cuts only (no drill-point cones). No set-screw holes, no slots, no chamfers. (For reference: the \u00d85 motor shaft will end at Z=16 and the \u00d88 drive shaft will start at Z=18.) Interfaces, all z_axis [0,0,1], x_axis [1,0,0]: motor_end at (0,0,0); drive_seat at (0,0,18) (where the drive shaft's end face sits). GENERAL RULES: model in the part's own local frame exactly as given (keep the PartDesign Body's own Placement at identity; do not move or rotate the finished body). The result must be ONE clean watertight solid (check_shape). Model holes as plain cylindrical cuts (no thread geometry, no cosmetic threads); add NO fillets and NO chamfers anywhere. Publish every interface with publish_interface on the body handle using exactly the origin, z_axis AND x_axis listed (x_axis matters for the mate even though the self-check does not test it). Run component_contract_check against this brief, fix any failure, then save_document to the output path.",
+  "output": "run/multi/components/coupler.FCStd",
+  "envelope": {
+    "min": [
+      -10.5,
+      -10.5,
+      -0.5
+    ],
+    "max": [
+      10.5,
+      10.5,
+      30.5
+    ]
+  },
+  "interfaces": {
+    "motor_end": {
+      "origin": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "z_axis": [
+        0,
+        0,
+        1
+      ],
+      "x_axis": [
+        1,
+        0,
+        0
+      ],
+      "tol_mm": 0.01,
+      "angle_tol_deg": 0.1
+    },
+    "drive_seat": {
+      "origin": [
+        0.0,
+        0.0,
+        18.0
+      ],
+      "z_axis": [
+        0,
+        0,
+        1
+      ],
+      "x_axis": [
+        1,
+        0,
+        0
+      ],
+      "tol_mm": 0.01,
+      "angle_tol_deg": 0.1
+    }
+  },
+  "shared_parameters": {
+    "units": "mm",
+    "fit_shaft_holes": "H7/g6",
+    "note": "values are already resolved by the lead; use them literally"
+  },
+  "material": "AL6061-T6",
+  "constraints": {
+    "process": "cnc_milling",
+    "single_solid": true,
+    "no_fillets_or_chamfers": true
+  }
+}

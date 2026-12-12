@@ -45,6 +45,8 @@ keywords = [
     "calculix",
     "llm",
     "mechanical-design",
+    "mechanical-engineering",
+    "mcp-server",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -202,7 +204,7 @@ dem_gpl = []                # YADE (GPL-3.0) is source-built — see scripts/ins
 ankusdrive = "ankusdrive.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/gchen19/AnkusDrive"
+Homepage = "https://www.ankusdrive.com"
 Repository = "https://github.com/gchen19/AnkusDrive"
 Issues = "https://github.com/gchen19/AnkusDrive/issues"
 

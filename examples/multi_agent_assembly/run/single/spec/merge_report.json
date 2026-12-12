@@ -1,0 +1,86 @@
+{
+ "n": 189,
+ "tool": "merge_assembly",
+ "args": {
+  "manifest": "run/single/spec/manifest.json"
+ },
+ "is_error": false,
+ "result": {
+  "assembly": "assembly_1",
+  "doc": "drive_end",
+  "root": "run/single/assembly/drive_end.FCStd",
+  "placed": [
+   {
+    "instance": "base_plate",
+    "component": "base_plate",
+    "linked": "Cut009"
+   },
+   {
+    "instance": "motor_bracket",
+    "component": "motor_bracket",
+    "linked": "Cut008"
+   },
+   {
+    "instance": "pillow_block",
+    "component": "pillow_block",
+    "linked": "Cut002"
+   },
+   {
+    "instance": "motor",
+    "component": "motor",
+    "linked": "Cut003"
+   },
+   {
+    "instance": "coupler",
+    "component": "coupler",
+    "linked": "Cut001"
+   },
+   {
+    "instance": "drive_shaft",
+    "component": "drive_shaft",
+    "linked": "Cylinder"
+   }
+  ],
+  "gates": {
+   "interference": [],
+   "bom": [
+    {
+     "part": "base_plate",
+     "count": 1,
+     "total_volume_mm3": 126829.19124986004
+    },
+    {
+     "part": "motor_bracket",
+     "count": 1,
+     "total_volume_mm3": 25818.67237587985
+    },
+    {
+     "part": "pillow_block",
+     "count": 1,
+     "total_volume_mm3": 35314.718255510204
+    },
+    {
+     "part": "motor",
+     "count": 1,
+     "total_volume_mm3": 72674.09592372813
+    },
+    {
+     "part": "coupler",
+     "count": 1,
+     "total_volume_mm3": 8466.182755297752
+    },
+    {
+     "part": "drive_shaft",
+     "count": 1,
+     "total_volume_mm3": 5215.201973153591
+    }
+   ],
+   "envelope": [],
+   "interface_align": [],
+   "typed": []
+  },
+  "ok": true
+ },
+ "images": [],
+ "elapsed_s": 0.29
+}

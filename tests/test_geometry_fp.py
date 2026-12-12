@@ -356,7 +356,8 @@ def _replay(script_text, out_dir, name):
     env = {**os.environ, "PYTHONPATH": str(REPO), "ANKUSDRIVE_TOOLSETS": "all"}
     env.pop(G.ENV, None)
     p = subprocess.run([sys.executable, str(script), str(Path(out_dir) / f"{name}_regen")],
-                       env=env, cwd=out_dir, capture_output=True, text=True, timeout=300)
+                       env=env, cwd=tempfile.gettempdir(),   # not out_dir: see test_rationale
+                       capture_output=True, text=True, timeout=300)
     return p.returncode, p.stdout + p.stderr
 
 

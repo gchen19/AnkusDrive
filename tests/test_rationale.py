@@ -338,8 +338,12 @@ def worker_test_notes_reach_the_steps_the_script_and_both_ledgers():
         script.write_text(out["script"], encoding="utf-8")
         env = {**os.environ, "PYTHONPATH": str(REPO), "ANKUSDRIVE_TOOLSETS": "all"}
         env.pop("ANKUSDRIVE_JOURNAL_DIR", None)
+        # Not cwd=tmp: the script and the FreeCAD worker it spawns inherit the working
+        # directory, and Windows cannot remove a directory that is any process's current
+        # directory, so a process from that tree still winding down when the with-block
+        # ends failed cleanup with WinError 32. Every path the script needs is passed absolute.
         p = subprocess.run([sys.executable, str(script), str(Path(tmp) / "regen")], env=env,
-                           cwd=tmp, capture_output=True, text=True, timeout=300)
+                           cwd=tempfile.gettempdir(), capture_output=True, text=True, timeout=300)
         assert p.returncode == 0, f"the annotated script must replay:\n{p.stdout}{p.stderr}\n{out['script']}"
 
         # the on-disk journal's ledger

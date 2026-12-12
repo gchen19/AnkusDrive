@@ -19,6 +19,7 @@ Each test exercises ONE design property:
 Run:  /Applications/FreeCAD.app/Contents/Resources/bin/python tests/test_worker.py
   or  python3 tests/test_worker.py   (host-side subprocess management is pure stdlib)
 """
+import math
 import os
 import re
 import sys
@@ -2264,6 +2265,34 @@ def test_through_wall_solid_body_equivalent_to_full_depth():
         )
 
 
+
+def test_through_wall_second_pocket_in_the_same_body():
+    """#564: the second through='wall' pocket in a Body used to fail with
+    "'Part.Compound' object has no attribute 'CenterOfMass'", because after the
+    first pocket the Body's shape is a compound wrapping one solid. Both pockets
+    must cut through the 8 mm plate."""
+    with Worker() as w:
+        w.call("new_document", name="thru_wall_twice")
+        h = _build_pad_cube(w, side=40.0, height=8.0)
+        sk1 = w.call("make_sketch", body=h["body"], plane="XY")
+        w.call("add_sketch_geometry", sketch=sk1["handle"],
+               items=[{"type": "circle", "center": [10, 10], "radius": 3}])
+        w.call("close_sketch", sketch=sk1["handle"])
+        first = w.call("pocket", sketch=sk1["handle"], through="wall")
+        assert 7.9 < first["wall_depth_mm"] < 8.1, first
+
+        sk2 = w.call("make_sketch", body=h["body"], plane="XY")
+        w.call("add_sketch_geometry", sketch=sk2["handle"],
+               items=[{"type": "circle", "center": [30, 30], "radius": 2}])
+        w.call("close_sketch", sketch=sk2["handle"])
+        second = w.call("pocket", sketch=sk2["handle"], through="wall")
+        assert 7.9 < second["wall_depth_mm"] < 8.1, second
+        expected = 40 * 40 * 8 - math.pi * 9 * 8 - math.pi * 4 * 8
+        assert abs(second["volume"] - expected) / expected < 0.005, (
+            f"second through='wall' pocket: got {second['volume']:.1f}, "
+            f"expected ~{expected:.1f}"
+        )
+
 def _build_open_topped_shell(w, side=30.0, height=30.0, wall=2.0):
     """Build a shell: pad an `side`×`side`×`height` cube, then thickness it
     with the +Z face removed to create a hollow shell of wall thickness `wall`.
@@ -3637,6 +3666,48 @@ def test_min_clearance():
         assert abs(r["clearance_mm"]) < 1e-6, r
         assert "overlap_volume_mm3" not in r, r
 
+
+
+def test_merge_assembly_twice_in_one_session():
+    """#565: a second merge_assembly in the same session used to fail with
+    "child has no published interface ... (has [])". The first merge's App::Link
+    put itself in each part Body's InList, so add_part treated the Body as consumed
+    and linked the file's last feature instead. Both merges must link the Bodies
+    and pass."""
+    import json
+    with tempfile.TemporaryDirectory() as tmp, Worker() as w:
+        w.call("new_document", name="merge_twice_base")
+        base = _build_pad_cube(w, side=40.0, height=10.0)
+        w.call("publish_interface", handle=base["body"], name="top",
+               frame={"origin": [20, 20, 10], "z_axis": [0, 0, 1]})
+        w.call("save_document", path=os.path.join(tmp, "base.FCStd"))
+
+        w.call("new_document", name="merge_twice_lid")
+        lid = _build_pad_cube(w, side=20.0, height=5.0)
+        w.call("publish_interface", handle=lid["body"], name="seat",
+               frame={"origin": [10, 10, 0], "z_axis": [0, 0, 1]})
+        w.call("save_document", path=os.path.join(tmp, "lid.FCStd"))
+
+        reports = []
+        for root in ("first.FCStd", "second.FCStd"):
+            manifest = {
+                "name": "merge_twice", "root": root,
+                "components": {"base": {"file": "base.FCStd"},
+                               "lid": {"file": "lid.FCStd"}},
+                "instances": [
+                    {"component": "base", "name": "base", "placement": [0, 0, 0]},
+                    {"component": "lid", "name": "lid",
+                     "mate": {"child_iface": "seat", "parent": "base",
+                              "parent_iface": "top"}}],
+            }
+            mpath = os.path.join(tmp, root.replace(".FCStd", ".json"))
+            with open(mpath, "w", encoding="utf-8") as f:
+                json.dump(manifest, f)
+            reports.append(w.call("merge_assembly", manifest=mpath))
+
+        for rep in reports:
+            assert rep["ok"] is True, rep
+            assert [p["linked"] for p in rep["placed"]] == ["Body", "Body"], rep
 
 def test_check_shape():
     with Worker() as w:
