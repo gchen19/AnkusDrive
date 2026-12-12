@@ -193,6 +193,21 @@ def test_photoreal_pbrt_renders():
     _assert_alternate_renderer("Pbrt")
 
 
+# FreeCAD's saved POV-Ray path (the Render add-on's PovRayPath preference), read and
+# restored around a test that points the renderer at a temporary fake. An unset
+# preference reads as "" and is restored by removing the key, not by writing "".
+_POVRAY_PREF_READ = (
+    "__result__ = App.ParamGet('User parameter:BaseApp/Preferences/Mod/Render')"
+    ".GetString('PovRayPath', '')"
+)
+_POVRAY_PREF_RESTORE = (
+    "_g = App.ParamGet('User parameter:BaseApp/Preferences/Mod/Render')\n"
+    "_v = %r\n"
+    "_g.SetString('PovRayPath', _v) if _v else _g.RemString('PovRayPath')\n"
+    "__result__ = True"
+)
+
+
 def test_photoreal_failed_render_reports_renderer_output():
     """A render that writes no image must say what the renderer printed, not point
     at a report log a headless run never shows. A Dec 9 nightly (run 48389395929,
@@ -212,13 +227,25 @@ def test_photoreal_failed_render_reports_renderer_output():
     os.environ["ANKUSDRIVE_POVRAY_PATH"] = fake
     try:
         with Worker() as w:
-            box = _box(w)
+            # Resolving the renderer writes the fake's path into FreeCAD's Render
+            # preferences, which FreeCAD saves to user.cfg when the worker exits. Keep
+            # what was there and put it back, so a machine that finds POV-Ray only
+            # through that saved path still has it after this test (#560 review).
+            saved = w.call("run_script", code=_POVRAY_PREF_READ, auto_register=False)["result"]
             try:
-                _photoreal(w, box["handle"], renderer="Povray", width=64, height=48)
-            except WorkerError as e:
-                msg = e.remote_message
-            else:
-                raise AssertionError("a renderer that exits 3 without an image returned a result")
+                box = _box(w)
+                try:
+                    _photoreal(w, box["handle"], renderer="Povray", width=64, height=48)
+                except WorkerError as e:
+                    msg = e.remote_message
+                else:
+                    raise AssertionError("a renderer that exits 3 without an image returned a result")
+            finally:
+                w.call("run_script", code=_POVRAY_PREF_RESTORE % (saved,),
+                       auto_register=False)
+                after = w.call("run_script", code=_POVRAY_PREF_READ,
+                               auto_register=False)["result"]
+        assert after == saved, f"POV-Ray preference not restored: {saved!r} -> {after!r}"
         assert "produced no output image" in msg, msg
         assert marker in msg, f"renderer's own output missing from the error: {msg!r}"
         assert "Return code: 3" in msg, f"exit code missing from the error: {msg!r}"
@@ -227,8 +254,6 @@ def test_photoreal_failed_render_reports_renderer_output():
             os.environ.pop("ANKUSDRIVE_POVRAY_PATH", None)
         else:
             os.environ["ANKUSDRIVE_POVRAY_PATH"] = old
-        # Deleting the fake also drops the path _resolve_renderer_exec wrote into
-        # FreeCAD's prefs: a candidate that no longer exists is skipped.
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
