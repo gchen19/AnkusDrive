@@ -19,6 +19,8 @@
 
 A CLI + MCP server that drives [FreeCAD](https://www.freecad.org/) through its Python API so LLMs (and humans at a terminal) can design mechanical parts and run FEM simulations without clicking through the GUI.
 
+**Website:** [www.ankusdrive.com](https://www.ankusdrive.com), an MCP server for mechanical engineering in FreeCAD, with install steps, worked examples and the build-and-test blog.
+
 ### See it work
 
 Claude designs an aluminum shelf bracket from one prompt, checks it with FEM, finds the

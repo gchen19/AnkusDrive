@@ -21,6 +21,14 @@ Only the latest release is patched; there are no maintenance branches. See
 GitHub release notes are generated from the sections below rather than written
 separately, so this file is the source and the release page is the copy.
 
+## [Unreleased]
+
+### Changed
+
+- The PyPI, MCP registry, Smithery and Claude Desktop bundle listings now give
+  [www.ankusdrive.com](https://www.ankusdrive.com) as the project homepage, and the
+  README links to it. (#561)
+
 ## [0.6.0] — 2026-12-09
 
 0.6.0 is the release where AnkusDrive stops being lenient. It finishes the rename by

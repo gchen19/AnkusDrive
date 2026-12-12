@@ -82,7 +82,7 @@ build:
       version: "1.1.x"
       url: https://www.freecad.org/
 
-homepage: https://github.com/gchen19/AnkusDrive
+homepage: https://www.ankusdrive.com
 license: Apache-2.0
 
 # ===========================================================================
