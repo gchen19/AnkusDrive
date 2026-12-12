@@ -53,6 +53,12 @@ separately, so this file is the source and the release page is the copy.
   Only users in a part's own document now count, which also keeps an open assembly
   from changing what `export_shape` picks in a part file
   ([#565](https://github.com/gchen19/AnkusDrive/issues/565)).
+- **`check_shape` calls a Body that is one solid a `Solid`.** FreeCAD hands back a
+  Body's shape as a compound wrapping its one solid after a pocket or fillet, and
+  `check_shape` reported that raw type, `Compound`, which reads as several bodies. A
+  compound that holds one solid and nothing else now reports `shape_type: "Solid"`,
+  with the raw type in a new `wrapped_in` key. A compound of two or more solids still
+  reports `Compound` ([#566](https://github.com/gchen19/AnkusDrive/issues/566)).
 
 ## [0.6.0] — 2026-12-09
 

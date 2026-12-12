@@ -2230,7 +2230,11 @@ def _h_check_shape(p):
     Returns:
       valid            (bool)  shape.isValid() — OCC topology/geometry is sound
       watertight_solid (bool)  exactly one solid AND valid AND closed
-      shape_type       (str)   'Solid'/'Shell'/'Compound'/... (shape.ShapeType)
+      shape_type       (str)   'Solid'/'Shell'/'Compound'/... — what the shape
+                       is. A compound that holds one solid and nothing else
+                       (FreeCAD wraps a Body's result this way after a pocket or
+                       fillet) is reported as 'Solid' (#566)
+      wrapped_in       (str, only then) the raw type, 'Compound'
       closed           (bool)  shape.isClosed() — no free boundary edges
       solids/shells/faces/edges (int) sub-shape counts
       volume_mm3       (float) shape.Volume (0 for open/2D shapes)
@@ -2242,9 +2246,13 @@ def _h_check_shape(p):
     _, shape = _shape_of(p["handle"])
     valid = bool(shape.isValid())
     closed = bool(shape.isClosed())
+    shape_type = shape.ShapeType
+    wrapped_in = None
+    if shape_type == "Compound" and _is_wrapped_single_solid(shape):
+        shape_type, wrapped_in = "Solid", "Compound"
     out = {
         "valid": valid,
-        "shape_type": shape.ShapeType,
+        "shape_type": shape_type,
         "closed": closed,
         "solids": len(shape.Solids),
         "shells": len(shape.Shells),
@@ -2261,8 +2269,26 @@ def _h_check_shape(p):
             out["check"] = "see worker log"
         except Exception as e:
             out["check_error"] = str(e)
+    if wrapped_in:
+        out["wrapped_in"] = wrapped_in
     out["watertight_solid"] = bool(out["solids"] == 1 and valid and closed)
     return out
+
+
+def _is_wrapped_single_solid(shape):
+    """True when a compound holds exactly one solid and nothing outside it: no
+    loose faces, edges or vertices beside the solid's own. That is a solid in a
+    wrapper, as FreeCAD hands back a PartDesign Body's shape (#566)."""
+    try:
+        sols = shape.Solids
+        if len(sols) != 1:
+            return False
+        solid = sols[0]
+        return (len(shape.Faces) == len(solid.Faces)
+                and len(shape.Edges) == len(solid.Edges)
+                and len(shape.Vertexes) == len(solid.Vertexes))
+    except Exception:
+        return False
 
 
 @handler("section_view")
