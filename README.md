@@ -19,6 +19,8 @@
 
 A CLI + MCP server that drives [FreeCAD](https://www.freecad.org/) through its Python API so LLMs (and humans at a terminal) can design mechanical parts and run FEM simulations without clicking through the GUI.
 
+**Website:** [www.ankusdrive.com](https://www.ankusdrive.com), an MCP server for mechanical engineering in FreeCAD, with install steps, worked examples and the build-and-test blog.
+
 ## Why
 
 FreeCAD exposes almost everything it does through a Python API — create documents, build sketches, extrude solids, mesh them, run CalculiX/Elmer FEM solves, read back stress/displacement fields. But that API lives inside FreeCAD's embedded Python (`freecadcmd`), which is awkward to call from anywhere else. AnkusDrive wraps it behind two surfaces:
