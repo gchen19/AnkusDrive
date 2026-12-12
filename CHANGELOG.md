@@ -31,6 +31,13 @@ separately, so this file is the source and the release page is the copy.
 
 ### Fixed
 
+- **A second `through="wall"` pocket in a Body no longer fails.** After the first
+  pocket, FreeCAD hands back the Body's shape as a compound wrapping one solid, and
+  the wall-depth probe read its `CenterOfMass`, which a compound does not have. The
+  call failed with `'Part.Compound' object has no attribute 'CenterOfMass'` and was
+  rolled back. `hole` with `through="wall"` shares the probe. The probe now takes the
+  centroid from the solids
+  ([#564](https://github.com/gchen19/AnkusDrive/issues/564)).
 - **`merge_assembly` works a second time in the same session.** The first merge's
   links counted as users of each part's Body, even though they live in the assembly's
   document, so the second merge treated the Body as consumed and linked the file's
