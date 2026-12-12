@@ -193,6 +193,45 @@ def test_photoreal_pbrt_renders():
     _assert_alternate_renderer("Pbrt")
 
 
+def test_photoreal_failed_render_reports_renderer_output():
+    """A render that writes no image must say what the renderer printed, not point
+    at a report log a headless run never shows. A Dec 9 nightly (run 48389395929,
+    Linux arm64) lost one POV-Ray render with only "produced no output image" to go
+    on. A fake POV-Ray that prints a marker and exits 3 stands in for the real one;
+    the error must carry the marker and the add-on's exit-code line."""
+    if os.name != "posix":
+        raise _Skip("fake renderer is a shell script")
+    import tempfile
+    marker = "ANKUSDRIVE-FAKE-POVRAY: Parse Error: deliberate test failure"
+    tmpdir = tempfile.mkdtemp(prefix="ankusdrive_fakepov_")
+    fake = os.path.join(tmpdir, "povray")
+    with open(fake, "w") as f:
+        f.write(f"#!/bin/sh\necho '{marker}' >&2\nexit 3\n")
+    os.chmod(fake, 0o755)
+    old = os.environ.get("ANKUSDRIVE_POVRAY_PATH")
+    os.environ["ANKUSDRIVE_POVRAY_PATH"] = fake
+    try:
+        with Worker() as w:
+            box = _box(w)
+            try:
+                _photoreal(w, box["handle"], renderer="Povray", width=64, height=48)
+            except WorkerError as e:
+                msg = e.remote_message
+            else:
+                raise AssertionError("a renderer that exits 3 without an image returned a result")
+        assert "produced no output image" in msg, msg
+        assert marker in msg, f"renderer's own output missing from the error: {msg!r}"
+        assert "Return code: 3" in msg, f"exit code missing from the error: {msg!r}"
+    finally:
+        if old is None:
+            os.environ.pop("ANKUSDRIVE_POVRAY_PATH", None)
+        else:
+            os.environ["ANKUSDRIVE_POVRAY_PATH"] = old
+        # Deleting the fake also drops the path _resolve_renderer_exec wrote into
+        # FreeCAD's prefs: a candidate that no longer exists is skipped.
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 def test_photoreal_isolates_live_document():
     """Rendering must not mutate the caller's document. The handler renders in a
     throwaway temp doc, so the live doc's object list is unchanged afterwards."""
