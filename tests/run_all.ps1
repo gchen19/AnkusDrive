@@ -124,6 +124,8 @@ Test-Module 'Replay (#408)' 'test_replay.py'
 Test-Module 'Geometry fingerprints on replay' 'test_geometry_fp.py'
 # Rationale and requirement ids on model changes (review item 8).
 Test-Module 'Rationale and requirement ids' 'test_rationale.py'
+# The FreeCAD workbench for the Addon Manager: package.xml, config merging, discovery (#571).
+Test-Module 'FreeCAD workbench (#571)' 'test_freecad_addon.py'
 # session_transcript within the directory policy: read-only, writes nothing, no replay-as-tool (#409).
 Test-Module 'session_transcript tool (#409)' 'test_session_transcript.py'
 # The opt-in durable journal: on-disk record, retention, redaction, export (#433).

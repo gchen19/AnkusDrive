@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no" ?>
+<!--
+  FreeCAD's Addon Manager installs AnkusDrive from the small freecad-addon
+  branch (see freecad-addon/package.xml, the source of truth). When git is
+  installed, the Addon Manager later "repairs" a zip install by cloning the
+  repository's default branch, ignoring the branch it installed from. This copy
+  keeps the workbench loading after that clone. It must match
+  freecad-addon/package.xml except for the two paths, which point into
+  freecad-addon/; tests/test_freecad_addon.py checks that.
+-->
+<package format="1" xmlns="https://wiki.freecad.org/Package_Metadata">
+  <name>AnkusDrive</name>
+  <description>Connect AI apps (Claude Desktop, Claude Code, Cursor) to FreeCAD through the AnkusDrive MCP server: find and check the server, run its doctor against this FreeCAD, and write the app's MCP config.</description>
+  <version>0.1.0</version>
+  <date>2026-12-13</date>
+  <maintainer email="4622700+gchen19@users.noreply.github.com">George Chen</maintainer>
+  <author email="4622700+gchen19@users.noreply.github.com">George Chen</author>
+  <license file="LICENSE">Apache-2.0</license>
+  <url type="repository" branch="freecad-addon">https://github.com/gchen19/AnkusDrive</url>
+  <url type="bugtracker">https://github.com/gchen19/AnkusDrive/issues</url>
+  <url type="readme">https://github.com/gchen19/AnkusDrive/blob/freecad-addon/README.md</url>
+  <url type="documentation">https://www.ankusdrive.com</url>
+  <url type="website">https://www.ankusdrive.com</url>
+  <icon>freecad-addon/AnkusDriveWorkbench/Resources/icons/AnkusDrive.svg</icon>
+  <freecadmin>1.1.0</freecadmin>
+  <tag>MCP</tag>
+  <tag>AI</tag>
+  <tag>LLM</tag>
+  <tag>Claude</tag>
+  <tag>automation</tag>
+  <content>
+    <workbench>
+      <name>AnkusDrive</name>
+      <classname>AnkusDriveWorkbench</classname>
+      <subdirectory>freecad-addon/AnkusDriveWorkbench</subdirectory>
+      <icon>Resources/icons/AnkusDrive.svg</icon>
+      <freecadmin>1.1.0</freecadmin>
+    </workbench>
+  </content>
+</package>
