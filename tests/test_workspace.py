@@ -94,15 +94,24 @@ def test_one_way_dependency():
 
 
 def test_root_wheel_excludes_member():
+    # Read the root's own [tool.setuptools.packages.find] rather than a copy of it,
+    # and honour its namespace default (true under pyproject), so a widened `where`
+    # or `include` that would sweep the member into the ankusdrive wheel fails here.
     try:
-        from setuptools import find_packages
+        from setuptools import find_namespace_packages, find_packages
     except ImportError:
         print("  SKIP  root wheel package list (setuptools not installed)")
         return
-    found = find_packages(where=ROOT, include=["ankusdrive*"],
-                          exclude=["tests*", "scratch*", "examples*", "docs*"])
+    cfg = _toml(os.path.join(ROOT, "pyproject.toml"))["tool"]["setuptools"]["packages"]["find"]
+    finder = find_namespace_packages if cfg.get("namespaces", True) else find_packages
+    found = []
+    for where in cfg.get("where", ["."]):
+        found += finder(where=os.path.join(ROOT, where),
+                        include=cfg.get("include", ["*"]), exclude=cfg.get("exclude", []))
+    _check("root wheel's package list includes ankusdrive (the finder works)",
+           "ankusdrive" in found, str(found[:5]))
     _check("root wheel carries no ankusdrive_analysis package",
-           not any(p.startswith("ankusdrive_analysis") for p in found), str(found))
+           not any("ankusdrive_analysis" in p for p in found), str(found))
 
 
 def test_search_paths():
