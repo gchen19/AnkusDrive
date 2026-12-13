@@ -40,6 +40,16 @@ AppImage you already have (or `$FREECAD_HOME` / `$ANKUSDRIVE_APPIMAGE` if you po
 it at one), symlinks `freecadcmd` onto `PATH`, and points `.venv/bin/python3` at
 FreeCAD's *bundled* Python — which already ships numpy and Pillow.
 
+### Repository layout: two packages, one repo
+
+The repo is a [uv workspace](https://docs.astral.sh/uv/concepts/projects/workspaces/)
+(issue #573). `ankusdrive`, the FreeCAD server, is the root package. The CAD-neutral
+analysis layer is being split out into `packages/ankusdrive-analysis` (import name
+`ankusdrive_analysis`), which versions on its own and must never import
+`ankusdrive`. For now that package is empty and nothing depends on it, so the setup
+above is unchanged. The FreeCAD worker already finds it from a checkout without an
+install (`ankusdrive/_workspace.py`), and `tests/test_workspace.py` pins the layout.
+
 ### The two-interpreter split — read this before running pytest directly
 
 `tests/run_all.sh` is not a thin wrapper around `pytest`. It routes each test file

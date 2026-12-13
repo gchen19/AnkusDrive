@@ -186,7 +186,11 @@ def test_worker_gets_the_host_kind():
     client = (PKG / "client.py").read_text(encoding="utf-8")
     popen = client[client.index("self.proc = subprocess.Popen("):]
     popen = popen[:popen.index("\n        )") + 10]
-    assert "env=_install_kind.worker_env()" in popen, "the worker is spawned without the host's install kind"
+    # The env may merge more in beside the install kind (#573 adds the analysis
+    # package's location), but the install kind has to be part of it.
+    env_arg = popen[popen.index("env="):] if "env=" in popen else ""
+    assert "_install_kind.worker_env()" in env_arg.split("\n")[0], \
+        "the worker is spawned without the host's install kind"
 
 
 def test_mcpb_launcher_announces_before_import():

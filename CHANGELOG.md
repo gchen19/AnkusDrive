@@ -33,6 +33,11 @@ separately, so this file is the source and the release page is the copy.
 
 ### Changed
 
+- The repository is now a uv workspace with a second, still empty package,
+  `packages/ankusdrive-analysis`, the first step of splitting the CAD-neutral
+  analysis layer out of the FreeCAD server. Nothing installs or imports it yet; the
+  FreeCAD worker can already find it from a git checkout, where FreeCAD's Python
+  cannot read an editable install. (#573)
 - The PyPI, MCP registry, Smithery and Claude Desktop bundle listings now give
   [www.ankusdrive.com](https://www.ankusdrive.com) as the project homepage, and the
   README links to it. (#561)

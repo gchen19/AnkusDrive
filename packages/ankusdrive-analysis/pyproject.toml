@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ankusdrive-analysis"
+# Versions on its own (issue #573): bump __version__ in
+# src/ankusdrive_analysis/__init__.py. Not published yet; the release
+# workflow learns to publish it, ahead of `ankusdrive`, in a later step of #573.
+dynamic = ["version"]
+description = "CAD-neutral engineering analysis for AnkusDrive: checks on STEP plus a sidecar file, no FreeCAD needed for the pure-Python tools."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+authors = [
+    { name = "George Chen" },
+]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering",
+]
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/gchen19/AnkusDrive"
+Issues = "https://github.com/gchen19/AnkusDrive/issues"
+
+[tool.setuptools.dynamic]
+version = { attr = "ankusdrive_analysis.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["ankusdrive_analysis*"]

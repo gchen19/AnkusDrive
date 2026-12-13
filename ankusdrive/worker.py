@@ -40,6 +40,14 @@ sys.path.insert(0, _PKG_PARENT)
 import ankusdrive  # noqa: E402,F401
 sys.path.remove(_PKG_PARENT)
 sys.path.append(_PKG_PARENT)
+# The CAD-neutral analysis package (#573). Beside ankusdrive in a wheel install, but
+# under packages/ in a checkout, where FreeCAD's Python cannot see the editable
+# install's .pth file; ankusdrive/_workspace.py explains the search order. Appended,
+# like the venv above, so FreeCAD's own packages still win.
+from ankusdrive._workspace import analysis_search_paths  # noqa: E402
+for _p in analysis_search_paths(_PKG_PARENT):
+    if _p not in sys.path:
+        sys.path.append(_p)
 
 
 _RESPONSE_FD = os.dup(1)

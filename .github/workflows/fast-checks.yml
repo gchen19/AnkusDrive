@@ -43,10 +43,17 @@ jobs:
         run: pip install "ruff==0.15.15" build "setuptools>=77" wheel
 
       - name: Ruff (syntax + pyflakes, config in pyproject.toml)
-        run: ruff check ankusdrive tests
+        run: ruff check ankusdrive packages tests
 
       - name: Byte-compile every module (catches syntax/indent errors)
-        run: python -m compileall -q ankusdrive tests
+        run: python -m compileall -q ankusdrive packages tests
+
+      - name: Workspace — ankusdrive on top of ankusdrive-analysis (#573)
+        # The uv workspace layout, the one-way dependency, and that the FreeCAD
+        # worker can import the analysis package from a checkout, where FreeCAD's
+        # Python cannot read an editable install's .pth file. The live half runs in
+        # the FreeCAD lanes (tests/run_all.sh) and SKIPs here.
+        run: python tests/test_workspace.py
 
       - name: Registry parity + docstring contracts
         run: python tests/test_contracts.py
