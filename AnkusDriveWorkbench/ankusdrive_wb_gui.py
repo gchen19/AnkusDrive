@@ -154,6 +154,8 @@ class CheckSetupDialog(QtGui.QDialog):
         proc.errorOccurred.connect(lambda err, a=args: self._failed(a, err))
         self.proc = proc
         self._current = args
+        self.output.setPlainText("\n\n".join(
+            self._chunks + [f"$ ankusdrive {' '.join(args)}\n" + _tr("(running...)")]))
         proc.start(self.exe, args)
 
     def _finished(self, args, code):
@@ -287,6 +289,8 @@ class ConnectAppDialog(QtGui.QDialog):
         if backup:
             msg += "\n" + _tr("The previous file is saved as ") + backup
         msg += "\n" + _tr("Restart {} to load it.").format(label)
+        self.refresh()  # the file exists now; update the "not there yet" note
+        self.status.setStyleSheet("color: #2E7D32;")
         self.status.setText(msg)
         FreeCAD.Console.PrintMessage(f"AnkusDrive: {msg}\n")
 
