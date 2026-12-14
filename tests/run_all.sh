@@ -179,6 +179,12 @@ echo "== Rationale and requirement ids on model changes (review item 8) =="
 if [ -x "$VENV_PY" ]; then "$VENV_PY" tests/test_rationale.py; else python3 tests/test_rationale.py; fi
 
 echo
+echo "== FreeCAD workbench for the Addon Manager (#571) =="
+# Static tier (both package.xml files, icons, config merging, discovery, the publish
+# script); the FreeCAD tier reads both package.xml files with FreeCAD's own parser.
+if [ -x "$VENV_PY" ]; then "$VENV_PY" tests/test_freecad_addon.py; else python3 tests/test_freecad_addon.py; fi
+
+echo
 echo "== session_transcript tool: read-only, writes nothing, no replay-as-tool (#409) =="
 if [ -x "$VENV_PY" ]; then "$VENV_PY" tests/test_session_transcript.py; else python3 tests/test_session_transcript.py; fi
 

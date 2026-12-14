@@ -331,6 +331,14 @@ no separate install is required.
 The MCP server speaks stdio. Point your host at the `ankusdrive` binary and
 let it run the `mcp` subcommand.
 
+**From inside FreeCAD** — the AnkusDrive workbench checks the setup against the
+FreeCAD it runs in and writes the entries below for you, with that FreeCAD's
+`freecadcmd` filled in. Until it is in FreeCAD's addon index, add it under
+*Edit → Preferences → Addon Manager → Custom repositories* with the URL
+`https://github.com/gchen19/AnkusDrive` and the branch `freecad-addon`, then install
+**AnkusDrive** from *Tools → Addon Manager*. See
+[`docs/freecad-addon/`](docs/freecad-addon/README.md).
+
 **Claude Desktop** — add to `~/Library/Application Support/Claude/claude_desktop_config.json`
 (macOS) or `%APPDATA%\Claude\claude_desktop_config.json` (Windows):
 

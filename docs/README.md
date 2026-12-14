@@ -33,6 +33,7 @@ Docs fall into two kinds:
 | [`RENDER_WORKBENCH.md`](RENDER_WORKBENCH.md) | Photoreal rendering architecture + operator guide. |
 | [`RENDER_RENDERER_INSTALL.md`](RENDER_RENDERER_INSTALL.md) | Per-renderer provisioning detail (6 backends). |
 | [`RENDER_TEXTURE_CHECK.md`](RENDER_TEXTURE_CHECK.md) | Manual QA runbook for POV-Ray textures. |
+| [`freecad-addon/`](freecad-addon/README.md) | The FreeCAD workbench for the Addon Manager: how it is built, published and tested, screenshots from FreeCAD 1.1.3, and the steps to list it in FreeCAD's addon index. |
 
 ## Design records (work shipped)
 

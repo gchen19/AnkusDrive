@@ -30,6 +30,17 @@ separately, so this file is the source and the release page is the copy.
   part in their own context, and the lead merges and gates the result. It ships
   every logged call, a replay that rebuilds the run without an LLM, and the
   measured context per agent against one agent doing everything. (#563)
+- A FreeCAD workbench for AnkusDrive, `freecad-addon/`, for FreeCAD's Addon Manager.
+  It has three commands. **Check setup** finds the `ankusdrive` program and runs
+  `ankusdrive doctor` against the FreeCAD it is open in. **Connect an AI app** shows
+  the entry for Claude Desktop, Claude Code or Cursor with this FreeCAD's
+  `freecadcmd` filled in, and can write it to the app's config file after saving a
+  copy of the old one. **AnkusDrive website** opens the docs. It needs no Python
+  packages, and `scripts/publish-freecad-addon.sh` publishes it to the
+  `freecad-addon` branch, which is what the Addon Manager installs. It was tested
+  through the Addon Manager in FreeCAD 1.1.3; the screenshots are in
+  `docs/freecad-addon/`. Until it is in FreeCAD's addon index, add it in the Addon
+  Manager as a custom repository. (#571)
 
 ### Changed
 
