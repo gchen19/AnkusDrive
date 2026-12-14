@@ -55,6 +55,12 @@ jobs:
         # the FreeCAD lanes (tests/run_all.sh) and SKIPs here.
         run: python tests/test_workspace.py
 
+      - name: Sidecar format — ankusdrive.sidecar/1 binds names to faces, never guesses (#573)
+        # Schema, validator, face/body binding, hash lock and requirements, on the
+        # generated example STEP. The live half (FreeCAD opens the example and both
+        # sidecars bind to its faces) runs in run_all.sh / run_all.ps1 and SKIPs here.
+        run: python tests/test_sidecar.py
+
       - name: Registry parity + docstring contracts
         run: python tests/test_contracts.py
 

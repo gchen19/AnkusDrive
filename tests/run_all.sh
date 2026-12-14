@@ -64,6 +64,10 @@ echo "== Workspace (ankusdrive on top of ankusdrive-analysis; live half needs fr
 python3 tests/test_workspace.py
 
 echo
+echo "== Sidecar format ankusdrive.sidecar/1 (#573; live half needs freecadcmd) =="
+python3 tests/test_sidecar.py
+
+echo
 echo "== Naming: the pre-rename name stays gone (#295; no FreeCAD) =="
 # Greps every tracked file and path for the old project name against a small,
 # self-validating allowlist. Cheap insurance against a pre-rename branch merging

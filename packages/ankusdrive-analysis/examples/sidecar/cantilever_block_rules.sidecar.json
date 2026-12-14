@@ -1,0 +1,39 @@
+{
+  "format": "ankusdrive.sidecar/1",
+  "length_unit": "mm",
+  "geometry": {
+    "file": "cantilever_block.step",
+    "sha256": "cade43e67b40850743a80d6854230b2655ab219fe365f3160f407bbd52effa19",
+    "bodies": [
+      {
+        "id": "block",
+        "volume_mm3": 20000.0,
+        "centroid": [50.0, 10.0, 5.0],
+        "material": {"name": "6061-T6 from the supplier sheet", "youngs_modulus_MPa": 68900,
+                     "poisson_ratio": 0.33, "density_kg_m3": 2700,
+                     "yield_strength_MPa": 276}
+      }
+    ]
+  },
+  "tolerance": {"length_mm": 0.05, "angle_deg": 0.5},
+  "regions": {
+    "root": {"rule": {"kind": "planar", "normal": [-1.0, 0.0, 0.0]}, "count": 1},
+    "tip": {"rule": {"kind": "planar", "normal": [1.0, 0.0, 0.0]}, "count": 1},
+    "top": {"rule": {"kind": "planar", "normal": [0.0, 0.0, 1.0], "extreme": "max"},
+            "count": 1},
+    "long_sides": {"rule": {"kind": "planar", "area": 1000.0,
+                            "box": [[0.0, 0.0, 0.0], [100.0, 20.0, 10.0]]},
+                   "count": 2}
+  },
+  "loads": [
+    {"id": "tip_load", "type": "force", "region": "tip", "vector_N": [0.0, 0.0, -200.0]}
+  ],
+  "constraints": [
+    {"id": "wall", "type": "fixed", "region": "root"},
+    {"id": "no_sway", "type": "displacement", "region": "long_sides", "y_mm": 0.0}
+  ],
+  "requirements": [
+    {"id": "REQ-SF-01", "quantity": "min_safety_factor", "comparison": ">=", "limit": 2.0,
+     "unit": "1"}
+  ]
+}
