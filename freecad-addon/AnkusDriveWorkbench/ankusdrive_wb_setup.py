@@ -215,6 +215,16 @@ def claude_code_command(exe, freecadcmd=None, platform=None):
     return " ".join(_quote(p, platform) for p in parts)
 
 
+def claude_code_remove_argv():
+    """Removes an earlier AnkusDrive entry; ``claude mcp add`` refuses to replace one."""
+    return ["claude", "mcp", "remove", "--scope", "user", SERVER_NAME]
+
+
+def claude_code_already_added(output):
+    """True when ``claude mcp add`` failed only because the entry is already there."""
+    return "already exists" in (output or "").lower()
+
+
 def claude_code_argv(exe, freecadcmd=None):
     argv = ["claude", "mcp", "add", "--scope", "user", SERVER_NAME]
     if freecadcmd:
@@ -248,23 +258,43 @@ def merged_config(existing_text, exe, freecadcmd=None):
     return json.dumps(data, indent=2) + "\n", replaced
 
 
+def _unique_backup(path, now=None):
+    """A backup name no earlier backup has: ``<path>.bak-<time>``, then ``-2``, ``-3``...
+    so two writes in the same second never overwrite the first backup."""
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+    base = f"{path}.bak-{stamp}"
+    for n in range(1, 1000):
+        cand = base if n == 1 else f"{base}-{n}"
+        try:
+            fd = os.open(cand, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        return cand
+    raise ConfigError(f"could not pick a backup name next to {path}")
+
+
 def write_config(path, exe, freecadcmd=None, now=None):
     """Add or replace the AnkusDrive entry in ``path``. An existing file is copied to
     ``<name>.bak-<timestamp>`` first and replaced in one step, so a crash leaves
-    either the old file or the new one. Returns (backup path or None, replaced)."""
+    either the old file or the new one. A symlinked config is written through to its
+    target, and the file keeps its permissions (these files often hold other servers'
+    API keys, so a 0600 file stays 0600). Returns (backup path or None, replaced)."""
+    target = os.path.realpath(path)
     existing = None
-    if os.path.isfile(path):
-        with open(path, encoding="utf-8") as f:
+    if os.path.isfile(target):
+        with open(target, encoding="utf-8") as f:
             existing = f.read()
     text, replaced = merged_config(existing, exe, freecadcmd)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    os.makedirs(os.path.dirname(target), exist_ok=True)
     backup = None
     if existing is not None:
-        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
-        backup = f"{path}.bak-{stamp}"
-        shutil.copy2(path, backup)
-    tmp = path + ".ankusdrive-tmp"
+        backup = _unique_backup(path, now)
+        shutil.copy2(target, backup)
+    tmp = target + ".ankusdrive-tmp"
     with open(tmp, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
-    os.replace(tmp, path)
+    if existing is not None:
+        shutil.copymode(target, tmp)
+    os.replace(tmp, target)
     return backup, replaced

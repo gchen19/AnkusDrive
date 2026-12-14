@@ -232,6 +232,43 @@ def test_write_config_leaves_a_broken_file_alone():
         assert Path(path).read_text(encoding="utf-8") == "{oops" and os.listdir(d) == ["claude_desktop_config.json"]
 
 
+
+def test_write_config_keeps_two_backups_made_in_the_same_second():
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "mcp.json")
+        S.write_config(path, "/a/ankusdrive", now=1_700_000_000)
+        first = Path(path).read_text(encoding="utf-8")
+        b1, _ = S.write_config(path, "/b/ankusdrive", now=1_700_000_000)
+        second = Path(path).read_text(encoding="utf-8")
+        b2, _ = S.write_config(path, "/c/ankusdrive", now=1_700_000_000)
+        assert b1 != b2
+        assert Path(b1).read_text(encoding="utf-8") == first
+        assert Path(b2).read_text(encoding="utf-8") == second
+
+
+def test_write_config_keeps_the_file_mode_and_writes_through_a_symlink():
+    if os.name == "nt":
+        return  # POSIX modes and unprivileged symlinks only
+    with tempfile.TemporaryDirectory() as d:
+        real = os.path.join(d, "dotfiles", "mcp.json")
+        os.makedirs(os.path.dirname(real))
+        Path(real).write_text('{"mcpServers": {"other": {"command": "x"}}}', encoding="utf-8")
+        os.chmod(real, 0o600)
+        link = os.path.join(d, "mcp.json")
+        os.symlink(real, link)
+        S.write_config(link, "/a/ankusdrive", now=1_700_000_000)
+        assert os.path.islink(link) and os.path.realpath(link) == os.path.realpath(real)
+        assert os.stat(real).st_mode & 0o777 == 0o600
+        servers = json.loads(Path(real).read_text(encoding="utf-8"))["mcpServers"]
+        assert set(servers) == {"other", "ankusdrive"}
+
+
+def test_claude_code_remove_and_already_added():
+    assert S.claude_code_remove_argv() == ["claude", "mcp", "remove", "--scope", "user", "ankusdrive"]
+    assert S.claude_code_already_added("MCP server ankusdrive already exists in user config")
+    assert not S.claude_code_already_added("error: unknown option")
+    assert not S.claude_code_already_added(None)
+
 def test_config_paths_per_os():
     home = "/h"
     assert S.config_path("claude-desktop", "darwin", {}, home) == os.path.join(

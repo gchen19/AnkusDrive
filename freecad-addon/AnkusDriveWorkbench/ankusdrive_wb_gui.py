@@ -21,6 +21,7 @@ from PySide import QtCore, QtGui
 import ankusdrive_wb_setup as S
 
 ICONS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Resources", "icons")
+DOCTOR_TIMEOUT_S = 180  # `ankusdrive doctor` starts FreeCAD; stop it if it hangs
 
 
 def icon(name):
@@ -75,6 +76,10 @@ class CheckSetupDialog(QtGui.QDialog):
         self.exe = S.find_executable()
         self.version, self.freecadcmd, why, supported = this_freecad()
         self.proc = None
+        # doctor starts FreeCAD; if it hangs, stop it rather than leave it running
+        self.timer = QtCore.QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self._timed_out)
 
         lay = QtGui.QVBoxLayout(self)
         facts = _Facts()
@@ -129,6 +134,31 @@ class CheckSetupDialog(QtGui.QDialog):
     def _again(self):
         self.done(2)
 
+    def _stop(self):
+        """Kill a running check, so closing the dialog or Check again leaves nothing behind."""
+        self.timer.stop()
+        proc, self.proc = self.proc, None
+        self._queue = []
+        if proc is not None and proc.state() != QtCore.QProcess.NotRunning:
+            proc.finished.disconnect()
+            proc.errorOccurred.disconnect()
+            proc.kill()
+            proc.waitForFinished(2000)
+
+    def done(self, result):
+        self._stop()
+        super().done(result)
+
+    def _timed_out(self):
+        if self.proc is None:
+            return
+        args = self._current
+        self._stop()
+        self._chunks.append(f"$ ankusdrive {' '.join(args)}\n" + _tr(
+            "stopped after {} seconds with no result").format(DOCTOR_TIMEOUT_S))
+        self.output.setPlainText("\n\n".join(self._chunks))
+        self.doctor_btn.setEnabled(True)
+
     def run_doctor(self):
         if self.proc is not None:
             return
@@ -156,9 +186,11 @@ class CheckSetupDialog(QtGui.QDialog):
         self._current = args
         self.output.setPlainText("\n\n".join(
             self._chunks + [f"$ ankusdrive {' '.join(args)}\n" + _tr("(running...)")]))
+        self.timer.start(DOCTOR_TIMEOUT_S * 1000)
         proc.start(self.exe, args)
 
     def _finished(self, args, code):
+        self.timer.stop()
         text = bytes(self.proc.readAllStandardOutput()).decode("utf-8", "replace").strip()
         self._chunks.append(f"$ ankusdrive {' '.join(args)}\n{text}\n(exit {code})")
         self.output.setPlainText("\n\n".join(self._chunks))
@@ -166,6 +198,7 @@ class CheckSetupDialog(QtGui.QDialog):
 
     def _failed(self, args, err):
         if err == QtCore.QProcess.FailedToStart:
+            self.timer.stop()
             self._chunks.append(f"$ ankusdrive {' '.join(args)}\ncould not start {self.exe}")
             self.output.setPlainText("\n\n".join(self._chunks))
             self.proc = None
@@ -245,6 +278,7 @@ class ConnectAppDialog(QtGui.QDialog):
         client = self.client()
         kind = S.CLIENTS[client]["kind"]
         self.status.setText("")
+        self.status.setStyleSheet("")
         exe = self._exe_for_config()
         if kind == "command":
             self.where.setText(_tr("Run this once in a terminal (adds AnkusDrive for "
@@ -273,8 +307,27 @@ class ConnectAppDialog(QtGui.QDialog):
         client = self.client()
         label = S.CLIENTS[client]["label"]
         if S.CLIENTS[client]["kind"] == "command":
-            code, out = S.run_command(S.claude_code_argv(self.exe, self.freecadcmd))
-            self.status.setText(out if code == 0 else _tr("claude reported a problem:\n") + out)
+            argv = S.claude_code_argv(self.exe, self.freecadcmd)
+            code, out = S.run_command(argv)
+            replaced = False
+            if code != 0 and S.claude_code_already_added(out):
+                # claude mcp add won't overwrite an entry; remove ours and add it again
+                rcode, rout = S.run_command(S.claude_code_remove_argv())
+                if rcode == 0:
+                    code, out = S.run_command(argv)
+                    replaced = code == 0
+                else:
+                    out += "\n" + rout
+            if code == 0:
+                msg = (_tr("Replaced the AnkusDrive entry in Claude Code.") if replaced
+                       else _tr("Added AnkusDrive to Claude Code.")) + "\n" + (out or "")
+                msg = msg.strip() + "\n" + _tr("Restart {} to load it.").format(label)
+                self.status.setStyleSheet("color: #2E7D32;")
+                self.status.setText(msg)
+                FreeCAD.Console.PrintMessage(f"AnkusDrive: {msg}\n")
+            else:
+                self.status.setStyleSheet("color: #C62828;")
+                self.status.setText(_tr("claude reported a problem:\n") + out)
             return
         path = S.config_path(client)
         try:
