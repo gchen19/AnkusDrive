@@ -1,0 +1,63 @@
+{
+  "format": "ankusdrive.sidecar/1",
+  "length_unit": "mm",
+  "geometry": {
+    "file": "cantilever_block.step",
+    "sha256": "cade43e67b40850743a80d6854230b2655ab219fe365f3160f407bbd52effa19",
+    "bodies": [
+      {
+        "id": "block",
+        "step_id": 168,
+        "volume_mm3": 20000.0,
+        "centroid": [50.0, 10.0, 5.0],
+        "material": "AL6061-T6"
+      }
+    ]
+  },
+  "regions": {
+    "root": {
+      "faces": [
+        {"step_id": 106,
+         "fingerprint": {"kind": "planar", "area": 200.0, "centroid": [0.0, 10.0, 5.0],
+                         "normal": [-1.0, 0.0, 0.0]}}
+      ]
+    },
+    "tip": {
+      "faces": [
+        {"step_id": 118,
+         "fingerprint": {"kind": "planar", "area": 200.0, "centroid": [100.0, 10.0, 5.0],
+                         "normal": [1.0, 0.0, 0.0]}}
+      ]
+    },
+    "top": {
+      "faces": [
+        {"step_id": 166,
+         "fingerprint": {"kind": "planar", "area": 2000.0, "centroid": [50.0, 10.0, 10.0],
+                         "normal": [0.0, 0.0, 1.0]}}
+      ]
+    }
+  },
+  "loads": [
+    {"id": "tip_load", "type": "force", "region": "tip", "vector_N": [0.0, 0.0, -200.0],
+     "load_case": "tip"},
+    {"id": "self_weight", "type": "gravity", "acceleration_mm_s2": [0.0, 0.0, -9806.65],
+     "load_case": "tip"}
+  ],
+  "constraints": [
+    {"id": "wall", "type": "fixed", "region": "root"}
+  ],
+  "requirements": [
+    {"id": "REQ-MASS-01", "quantity": "mass", "comparison": "<=", "limit": 0.06,
+     "unit": "kg", "body": "block"},
+    {"id": "REQ-STR-01", "quantity": "max_von_mises", "comparison": "<=", "limit": 120.0,
+     "unit": "MPa", "load_case": "tip",
+     "note": "Beam theory gives about 60 MPa at the root for a 200 N tip load."},
+    {"id": "REQ-DEF-01", "quantity": "max_displacement", "comparison": "<=", "limit": 1.0,
+     "unit": "mm", "region": "tip", "load_case": "tip"}
+  ],
+  "source": {
+    "tool": "make_block_step.py",
+    "version": "1",
+    "data": {"note": "Written by hand for the generated STEP file beside it."}
+  }
+}

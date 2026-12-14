@@ -25,6 +25,15 @@ separately, so this file is the source and the release page is the copy.
 
 ### Added
 
+- The analysis sidecar format, `ankusdrive.sidecar/1`, in `ankusdrive-analysis`: a
+  JSON file beside a STEP export that names what STEP leaves out (materials per
+  body, face regions, loads, constraints, requirements) and is locked to its STEP
+  file by SHA-256. It comes with a JSON Schema, a stdlib validator, and the binding
+  rules: bodies by volume and centroid, listed faces by STEP id and fingerprint
+  together, rule regions by an exact count, and a refusal with the near misses
+  whenever a name fits no face or more than one. Spec in `docs/SIDECAR.md`, a
+  generated example block in `packages/ankusdrive-analysis/examples/sidecar/`. No
+  tool reads it yet (#573, step 3).
 - `examples/multi_agent_assembly/`: a worked multi-agent build of a six-part NEMA 17
   drive end. A lead agent writes the contract, six builder agents each build one
   part in their own context, and the lead merges and gates the result. It ships

@@ -1,0 +1,251 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/gchen19/AnkusDrive/blob/main/packages/ankusdrive-analysis/src/ankusdrive_analysis/sidecar/schema.json",
+  "title": "AnkusDrive analysis sidecar, format ankusdrive.sidecar/1",
+  "description": "What a STEP file cannot carry: named face regions, materials per body, loads, constraints and requirements, bound to one STEP file by its SHA-256. Lengths are mm; every other unit is in the field name. docs/sidecar.md is the prose spec; ankusdrive_analysis.sidecar adds the cross-reference checks a schema cannot express.",
+  "type": "object",
+  "required": ["format", "length_unit", "geometry", "regions"],
+  "additionalProperties": false,
+  "properties": {
+    "format": {"const": "ankusdrive.sidecar/1"},
+    "length_unit": {"const": "mm"},
+    "geometry": {"$ref": "#/$defs/geometry"},
+    "tolerance": {"$ref": "#/$defs/tolerance"},
+    "regions": {
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/name"},
+      "additionalProperties": {"$ref": "#/$defs/region"}
+    },
+    "loads": {"type": "array", "items": {"$ref": "#/$defs/load"}},
+    "constraints": {"type": "array", "items": {"$ref": "#/$defs/constraint"}},
+    "requirements": {"type": "array", "items": {"$ref": "#/$defs/requirement"}},
+    "source": {"$ref": "#/$defs/source"}
+  },
+  "$defs": {
+    "name": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_.-]{0,63}$"},
+    "vec3": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+    "positive": {"type": "number", "exclusiveMinimum": 0},
+    "surface_kind": {
+      "enum": ["planar", "cylindrical", "conical", "spherical", "toroidal", "spline", "other"]
+    },
+    "geometry": {
+      "type": "object",
+      "required": ["file", "sha256", "bodies"],
+      "additionalProperties": false,
+      "properties": {
+        "file": {"type": "string", "minLength": 1},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "bodies": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/body"}}
+      }
+    },
+    "body": {
+      "type": "object",
+      "required": ["id", "volume_mm3", "centroid", "material"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"$ref": "#/$defs/name"},
+        "step_id": {"type": "integer", "minimum": 1},
+        "volume_mm3": {"$ref": "#/$defs/positive"},
+        "centroid": {"$ref": "#/$defs/vec3"},
+        "material": {"$ref": "#/$defs/material"}
+      }
+    },
+    "material": {
+      "oneOf": [
+        {"type": "string", "minLength": 1},
+        {
+          "type": "object",
+          "required": ["name"],
+          "additionalProperties": false,
+          "properties": {
+            "name": {"type": "string", "minLength": 1},
+            "youngs_modulus_MPa": {"$ref": "#/$defs/positive"},
+            "poisson_ratio": {"type": "number", "exclusiveMinimum": -1, "exclusiveMaximum": 0.5},
+            "density_kg_m3": {"$ref": "#/$defs/positive"},
+            "yield_strength_MPa": {"$ref": "#/$defs/positive"},
+            "ultimate_strength_MPa": {"$ref": "#/$defs/positive"}
+          }
+        }
+      ]
+    },
+    "tolerance": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "length_mm": {"$ref": "#/$defs/positive"},
+        "area_rel": {"$ref": "#/$defs/positive"},
+        "angle_deg": {"$ref": "#/$defs/positive"},
+        "volume_rel": {"$ref": "#/$defs/positive"}
+      }
+    },
+    "fingerprint": {
+      "type": "object",
+      "required": ["kind", "area", "centroid"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"$ref": "#/$defs/surface_kind"},
+        "area": {"$ref": "#/$defs/positive"},
+        "centroid": {"$ref": "#/$defs/vec3"},
+        "normal": {"$ref": "#/$defs/vec3"},
+        "axis": {"$ref": "#/$defs/vec3"},
+        "radius": {"$ref": "#/$defs/positive"}
+      }
+    },
+    "face_ref": {
+      "type": "object",
+      "required": ["fingerprint"],
+      "additionalProperties": false,
+      "properties": {
+        "step_id": {"type": "integer", "minimum": 1},
+        "fingerprint": {"$ref": "#/$defs/fingerprint"}
+      }
+    },
+    "rule": {
+      "type": "object",
+      "required": ["kind"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"$ref": "#/$defs/surface_kind"},
+        "normal": {"$ref": "#/$defs/vec3"},
+        "axis": {"$ref": "#/$defs/vec3"},
+        "radius": {"$ref": "#/$defs/positive"},
+        "area": {"$ref": "#/$defs/positive"},
+        "box": {"type": "array", "items": {"$ref": "#/$defs/vec3"}, "minItems": 2, "maxItems": 2},
+        "extreme": {"enum": ["max", "min"]},
+        "along": {"$ref": "#/$defs/vec3"}
+      }
+    },
+    "region": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["faces"],
+          "additionalProperties": false,
+          "properties": {
+            "body": {"$ref": "#/$defs/name"},
+            "faces": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/face_ref"}}
+          }
+        },
+        {
+          "type": "object",
+          "required": ["rule", "count"],
+          "additionalProperties": false,
+          "properties": {
+            "body": {"$ref": "#/$defs/name"},
+            "rule": {"$ref": "#/$defs/rule"},
+            "count": {"type": "integer", "minimum": 1}
+          }
+        }
+      ]
+    },
+    "load_case": {"$ref": "#/$defs/name"},
+    "load": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["id", "type", "region", "vector_N"],
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref": "#/$defs/name"}, "type": {"const": "force"},
+            "region": {"$ref": "#/$defs/name"}, "vector_N": {"$ref": "#/$defs/vec3"},
+            "load_case": {"$ref": "#/$defs/load_case"}
+          }
+        },
+        {
+          "type": "object",
+          "required": ["id", "type", "region", "pressure_MPa"],
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref": "#/$defs/name"}, "type": {"const": "pressure"},
+            "region": {"$ref": "#/$defs/name"}, "pressure_MPa": {"type": "number"},
+            "load_case": {"$ref": "#/$defs/load_case"}
+          }
+        },
+        {
+          "type": "object",
+          "required": ["id", "type", "region", "vector_Nmm"],
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref": "#/$defs/name"}, "type": {"const": "moment"},
+            "region": {"$ref": "#/$defs/name"}, "vector_Nmm": {"$ref": "#/$defs/vec3"},
+            "load_case": {"$ref": "#/$defs/load_case"}
+          }
+        },
+        {
+          "type": "object",
+          "required": ["id", "type", "acceleration_mm_s2"],
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref": "#/$defs/name"}, "type": {"const": "gravity"},
+            "body": {"$ref": "#/$defs/name"},
+            "acceleration_mm_s2": {"$ref": "#/$defs/vec3"},
+            "load_case": {"$ref": "#/$defs/load_case"}
+          }
+        }
+      ]
+    },
+    "constraint": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["id", "type", "region"],
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref": "#/$defs/name"}, "type": {"const": "fixed"},
+            "region": {"$ref": "#/$defs/name"}
+          }
+        },
+        {
+          "type": "object",
+          "required": ["id", "type", "region"],
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref": "#/$defs/name"}, "type": {"const": "displacement"},
+            "region": {"$ref": "#/$defs/name"},
+            "x_mm": {"type": "number"}, "y_mm": {"type": "number"}, "z_mm": {"type": "number"}
+          }
+        },
+        {
+          "type": "object",
+          "required": ["id", "type", "regions", "behavior"],
+          "additionalProperties": false,
+          "properties": {
+            "id": {"$ref": "#/$defs/name"}, "type": {"const": "contact"},
+            "regions": {"type": "array", "items": {"$ref": "#/$defs/name"}, "minItems": 2, "maxItems": 2},
+            "behavior": {"enum": ["bonded", "frictionless", "friction"]},
+            "friction_coefficient": {"type": "number", "minimum": 0}
+          }
+        }
+      ]
+    },
+    "requirement": {
+      "type": "object",
+      "required": ["id", "quantity", "comparison", "limit", "unit"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$"},
+        "quantity": {
+          "enum": ["mass", "volume", "max_von_mises", "max_displacement",
+                   "min_safety_factor", "first_mode", "min_clearance"]
+        },
+        "comparison": {"enum": ["<=", ">="]},
+        "limit": {"type": "number"},
+        "unit": {"type": "string"},
+        "region": {"$ref": "#/$defs/name"},
+        "body": {"$ref": "#/$defs/name"},
+        "load_case": {"$ref": "#/$defs/load_case"},
+        "note": {"type": "string"}
+      }
+    },
+    "source": {
+      "type": "object",
+      "required": ["tool"],
+      "additionalProperties": false,
+      "properties": {
+        "tool": {"type": "string", "minLength": 1},
+        "version": {"type": "string"},
+        "data": {"type": "object"}
+      }
+    }
+  }
+}

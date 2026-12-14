@@ -2,3 +2,7 @@
 # hosts (issue #193 — `wsl -e bash scripts/install-solvers.sh ...`), and bash
 # dies on \r. core.autocrlf=true would otherwise check them out CRLF.
 *.sh text eol=lf
+
+# The sidecar examples are locked to this STEP file's SHA-256 (#573), so its bytes
+# must not change on checkout: no CRLF conversion on Windows.
+packages/ankusdrive-analysis/examples/sidecar/*.step -text

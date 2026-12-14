@@ -42,7 +42,9 @@ include = ["ankusdrive_analysis*"]
 # distributions and re-derives this list from the loaders.
 #   materials — seed.json, optical.json, vendored fcmat.json.
 #   standards — threads / bearings / stock / catalog ISO corpus.
+#   sidecar   — schema.json, the published ankusdrive.sidecar/1 JSON Schema.
 ankusdrive_analysis = [
     "materials/*.json",
     "standards/*.json",
+    "sidecar/*.json",
 ]
