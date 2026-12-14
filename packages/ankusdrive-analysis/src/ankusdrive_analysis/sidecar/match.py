@@ -118,6 +118,13 @@ def resolve_regions(doc: dict, faces: list[dict]) -> dict:
                         trouble.append({**where, "problem": "step_id_missing",
                                         "detail": f"no face has STEP id #{ref['step_id']}"})
                         continue
+                    if face not in pool:
+                        trouble.append({**where, "problem": "wrong_body",
+                                        "detail": f"STEP id #{ref['step_id']} is "
+                                                  f"{face['index']}, on body "
+                                                  f"{face.get('body')!r}, not "
+                                                  f"{region['body']!r}"})
+                        continue
                     why = mismatch(fp, face, tol)
                     if why:
                         trouble.append({**where, "problem": "step_id_fingerprint_disagree",

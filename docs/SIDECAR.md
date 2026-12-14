@@ -115,7 +115,7 @@ doc = sidecar.load("part.sidecar.json")          # raises SidecarError listing e
 sidecar.check_step_file(doc, sidecar.step_path(doc, "part.sidecar.json"))
 sidecar.resolve_bodies(doc, solids)              # solids/faces as a CAD backend reports them
 sidecar.resolve_regions(doc, faces)
-sidecar.check_requirements(doc, results)         # a requirement with no result is not a pass
+sidecar.check_requirements(doc, results)         # no result is not a pass; of several, the worst counts
 ```
 
 `validate()` checks what the schema cannot: that every region, body and load case a

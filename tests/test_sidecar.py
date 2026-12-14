@@ -378,6 +378,15 @@ def test_resolve_faces():
     _check("  ... though the fingerprint alone would have bound it",
            S.resolve_regions(swapped, _faces())["ok"])
 
+    on_frame = copy.deepcopy(doc)
+    on_frame["regions"]["root"]["body"] = "block"
+    faces = _faces(step_ids=True)
+    faces[0]["body"] = "frame"
+    r = S.resolve_regions(on_frame, faces)
+    _check("a face bound by STEP id must still be on the region's body",
+           any(x["region"] == "root" and x["problem"] == "wrong_body"
+               for x in r["problems"]), r)
+
     gone = copy.deepcopy(doc)
     gone["regions"]["root"]["faces"][0]["step_id"] = 999
     r = S.resolve_regions(gone, _faces(step_ids=True))
@@ -466,6 +475,12 @@ def test_requirements():
     _check("a requirement no result answers is not a pass",
            by["REQ-DEF-01"]["passed"] is None and by["REQ-DEF-01"]["value"] is None,
            by["REQ-DEF-01"])
+    rows = S.check_requirements(doc, [
+        {"quantity": "max_von_mises", "value": 250.0, "load_case": "tip"},
+        {"quantity": "max_von_mises", "value": 110.0, "load_case": "tip"}])
+    r = [x for x in rows if x["id"] == "REQ-STR-01"][0]
+    _check("two results for one requirement: the worse one is checked, not the last",
+           r["passed"] is False and r["value"] == 250.0 and r["results"] == 2, r)
     rules = _example("cantilever_block_rules.sidecar.json")
     rows = S.check_requirements(rules, [{"quantity": "min_safety_factor", "value": 1.5}])
     _check("a >= requirement fails below its limit",

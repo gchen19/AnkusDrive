@@ -47,21 +47,27 @@ def check_requirements(doc: dict, results: list[dict]) -> list[dict]:
     quantity, region, body and load case (a row without a load case is case
     ``"default"``). Returns one row per requirement: ``{"id", "quantity", "unit",
     "comparison", "limit", "value", "passed", "margin"}``, where ``passed`` is None and
-    ``value`` is None when no result answers it — never silently a pass."""
+    ``value`` is None when no result answers it — never silently a pass. When several rows answer one
+    requirement, the worst of them is the value checked (the largest against a ``<=``
+    limit, the smallest against ``>=``), and ``results`` says how many there were."""
     def key(row, geometric):
         case = None if geometric else row.get("load_case", "default")
         return (row["quantity"], row.get("region"), row.get("body"), case)
 
-    table = {}
+    table: dict = {}
     for row in results:
-        table[key(row, row["quantity"] in GEOMETRY_QUANTITIES)] = row["value"]
+        table.setdefault(key(row, row["quantity"] in GEOMETRY_QUANTITIES), []).append(
+            row["value"])
     out = []
     for req in doc.get("requirements", []):
-        value = table.get(key(req, req["quantity"] in GEOMETRY_QUANTITIES))
+        values = table.get(key(req, req["quantity"] in GEOMETRY_QUANTITIES), [])
+        value = (max if req["comparison"] == "<=" else min)(values) if values else None
         row = {k: req[k] for k in ("id", "quantity", "unit", "comparison", "limit")}
         for k in ("region", "body", "load_case"):
             if k in req:
                 row[k] = req[k]
+        if len(values) > 1:
+            row["results"] = len(values)
         if value is None:
             row.update(value=None, passed=None, margin=None)
         else:
