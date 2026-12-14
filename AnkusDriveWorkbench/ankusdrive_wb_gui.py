@@ -309,15 +309,20 @@ class ConnectAppDialog(QtGui.QDialog):
         if S.CLIENTS[client]["kind"] == "command":
             argv = S.claude_code_argv(self.exe, self.freecadcmd)
             code, out = S.run_command(argv)
-            replaced = False
+            replaced = removed = False
             if code != 0 and S.claude_code_already_added(out):
-                # claude mcp add won't overwrite an entry; remove ours and add it again
-                rcode, rout = S.run_command(S.claude_code_remove_argv())
-                if rcode == 0:
-                    code, out = S.run_command(argv)
-                    replaced = code == 0
+                # claude mcp add won't overwrite an entry; remove ours and add it again,
+                # but only once the new entry's program is known to start
+                if not (self.exe and os.access(self.exe, os.X_OK)):
+                    out += "\n" + _tr("Kept the existing entry: {} can't be run.").format(self.exe)
                 else:
-                    out += "\n" + rout
+                    rcode, rout = S.run_command(S.claude_code_remove_argv())
+                    if rcode == 0:
+                        removed = True
+                        code, out = S.run_command(argv)
+                        replaced = code == 0
+                    else:
+                        out += "\n" + rout
             if code == 0:
                 msg = (_tr("Replaced the AnkusDrive entry in Claude Code.") if replaced
                        else _tr("Added AnkusDrive to Claude Code.")) + "\n" + (out or "")
@@ -326,8 +331,14 @@ class ConnectAppDialog(QtGui.QDialog):
                 self.status.setText(msg)
                 FreeCAD.Console.PrintMessage(f"AnkusDrive: {msg}\n")
             else:
+                msg = _tr("claude reported a problem:\n") + out
+                if removed:
+                    msg += "\n\n" + _tr(
+                        "The earlier AnkusDrive entry was removed and the new one wasn't "
+                        "added. To add it, run this in a terminal:") + "\n" + \
+                        S.claude_code_command(self.exe, self.freecadcmd)
                 self.status.setStyleSheet("color: #C62828;")
-                self.status.setText(_tr("claude reported a problem:\n") + out)
+                self.status.setText(msg)
             return
         path = S.config_path(client)
         try:

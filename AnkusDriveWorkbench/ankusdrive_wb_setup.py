@@ -292,9 +292,22 @@ def write_config(path, exe, freecadcmd=None, now=None):
         backup = _unique_backup(path, now)
         shutil.copy2(target, backup)
     tmp = target + ".ankusdrive-tmp"
-    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
-    if existing is not None:
-        shutil.copymode(target, tmp)
-    os.replace(tmp, target)
+    # Create the temp file with the target's mode from the start (0600 for a new file),
+    # so other users can't read the other servers' keys while it is being written.
+    mode = (os.stat(target).st_mode & 0o777) if existing is not None else 0o600
+    if os.path.lexists(tmp):
+        os.unlink(tmp)  # left by a crash; it is ours
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        if existing is not None:
+            shutil.copymode(target, tmp)  # exact mode, whatever the umask
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     return backup, replaced
