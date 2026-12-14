@@ -50,7 +50,7 @@ if [ -x ".venv/bin/ruff" ]; then RUFF=".venv/bin/ruff"
 elif command -v ruff >/dev/null 2>&1; then RUFF="ruff"
 else RUFF=""; fi
 if [ -n "$RUFF" ]; then
-    "$RUFF" check ankusdrive tests
+    "$RUFF" check ankusdrive packages tests
 else
     echo "  WARNING: ruff not found — 'pip install ruff==0.15.15' to lint locally as CI does (skipping)"
 fi
@@ -58,6 +58,10 @@ fi
 echo
 echo "== Static contracts (registry parity + docstrings + escalate_to integrity + determinism-class coverage; no FreeCAD) =="
 python3 tests/test_contracts.py
+
+echo
+echo "== Workspace (ankusdrive on top of ankusdrive-analysis; live half needs freecadcmd) =="
+python3 tests/test_workspace.py
 
 echo
 echo "== Naming: the pre-rename name stays gone (#295; no FreeCAD) =="

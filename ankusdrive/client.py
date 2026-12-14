@@ -20,6 +20,7 @@ from contextvars import ContextVar
 from pathlib import Path
 
 from . import install_kind as _install_kind
+from . import _workspace
 
 
 # The console binary is `freecadcmd` on POSIX and `freecadcmd.exe` / `FreeCADCmd.exe`
@@ -200,7 +201,9 @@ class Worker:
             # The worker runs under FreeCAD's Python, whose sys.prefix says nothing
             # about how AnkusDrive was installed; hand it the host's answer so the
             # install hints it builds match (#347).
-            env=_install_kind.worker_env(),
+            # It also gets the location of the host's ankusdrive_analysis, so both
+            # sides use the same copy (#573, ankusdrive/_workspace.py).
+            env={**_install_kind.worker_env(), **_workspace.worker_env_additions()},
         )
         # The session leader's PGID equals its PID; capture it now so we can group-kill
         # later even after self.proc has been reaped (getpgid would then fail). On

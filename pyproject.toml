@@ -208,6 +208,12 @@ Homepage = "https://www.ankusdrive.com"
 Repository = "https://github.com/gchen19/AnkusDrive"
 Issues = "https://github.com/gchen19/AnkusDrive/issues"
 
+[tool.uv.workspace]
+# One repo, separately versioned packages (issue #573): ankusdrive (this file, the
+# FreeCAD server) sits on top of packages/ankusdrive-analysis (the CAD-neutral
+# analysis layer, which never imports ankusdrive). Each package versions on its own.
+members = ["packages/*"]
+
 [tool.ruff]
 # Fast "real-bug" lint for the CI fast lane (no FreeCAD needed). Throwaway
 # probe scripts and the example tree aren't part of the shipped surface.
