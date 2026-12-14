@@ -357,24 +357,6 @@ def test_child_env_pins_freecadcmd_and_drops_freecads_python_settings():
     assert env == {"PATH": "/usr/bin", "ANKUSDRIVE_FREECADCMD": "/fc/bin/freecadcmd"}
 
 
-def test_run_never_raises():
-    def boom(*a, **k):
-        raise OSError("no such file")
-
-    def slow(*a, **k):
-        raise subprocess.TimeoutExpired(a[0], 1)
-    assert S.run("/x/ankusdrive", ["doctor"], runner=boom)[0] is None
-    assert "did not finish" in S.run("/x/ankusdrive", ["doctor"], runner=slow)[1]
-    seen = {}
-
-    def ok(argv, **k):
-        seen.update(argv=argv, env=k["env"])
-        return subprocess.CompletedProcess(argv, 0, "all good", "")
-    code, out = S.run("/x/ankusdrive", ["doctor"], "/fc/bin/freecadcmd", runner=ok)
-    assert code == 0 and out.startswith("all good") and seen["argv"] == ["/x/ankusdrive", "doctor"]
-    assert seen["env"]["ANKUSDRIVE_FREECADCMD"] == "/fc/bin/freecadcmd"
-
-
 def test_claude_code_command_quotes_paths_per_os():
     cmd = S.claude_code_command("/Users/a b/.local/bin/ankusdrive", "/Apps/FreeCAD 1.1/bin/freecadcmd", "darwin")
     assert cmd == ("claude mcp add --scope user ankusdrive --env "

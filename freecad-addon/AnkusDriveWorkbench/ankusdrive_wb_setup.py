@@ -131,25 +131,6 @@ def child_env(freecadcmd=None, base=None):
     return env
 
 
-def run(exe, args, freecadcmd=None, timeout=120, runner=subprocess.run):
-    """Run ``ankusdrive <args>`` with this FreeCAD's freecadcmd pinned, returning
-    (exit code, combined output). Never raises: a failure becomes the output."""
-    env = child_env(freecadcmd)
-    kwargs = {}
-    if _is_windows():
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    t0 = time.time()
-    try:
-        p = runner([exe, *args], capture_output=True, text=True, encoding="utf-8",
-                   errors="replace", timeout=timeout, env=env, **kwargs)
-    except subprocess.TimeoutExpired:
-        return None, f"`ankusdrive {' '.join(args)}` did not finish in {timeout} s"
-    except OSError as e:
-        return None, f"could not start {exe}: {e}"
-    out = (p.stdout or "") + (("\n" + p.stderr) if p.stderr else "")
-    return p.returncode, out.strip() + f"\n\n(exit {p.returncode}, {time.time() - t0:.1f} s)"
-
-
 def run_command(argv, timeout=60, runner=subprocess.run):
     """Run another program (``claude mcp add ...``), returning (exit code, output)."""
     kwargs = {}
