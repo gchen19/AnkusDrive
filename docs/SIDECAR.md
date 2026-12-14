@@ -94,8 +94,10 @@ none is guessed.
    (`max` or `min`) then keeps the faces furthest along `along` (default: the rule's
    `normal`). The rule must match exactly `count` faces.
 5. **Nothing is guessed.** A face that matches nothing is refused with the nearest
-   candidates and the reason each missed; two matches are refused as ambiguous. The
-   other regions still bind, so one moved face does not hide the rest.
+   candidates and the reason each missed; two matches are refused as ambiguous. A
+   region limited to one `body` of several is refused while the reader has not said
+   which body each face is on, rather than searched across every body. The other
+   regions still bind, so one moved face does not hide the rest.
 
 Two parts that are symmetric, or a pattern of identical holes, defeat a fingerprint
 alone; that is what the STEP id is for, and a rule with a `box` is the way to name
@@ -120,8 +122,10 @@ sidecar.check_requirements(doc, results)         # no result is not a pass; of s
 
 `validate()` checks what the schema cannot: that every region, body and load case a
 load, constraint or requirement names exists; that ids are unique; that a library
-material exists; that directions and forces are not zero; that a requirement's unit
-is its quantity's unit.
+material exists; that directions, forces and pressures are not zero; that a
+requirement's unit is its quantity's unit; and that some load is in the load case a
+result requirement reads (case `"default"` when it names none; `first_mode` with no
+load case needs no load).
 
 ## Changing the format
 

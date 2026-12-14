@@ -129,6 +129,8 @@ def validate(doc) -> list[dict]:
         for key in ("vector_N", "vector_Nmm", "acceleration_mm_s2"):
             if key in load and not _nonzero(load[key]):
                 bad(f"/loads/{i}/{key}", "a zero vector applies nothing")
+        if load.get("pressure_MPa") == 0:
+            bad(f"/loads/{i}/pressure_MPa", "a zero pressure applies nothing")
 
     _unique_ids(doc.get("constraints", []), "/constraints", bad)
     for i, con in enumerate(doc.get("constraints", [])):
@@ -158,8 +160,13 @@ def validate(doc) -> list[dict]:
             bad(f"{base}/body", f"no body named {req['body']!r}")
         if q in GEOMETRY_QUANTITIES and "load_case" in req:
             bad(f"{base}/load_case", f"{q} comes from geometry alone and takes no load case")
-        elif "load_case" in req and req["load_case"] not in cases:
-            bad(f"{base}/load_case", f"no load uses load case {req['load_case']!r}")
+        elif (q not in GEOMETRY_QUANTITIES and req.get("load_case", "default") not in cases
+              and not (q == "first_mode" and "load_case" not in req)):
+            # a free-vibration mode needs no load; every other result comes from a case
+            case = req.get("load_case", "default")
+            hint = "" if "load_case" in req else " (a requirement with no load_case means 'default')"
+            bad(f"{base}/load_case" if "load_case" in req else base,
+                f"no load uses load case {case!r}{hint}")
     return out
 
 

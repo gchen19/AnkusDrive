@@ -204,6 +204,12 @@ BROKEN = [
      "/regions/root/faces/0/fingerprint/normal", "zero vector", False),
     ("zero force", _set(["loads", 0, "vector_N"], [0, 0, 0]), "/loads/0/vector_N",
      "applies nothing", False),
+    ("zero pressure",
+     _set(["loads", 0], {"id": "p", "type": "pressure", "region": "tip", "pressure_MPa": 0,
+                         "load_case": "tip"}),
+     "/loads/0/pressure_MPa", "applies nothing", False),
+    ("requirement in a default case no load uses", _drop(["requirements", 1, "load_case"]),
+     "/requirements/1", "no load_case means 'default'", False),
     ("friction without coefficient",
      _do(_set(["regions", "top", "body"], "block"),
          _set(["constraints", 0], {"id": "c", "type": "contact", "regions": ["top", "tip"],
@@ -386,6 +392,25 @@ def test_resolve_faces():
     _check("a face bound by STEP id must still be on the region's body",
            any(x["region"] == "root" and x["problem"] == "wrong_body"
                for x in r["problems"]), r)
+
+    two = copy.deepcopy(doc)
+    two["geometry"]["bodies"].append({**two["geometry"]["bodies"][0], "id": "frame"})
+    two["regions"]["root"]["body"] = "block"
+    for ids in (False, True):
+        r = S.resolve_regions(two, _faces(step_ids=ids))
+        _check(f"with two bodies, a region limited to one is refused when faces carry no "
+               f"body ({'STEP ids' if ids else 'fingerprints'})",
+               any(x["region"] == "root" and x["problem"] == "body_unknown"
+                   for x in r["problems"]) and "root" not in r["regions"], r)
+    tagged = _faces(step_ids=True)
+    for f in tagged:
+        f["body"] = "block"
+    _check("  ... and binds once the backend reports each face's body",
+           S.resolve_regions(two, tagged)["ok"])
+    one = copy.deepcopy(doc)
+    one["regions"]["root"]["body"] = "block"
+    _check("with one body, faces with no body still bind (every face is on it)",
+           S.resolve_regions(one, _faces())["ok"])
 
     gone = copy.deepcopy(doc)
     gone["regions"]["root"]["faces"][0]["step_id"] = 999

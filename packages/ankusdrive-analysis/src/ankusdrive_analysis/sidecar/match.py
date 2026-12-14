@@ -105,7 +105,17 @@ def resolve_regions(doc: dict, faces: list[dict]) -> dict:
     by_id = {f["step_id"]: f for f in faces if f.get("step_id") is not None}
     bound: dict = {}
     problems: list = []
+    several = len(doc["geometry"]["bodies"]) > 1
+    unknown = [f["index"] for f in faces if f.get("body") is None]
     for name, region in doc["regions"].items():
+        if "body" in region and several and unknown:
+            # With one body every face is on it; with several, a face whose body the
+            # backend did not report could be on any of them, so refuse, never guess.
+            problems.append({"region": name, "problem": "body_unknown",
+                             "detail": f"the region is limited to body {region['body']!r}, "
+                                       f"but {len(unknown)} face(s) carry no body "
+                                       f"(first: {unknown[0]}); bind bodies first"})
+            continue
         pool = _in_body(faces, region.get("body"))
         found, how, trouble = [], [], []
         if "faces" in region:
