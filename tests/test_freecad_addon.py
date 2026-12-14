@@ -263,6 +263,41 @@ def test_write_config_keeps_the_file_mode_and_writes_through_a_symlink():
         assert set(servers) == {"other", "ankusdrive"}
 
 
+
+def test_write_config_never_leaves_a_readable_temp_copy():
+    if os.name == "nt":
+        return  # POSIX modes only
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "mcp.json")
+        Path(path).write_text('{"mcpServers": {"other": {"env": {"KEY": "secret"}}}}', encoding="utf-8")
+        os.chmod(path, 0o600)
+        seen = {}
+        real_copymode, real_replace = S.shutil.copymode, S.os.replace
+
+        def spy_copymode(src, dst):
+            seen["tmp_mode"] = os.stat(dst).st_mode & 0o777
+            real_copymode(src, dst)
+
+        def failing_replace(src, dst):
+            raise OSError("disk full")
+
+        S.shutil.copymode, S.os.replace = spy_copymode, failing_replace
+        try:
+            S.write_config(path, "/a/ankusdrive", now=1_700_000_000)
+        except OSError:
+            pass
+        else:
+            raise AssertionError("replace error was swallowed")
+        finally:
+            S.shutil.copymode, S.os.replace = real_copymode, real_replace
+        assert seen["tmp_mode"] & 0o077 == 0, oct(seen["tmp_mode"])
+        assert not os.path.exists(path + ".ankusdrive-tmp")
+        assert "secret" in Path(path).read_text(encoding="utf-8")
+        # a new file starts private too
+        new = os.path.join(d, "new", "mcp.json")
+        S.write_config(new, "/a/ankusdrive")
+        assert os.stat(new).st_mode & 0o077 == 0
+
 def test_claude_code_remove_and_already_added():
     assert S.claude_code_remove_argv() == ["claude", "mcp", "remove", "--scope", "user", "ankusdrive"]
     assert S.claude_code_already_added("MCP server ankusdrive already exists in user config")
