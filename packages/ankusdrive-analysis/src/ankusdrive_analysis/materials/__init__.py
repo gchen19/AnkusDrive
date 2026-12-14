@@ -13,7 +13,7 @@ Three public calls back the ``material_get`` / ``material_select`` /
     list_materials(category=None)   -> brief names/categories
 
 Optionally enrich the corpus with FreeCAD's bundled ``.FCMat`` cards via
-:func:`ankusdrive.analysis.materials.fcmat.load_fcmat_cards` — see that module.
+:func:`ankusdrive_analysis.materials.fcmat.load_fcmat_cards` — see that module.
 
 Design notes live in ``docs/SIMULATION_EXAMPLES.md`` (§2 + materials-corpus
 section) and ``docs/SIMULATION_TOOLS.md`` (family 2).

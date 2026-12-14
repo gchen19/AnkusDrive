@@ -13,7 +13,7 @@ envelope, and — the thing a static ``interference_check`` cannot see — the c
 that occur *through the motion*, with the sim time they happen at.
 
 The exact kinematic anchors (Grübler DOF, Grashof, slider-crank stroke = 2R) are
-NOT computed here — they are the closed-form gate in ``ankusdrive.analysis.kinematics``
+NOT computed here — they are the closed-form gate in ``ankusdrive_analysis.kinematics``
 that this dynamics run is checked against.
 """
 from __future__ import annotations

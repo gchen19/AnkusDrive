@@ -22,7 +22,7 @@ Two tiers live here:
   infill slices to 8.06 cm³ vs the exact 8.00 cm³ (the excess is the skirt).
 
 Filament density is read from the Materials DB
-(``ankusdrive.analysis.materials``) by name, with an explicit ``density_g_cc``
+(``ankusdrive_analysis.materials``) by name, with an explicit ``density_g_cc``
 override and a documented fallback; an unknown material with no override raises
 ValueError (no silent default).
 

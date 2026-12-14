@@ -190,7 +190,7 @@ must converge to RSS within ±0.3% at samples=10000.
 20 mm shaft must reproduce the handbook deviations (hole +0.021/0, shaft
 −0.007/−0.020) — a wrong table entry is caught here.
 
-> This is the family that stands up the `ankusdrive/analysis/` subpackage
+> This is the family that stands up the `ankusdrive_analysis/` subpackage
 > (Appendix A of `SIMULATION_TOOLS.md`). It's pure math, so the toy runs without
 > spawning FreeCAD.
 
@@ -637,7 +637,7 @@ seeded from data AnkusDrive already ships.**
 6. **Open schema to model your store on:**
    [`mvernacc/material-properties-interchange`](https://github.com/mvernacc/material-properties-interchange)
    — a small open database of engineering materials with a Python interface and a
-   clean YAML schema; a good template for `ankusdrive/analysis/materials/`. And
+   clean YAML schema; a good template for `ankusdrive_analysis/materials/`. And
    [`sedaoturak/data-resources-for-materials-science`](https://github.com/sedaoturak/data-resources-for-materials-science)
    catalogs further open datasets.
 
@@ -680,7 +680,7 @@ no general mechanical database gives you for free.
   checking out a newer tag and committing the gitlink.)
 - `tools/extract_optical_corpus.py` reads a curated `TARGETS` set from the
   submodule YAML (Sellmeier coefficients + catalog n_d / Abbe / density / CTE) and
-  emits the lean, committed `ankusdrive/analysis/materials/optical.json`. The runtime
+  emits the lean, committed `ankusdrive_analysis/materials/optical.json`. The runtime
   loader reads only that JSON — **no PyYAML or submodule needed at runtime**, only
   to regenerate.
 - `materials._load_corpus()` merges `optical.json` onto `seed.json`

@@ -6,7 +6,8 @@
 # The image (docker/heavy-solvers/Dockerfile, #339) carries every solver plus a
 # driver venv with every Python dependency, but deliberately NOT ankusdrive itself:
 # the code under test is the checkout, mounted at /work and installed editable with
-# --no-deps, so a PR tests its own tree against the pinned solver stack.
+# --no-deps (with its analysis package, packages/ankusdrive-analysis, #573), so a PR
+# tests its own tree against the pinned solver stack.
 #
 # USAGE
 #   HEAVY_IMAGE=ghcr.io/<owner>/ankusdrive-heavy@sha256:... \
@@ -37,5 +38,5 @@ exec docker run --rm "${tty_flag[@]}" \
   "$HEAVY_IMAGE" \
   bash -c 'set -euo pipefail
     git config --global --add safe.directory /work
-    pip install -q --no-deps -e /work
+    pip install -q --no-deps -e /work/packages/ankusdrive-analysis -e /work
     exec "$@"' ankusdrive-heavy "$@"

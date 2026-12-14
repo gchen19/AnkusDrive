@@ -1,21 +1,28 @@
 """The uv workspace: ankusdrive on top of ankusdrive-analysis (issue #573).
 
-Step 1 of the split adds an empty ``packages/ankusdrive-analysis`` member. Nothing
-imports it yet, but the FreeCAD worker must already be able to, because the next
-step moves ``ankusdrive/analysis/`` there and the worker imports it ~140 times.
-FreeCAD's bundled Python cannot see an editable install, so this pins:
+Step 1 of the split added the ``packages/ankusdrive-analysis`` member; step 2 moved
+``ankusdrive/analysis/`` (all but ``fsi_case``) and ``ankusdrive/sheetmetal.py``
+into it, and the old import paths are aliases for the new ones. The worker imports
+those modules ~140 times and FreeCAD's bundled Python cannot see an editable
+install, so this pins:
 
   * the workspace layout: root ``[tool.uv.workspace]`` names the member, the member
     is named ``ankusdrive-analysis`` and takes its version from its own
     ``__version__``;
   * the dependency runs one way: nothing in the member imports ``ankusdrive``;
-  * the root wheel does not swallow the member's package;
+  * the root wheel does not swallow the member's package, and ankusdrive pins the
+    member's exact version, resolved from the workspace;
+  * the aliases: ``ankusdrive.analysis.X`` and ``ankusdrive.sheetmetal`` are the
+    same module objects as ``ankusdrive_analysis.X``, ``fsi_case`` still loads from
+    ``ankusdrive/analysis/``, and the fluids install hint is still rewritten for
+    the host's install kind;
   * ``ankusdrive/_workspace.py``: the host hands the worker the analysis package's
     location, and the worker's search finds it from a checkout with or without it;
   * ``worker.py`` binds those paths before ``import FreeCAD``, and ``client.py``
     passes them in the worker's environment;
   * live, when a ``freecadcmd`` is available: FreeCAD's own Python, running from
-    this checkout, imports ``ankusdrive_analysis`` the way the worker does.
+    this checkout, imports ``ankusdrive_analysis`` the way the worker does, and
+    ``ankusdrive.analysis.thermal`` resolves to it.
 
 No FreeCAD needed except for the last check, which SKIPs without one.
 Run: python3 tests/test_workspace.py
@@ -114,6 +121,93 @@ def test_root_wheel_excludes_member():
            not any("ankusdrive_analysis" in p for p in found), str(found))
 
 
+def test_root_pins_member():
+    root = _toml(os.path.join(ROOT, "pyproject.toml"))
+    init = open(os.path.join(MEMBER_SRC, "ankusdrive_analysis", "__init__.py"),
+                encoding="utf-8").read()
+    ver = re.search(r'^__version__\s*=\s*"([^"]+)"', init, re.M).group(1)
+    deps = root["project"]["dependencies"]
+    pins = [d for d in deps if re.match(r"ankusdrive-analysis\b", d)]
+    _check("ankusdrive depends on ankusdrive-analysis at exactly the member's version",
+           pins == [f"ankusdrive-analysis=={ver}"], f"{pins} vs {ver}")
+    src = root.get("tool", {}).get("uv", {}).get("sources", {}).get("ankusdrive-analysis")
+    _check("uv resolves ankusdrive-analysis from the workspace",
+           src == {"workspace": True}, str(src))
+
+
+_ALIAS_PROBE = r'''
+import importlib, json, os, sys
+out = {}
+if os.environ.get("PROBE_REAL_FIRST"):
+    import ankusdrive_analysis.thermal  # noqa: F401
+import ankusdrive.analysis as A
+from ankusdrive.analysis import thermal, fluids
+# By full dotted name, so the import system resolves it rather than an attribute
+# lookup on the (real) materials package.
+fcmat = importlib.import_module("ankusdrive.analysis.materials.fcmat")
+from ankusdrive.analysis import fsi_case
+from ankusdrive import sheetmetal
+import ankusdrive_analysis as R
+out["thermal"] = thermal is importlib.import_module("ankusdrive_analysis.thermal")
+out["fcmat"] = fcmat is importlib.import_module("ankusdrive_analysis.materials.fcmat")
+out["materials"] = A.materials is R.materials
+out["sheetmetal"] = sheetmetal is importlib.import_module("ankusdrive_analysis.sheetmetal")
+out["spec"] = thermal.__spec__.name
+out["fsi_case"] = fsi_case.__file__
+out["hint"] = fluids._install_hint()
+try:
+    importlib.import_module("ankusdrive.analysis.no_such_module")
+    out["missing"] = "imported"
+except ModuleNotFoundError as e:
+    out["missing"] = e.name
+print("PROBE " + json.dumps(out))
+'''
+
+
+def _run_alias_probe(paths=(ROOT, MEMBER_SRC), **env_extra):
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("ANKUSDRIVE_INSTALL_KIND", ws.ENV)}
+    env.update(env_extra)
+    env["PYTHONPATH"] = os.pathsep.join(paths)
+    out = subprocess.run([sys.executable, "-c", _ALIAS_PROBE], capture_output=True,
+                         text=True, timeout=120, env=env, cwd=ROOT)
+    line = next((ln for ln in out.stdout.splitlines() if ln.startswith("PROBE ")), None)
+    return (json.loads(line[6:]) if line else {}), out.stdout + out.stderr
+
+
+def test_compat_aliases():
+    host = os.path.join(ROOT, "ankusdrive", "analysis")
+    real = os.path.join(MEMBER_SRC, "ankusdrive_analysis")
+    held = sorted(f for f in os.listdir(host)
+                  if f.endswith(".py") and f != "__init__.py")
+    _check("ankusdrive/analysis/ holds only fsi_case.py besides the alias",
+           held == ["fsi_case.py"], str(held))
+    shadowed = [f for f in held if os.path.exists(os.path.join(real, f))]
+    _check("no module exists under both names (the host copy would shadow the real one)",
+           not shadowed, str(shadowed))
+    for real_first in ("", "1"):
+        got, log = _run_alias_probe(PROBE_REAL_FIRST=real_first,
+                                    ANKUSDRIVE_INSTALL_KIND="pipx")
+        order = "real package imported first" if real_first else "alias imported first"
+        _check(f"ankusdrive.analysis.X is ankusdrive_analysis.X ({order})",
+               got.get("thermal") and got.get("materials") and got.get("fcmat"), log[-1500:])
+        _check(f"ankusdrive.sheetmetal is ankusdrive_analysis.sheetmetal ({order})",
+               got.get("sheetmetal"), log[-1500:])
+    _check("an aliased module keeps its real __spec__",
+           got.get("spec") == "ankusdrive_analysis.thermal", str(got.get("spec")))
+    _check("fsi_case still loads from ankusdrive/analysis/",
+           os.path.abspath(got.get("fsi_case", "")) == os.path.join(host, "fsi_case.py"),
+           str(got.get("fsi_case")))
+    _check("a name neither package holds is still ModuleNotFoundError",
+           got.get("missing") == "ankusdrive.analysis.no_such_module", str(got.get("missing")))
+    got_root, log = _run_alias_probe(paths=(ROOT,))
+    _check("from a checkout with only the repo root on sys.path, the aliases still work",
+           got_root.get("thermal") and got_root.get("sheetmetal"), log[-1500:])
+    _check("the fluids hint is rewritten for the host's install kind (pipx)",
+           str(got.get("hint", "")).startswith("pipx runpip ankusdrive install 'ankusdrive[fluids]'"),
+           str(got.get("hint")))
+
+
 def test_search_paths():
     paths = ws.analysis_search_paths(ROOT, environ={})
     _check("from a checkout, the worker finds the member's src/",
@@ -173,8 +267,10 @@ for p in analysis_search_paths(parent):
     if p not in sys.path:
         sys.path.append(p)
 import ankusdrive_analysis
+from ankusdrive.analysis import thermal
 print("PROBE " + json.dumps({"file": ankusdrive_analysis.__file__,
-                              "version": ankusdrive_analysis.__version__}))
+                              "version": ankusdrive_analysis.__version__,
+                              "alias": thermal is sys.modules["ankusdrive_analysis.thermal"]}))
 '''
 
 
@@ -202,6 +298,8 @@ def test_live_freecad():
         _check("live: FreeCAD's Python imports ankusdrive_analysis from this checkout",
                os.path.abspath(got.get("file", "")).startswith(os.path.abspath(MEMBER_SRC)),
                (out.stdout + out.stderr)[-2000:])
+        _check("live: in FreeCAD's Python, ankusdrive.analysis.thermal is the moved module",
+               got.get("alias") is True, (out.stdout + out.stderr)[-2000:])
 
 
 def main():
@@ -209,6 +307,9 @@ def main():
     test_layout()
     test_one_way_dependency()
     test_root_wheel_excludes_member()
+    test_root_pins_member()
+    print("== the old import paths are aliases ==")
+    test_compat_aliases()
     print("== worker finds the analysis package ==")
     test_search_paths()
     test_host_side()

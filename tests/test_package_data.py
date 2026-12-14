@@ -18,8 +18,9 @@ What it asserts, and why the expected list is DERIVED rather than written down:
     walking each module's AST. A directory reference expands to every file under
     it. This is literally "what the code reads", so a corpus added tomorrow is
     covered the moment its loader is written — nobody has to remember this file.
-  * **tree sweep** — every file that lives under ``ankusdrive/`` and is not a
-    ``.pyc``/``__pycache__`` artifact must land in both the wheel and the sdist.
+  * **tree sweep** — every file that lives under ``ankusdrive/`` (or
+    ``ankusdrive_analysis/``) and is not a ``.pyc``/``__pycache__`` artifact must
+    land in both the wheel and the sdist.
     A superset of the above, and the backstop for data a loader reaches by a
     computed name the AST scan cannot see.
 
@@ -33,11 +34,16 @@ so ``ankusdrive.client`` spawns it **by filesystem path** (``WORKER_SCRIPT``). I
 data that happens to be Python, its presence is a path fact rather than an import
 fact, and the loader-derived layer picks it up from that path reference for free.
 
+Since #573 the repo holds two distributions: ``ankusdrive`` (this directory) and
+``ankusdrive-analysis`` (``packages/ankusdrive-analysis``, src layout), which now
+carries the materials and standards corpora. Both are built and both get every
+check above.
+
 Two-sided, and that half is not decorative: a packaging test that cannot fail is
-as useless as the absent one that let this through. The suite rebuilds the project
-once more from a temp copy whose ``package-data`` has been stripped of the
-standards glob and asserts the very same comparison reports those files missing.
-Pass ``--no-negative`` to skip that second build.
+as useless as the absent one that let this through. The suite rebuilds the
+analysis package once more from a temp copy whose ``package-data`` has been
+stripped of the standards glob and asserts the very same comparison reports those
+files missing. Pass ``--no-negative`` to skip that second build.
 
 Needs no FreeCAD, no numpy, no network — just a PEP 517 build backend. If none is
 importable it degrades to ``{ok: false, install: ...}`` and exits 0, the way the
@@ -58,13 +64,30 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 PKG = REPO / "ankusdrive"
+ANALYSIS_PROJECT = REPO / "packages" / "ankusdrive-analysis"
+ANALYSIS_PKG = ANALYSIS_PROJECT / "src" / "ankusdrive_analysis"
 
 _PASS = _FAIL = 0
 
-# Build inputs setuptools needs to reproduce the distribution from a scratch copy:
-# the config, the package itself, and the two files pyproject references by name
-# (readme, license). Nothing else in the repo affects what lands in the artifact.
-_PROJECT_FILES = ("pyproject.toml", "README.md", "LICENSE")
+
+class Project:
+    """One distribution: where its pyproject lives, where its import package sits
+    inside that directory, and the files pyproject references by name. Nothing
+    else in the repo affects what lands in its artifacts."""
+
+    def __init__(self, name, root, pkg, files):
+        self.name, self.root, self.pkg, self.files = name, root, pkg, files
+        # "" for a flat layout, "src/" for a src layout: what an sdist puts in
+        # front of the import package, after its "<name>-<version>/" wrapper.
+        self.sdist_prefix = pkg.parent.relative_to(root).as_posix()
+        self.sdist_prefix = "" if self.sdist_prefix == "." else self.sdist_prefix + "/"
+        self.key = pkg.name   # the [tool.setuptools.package-data] key
+
+
+ROOT = Project("ankusdrive", REPO, PKG, ("pyproject.toml", "README.md", "LICENSE"))
+ANALYSIS = Project("ankusdrive-analysis", ANALYSIS_PROJECT, ANALYSIS_PKG,
+                   ("pyproject.toml", "README.md"))
+PROJECTS = (ROOT, ANALYSIS)
 
 # Never shipped, never expected: bytecode and editor/OS litter.
 _IGNORED_NAMES = {".DS_Store"}
@@ -182,7 +205,7 @@ def _have(module):
         return False
 
 
-def _local_setuptools_is_usable():
+def _local_setuptools_is_usable(pyproject=REPO / "pyproject.toml"):
     """True if THIS interpreter's setuptools satisfies pyproject's build-system
     floor. Read from pyproject rather than pinned here, so bumping the floor can't
     leave the test quietly building with a backend too old to honour the config
@@ -191,7 +214,7 @@ def _local_setuptools_is_usable():
         return False
     import setuptools
     requires = re.search(r"setuptools\s*>=\s*([\d.]+)",
-                         (REPO / "pyproject.toml").read_text(encoding="utf-8"))
+                         Path(pyproject).read_text(encoding="utf-8"))
     if not requires:
         return True
     def key(version):
@@ -215,12 +238,12 @@ def build(project_dir, outdir, sdist=True):
             cmd.append("--wheel")
         # Isolation would pip-install setuptools from PyPI; skip it when the
         # interpreter already satisfies the build-system requirement.
-        if _local_setuptools_is_usable():
+        if _local_setuptools_is_usable(Path(project_dir) / "pyproject.toml"):
             cmd.append("--no-isolation")
         cmd.append(project_dir)
         if subprocess.run(cmd, capture_output=True).returncode == 0:
             return _collect(outdir)
-    if _local_setuptools_is_usable():
+    if _local_setuptools_is_usable(Path(project_dir) / "pyproject.toml"):
         # One hook per process on purpose: setuptools' command objects keep state,
         # and calling build_sdist after build_wheel in the SAME interpreter
         # silently produces no tarball (exit 0, empty dist dir).
@@ -259,16 +282,18 @@ def _collect(outdir):
 
 def wheel_members(path):
     with zipfile.ZipFile(path) as zf:
-        return {n for n in zf.namelist() if not n.startswith("ankusdrive-")}
+        return {n for n in zf.namelist() if ".dist-info/" not in n}
 
 
-def sdist_members(path):
+def sdist_members(path, prefix=""):
     # encoding= here is the member-NAME codec, not a text mode; pinning it keeps
     # the listing identical on a cp1252 Windows host (and satisfies issue #204's
     # contract check).
     with tarfile.open(path, "r:gz", encoding="utf-8") as tf:
-        # Strip the "ankusdrive-<version>/" prefix every sdist wraps its tree in.
-        return {n.split("/", 1)[1] for n in tf.getnames() if "/" in n}
+        # Strip the "<name>-<version>/" prefix every sdist wraps its tree in, and
+        # a src layout's "src/", so names compare with the wheel's.
+        names = {n.split("/", 1)[1] for n in tf.getnames() if "/" in n}
+        return {n[len(prefix):] if prefix and n.startswith(prefix) else n for n in names}
 
 
 def missing_from(expected, members):
@@ -279,48 +304,56 @@ def missing_from(expected, members):
 
 # --- the checks ---------------------------------------------------------------
 
-def check_derivation_is_not_empty(derived, swept):
+def check_derivation_is_not_empty(derived, swept, project=ROOT):
     """A discovery bug would silently make every later assertion vacuous."""
-    _ok("loader scan finds the __file__-derived corpora", len(derived) >= 5,
-        f"found {len(derived)}")
-    _ok("tree sweep finds files beyond the loaders", len(swept) > len(derived),
-        f"swept {len(swept)} vs derived {len(derived)}")
-    _ok("every loader-derived path is a real file in the source tree",
-        all((PKG.parent / p).is_file() for p in derived))
-    _ok("worker.py is claimed by the loader scan (spawned by path, never imported)",
-        "ankusdrive/worker.py" in derived)
-    _ok("the standards corpus is claimed by the loader scan",
-        {"ankusdrive/analysis/standards/threads.json",
-         "ankusdrive/analysis/standards/bearings.json",
-         "ankusdrive/analysis/standards/stock.json",
-         "ankusdrive/analysis/standards/catalog.json"} <= derived)
+    _ok(f"{project.name}: loader scan finds the __file__-derived corpora",
+        len(derived) >= 5, f"found {len(derived)}")
+    _ok(f"{project.name}: tree sweep finds files beyond the loaders",
+        len(swept) > len(derived), f"swept {len(swept)} vs derived {len(derived)}")
+    _ok(f"{project.name}: every loader-derived path is a real file in the source tree",
+        all((project.pkg.parent / p).is_file() for p in derived))
+    if project is ROOT:
+        _ok("worker.py is claimed by the loader scan (spawned by path, never imported)",
+            "ankusdrive/worker.py" in derived)
+        _ok("the FSI case template is claimed by the loader scan",
+            any(p.startswith("ankusdrive/analysis/fsi_template/") for p in derived))
+    else:
+        _ok("the standards corpus is claimed by the loader scan",
+            {"ankusdrive_analysis/standards/threads.json",
+             "ankusdrive_analysis/standards/bearings.json",
+             "ankusdrive_analysis/standards/stock.json",
+             "ankusdrive_analysis/standards/catalog.json"} <= derived)
+        _ok("the materials corpus is claimed by the loader scan",
+            {"ankusdrive_analysis/materials/seed.json",
+             "ankusdrive_analysis/materials/optical.json",
+             "ankusdrive_analysis/materials/fcmat.json"} <= derived)
 
 
-def check_wheel_carries_runtime_data(derived, swept, members):
+def check_wheel_carries_runtime_data(derived, swept, members, project=ROOT):
     gone = missing_from(derived, members)
-    _ok("wheel carries every file the code loads from __file__", not gone,
-        f"missing from wheel: {gone}")
+    _ok(f"{project.name} wheel carries every file the code loads from __file__",
+        not gone, f"missing from wheel: {gone}")
     gone = missing_from(swept, members)
-    _ok("wheel carries every non-bytecode file under ankusdrive/", not gone,
-        f"missing from wheel: {gone}")
+    _ok(f"{project.name} wheel carries every non-bytecode file under {project.pkg.name}/",
+        not gone, f"missing from wheel: {gone}")
 
 
-def check_sdist_carries_runtime_data(derived, swept, members):
+def check_sdist_carries_runtime_data(derived, swept, members, project=ROOT):
     if members is None:
         print("  SKIP sdist checks (backend produced a wheel only)")
         return
     gone = missing_from(derived, members)
-    _ok("sdist carries every file the code loads from __file__", not gone,
-        f"missing from sdist: {gone}")
+    _ok(f"{project.name} sdist carries every file the code loads from __file__",
+        not gone, f"missing from sdist: {gone}")
     gone = missing_from(swept, members)
-    _ok("sdist carries every non-bytecode file under ankusdrive/", not gone,
-        f"missing from sdist: {gone}")
+    _ok(f"{project.name} sdist carries every non-bytecode file under {project.pkg.name}/",
+        not gone, f"missing from sdist: {gone}")
 
 
 def check_comparison_detects_a_drop(members):
     """Cheap always-on sanity check on the comparator itself: pull one corpus
     file out of the artifact listing and the same call must name it."""
-    victim = "ankusdrive/analysis/standards/threads.json"
+    victim = "ankusdrive_analysis/standards/threads.json"
     trimmed = set(members) - {victim}
     _ok("the comparison names a corpus file absent from the artifact",
         missing_from([victim], trimmed) == [victim])
@@ -330,13 +363,15 @@ def check_comparison_detects_a_drop(members):
 
 # --- negative control: a deliberately broken build must fail the suite ---------
 
-_PKG_DATA = re.compile(r"(?s)\[tool\.setuptools\.package-data\].*?(ankusdrive\s*=\s*)\[(.*?)\]")
+def _pkg_data_re(key):
+    return re.compile(r"(?s)\[tool\.setuptools\.package-data\].*?(^" + re.escape(key)
+                      + r"\s*=\s*)\[(.*?)\]", re.M)
 
 
-def _trim_package_data(pyproject_text, drop="standards"):
+def _trim_package_data(pyproject_text, drop="standards", key=ANALYSIS.key):
     """Delete the standards glob from [tool.setuptools.package-data], recreating
     the exact pyproject bug #244 fixed."""
-    match = _PKG_DATA.search(pyproject_text)
+    match = _pkg_data_re(key).search(pyproject_text)
     if not match:
         return None
     entries = re.findall(r'"([^"]+)"', match.group(2))
@@ -349,12 +384,13 @@ def _trim_package_data(pyproject_text, drop="standards"):
             + pyproject_text[match.end(0):])
 
 
-def _copy_project(dest):
+def _copy_project(dest, project=ROOT):
     dest.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(PKG, dest / "ankusdrive",
+    rel = project.pkg.relative_to(project.root)
+    shutil.copytree(project.pkg, dest / rel,
                     ignore=shutil.ignore_patterns(*_IGNORED_DIRS, "*.pyc"))
-    for name in _PROJECT_FILES:
-        shutil.copy2(REPO / name, dest / name)
+    for name in project.files:
+        shutil.copy2(project.root / name, dest / name)
     return dest
 
 
@@ -362,7 +398,7 @@ def check_trimmed_config_fails(derived, tmp):
     """Build a copy whose package-data has lost the standards glob. The identical
     assertion that passes above must now report the corpus missing — otherwise
     this whole suite is decorative."""
-    project = _copy_project(Path(tmp) / "trimmed")
+    project = _copy_project(Path(tmp) / "trimmed", ANALYSIS)
     pyproject = project / "pyproject.toml"
     trimmed = _trim_package_data(pyproject.read_text(encoding="utf-8"))
     if trimmed is None:
@@ -382,47 +418,53 @@ def check_trimmed_config_fails(derived, tmp):
     _ok("and it fails naming the standards corpus specifically",
         any("analysis/standards/" in p for p in gone), f"reported: {gone}")
     _ok("while unrelated corpora still pass (the control is surgical)",
-        "ankusdrive/analysis/materials/fcmat.json" in members)
+        "ankusdrive_analysis/materials/fcmat.json" in members)
 
 
 def main():
     negative = "--no-negative" not in sys.argv
 
-    derived = loader_derived_paths()
-    swept = tree_paths()
-
-    print("== Expected file list, derived from the source (no hardcoded corpus) ==")
-    check_derivation_is_not_empty(derived, swept)
-    for path in sorted(derived):
-        print(f"       loader-derived: {path}")
-
     with tempfile.TemporaryDirectory(prefix="ankusdrive-pkg-") as tmp:
-        print("\n== Building the distribution (one build, reused by every check) ==")
-        project = _copy_project(Path(tmp) / "src")
-        built = build(project, Path(tmp) / "dist")
-        if built is None:
-            _skip("no PEP 517 build backend available in this interpreter "
-                  f"({sys.executable})", "pip install build")
-            print(f"\n{_PASS} passed, {_FAIL} failed (packaging checks skipped)")
-            return 1 if _FAIL else 0
+        analysis_derived = None
+        for project in PROJECTS:
+            derived = loader_derived_paths(project.pkg)
+            swept = tree_paths(project.pkg)
+            if project is ANALYSIS:
+                analysis_derived = derived
 
-        wheel, sdist = built
-        print(f"  built {wheel.name}" + (f" + {sdist.name}" if sdist else ""))
-        wmembers = wheel_members(wheel)
-        smembers = sdist_members(sdist) if sdist else None
+            print(f"== {project.name}: expected file list, derived from the source ==")
+            check_derivation_is_not_empty(derived, swept, project)
+            for path in sorted(derived):
+                print(f"       loader-derived: {path}")
 
-        print("\n== The wheel carries its runtime data ==")
-        check_wheel_carries_runtime_data(derived, swept, wmembers)
-        print("\n== The sdist carries its runtime data ==")
-        check_sdist_carries_runtime_data(derived, swept, smembers)
-        print("\n== The comparison itself is two-sided ==")
-        check_comparison_detects_a_drop(wmembers)
+            print(f"\n== {project.name}: building the distribution (reused by every check) ==")
+            copy = _copy_project(Path(tmp) / project.name / "src", project)
+            built = build(copy, Path(tmp) / project.name / "dist")
+            if built is None:
+                _skip("no PEP 517 build backend available in this interpreter "
+                      f"({sys.executable})", "pip install build")
+                print(f"\n{_PASS} passed, {_FAIL} failed (packaging checks skipped)")
+                return 1 if _FAIL else 0
+
+            wheel, sdist = built
+            print(f"  built {wheel.name}" + (f" + {sdist.name}" if sdist else ""))
+            wmembers = wheel_members(wheel)
+            smembers = sdist_members(sdist, project.sdist_prefix) if sdist else None
+
+            print(f"\n== {project.name}: the wheel carries its runtime data ==")
+            check_wheel_carries_runtime_data(derived, swept, wmembers, project)
+            print(f"\n== {project.name}: the sdist carries its runtime data ==")
+            check_sdist_carries_runtime_data(derived, swept, smembers, project)
+            if project is ANALYSIS:
+                print("\n== The comparison itself is two-sided ==")
+                check_comparison_detects_a_drop(wmembers)
+            print()
 
         if negative:
-            print("\n== Negative control: a trimmed package-data must break it ==")
-            check_trimmed_config_fails(derived, tmp)
+            print("== Negative control: a trimmed package-data must break it ==")
+            check_trimmed_config_fails(analysis_derived, tmp)
         else:
-            print("\n  SKIP negative control (--no-negative)")
+            print("  SKIP negative control (--no-negative)")
 
     print(f"\n{_PASS} passed, {_FAIL} failed")
     return 1 if _FAIL else 0

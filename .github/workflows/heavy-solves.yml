@@ -34,6 +34,7 @@ on:
       - main
     paths:
       - "ankusdrive/analysis/**"
+      - "packages/ankusdrive-analysis/**"
       - "ankusdrive/solvers.py"
       - "ankusdrive/jobs.py"
       - "tools/**"
@@ -223,7 +224,7 @@ jobs:
       - name: Install host FreeCAD 1.1 + CalculiX + suite deps
         run: |
           conda install -y "freecad>=1.1,<1.2" calculix
-          python -m pip install -e .
+          python -m pip install -e packages/ankusdrive-analysis -e .
           echo "ANKUSDRIVE_FREECADCMD=$(which freecadcmd)" >> "$GITHUB_ENV"
 
       # The SIDECAR: long-running, the host scratch bind-mounted at the same path, and
@@ -338,7 +339,7 @@ jobs:
           # bundle ccx; the conda package leaves it optional) — found by the ccx
           # preflight below on this lane's first run. Native osx-arm64 build.
           conda install -y "freecad>=1.1,<1.2" calculix
-          python -m pip install -e .
+          python -m pip install -e packages/ankusdrive-analysis -e .
           echo "ANKUSDRIVE_FREECADCMD=$(which freecadcmd)" >> "$GITHUB_ENV"
           freecadcmd --version 2>&1 | head -1 || true
 
@@ -479,7 +480,7 @@ jobs:
       - name: Install FreeCAD 1.1 + AnkusDrive (host side)
         run: |
           conda install -y "freecad>=1.1,<1.2"
-          python -m pip install -e .
+          python -m pip install -e packages/ankusdrive-analysis -e .
           echo "ANKUSDRIVE_FREECADCMD=$(which freecadcmd)" >> "$GITHUB_ENV"
           freecadcmd --version 2>&1 | head -1 || true
 

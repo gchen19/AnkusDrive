@@ -87,7 +87,7 @@ jobs:
 
       - name: Install AnkusDrive
         run: |
-          python -m pip install -e .
+          python -m pip install -e packages/ankusdrive-analysis -e .
           mkdir -p "$LOGS"
 
       - name: Resolve the FreeCAD build

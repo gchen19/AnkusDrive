@@ -32,7 +32,7 @@ for a coarse 2-D case, and still answers the single most reliable molding questi
 (short-shot). It loses the packing/cooling stage and the published IM validation;
 those ride on the OF7 path, which is now the default wherever the build is present.
 
-## The interFoam fill case (`ankusdrive/analysis/molding_fill.py`)
+## The interFoam fill case (`ankusdrive_analysis/molding_fill.py`)
 
 A **2-D rectangular plaque cavity** (`length` × `wall_thickness`, one cell deep,
 `empty` front/back). The gate is a short inlet patch at the bottom of the left edge;
@@ -261,7 +261,7 @@ There is no purpose-built open-source injection-molding warpage solver, so we ta
 realistic loose-coupling path the issue scopes (mirroring the preCICE OpenFOAM↔CalculiX
 FSI pattern): hand the **frozen-in differential cooling** from the part to **CalculiX
 (`ccx`)** as a **thermo-elastic free-distortion** solve. Lives in
-`ankusdrive/analysis/warpage.py`; surfaced as the async MCP tool `molding_warpage_submit`
+`ankusdrive_analysis/warpage.py`; surfaced as the async MCP tool `molding_warpage_submit`
 (worker `_molding_warpage_submit`); the GPL `ccx` is held at the subprocess boundary
 (its own deck is written and run — never imported), like every other heavy solver here.
 

@@ -1,7 +1,7 @@
 """Tier-2 dynamic confirmation — actually SPIN the gearbox and measure the ratio.
 
 The Tier-1 oracle (ankusdrive/mechanism.py) is closed-form: it says DOF and ratio.
-This drives the input shaft in PyBullet (ankusdrive/analysis/mbd.py) and MEASURES
+This drives the input shaft in PyBullet (ankusdrive_analysis/mbd.py) and MEASURES
 omega_out/omega_in, the ground truth that the closed-form must reproduce:
 
   FUNCTIONAL  one engaged pair -> output spins up to omega_out/omega_in = -N_in/N_out.

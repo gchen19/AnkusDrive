@@ -46,7 +46,7 @@ def _fluid_props(fluid, mu_pa_s, rho_kg_m3):
     # (an override means the caller wants its own number, not a looked-up one).
     if fluid in _FLUID_COOLPROP and mu_pa_s is None and rho_kg_m3 is None:
         try:
-            from ankusdrive.analysis import fluids
+            from . import fluids
             cp_name, t_k = _FLUID_COOLPROP[fluid]
             fp = fluids.fluid_props(cp_name, t_k, 101325.0)
             if (fp.get("ok") and fp.get("coolprop_available")

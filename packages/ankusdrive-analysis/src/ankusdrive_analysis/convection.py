@@ -60,7 +60,7 @@ def _air_film_properties(t_film_k: float) -> dict:
     ~2 % of table air over 250–600 K — well inside every correlation band here).
     β = 1/T (ideal gas) regardless of source."""
     try:
-        from ankusdrive.analysis import fluids
+        from . import fluids
         fp = fluids.fluid_props("air", t_film_k, 101325.0)
         if (fp.get("ok") and fp.get("coolprop_available")
                 and fp.get("valid_range_ok")):

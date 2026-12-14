@@ -116,7 +116,7 @@ if ($LASTEXITCODE -ne 0) { throw 'pip self-upgrade failed' }
 
 # Base package (mcp + Pillow + numpy) + pinned ruff (same version CI fast-checks uses).
 # This one MUST succeed.
-& $venvPy -m pip install --quiet -e . 'ruff==0.15.15'
+& $venvPy -m pip install --quiet -e packages/ankusdrive-analysis -e . 'ruff==0.15.15'
 if ($LASTEXITCODE -ne 0) { throw 'pip install of the base package failed' }
 
 # Solver extras that ship real Windows wheels - installed INDEPENDENTLY and best-effort.

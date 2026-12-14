@@ -4,7 +4,7 @@ Pure-Python, FreeCAD-free. Simulation family 3 (``docs/SIMULATION_TOOLS.md``):
 the closed-form counterpart to ``fem_results`` — feed it a stress (from FEM or a
 hand number) plus a material name and it returns life / safety-factor / a `pass`
 bool that drops into a merge gate. Strengths, endurance, toughness and service
-temperature are read from the Materials DB (``ankusdrive.analysis.materials``) by
+temperature are read from the Materials DB (``ankusdrive_analysis.materials``) by
 name, with explicit overrides and documented fallbacks so every call works
 standalone.
 

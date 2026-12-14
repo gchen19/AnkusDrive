@@ -196,7 +196,9 @@ Write-Step 'Installing ankusdrive (editable) + pinned host deps'
 if ($LASTEXITCODE -ne 0) { throw 'pip self-upgrade failed' }
 # The pins live in pyproject.toml - notably `mcp>=1.10,<3` (#277, #516). Deliberately no
 # --upgrade/--pre here: the point is to resolve exactly what pyproject allows.
-& $venvPy -m pip install -e .
+# ankusdrive-analysis (packages/ankusdrive-analysis, #573) goes in the same command:
+# ankusdrive pins its exact version, which only this checkout has until it is published.
+& $venvPy -m pip install -e packages/ankusdrive-analysis -e .
 if ($LASTEXITCODE -ne 0) {
     throw ("pip install failed on Python $($py.Version). If this is a brand-new CPython, one of " +
            'mcp/numpy/Pillow likely has no wheel for it yet: re-run with -Python pointing at a ' +

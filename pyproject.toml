@@ -90,6 +90,11 @@ classifiers = [
 #                bound (pip still selects a py3.13-compatible newer numpy where
 #                needed). 1.24 is the conservative floor.
 dependencies = [
+    # The CAD-neutral analysis layer, in this repo at packages/ankusdrive-analysis
+    # (issue #573). Pinned exactly: the two version on their own, and ankusdrive
+    # bumps whenever this does. Until #573's packaging step publishes it, install
+    # both from a checkout: `pip install -e packages/ankusdrive-analysis -e .`.
+    "ankusdrive-analysis==0.1.0.dev0",
     "mcp>=1.10,<3",
     "Pillow>=10.0",
     "numpy>=1.24",
@@ -214,6 +219,9 @@ Issues = "https://github.com/gchen19/AnkusDrive/issues"
 # analysis layer, which never imports ankusdrive). Each package versions on its own.
 members = ["packages/*"]
 
+[tool.uv.sources]
+ankusdrive-analysis = { workspace = true }
+
 [tool.ruff]
 # Fast "real-bug" lint for the CI fast lane (no FreeCAD needed). Throwaway
 # probe scripts and the example tree aren't part of the shipped surface.
@@ -246,10 +254,10 @@ exclude = ["tests*", "scratch*", "examples*", "docs*"]
 # unshipped for the project's whole life (#234) and the FSI case template after
 # it (#249). tests/test_package_data.py builds a distribution and re-derives this
 # list from the loaders themselves, so the next omission fails CI, not a user.
+# The materials and standards corpora moved with the analysis modules to
+# packages/ankusdrive-analysis (#573), and its pyproject ships them.
 #   worker.py             — spawned BY PATH inside freecadcmd's bundled Python
 #                           (it opens with `import FreeCAD`), never imported here.
-#   analysis/materials    — seed.json, optical.json, vendored fcmat.json.
-#   analysis/standards    — threads / bearings / stock / catalog ISO corpus.
 #   analysis/fsi_template — the preCICE + OpenFOAM + CalculiX case skeleton
 #                           copied by analysis/fsi_case.write_fsi_case(). Mostly
 #                           extensionless OpenFOAM dictionaries in nested dirs
@@ -257,7 +265,5 @@ exclude = ["tests*", "scratch*", "examples*", "docs*"]
 #                           rather than an extension glob.
 ankusdrive = [
     "worker.py",
-    "analysis/materials/*.json",
-    "analysis/standards/*.json",
     "analysis/fsi_template/**/*",
 ]

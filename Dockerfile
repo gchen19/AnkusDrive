@@ -23,8 +23,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 COPY pyproject.toml README.md LICENSE NOTICE TRADEMARKS.md MANIFEST.in MIGRATION.md ./
 COPY ankusdrive ./ankusdrive
+COPY packages/ankusdrive-analysis ./packages/ankusdrive-analysis
 COPY scripts ./scripts
-RUN pip install . \
+# ankusdrive pins its analysis package (#573) at a version only this checkout has
+# until it is published, so both are installed in one command.
+RUN pip install ./packages/ankusdrive-analysis . \
  && useradd --uid 10001 --home-dir /work --create-home ankusdrive
 
 USER ankusdrive

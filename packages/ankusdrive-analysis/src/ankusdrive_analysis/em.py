@@ -24,7 +24,7 @@ Two Elmer gates, both validated live to <0.2 %:
   Joule deposition profile is |J|² ∝ e^(−2x/δ).
 
 Units SI; conductivities S/m. The conductor σ / µ_r values now live in the
-Materials DB (``ankusdrive.analysis.materials`` — the electrical layer added in
+Materials DB (``ankusdrive_analysis.materials`` — the electrical layer added in
 issue #175, carrying ``electrical_conductivity`` + ``relative_permeability`` with
 provenance), so ``em_*`` tools and ``material_get`` share ONE source of truth.
 ``_FALLBACK_CONDUCTORS`` below is a mirror used only when the DB can't be loaded.

@@ -6,7 +6,7 @@ build after [`SIMULATION_SPRINTS.md`](archive/SIMULATION_SPRINTS.md) and the
 executed** — see the closing note below. What keeps it alive is §"Contract additions":
 the `fidelity` / `band_pct` labels and the escalation pair are **normative**, cited by
 name from ~30 handler and tool docstrings across `ankusdrive/worker.py`,
-`ankusdrive/mcp_server.py` and `ankusdrive/analysis/`, and asserted directly by
+`ankusdrive/mcp_server.py` and `ankusdrive_analysis/`, and asserted directly by
 `tests/test_cost.py`, `tests/test_dfx.py` and `tests/test_convection.py`. The Tier A/B
 tables below are kept as the record of *why* each family was built and what oracle it
 was gated against; `SIMULATION_TOOLS.md` is the authoritative catalog.

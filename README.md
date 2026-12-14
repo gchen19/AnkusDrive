@@ -79,10 +79,12 @@ own bundled Python — AnkusDrive doesn't touch it.
 # 2. Install AnkusDrive. Pick one:
 pipx install ankusdrive                                       # from PyPI — isolated app, `ankusdrive` on PATH
 pip install ankusdrive                                        # or into an env you manage yourself
-# unreleased main, or for development from a clone:
-pipx install git+https://github.com/gchen19/AnkusDrive.git
+# unreleased main, or for development from a clone. main also needs its analysis
+# package, packages/ankusdrive-analysis, which is not on PyPI yet:
+pipx install --preinstall "git+https://github.com/gchen19/AnkusDrive.git#subdirectory=packages/ankusdrive-analysis" \
+  git+https://github.com/gchen19/AnkusDrive.git
 git clone https://github.com/gchen19/AnkusDrive.git && cd AnkusDrive
-python3 -m venv .venv && .venv/bin/pip install -e .         # `.venv/bin/ankusdrive`
+python3 -m venv .venv && .venv/bin/pip install -e packages/ankusdrive-analysis -e .   # `.venv/bin/ankusdrive`
 
 # 3. Smoke-test that the worker can reach FreeCAD, and see the full setup report
 ankusdrive ping        # → ping=pong freecad=1.1.1

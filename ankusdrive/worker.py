@@ -17312,7 +17312,7 @@ def _h_granular_oracle(p):
 # Bempp is MIT — the SAME permissive footing as AnkusDrive — so the subprocess here
 # is NOT a license boundary. It is a DEPENDENCY-CLASH boundary: Bempp needs
 # meshio>=4 (cells_dict), but AnkusDrive's shared venv pins meshio==3.0 for solidspy
-# (ankusdrive/analysis/topology.py). Rather than break topology optimisation, Bempp
+# (ankusdrive_analysis/topology.py). Rather than break topology optimisation, Bempp
 # lives in a DEDICATED venv (.venv-bempp) and is invoked OUT-OF-PROCESS via
 # ankusdrive/bempp_runner.py (sentinel-delimited JSON over a pipe), resolved exactly
 # like _optics_gpl_python resolves KrakenOS. The two analytic oracles
@@ -19883,7 +19883,7 @@ def _cfd_channel_su2_submit(p):
     Silicon means no Multipass VM. Geometry is a 2-D structured channel, so there is
     no FreeCAD in the loop at all; the oracle is dp = 12*mu*U*L/h^2, exact for
     developed laminar flow, and the case is fed a parabolic inlet so it IS developed
-    from x = 0 (see ankusdrive/analysis/su2_case.py for why that matters).
+    from x = 0 (see ankusdrive_analysis/su2_case.py for why that matters).
 
     Returns the standard degradation dict when SU2 does not resolve, else
     {job_id, status}; poll job_result for {ok, pressure_drop_pa, analytic_dp_pa,
@@ -20638,7 +20638,7 @@ def _h_cfd_external_flow_submit(p):
 # the strongest molding gate — short-shot / fill ability — plus fill time and a
 # peak-pressure proxy. GPL stays at the subprocess boundary (we never import the
 # solver). Verdict shape: pass/score/fidelity:"solve"/band_pct (see
-# ankusdrive/analysis/molding_fill.fill_gate).
+# ankusdrive_analysis/molding_fill.fill_gate).
 
 def _molding_openinjmoldsim_submit(p, of_bin):
     """Run a **prepared** openInjMoldSim case (the OF7-org GPL solver) in `case_dir`.

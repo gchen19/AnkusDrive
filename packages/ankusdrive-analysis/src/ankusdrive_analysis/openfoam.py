@@ -7,7 +7,7 @@ pipe**, whose laminar pressure drop is the exact Hagen–Poiseuille law
 
     Δp = 128·μ·L·Q / (π·D⁴)   (= 32·μ·U·L / D²),
 
-with its sharp D⁴ scaling. ``ankusdrive.analysis.cfd.pipe_pressure_drop`` is that
+with its sharp D⁴ scaling. ``ankusdrive_analysis.cfd.pipe_pressure_drop`` is that
 analytic oracle; this module builds the matching CFD case so the solve can be gated
 against it.
 
@@ -727,7 +727,7 @@ def solve_converged(log_tail: str) -> bool | None:
 # --- external flow: laminar flat plate (Blasius) — P3 M3 ----------------------
 # The external counterpart of the internal pipe: a 2-D laminar flat plate whose
 # friction drag has the exact Blasius average skin friction Cf = 1.328/√Re_L
-# (ankusdrive.analysis.cfd.flat_plate_drag is that oracle). Three blockMesh blocks make
+# (ankusdrive_analysis.cfd.flat_plate_drag is that oracle). Three blockMesh blocks make
 # the bottom slip / no-slip-plate / slip, giving a CLEAN leading edge (the plate sees
 # uniform flow, not the inlet corner); the top is a far-field symmetryPlane and the
 # ±z faces are empty (2-D). simpleFoam (steady, laminar) solves it.

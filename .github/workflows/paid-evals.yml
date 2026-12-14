@@ -225,7 +225,7 @@ jobs:
 
       - name: Install AnkusDrive + the SDK
         # tools/list is served by the MCP server alone; no FreeCAD needed.
-        run: python -m pip install -e ".[review]"
+        run: python -m pip install -e packages/ankusdrive-analysis -e ".[review]"
 
       - name: Run the eval
         run: |
@@ -303,7 +303,7 @@ jobs:
         # harnesses call.
         run: |
           conda install -y "freecad>=1.1,<1.2" calculix
-          python -m pip install -e ".[review]"
+          python -m pip install -e packages/ankusdrive-analysis -e ".[review]"
           echo "ANKUSDRIVE_FREECADCMD=$(which freecadcmd)" >> "$GITHUB_ENV"
 
       - name: Run the selected layers
@@ -409,7 +409,7 @@ jobs:
         if: steps.room.outputs.go == '1'
         run: |
           conda install -y "freecad>=1.1,<1.2" calculix
-          python -m pip install -e ".[review]"
+          python -m pip install -e packages/ankusdrive-analysis -e ".[review]"
           echo "ANKUSDRIVE_FREECADCMD=$(which freecadcmd)" >> "$GITHUB_ENV"
 
       - name: Gates still catch every scripted negative (free)

@@ -77,7 +77,7 @@ Each family lists: the agent question it answers · backend · new-dependency we
 - **Result:** `{nominal, worstcase:{min,max}, rss:{sigma,min_3s,max_3s},
   montecarlo:{mean,std,cpk,pct_in_spec}}`; `fit_check` →
   `{fit_class, min_clearance, max_clearance, prob_interference}`.
-- **Status: shipped (P0)** in `ankusdrive/analysis/tolerance.py` —
+- **Status: shipped (P0)** in `ankusdrive_analysis/tolerance.py` —
   `tolerance_stackup`, `fit_check`, `fit_class`, `gdt_check`, with 16 two-sided
   toys in `tests/test_tolerance.py`. Signed-deviation convention
   (`plus`=upper, `minus`=lower, half-band = 3σ); stack links carry an optional
@@ -103,7 +103,7 @@ Each family lists: the agent question it answers · backend · new-dependency we
 - **Integration:** lets `fem_set_material(..., material='Steel-A36')` take a *name*
   instead of a hand-typed property dict — and is the lookup table fatigue, fracture,
   and cost all read from.
-- **Status: shipped.** Lives in `ankusdrive/analysis/materials/` (`material_get` /
+- **Status: shipped.** Lives in `ankusdrive_analysis/materials/` (`material_get` /
   `material_select` / `material_list` tools). Mechanical/thermal cards are
   hand-seeded in `seed.json` and enriched at runtime from FreeCAD's installed
   `.FCMat` cards (`fcmat.py`).
@@ -132,7 +132,7 @@ Each family lists: the agent question it answers · backend · new-dependency we
   ```
 - **Result:** `{safety_factor, life_cycles, pass, governing_mode}` etc.
 - Turns a one-shot FEM stress number into a *durability* answer.
-- **Status: shipped (P0)** in `ankusdrive/analysis/durability.py` —
+- **Status: shipped (P0)** in `ankusdrive_analysis/durability.py` —
   `fatigue_check` (S-N Basquin + Goodman), `fracture_check` (LEFM K vs K_IC with
   critical-crack inversion), `wear_estimate` (Archard), `creep_flag`
   (service-temp screen), with 9 two-sided toys in `tests/test_durability.py`
@@ -227,7 +227,7 @@ Each family lists: the agent question it answers · backend · new-dependency we
   cantilever within the Euler-Bernoulli+Timoshenko band.
 - **Modal (P3 M6):** `beam_modal` is the exact Euler-Bernoulli natural-frequency oracle
   (f_n = (βL)_n²/(2π)·√(EI/ρAL⁴), cantilever / simply-supported / clamped-clamped /
-  free-free / clamped-pinned) in [`analysis/vibration.py`](../ankusdrive/analysis/vibration.py).
+  free-free / clamped-pinned) in [`analysis/vibration.py`](../ankusdrive_analysis/vibration.py).
   The existing CalculiX `fem_modal` eigen-solve is gated against it — within ~0.5% of the
   fundamental once `fem_mesh(element_order='2nd')` is used (linear C3D4 tets shear-lock
   and overshoot ~50%; quadratic C3D10 fix it). Acceptance: **Example H** + `modal.png`;
@@ -238,7 +238,7 @@ Each family lists: the agent question it answers · backend · new-dependency we
 
 - **Answers:** "What's the pressure drop through this manifold? Drag on this housing?"
 - **Backend:** OpenFOAM (`blockMesh`+`simpleFoam`, laminar) / SU2; the exact analytic
-  oracles are pure-Python in [`analysis/cfd.py`](../ankusdrive/analysis/cfd.py).
+  oracles are pure-Python in [`analysis/cfd.py`](../ankusdrive_analysis/cfd.py).
 - **Signatures (implemented):**
   ```
   cfd_pipe_flow(diameter_mm, length_mm, flow_rate_lpm|velocity_m_s, fluid, roughness_mm)
@@ -347,7 +347,7 @@ Each family lists: the agent question it answers · backend · new-dependency we
     at ANY mesh density while `Ux` reaches 5.8e-16. Controlling on `p` alone converges it
     in 74 iterations to a pressure drop identical to the 3000-iteration one to six
     decimals — and the live pipe gates got ~5x faster as a side effect.
-- **Solution verification** — `grid_convergence` ([`analysis/verification.py`](../ankusdrive/analysis/verification.py))
+- **Solution verification** — `grid_convergence` ([`analysis/verification.py`](../ankusdrive_analysis/verification.py))
   is Roache's GCI as codified in ASME V&V 20: the same quantity on 2-3 refined meshes,
   finest first, gives the observed order of convergence, the Richardson extrapolation to
   h→0, and the percentage band around the finest value. It is family-agnostic on purpose
@@ -360,7 +360,7 @@ Each family lists: the agent question it answers · backend · new-dependency we
   order and limit (`tests/test_verification.py`), and live on the pipe, where the band
   computed with no reference must contain the analytic answer — measured order 2.01,
   extrapolation within 0.04 % of Hagen-Poiseuille, band 0.11 %.
-- **Performance contracts** (issue #226, [`analysis/performance.py`](../ankusdrive/analysis/performance.py)):
+- **Performance contracts** (issue #226, [`analysis/performance.py`](../ankusdrive_analysis/performance.py)):
   `declare_performance` persists a quantitative spec on the part the way `declare_intent`
   persists a geometric one, and `verify_performance` re-proves it. The contract layer is a
   thin orchestrator — a requirement names the AnkusDrive tool that measures its metric, so
@@ -396,12 +396,12 @@ Each family lists: the agent question it answers · backend · new-dependency we
 - **Answers:** "Where does the light land? Is this lens moldable?"
 - **Backend:** the exact closed-form core (Snell / Fresnel / TIR + an
   energy-conserving ray-bundle trace) is pure-Python in
-  [`analysis/optics.py`](../ankusdrive/analysis/optics.py) (stdlib `math`, no NumPy,
+  [`analysis/optics.py`](../ankusdrive_analysis/optics.py) (stdlib `math`, no NumPy,
   fast-lane). The full lens/diffuser trace rides on the **`rayoptics`** wheel (the
   `optics` extra) behind `_require_solver('rayoptics')`, degrading cleanly when
   absent. (`~/diffuser` is not present on the runner; `rayoptics` is the portable
   backend. Optical n vs wavelength comes from
-  [`materials/optical.json`](../ankusdrive/analysis/materials/optical.json).)
+  [`materials/optical.json`](../ankusdrive_analysis/materials/optical.json).)
 - **Exact anchors (the gate):** 30° air→PMMA (n=1.49062) → **19.60°**;
   normal-incidence Fresnel reflectance **3.88%**; PMMA→air critical angle
   **42.13°** (zero transmission above it); the bundle trace conserves energy
@@ -489,7 +489,7 @@ process. Several reuse existing AnkusDrive tools directly.
   ```
 - **Status: shipped (P0, v1 explicit-input)** — `dfm_check` (draft/undercut/min-wall
   from explicit face descriptors), `dfa_check` (Boothroyd-lite), `pack_check`
-  (carton fit + dimensional weight) in `ankusdrive/analysis/dfx.py`; `cost_estimate`
+  (carton fit + dimensional weight) in `ankusdrive_analysis/dfx.py`; `cost_estimate`
   (exact `material_cost = volume·density·price` + a per-process machine-time model)
   in `cost.py`; `slice_estimate` (first-order FDM estimate) +
   `slice_gcode_submit` (the **shipped CLI upgrade**: the `prusaslicer` solver +
@@ -574,7 +574,7 @@ returns life / safety-factor, turning "I drew a gear" into "this gear survives."
   tools, exactly as Wear/Fatigue/Fracture (family 3) is to FEM stress.
   `belt_drive`↔`add_pulley`, `press_fit_stress`↔press-fit geometry,
   `seal_check`↔`oring_groove`.
-- **Status: shipped (P0)** in `ankusdrive/analysis/machine_elements.py` —
+- **Status: shipped (P0)** in `ankusdrive_analysis/machine_elements.py` —
   `bolted_joint_check`, `bearing_life`, `spring_check`, `gear_rating`,
   `belt_drive`, `press_fit_stress`, `seal_check`, `chain_drive` (ANSI roller-chain
   power rating, ASME B29.1) and `weld_group` (fillet-weld group, Blodgett
@@ -587,7 +587,7 @@ returns life / safety-factor, turning "I drew a gear" into "this gear survives."
   induction heating reach at this frequency?"
 - **Backend:** Elmer's `StatCurrentSolver` (DC) and `MagnetoDynamics2DHarmonic`
   (AC); exact closed forms in
-  [`analysis/em.py`](../ankusdrive/analysis/em.py). The conductor σ / µ_r values
+  [`analysis/em.py`](../ankusdrive_analysis/em.py). The conductor σ / µ_r values
   live in the **Materials DB electrical layer** (`electrical_conductivity` +
   `relative_permeability` with provenance, issue #175) — `em_*` and `material_get`
   share one source of truth; `em.py` keeps a handbook fallback only for offline use.
@@ -702,7 +702,7 @@ SIMULATION_NEXT Tier B ✅; **RF/wave EM** — openEMS full-wave, issue #93,
 The first family, concrete enough to implement without re-deriving the
 architecture. Establishes the pattern every other pure-Python family follows.
 
-**New home for non-FreeCAD physics.** Create a `ankusdrive/analysis/` subpackage —
+**New home for non-FreeCAD physics.** Create a `ankusdrive_analysis/` subpackage —
 pure-Python math importable both by worker handlers *and* standalone (so it's
 unit-testable without spawning FreeCAD). Tolerance is the first module.
 
@@ -719,7 +719,7 @@ tests/
 
 **Layering — identical to every existing tool:**
 
-1. **`ankusdrive/analysis/tolerance.py`** — the math. No FreeCAD import. Functions:
+1. **`ankusdrive_analysis/tolerance.py`** — the math. No FreeCAD import. Functions:
    `stackup(chain, method, samples)`, `fit(hole, shaft)`, `iso286(basic_size, code)`,
    `gdt_zone(feature, control, zone, datums)`.
 2. **`worker.py`** — handlers calling into the module:

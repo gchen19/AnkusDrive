@@ -2,7 +2,7 @@
 
 Pure-Python, FreeCAD-free. Small JSON corpora of *standard facts* (dimensional
 values and published load ratings) plus accessors, mirroring the materials-DB
-pattern (``ankusdrive.analysis.materials``). These back the component tools so they
+pattern (``ankusdrive_analysis.materials``). These back the component tools so they
 return catalog-accurate numbers instead of guessing.
 
 Five corpora (issues #101, #234):
@@ -17,7 +17,7 @@ Five corpora (issues #101, #234):
                    the sizes each covers, and — for screws and pins — the discrete
                    stocked LENGTH LADDER. Issue #234.
     (ISO 286 limits & fits already live as computed tables in
-     ``ankusdrive.analysis.tolerance.fit_class`` — see that module.)
+     ``ankusdrive_analysis.tolerance.fit_class`` — see that module.)
 
 The first three answer "what are this part's dimensions"; the catalog answers a
 different and, at design time, more decisive question: "does this part exist?"

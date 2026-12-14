@@ -452,7 +452,7 @@ def _resin_cross_wlf_tait(resin: str | None):
     if not resin:
         return cw, tt
     try:
-        from ankusdrive.analysis import materials
+        from . import materials
         card = materials.get(resin) or {}
     except Exception:
         return cw, tt

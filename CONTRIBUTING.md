@@ -28,7 +28,7 @@ users. Then the two contributor-specific steps:
 
 ```bash
 git clone https://github.com/gchen19/AnkusDrive.git && cd AnkusDrive
-python3 -m venv .venv && .venv/bin/pip install -e .
+python3 -m venv .venv && .venv/bin/pip install -e packages/ankusdrive-analysis -e .
 pip install "ruff==0.15.15"          # same version CI pins
 
 bash tests/setup_local.sh            # wires this machine for the test suite
@@ -44,11 +44,21 @@ FreeCAD's *bundled* Python — which already ships numpy and Pillow.
 
 The repo is a [uv workspace](https://docs.astral.sh/uv/concepts/projects/workspaces/)
 (issue #573). `ankusdrive`, the FreeCAD server, is the root package. The CAD-neutral
-analysis layer is being split out into `packages/ankusdrive-analysis` (import name
+analysis layer lives in `packages/ankusdrive-analysis` (import name
 `ankusdrive_analysis`), which versions on its own and must never import
-`ankusdrive`. For now that package is empty and nothing depends on it, so the setup
-above is unchanged. The FreeCAD worker already finds it from a checkout without an
-install (`ankusdrive/_workspace.py`), and `tests/test_workspace.py` pins the layout.
+`ankusdrive`. `ankusdrive` pins it at an exact version that is not on PyPI yet, so
+install both from the clone in one command, as above:
+`pip install -e packages/ankusdrive-analysis -e .`.
+
+The pure-Python analysis modules and `sheetmetal` live there now. Import them as
+`ankusdrive_analysis.X` in new code; `ankusdrive.analysis.X` and
+`ankusdrive.sheetmetal` are aliases kept so the worker's existing imports keep
+working, and each is the same module object as the new name. Only
+`ankusdrive/analysis/fsi_case.py` (and its `fsi_template/`) stays in `ankusdrive`,
+because it drives the container solvers through `ankusdrive.solvers`. The FreeCAD
+worker finds the package from a checkout without an install
+(`ankusdrive/_workspace.py`), and `tests/test_workspace.py` pins the layout and the
+aliases.
 
 ### The two-interpreter split — read this before running pytest directly
 
@@ -135,7 +145,7 @@ static parsing — it imports neither `worker.py` nor `mcp_server.py`, so it nee
 FreeCAD and runs in seconds. Miss one of these and a test fails, usually far from
 the code you wrote.
 
-1. **The pure core** — `ankusdrive/<name>.py`, or `ankusdrive/analysis/<name>.py` for
+1. **The pure core** — `ankusdrive/<name>.py`, or `packages/ankusdrive-analysis/src/ankusdrive_analysis/<name>.py` for
    an analysis family. FreeCAD-free, plain stdlib import. *All* the arithmetic lives
    here, so it unit-tests in milliseconds without a CAD kernel. The worker layer
    reads geometry and delegates every decision down to this.
