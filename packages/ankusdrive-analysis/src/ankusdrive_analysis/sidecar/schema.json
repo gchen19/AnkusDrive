@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/gchen19/AnkusDrive/blob/main/packages/ankusdrive-analysis/src/ankusdrive_analysis/sidecar/schema.json",
   "title": "AnkusDrive analysis sidecar, format ankusdrive.sidecar/1",
-  "description": "What a STEP file cannot carry: named face regions, materials per body, loads, constraints and requirements, bound to one STEP file by its SHA-256. Lengths are mm; every other unit is in the field name. docs/sidecar.md is the prose spec; ankusdrive_analysis.sidecar adds the cross-reference checks a schema cannot express.",
+  "description": "What a STEP file cannot carry: named face regions, materials per body, loads, constraints and requirements, bound to one STEP file by its SHA-256. Lengths are mm; every other unit is in the field name. docs/SIDECAR.md is the prose spec; ankusdrive_analysis.sidecar adds the cross-reference checks a schema cannot express.",
   "type": "object",
   "required": ["format", "length_unit", "geometry", "regions"],
   "additionalProperties": false,
@@ -55,7 +55,7 @@
         {"type": "string", "minLength": 1},
         {
           "type": "object",
-          "required": ["name"],
+          "required": ["name", "youngs_modulus_MPa", "poisson_ratio", "density_kg_m3"],
           "additionalProperties": false,
           "properties": {
             "name": {"type": "string", "minLength": 1},

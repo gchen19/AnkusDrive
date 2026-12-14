@@ -108,6 +108,9 @@ def test_schema():
     _check("every requirement quantity has exactly one unit",
            set(schema["$defs"]["requirement"]["properties"]["quantity"]["enum"])
            == set(S.QUANTITY_UNITS))
+    docs = re.findall(r"docs/[\w.-]+\.md", schema["description"])
+    _check("every docs path the schema names exists, with its exact case",
+           docs and all(d.split("/")[1] in os.listdir(REPO / "docs") for d in docs), docs)
     bad = copy.deepcopy(schema)
     bad["$defs"]["vec3"]["uniqueItems"] = True
     try:
@@ -180,8 +183,12 @@ BROKEN = [
     ("boolean limit", _set(["requirements", 0, "limit"], True),
      "/requirements/0/limit", "number", True),
     ("poisson 0.5", _set(["geometry", "bodies", 0, "material"],
-                         {"name": "rubber", "poisson_ratio": 0.5}),
+                         {"name": "rubber", "youngs_modulus_MPa": 5,
+                          "poisson_ratio": 0.5, "density_kg_m3": 1100}),
      "/geometry/bodies/0/material/poisson_ratio", "< 0.5", True),
+    ("inline material with a name only",
+     _set(["geometry", "bodies", 0, "material"], {"name": "MyAlloy"}),
+     "/geometry/bodies/0/material", "youngs_modulus_MPa", True),
     # what a schema cannot say:
     ("dangling load region", _set(["loads", 0, "region"], "nowhere"),
      "/loads/0/region", "no region named", False),

@@ -57,7 +57,7 @@ in is refused rather than converted.
 |---|---|
 | `geometry.file` | The STEP file, relative to the sidecar. |
 | `geometry.sha256` | The lock: the SHA-256 of that file's bytes. |
-| `geometry.bodies[]` | One entry per solid: `id`, optional `step_id` (its `MANIFOLD_SOLID_BREP`), `volume_mm3`, `centroid`, and `material`, either a name from the material library or `{name, youngs_modulus_MPa, poisson_ratio, density_kg_m3, yield_strength_MPa, ultimate_strength_MPa}`. |
+| `geometry.bodies[]` | One entry per solid: `id`, optional `step_id` (its `MANIFOLD_SOLID_BREP`), `volume_mm3`, `centroid`, and `material`, either a name from the material library or `{name, youngs_modulus_MPa, poisson_ratio, density_kg_m3, yield_strength_MPa, ultimate_strength_MPa}`, of which the first four are required (a solver cannot run without stiffness, Poisson's ratio and density). |
 | `tolerance` | Optional; overrides the defaults shown above. |
 | `regions` | Named sets of faces, each either listed (`faces`) or described (`rule` + `count`), optionally limited to one `body`. |
 | `loads[]` | `force` (`vector_N`), `pressure` (`pressure_MPa`, positive into the face), `moment` (`vector_Nmm`), all on a region; `gravity` (`acceleration_mm_s2`, optionally one `body`). Each may name a `load_case`; one that names none is in case `"default"`. |
