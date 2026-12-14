@@ -249,15 +249,19 @@ RUN sed -i '/^elmer\t/d' /etc/ankusdrive-heavy/exclusions
 # unrelated commit. CI installs its own checkout over this with --no-deps.
 COPY pyproject.toml README.md LICENSE NOTICE /src/ankusdrive/
 COPY ankusdrive /src/ankusdrive/ankusdrive
+COPY packages/ankusdrive-analysis /src/ankusdrive/packages/ankusdrive-analysis
 COPY scripts /src/ankusdrive/scripts
 
 # Driver venv: every in-process wheel family + the suite's own tooling. `python3` on
 # PATH is this venv, so run_all.sh (with no .venv in the checkout) runs every suite
-# under it — the same one-env collapse test.yml uses.
+# under it — the same one-env collapse test.yml uses. ankusdrive pins its analysis
+# package (#573) at a version only the checkout has until it is published, so the
+# two go in one command.
 ENV VIRTUAL_ENV=/opt/venv PATH=/opt/venv/bin:$PATH
 RUN python3 -m venv /opt/venv \
  && pip install -q --upgrade pip \
- && pip install -q "/src/ankusdrive[mbd,topology,optics,fluids,optics_gpl]" "ruff==0.15.15" build
+ && pip install -q /src/ankusdrive/packages/ankusdrive-analysis \
+      "/src/ankusdrive[mbd,topology,optics,fluids,optics_gpl]" "ruff==0.15.15" build
 
 # Bempp comes from its own stage (#422). The gmsh CLI its shape generators shell out
 # to is a pip wheel everywhere except Linux aarch64, where arm64 takes it from apt —
