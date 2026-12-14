@@ -287,7 +287,7 @@ def test_candidate_executables_check_pipx_and_uv_dirs_after_path():
     env = {"ANKUSDRIVE_EXECUTABLE": "/pinned/ankusdrive", "PATH": "", "PIPX_BIN_DIR": "/pipx"}
     c = S.candidate_executables(env, "linux", "/h")
     assert c[0] == "/pinned/ankusdrive" and c[1] == os.path.join("/pipx", "ankusdrive")
-    assert os.path.join("/h", ".local", "bin", "ankusdrive") in c and "/opt/homebrew/bin/ankusdrive" in c
+    assert os.path.join("/h", ".local", "bin", "ankusdrive") in c and os.path.join("/opt/homebrew/bin", "ankusdrive") in c
     w = S.candidate_executables({"PATH": ""}, "win32", "C:/h")
     assert w == [os.path.join("C:/h", ".local", "bin", "ankusdrive.exe")]
     hits = {os.path.join("/h", ".local", "bin", "ankusdrive")}
