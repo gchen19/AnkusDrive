@@ -21,7 +21,7 @@ hand, if you'd rather:
 
 ```powershell
 py -m venv .venv
-.venv\Scripts\pip install -e .
+.venv\Scripts\pip install -e packages\ankusdrive-analysis -e .
 
 .venv\Scripts\ankusdrive ping      # ping=pong freecad=1.1.1
 .venv\Scripts\ankusdrive doctor    # FreeCAD + solver checklist

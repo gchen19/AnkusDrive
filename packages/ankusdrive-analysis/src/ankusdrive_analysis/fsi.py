@@ -3,7 +3,7 @@ partitioned preCICE solve (OpenFOAM ↔ CalculiX, coupled through the
 ``fsi_pressure_plate_submit`` worker path) is gated against.
 
 Pure-Python, FreeCAD-free, the same degradation/units contract as
-``ankusdrive/analysis/nonlinear.py``. The coupled CFD↔FEM solve is the unsteady
+``ankusdrive_analysis/nonlinear.py``. The coupled CFD↔FEM solve is the unsteady
 Turek–Hron limit cycle in the general case, but that is an expensive, finicky
 gate. The *tractable, exact* anchor used here is the **steady pressure-loaded
 flexible plate**: a thin elastic plate/beam clamped at one edge and loaded by a

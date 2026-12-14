@@ -10,7 +10,7 @@
 #   (VOF melt+air) with Cross-WLF viscosity + Tait EOS — the HIGH-FIDELITY twin behind
 #   ankusdrive's molding_fill_submit. Until this build lands, molding_fill_submit runs the
 #   runnable FALLBACK: a 2-D interFoam VOF cavity fill on the existing OpenFOAM
-#   (.com/ESI) — see ankusdrive/analysis/molding_fill.py. That fallback answers the
+#   (.com/ESI) — see ankusdrive_analysis/molding_fill.py. That fallback answers the
 #   strongest gate (short-shot/fill) but loses the packing stage + the published IM
 #   validation; THIS path restores them.
 #

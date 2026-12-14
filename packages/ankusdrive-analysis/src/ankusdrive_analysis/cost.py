@@ -5,7 +5,7 @@ the cost counterpart to the DfX cluster. Feed it an explicit material volume (mm
 e.g. from ``mass_properties``) plus a material name and a process, and it returns a
 per-unit cost with a material / process / tooling breakdown that drops into a BOM
 or a merge gate. Density and price are read from the Materials DB
-(``ankusdrive.analysis.materials``) by name, with explicit overrides and documented
+(``ankusdrive_analysis.materials``) by name, with explicit overrides and documented
 fallbacks so every call works standalone — an unknown material with no override
 raises (no silent default).
 
@@ -129,7 +129,7 @@ def cost_estimate(
 
     **Tolerance (issue #235, optional).** ``tolerance_class`` — an IT grade, e.g.
     ``'IT7'`` or ``7`` — scales the table machine time by the shared tolerance–cost
-    curve (:func:`ankusdrive.analysis.tolerance_cost.time_factor`): holding a grade
+    curve (:func:`ankusdrive_analysis.tolerance_cost.time_factor`): holding a grade
     tighter than the process's natural capability buys slower finish passes, spring
     passes, in-process gauging and sometimes a whole secondary operation, and
     roughly doubles cost every 1.5 grades. ``None`` (the default) leaves the factor
@@ -137,7 +137,7 @@ def cost_estimate(
 
     **A real machine time (issue #231, optional).** ``machine_time_hr`` replaces
     the ``_PROCESS_HR_PER_CM3`` table with a time an actual model computed —
-    ``cnc_time_estimate`` / :func:`ankusdrive.analysis.machining.machining_time` — and
+    ``cnc_time_estimate`` / :func:`ankusdrive_analysis.machining.machining_time` — and
     the rollup's ``band_pct`` drops from 100 to that model's band (``50`` by
     default, or ``machine_time_band_pct``). The tolerance factor is then NOT applied
     on top: ``cnc_time_estimate`` takes its own ``tolerance_class`` and applies the

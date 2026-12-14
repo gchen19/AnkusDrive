@@ -11,7 +11,7 @@ Tracking epic: [#189](https://github.com/gchen19/AnkusDrive/issues/189).
 ```bash
 # from a clone
 python3 -m venv .venv
-.venv/bin/pip install -e .
+.venv/bin/pip install -e packages/ankusdrive-analysis -e .
 
 .venv/bin/ankusdrive ping      # ping=pong freecad=1.1.1
 .venv/bin/ankusdrive doctor    # FreeCAD + solver checklist

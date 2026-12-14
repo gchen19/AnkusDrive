@@ -4,7 +4,7 @@ Granular / powder discrete-element mechanics via YADE — oracle-gated (issue #9
 Two tiers, mirroring every other family in the suite:
 
   Pure-oracle toys (always run, no solver) — the closed-form correlation anchors
-  in ankusdrive/analysis/granular.py (these are CORRELATIONS, not exact theory, so
+  in ankusdrive_analysis/granular.py (these are CORRELATIONS, not exact theory, so
   the gate is a BAND, never a fake "exact"):
     - test_packing_oracle    : RCP φ≈0.637 in band 0.60–0.66, below crystalline
                                FCC/HCP 0.7405, above random-loose 0.555

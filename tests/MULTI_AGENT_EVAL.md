@@ -803,7 +803,7 @@ whether the assembly has the freedom to move. With two shafts and every gear rig
 keyed, the six pairs demand six different ratios of the same shaft pair: the only
 consistent motion is none.
 
-Quantified by the Grübler/Kutzbach criterion (`ankusdrive/analysis/kinematics.py`,
+Quantified by the Grübler/Kutzbach criterion (`ankusdrive_analysis/kinematics.py`,
 already shipped) the as-built train has mobility **DOF −1 (3-speed) / −4 (6-speed)** —
 redundantly over-constrained. A working mechanism needs DOF +1.
 
@@ -822,7 +822,7 @@ the motion gate is the only thing that tells them apart:
 | **rigid** (every gear keyed) | PASS | **FAIL — locked** | DOF −1 / −4, conflicting ratios |
 | **selective** (freewheel + one dog-clutch/speed) | PASS | **PASS — functional** | every speed DOF +1, realised ratio = design |
 
-**Tier-2 — dynamic confirmation (`ankusdrive/analysis/mbd.py` gear couplings, PyBullet).**
+**Tier-2 — dynamic confirmation (`ankusdrive_analysis/mbd.py` gear couplings, PyBullet).**
 The closed-form prediction, driven in a real solver: spin the input, measure
 ω_out/ω_in. All six speeds reproduce the closed form **exactly** (`−1/3, −1/2, −5/7,
 −1, −7/5, −2`, err 0.0000, input tracking command to 100%). The over-constrained

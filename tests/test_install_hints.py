@@ -34,6 +34,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 PKG = REPO / "ankusdrive"
+# The analysis modules (fluids among them) live in their own package since #573.
+ANALYSIS = REPO / "packages" / "ankusdrive-analysis" / "src" / "ankusdrive_analysis"
 BARE_EXTRA = re.compile(r"(?<![\w./\\-])pip install\s+['\"]?ankusdrive\[")
 
 
@@ -60,7 +62,7 @@ def _hint_constants():
     bare `pip install …ankusdrive[` command (implicitly concatenated literals are one
     Constant, so a hint split over lines is seen whole)."""
     found = {}
-    for path in sorted(PKG.rglob("*.py")):
+    for path in sorted(PKG.rglob("*.py")) + sorted(ANALYSIS.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"))
         docs = _docstring_nodes(tree)
         for node in ast.walk(tree):
@@ -73,7 +75,8 @@ def _hint_constants():
 # Where a bare hint string may live, and the one function that must hand it out.
 ALLOWED = {
     "ankusdrive/solvers.py": "the _SOLVERS registry; find_solver/require_solver go through install_hint()",
-    "ankusdrive/analysis/fluids.py": "_INSTALL_HINT; handed out only via _install_hint()",
+    "packages/ankusdrive-analysis/src/ankusdrive_analysis/fluids.py":
+        "_INSTALL_HINT; handed out only via _install_hint(), through the host's adapter",
     "ankusdrive/install_kind.py": "the rewrites themselves (pipx/uv/uvx/mcpb commands)",
     "ankusdrive/visual_review.py": "_INSTALL_HINT; handed out only via _install_hint() (#509)",
 }
@@ -89,7 +92,8 @@ def test_the_sweep_actually_swept():
     """Guard the guard: the registries must still be seen, or every check above is vacuous."""
     found = _hint_constants()
     assert len(found.get("ankusdrive/solvers.py", [])) >= 6, found.get("ankusdrive/solvers.py")
-    assert found.get("ankusdrive/analysis/fluids.py"), "fluids hint not seen"
+    assert found.get("packages/ankusdrive-analysis/src/ankusdrive_analysis/fluids.py"), \
+        "fluids hint not seen"
     assert BARE_EXTRA.search("pip install 'ankusdrive[mbd]'")
     assert not BARE_EXTRA.search(".venv-bempp/bin/pip install bempp-cl"), "dedicated-venv pip is not this interpreter"
 
@@ -103,8 +107,14 @@ def test_registries_hand_out_only_adapted_hints():
     raw_reads = re.findall(r'(?:spec|_spec\(\w+\)|_SOLVERS\[[^\]]+\])\["install_hint"\]', solvers)
     assert raw_reads == ['_spec(name)["install_hint"]'], \
         f"registry install_hint read outside install_hint(): {raw_reads}"
-    fluids = (PKG / "analysis" / "fluids.py").read_text(encoding="utf-8")
+    fluids = (ANALYSIS / "fluids.py").read_text(encoding="utf-8")
     assert fluids.count("_INSTALL_HINT") == 2, "fluids reads _INSTALL_HINT outside _install_hint()"
+    # ankusdrive_analysis cannot import install_kind (the dependency runs one way),
+    # so fluids goes through the _hints hook and the host registers adapt() there.
+    assert "return _hints.adapt(_INSTALL_HINT)" in fluids, "fluids hint bypasses the _hints hook"
+    shim = (PKG / "analysis" / "__init__.py").read_text(encoding="utf-8")
+    assert "_hints.set_install_hint_adapter(_install_kind.adapt)" in shim, \
+        "ankusdrive.analysis no longer registers install_kind.adapt for the analysis package"
     review = (PKG / "visual_review.py").read_text(encoding="utf-8")
     assert re.findall(r"\b_INSTALL_HINT\b", review).count("_INSTALL_HINT") == 2 \
         and "return _install_kind.adapt(_INSTALL_HINT)" in review, \

@@ -38,6 +38,14 @@ separately, so this file is the source and the release page is the copy.
   analysis layer out of the FreeCAD server. Nothing installs or imports it yet; the
   FreeCAD worker can already find it from a git checkout, where FreeCAD's Python
   cannot read an editable install. (#573)
+- The pure-Python analysis modules (`ankusdrive/analysis/`, all but `fsi_case`) and
+  `ankusdrive/sheetmetal.py` moved into `ankusdrive-analysis`, import name
+  `ankusdrive_analysis`, together with the materials and standards corpora.
+  `ankusdrive.analysis.X` and `ankusdrive.sheetmetal` still work and are the same
+  module objects as the new ones, and no tool changed. `ankusdrive` now depends on
+  `ankusdrive-analysis` at an exact version, which is not on PyPI yet: from a clone,
+  install both with `pip install -e packages/ankusdrive-analysis -e .`, and do not
+  cut a release before the packaging step of #573 publishes it. (#573)
 - The PyPI, MCP registry, Smithery and Claude Desktop bundle listings now give
   [www.ankusdrive.com](https://www.ankusdrive.com) as the project homepage, and the
   README links to it. (#561)

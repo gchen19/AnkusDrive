@@ -26,7 +26,7 @@ split) without building any geometry.
 This SUBSUMES the standard-part catalogs (#101 ISO tables): a bearing catalog IS a
 family table keyed by designation. ``add_bearing`` becomes the ``ball_bearing``
 recipe (registered below) driven by a catalog table, and a catalog row's geometry
-is sourced from the ISO standards corpus (ankusdrive/analysis/standards) so a built
+is sourced from the ISO standards corpus (ankusdrive_analysis/standards) so a built
 catalog part matches the standard table value by construction.
 
 ------------------------------------------------------------------------------
@@ -447,7 +447,7 @@ def materialize(table, call=None, registry=None, *, mode=None,
 
 def _build_ball_bearing(p, call):
     """Build a deep-groove ball-bearing envelope whose dimensions are SOURCED FROM
-    the ISO standards corpus (ankusdrive/analysis/standards) by designation — so a
+    the ISO standards corpus (ankusdrive_analysis/standards) by designation — so a
     catalog row matches the standard table value by construction. Publishes a
     'bore' interface frame and declares the watertight-solid intent."""
     from ankusdrive.analysis import standards as _std

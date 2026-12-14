@@ -251,7 +251,7 @@ live_verify() {
 
   if ! "$PY" -c "import ankusdrive" >/dev/null 2>&1; then
     warn "ankusdrive is not importable in $PY — skipping the live verify"
-    warn "install it first:  $PY -m pip install -e $REPO_ROOT   (then re-run with --verify-only)"
+    warn "install it first:  $PY -m pip install -e $REPO_ROOT/packages/ankusdrive-analysis -e $REPO_ROOT   (then re-run with --verify-only)"
     return 0
   fi
 

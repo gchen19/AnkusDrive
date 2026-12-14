@@ -9,7 +9,7 @@ not apply unless a tool makes it visible.
 
 Pure-Python, FreeCAD-free, in the ``analysis/`` house style: explicit inputs, small
 rounded dicts, a labelled fidelity. The ISO 286 IT tables are **reused** from
-:mod:`ankusdrive.analysis.tolerance` — there is one source of truth for the bands and
+:mod:`ankusdrive_analysis.tolerance` — there is one source of truth for the bands and
 this module only reads it.
 
 Three ideas carry the module:
@@ -63,7 +63,7 @@ FINEST_IT = 4.0
 def _row(nominal_mm: float) -> tuple[list[int], list[float]]:
     """(grades, band_um) for the ISO 286 size band containing ``nominal_mm``.
 
-    Straight out of :mod:`ankusdrive.analysis.tolerance` — this module never
+    Straight out of :mod:`ankusdrive_analysis.tolerance` — this module never
     tabulates an IT number of its own."""
     idx = tolerance._band_index(abs(float(nominal_mm)))
     grades = sorted(tolerance._IT)
@@ -299,7 +299,7 @@ def tolerance_cost_check(chain: list, process: str = "cnc") -> dict:
     """Price a tolerance scheme: per dimension, and as one comparable total.
 
     ``chain`` is a list of signed-deviation dimensions in
-    :mod:`ankusdrive.analysis.tolerance`'s convention — ``{name, nominal, plus,
+    :mod:`ankusdrive_analysis.tolerance`'s convention — ``{name, nominal, plus,
     minus}`` or the symmetric shorthand ``{name, nominal, tol}``. It is exactly the
     chain ``tolerance_stackup`` takes, so a stackup and its price read the same
     input. ``process`` is the part's declared manufacturing process (see

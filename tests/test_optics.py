@@ -2,7 +2,7 @@
 ray-bundle trace, plus the rayoptics solver gate.
 
 Two tiers, both runnable on the no-FreeCAD lane:
-  * **oracle** (always): the pure-Python core in ``ankusdrive/analysis/optics.py`` —
+  * **oracle** (always): the pure-Python core in ``ankusdrive_analysis/optics.py`` —
     Snell refraction (30° into PMMA → 19.60°, within 0.1°), Fresnel power
     reflectance (normal-incidence air/PMMA → 3.9%, within 0.2%), the critical
     angle / total internal reflection (PMMA→air → 42.16°; above it transmission is

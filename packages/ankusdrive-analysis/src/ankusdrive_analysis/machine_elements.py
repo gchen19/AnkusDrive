@@ -3,7 +3,7 @@
 Pure-Python, FreeCAD-free. Each function is the durability counterpart to one of
 AnkusDrive's component generators (add_fastener/add_thread, add_bearing, add_spring,
 add_gear, ...): the generator encodes the geometry, this rates it. Strengths and
-moduli are read from the Materials DB (ankusdrive.analysis.materials) by name, with
+moduli are read from the Materials DB (ankusdrive_analysis.materials) by name, with
 sensible defaults so every call works standalone.
 
 Methods (textbook closed-form, documented per function):

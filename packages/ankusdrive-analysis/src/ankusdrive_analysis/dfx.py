@@ -6,7 +6,7 @@ check takes **explicit** inputs (face descriptors, part/fastener counts, a
 bounding box) — exactly like ``tolerance.py`` takes an explicit dimension chain —
 and returns a small dict of rounded numbers with a `pass`/`score`, so it drops
 straight into a merge gate. Where a property is wanted it is read from the
-Materials DB (``ankusdrive.analysis.materials``) by name with explicit-override
+Materials DB (``ankusdrive_analysis.materials``) by name with explicit-override
 params and documented fallbacks; an unknown material with no override raises
 ValueError (no silent default).
 
@@ -82,7 +82,7 @@ def dfm_check(
     radius by material, minimum flange length, hole-to-bend distance, refold
     collision — as ``{thickness_mm, material?, bends: [...], holes: [...],
     interferences: [...], min_flange_t?, hole_to_bend_t?}``. It DELEGATES to
-    ``ankusdrive.sheetmetal.check_bends``, the same function the worker's
+    ``ankusdrive_analysis.sheetmetal.check_bends``, the same function the worker's
     ``sheet_check`` calls, so the face-level screen and the bend-level screen can
     never drift into two different answers about the same part. The sub-result lands
     under ``sheet`` and its failures gate ``pass``; ``score`` stays a face-coverage
@@ -130,7 +130,7 @@ def dfm_check(
         # One implementation of the press-brake rules, two front doors. Imported
         # here rather than at module load so `analysis` stays importable without
         # touching the sheet-metal core.
-        from ..sheetmetal import check_bends
+        from .sheetmetal import check_bends
         kw = {k: float(sheet[k]) for k in ("min_flange_t", "hole_to_bend_t")
               if sheet.get(k) is not None}
         sub = check_bends(sheet.get("bends") or [], sheet["thickness_mm"],

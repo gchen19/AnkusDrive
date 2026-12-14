@@ -270,7 +270,7 @@ _SOLVERS: dict = {
     # --- exterior acoustics: Bempp BEM (MIT, but meshio>=4 clashes with solidspy) ---
     # Bempp is MIT — NOT a license boundary. The subprocess isolation is purely a
     # DEPENDENCY clash: bempp needs meshio>=4 (cells_dict) while the shared venv pins
-    # meshio==3.0 for solidspy (ankusdrive/analysis/topology.py). So bempp lives in a
+    # meshio==3.0 for solidspy (ankusdrive_analysis/topology.py). So bempp lives in a
     # DEDICATED venv (.venv-bempp) and is invoked out-of-process via
     # ankusdrive/bempp_runner.py; discovery and the worker resolve that interpreter
     # through the one solver_python() (issue #351).
@@ -2723,7 +2723,7 @@ def openinjmoldsim_bin() -> str | None:
 
     This is the higher-fidelity twin the molding-fill family prefers when present;
     when it is absent the family degrades to ``interFoam`` on the existing
-    OpenFOAM (.com/ESI) — see ``ankusdrive/analysis/molding_fill.py`` and
+    OpenFOAM (.com/ESI) — see ``ankusdrive_analysis/molding_fill.py`` and
     ``tools/build_openinjmoldsim.sh``. Side-effect-free resolution:
     ``ANKUSDRIVE_OPENINJMOLDSIM`` / ``ANKUSDRIVE_OPENINJMOLDSIM_PATH`` env -> PATH
     (``shutil.which``) -> the documented source-build prefix

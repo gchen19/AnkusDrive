@@ -27,7 +27,10 @@ import determinism_registry as detreg  # noqa: E402
 REPO = Path(__file__).resolve().parent.parent
 WORKER = REPO / "ankusdrive" / "worker.py"
 MCP = REPO / "ankusdrive" / "mcp_server.py"
-ANALYSIS_DIR = REPO / "ankusdrive" / "analysis"
+# The analysis modules live in their own package since #573; fsi_case stays in
+# ankusdrive/analysis/, which is otherwise an alias for ankusdrive_analysis.
+ANALYSIS_DIR = REPO / "packages" / "ankusdrive-analysis" / "src" / "ankusdrive_analysis"
+HOST_ANALYSIS_DIR = REPO / "ankusdrive" / "analysis"
 
 
 # --- known, intentional exceptions (keep these honest; the tests verify that
@@ -147,10 +150,10 @@ def _str_constants(node):
 
 def _escalate_targets():
     """{source: set(targets)} — every string an `escalate_to` dict key can hold,
-    parsed from ankusdrive/analysis/*.py + worker.py. None (escalate to nothing) is
-    represented by the literal None in the set."""
+    parsed from ankusdrive_analysis/*.py, ankusdrive/analysis/*.py and worker.py.
+    None (escalate to nothing) is represented by the literal None in the set."""
     out = {}
-    files = sorted(ANALYSIS_DIR.glob("*.py")) + [WORKER]
+    files = sorted(ANALYSIS_DIR.glob("*.py")) + sorted(HOST_ANALYSIS_DIR.glob("*.py")) + [WORKER]
     for f in files:
         tree = ast.parse(f.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
@@ -389,7 +392,7 @@ def _local_module_aliases(func):
                 aliases[a.asname or a.name] = a.name
         elif isinstance(sub, ast.Import):
             for a in sub.names:
-                if a.name.startswith("ankusdrive.analysis."):
+                if a.name.startswith(("ankusdrive.analysis.", "ankusdrive_analysis.")):
                     aliases[a.asname or a.name.split(".")[-1]] = a.name.split(".")[-1]
     return aliases
 
@@ -448,7 +451,7 @@ def _forwarded_kwargs(func):
 
 
 def _analysis_optional_params(mod_name, fn_name):
-    """Optional (defaulted) parameter names of ankusdrive.analysis.<mod>.<fn>, read by
+    """Optional (defaulted) parameter names of ankusdrive_analysis.<mod>.<fn>, read by
     AST from the source — this file deliberately imports none of its targets, and an
     import here would silently no-op the whole check when the repo root is off
     sys.path (which is exactly how the runner invokes it)."""

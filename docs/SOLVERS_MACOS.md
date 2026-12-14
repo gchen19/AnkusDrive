@@ -132,7 +132,7 @@ Qt at all.
 
 The solver entry declares `"modules": ("topopt", "solidspy")`
 (`ankusdrive/solvers.py:74`) — *either* satisfies it, and the real implementation
-(`ankusdrive/analysis/topology.py`) runs on **solidspy**. Don't chase the `topopt` PyPI
+(`ankusdrive_analysis/topology.py`) runs on **solidspy**. Don't chase the `topopt` PyPI
 package: its sdist imports itself at build time, so it demands cvxopt, then `nlopt`,
 which has no cp311 arm64 wheel and whose CMake build fails under CMake 4.x.
 

@@ -130,7 +130,10 @@ pip_install_extra() {  # extra
   ;; esac
   local force_flag=""; [ "$FORCE" = "1" ] && force_flag="--force-reinstall"
   log "pip install '.[$extra]'  (into $PY)"
-  "$PY" -m pip install $force_flag ".[$extra]" || die "pip install of '.[$extra]' failed"
+  # The analysis package rides along: ankusdrive pins its exact version, and a
+  # --force-reinstall would otherwise look for it on PyPI (#573).
+  "$PY" -m pip install $force_flag ./packages/ankusdrive-analysis ".[$extra]" \
+    || die "pip install of '.[$extra]' failed"
   ok "$extra wheels installed into $($PY -c 'import sys; print(sys.prefix)')"
 }
 

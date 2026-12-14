@@ -10,6 +10,7 @@
 !MANIFEST.in
 !MIGRATION.md
 !ankusdrive/**
+!packages/ankusdrive-analysis/**
 !scripts/**
 **/__pycache__
 **/*.pyc

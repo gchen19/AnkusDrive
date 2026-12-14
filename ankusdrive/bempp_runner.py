@@ -5,7 +5,7 @@ THIS STANDALONE SCRIPT IS THE ONLY PLACE ``bempp_cl`` (and its gmsh/meshio>=5
 stack) IS IMPORTED. The isolation here is NOT a license boundary — Bempp is MIT,
 the same permissive footing as AnkusDrive. It is a DEPENDENCY-CLASH boundary:
 Bempp needs ``meshio>=4`` (``cells_dict``), but AnkusDrive's shared venv pins
-``meshio==3.0`` for ``solidspy`` (``ankusdrive/analysis/topology.py``). Upgrading
+``meshio==3.0`` for ``solidspy`` (``ankusdrive_analysis/topology.py``). Upgrading
 meshio in the shared venv would break topology optimisation, so Bempp lives in a
 DEDICATED venv (``.venv-bempp``) and is invoked OUT-OF-PROCESS exactly like the
 GPL optics/EM runners — ``subprocess.run([bempp_python, bempp_runner.__file__])``

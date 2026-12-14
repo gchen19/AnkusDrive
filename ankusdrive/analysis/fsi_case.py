@@ -1,5 +1,5 @@
 """Partitioned FSI case generation + coupled-run orchestration for the preCICE
-OpenFOAM ↔ CalculiX stack (the executable twin of ``ankusdrive/analysis/fsi.py``).
+OpenFOAM ↔ CalculiX stack (the executable twin of ``ankusdrive_analysis/fsi.py``).
 
 Pure-Python, FreeCAD-free. This module materialises a *runnable* preCICE FSI
 case from the vendored ``fsi_template/`` (the perpendicular-flap tutorial,

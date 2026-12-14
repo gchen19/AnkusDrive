@@ -16,6 +16,11 @@ So the worker appends two candidates, in order:
 * the checkout's ``packages/ankusdrive-analysis/src``, when the worker itself runs
   from a checkout (a worker launched by hand, or a host without the package).
 
+The host can be in the same position: a test or script run from a checkout that
+was never ``pip install``-ed puts only the repo root on ``sys.path``.
+``ensure_importable()`` covers that case with the same search; the
+``ankusdrive.analysis`` and ``ankusdrive.sheetmetal`` aliases call it first.
+
 Pure stdlib and FreeCAD-free: imported by the worker before ``import FreeCAD`` and
 tested offline by ``tests/test_workspace.py``.
 """
@@ -23,6 +28,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import sys
 
 ENV = "ANKUSDRIVE_ANALYSIS_PATH"
 PACKAGE = "ankusdrive_analysis"
@@ -64,3 +70,19 @@ def analysis_search_paths(pkg_parent: str, environ=None) -> list:
         if os.path.isdir(os.path.join(cand, PACKAGE)) and cand not in out:
             out.append(cand)
     return out
+
+
+def ensure_importable(environ=None) -> None:
+    """Make ``ankusdrive_analysis`` importable when nothing installed it: append the
+    same candidates the worker uses (the env location, then this checkout's member
+    ``src/``). A no-op when it is already importable, and in a wheel install, where
+    no ``packages/`` directory sits beside ``ankusdrive``."""
+    try:
+        if importlib.util.find_spec(PACKAGE) is not None:
+            return
+    except (ImportError, ValueError):
+        pass
+    pkg_parent = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for path in analysis_search_paths(pkg_parent, environ):
+        if path not in sys.path:
+            sys.path.append(path)

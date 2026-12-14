@@ -45,7 +45,8 @@ def test_build_inputs_are_copied():
     toml = _pyproject()
     readme = re.search(r'^readme\s*=\s*"([^"]+)"', toml, re.M).group(1)
     licenses = re.findall(r'"([^"]+)"', re.search(r"^license-files\s*=\s*\[(.*?)\]", toml, re.M).group(1))
-    need = {"pyproject.toml", readme, *licenses, "ankusdrive"}
+    # ankusdrive pins ankusdrive-analysis (#573), installed from this checkout.
+    need = {"pyproject.toml", readme, *licenses, "ankusdrive", "packages/ankusdrive-analysis"}
     missing = need - _copied()
     assert not missing, f"Dockerfile does not COPY {sorted(missing)} — `pip install .` would fail"
     for src in _copied():

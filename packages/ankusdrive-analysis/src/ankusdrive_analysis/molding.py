@@ -29,7 +29,7 @@ from . import materials
 
 # SINGLE SOURCE OF TRUTH (issue #106): the per-resin melt/mold/eject
 # temperatures are NOT stored here — they live, cited, on the polymer cards in
-# ankusdrive/analysis/materials/seed.json (melt_temp_c/mold_temp_c/eject_temp_c)
+# ankusdrive_analysis/materials/seed.json (melt_temp_c/mold_temp_c/eject_temp_c)
 # and are read out at import time. The only screen-only chart values that do
 # *not* live on the cards are the melt diffusivity α (mm²/s) and the spiral-flow
 # length/thickness limit; those are kept here, keyed by the molding short-name →

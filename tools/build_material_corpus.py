@@ -3,11 +3,11 @@
 
 FreeCAD ships ~100+ engineering material cards (steels, aluminium alloys,
 thermoplastics, glasses, cast irons). They are LGPL/CC-BY and ship with
-FreeCAD, so we vendor them into ``ankusdrive/analysis/materials/fcmat.json`` —
+FreeCAD, so we vendor them into ``packages/ankusdrive-analysis/src/ankusdrive_analysis/materials/fcmat.json`` —
 making the corpus always-present rather than gated on a runtime FreeCAD path.
 
 The FCMat -> AnkusDrive-schema mapping lives in
-``ankusdrive/analysis/materials/fcmat.py`` (the source of truth); this builder
+``packages/ankusdrive-analysis/src/ankusdrive_analysis/materials/fcmat.py`` (the source of truth); this builder
 just discovers + serialises. Run it after a FreeCAD upgrade:
 
     # explicit source (any FreeCAD install's Materials dir):
@@ -45,7 +45,8 @@ def main() -> None:
              "FreeCAD's resource dir if importable)")
     ap.add_argument(
         "--out",
-        default=str(_REPO_ROOT / "ankusdrive" / "analysis" / "materials" / "fcmat.json"))
+        default=str(_REPO_ROOT / "packages" / "ankusdrive-analysis" / "src"
+                    / "ankusdrive_analysis" / "materials" / "fcmat.json"))
     args = ap.parse_args()
 
     cards = fcmat.load_fcmat_cards(args.source)

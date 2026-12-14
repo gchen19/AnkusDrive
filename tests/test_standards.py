@@ -3,7 +3,7 @@ Standard reference tables — ISO threads/fasteners, deep-groove ball bearings
 (C/C0), ISO 286 limits & fits, and ASME B36.10 stock/profiles (issue #101).
 
 Pure-Python, FreeCAD-free: each table is a small JSON corpus + accessor in
-ankusdrive/analysis/standards, plus the wiring that lets bearing_life() pull C/C0
+ankusdrive_analysis/standards, plus the wiring that lets bearing_life() pull C/C0
 from a designation and bolted_joint_check() pull pitch / tensile-stress-area /
 proof strength from a bolt size + property class. ISO 286 fits already live as
 computed tables in ankusdrive.analysis.tolerance.fit_class — verified here too so
