@@ -1,0 +1,217 @@
+"""``ankusdrive-analysis mcp``: the analysis package's own MCP server (issue #573).
+
+It serves, with no FreeCAD and no worker process:
+
+* the hand calculations and pure manufacturing checks in :mod:`.mcp_tools`, which
+  have the same names, parameters and docstrings as the ``ankusdrive`` tools they
+  copy, and give the same answers;
+* ``sidecar_check`` and ``sidecar_requirements``, which read an
+  ``ankusdrive.sidecar/1`` file (see docs/SIDECAR.md);
+* ``geometry_backends``, which lists the geometry backends installed (see
+  :mod:`.backends`). Tools that open the STEP file itself come with the first
+  backend, in step 5 of #573.
+
+The server speaks MCP over stdio, on either line of the ``mcp`` SDK (1.10 and up, or
+2.x), like ``ankusdrive mcp`` does.
+"""
+from __future__ import annotations
+
+import argparse
+import functools
+import math
+import sys
+from pathlib import Path
+
+from . import __version__
+from . import backends as _backends
+from . import mcp_tools
+from . import sidecar as _sidecar
+
+SERVER_NAME = "ankusdrive-analysis"
+
+INSTRUCTIONS = (
+    "Engineering hand calculations, manufacturing checks and analysis-sidecar checks, "
+    "run in-process with no CAD program. Lengths are millimetres unless a parameter "
+    "name says otherwise. Each result says how far to trust it (fidelity, band_pct) "
+    "and, where a calculation is only a screen, which solver to escalate to.")
+
+
+# --- sidecar tools -------------------------------------------------------------------
+
+def sidecar_check(sidecar_path: str, check_step: bool = True) -> dict:
+    """Check an ankusdrive.sidecar/1 file (the JSON beside a STEP export that names
+    materials, face regions, loads, constraints and requirements). Validates it
+    against the schema and its cross-references, and with check_step (default true)
+    that the STEP file it names has the SHA-256 it was written for. Faces are NOT
+    bound to the geometry here: that needs a geometry backend.
+
+    Args: sidecar_path (a relative path is from the server's working directory),
+    check_step.
+
+    Returns {ok, sidecar, step_file, step_checked, problems:[{path, message}]}, and
+    when the file validates also {bodies, regions, load_cases, requirements}."""
+    path = Path(sidecar_path).expanduser()
+    out: dict = {"ok": False, "sidecar": str(path), "step_file": None,
+                 "step_checked": False, "problems": []}
+    try:
+        doc = _sidecar.load(path)
+    except _sidecar.SidecarError as exc:
+        out["problems"] = [{"path": p.get("path") or "/", "message": p["message"]}
+                           for p in exc.problems]
+        return out
+    step = _sidecar.step_path(doc, path)
+    out["step_file"] = str(step)
+    if check_step:
+        out["problems"] = _sidecar.check_step_file(doc, step)
+        out["step_checked"] = True
+    cases = {load.get("load_case", "default") for load in doc.get("loads", [])}
+    out.update(
+        ok=not out["problems"],
+        bodies=[b["id"] for b in doc["geometry"]["bodies"]],
+        regions=sorted(doc["regions"]),
+        load_cases=sorted(cases),
+        requirements=[r["id"] for r in doc.get("requirements", [])])
+    return out
+
+
+def sidecar_requirements(sidecar_path: str, results: list[dict]) -> dict:
+    """Judge results against an ankusdrive.sidecar/1 file's requirements. Each
+    result is {quantity, value, region?, body?, load_case?} in the units the
+    sidecar spec gives each quantity (stress MPa, displacement mm, mass g, ...).
+    A requirement takes the results with its quantity, region, body and load case;
+    with several, the worst one is checked. A requirement no result answers is
+    reported as unanswered, never as a pass.
+
+    Args: sidecar_path, results.
+
+    Returns {ok, passed (true / false / null when any is unanswered), failed:[id],
+    unanswered:[id], requirements:[{id, quantity, unit, comparison, limit, value,
+    passed, margin, region?, body?, load_case?, results?}]}."""
+    doc = _sidecar.load(Path(sidecar_path).expanduser())
+    for i, row in enumerate(results):
+        if not isinstance(row, dict) or "quantity" not in row or "value" not in row:
+            raise ValueError(f"results[{i}] needs a quantity and a value, got {row!r}")
+        value = row["value"]
+        # A NaN would make the worst-of-several check depend on row order, a string
+        # fails deep inside the comparison, and True would count as 1.
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value)):
+            raise ValueError(f"results[{i}].value must be a finite number in the "
+                             f"quantity's unit, got {value!r}")
+    rows = _sidecar.check_requirements(doc, results)
+    failed = [r["id"] for r in rows if r["passed"] is False]
+    unanswered = [r["id"] for r in rows if r["passed"] is None]
+    passed = False if failed else (None if unanswered else True)
+    return {"ok": True, "passed": passed, "failed": failed, "unanswered": unanswered,
+            "requirements": rows}
+
+
+def geometry_backends() -> dict:
+    """List the geometry backends installed for the analysis server: packages that
+    open STEP files for it, registered under the 'ankusdrive_analysis.backends'
+    entry point. A backend that fails to load or cannot run here is listed with the
+    reason.
+
+    Returns {group, backends:[{name, entry_point, ok, version?, reason?}]}."""
+    return {"group": _backends.ENTRY_POINT_GROUP,
+            "backends": _backends.describe(_backends.discover())}
+
+
+# name -> (function, display title). Read-only and closed-world, like mcp_tools.TOOLS.
+OWN_TOOLS = {
+    "sidecar_check": (sidecar_check, "Sidecar Check"),
+    "sidecar_requirements": (sidecar_requirements, "Sidecar Requirements"),
+    "geometry_backends": (geometry_backends, "Geometry Backends"),
+}
+
+
+def all_tools() -> dict:
+    """Every tool this server serves: name -> (function, title)."""
+    dup = set(mcp_tools.TOOLS) & set(OWN_TOOLS)
+    if dup:
+        raise RuntimeError(f"tool defined twice: {sorted(dup)}")
+    return {**mcp_tools.TOOLS, **OWN_TOOLS}
+
+
+# --- the server ----------------------------------------------------------------------
+
+def _sdk():
+    """The server class and ToolError of whichever ``mcp`` SDK line is installed.
+
+    mcp 2.0 renamed ``mcp.server.fastmcp.FastMCP`` to ``mcp.server.mcpserver.MCPServer``
+    and left the old module raising ModuleNotFoundError (the ankusdrive #516 notes)."""
+    try:
+        from mcp.server.mcpserver import MCPServer as Server
+        from mcp.server.mcpserver.exceptions import ToolError
+    except ModuleNotFoundError:
+        from mcp.server.fastmcp import FastMCP as Server
+        from mcp.server.fastmcp.exceptions import ToolError
+    return Server, ToolError
+
+
+def _messages_reach_the_client(server, tool_error) -> None:
+    """Send a failed call's own message to the client on both SDK lines.
+
+    mcp 1.x reports any exception as ``Error executing tool <name>: <message>``; 2.x
+    does that only for a ToolError and sends the bare ``Error executing tool <name>``
+    for anything else, which leaves an agent nothing to fix. The tools here fail by
+    raising ValueError and the like, so the message is rebuilt as a ToolError."""
+    manager = server._tool_manager
+    original = manager.call_tool
+
+    @functools.wraps(original)
+    async def call_tool(name, arguments, context=None, *a, **kw):
+        try:
+            return await original(name, arguments, context, *a, **kw)
+        except Exception as exc:
+            if isinstance(exc, tool_error) and exc.__cause__ is None:
+                raise
+            if any(c.__name__ in ("MCPError", "McpError") for c in type(exc).__mro__):
+                raise
+            cause = exc.__cause__ if exc.__cause__ is not None else exc
+            if isinstance(cause, tool_error):
+                raise
+            text = str(cause) or type(cause).__name__
+            raise tool_error(f"Error executing tool {name}: {text}") from cause
+
+    manager.call_tool = call_tool
+
+
+def build_server():
+    """The MCP server, with every tool registered and annotated."""
+    from mcp.types import ToolAnnotations
+
+    Server, ToolError = _sdk()
+    server = Server(SERVER_NAME, instructions=INSTRUCTIONS)
+    for name, (fn, title) in all_tools().items():
+        server.tool(name=name)(fn)
+        tool = server._tool_manager._tools[name]
+        tool.title = title
+        tool.annotations = ToolAnnotations(title=title, readOnlyHint=True,
+                                           openWorldHint=False)
+    _messages_reach_the_client(server, ToolError)
+    return server
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="ankusdrive-analysis",
+        description="AnkusDrive's CAD-neutral engineering analysis (issue #573).")
+    sub = ap.add_subparsers(dest="command", required=True)
+    sub.add_parser("mcp", help="serve the analysis tools over MCP (stdio)")
+    sub.add_parser("version", help="print the package version")
+    sub.add_parser("tools", help="list the tools the MCP server serves")
+    args = ap.parse_args(argv)
+    if args.command == "version":
+        print(__version__)
+        return 0
+    if args.command == "tools":
+        for name, (_fn, title) in sorted(all_tools().items()):
+            print(f"{name:28} {title}")
+        return 0
+    build_server().run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

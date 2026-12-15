@@ -25,6 +25,15 @@ separately, so this file is the source and the release page is the copy.
 
 ### Added
 
+- `ankusdrive-analysis mcp`, an MCP server of its own for the analysis package, that
+  runs with no FreeCAD. It serves the 43 hand calculations and manufacturing checks
+  that need no geometry, with the names, parameters, descriptions and answers they
+  have in `ankusdrive`; `sidecar_check` and `sidecar_requirements` for the sidecar
+  format; and `geometry_backends`, which lists the packages that can open STEP files
+  for it, found through the `ankusdrive_analysis.backends` entry point. None ships
+  yet. `ankusdrive` itself is unchanged; a test holds each copied tool to the
+  `ankusdrive` one until the next step has `ankusdrive` register the copies instead.
+  (#573, step 4)
 - The analysis sidecar format, `ankusdrive.sidecar/1`, in `ankusdrive-analysis`: a
   JSON file beside a STEP export that names what STEP leaves out (materials per
   body, face regions, loads, constraints, requirements) and is locked to its STEP

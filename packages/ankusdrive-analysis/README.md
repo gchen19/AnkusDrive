@@ -15,6 +15,20 @@ format, and how its names bind to faces without guessing, is in
 [docs/SIDECAR.md](../../docs/SIDECAR.md); `examples/sidecar/` has a worked pair.
 `python -m ankusdrive_analysis.sidecar FILE` checks one.
 
+It has its own MCP server, `ankusdrive-analysis mcp` (or
+`python -m ankusdrive_analysis mcp`), which runs with no FreeCAD:
+
+- the 43 hand calculations and manufacturing checks that need no geometry
+  (`bolted_joint_check`, `fatigue_check`, `cost_estimate`, ...), with the same names,
+  parameters and answers as in `ankusdrive`;
+- `sidecar_check` and `sidecar_requirements`, which check a sidecar file and judge
+  results against its requirements;
+- `geometry_backends`, which lists the installed packages that can open STEP files
+  for it. None ships yet: the FreeCAD one, and the tools that open the STEP file
+  itself, come in the next step of the split.
+
+`ankusdrive-analysis tools` lists what it serves.
+
 The split is happening in steps; see
 [issue #573](https://github.com/gchen19/AnkusDrive/issues/573) for the plan. The
 package is not published yet, so from a clone install it next to AnkusDrive:

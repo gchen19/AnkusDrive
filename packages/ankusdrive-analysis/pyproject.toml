@@ -21,9 +21,17 @@ classifiers = [
     "Topic :: Scientific/Engineering",
 ]
 # numpy: topology.py imports it at module level (optics_design.py lazily).
+# mcp: `ankusdrive-analysis mcp` (#573 step 4); the same range ankusdrive serves on,
+#      both SDK lines (mcp_server._sdk picks the server class). Only mcp_server.py
+#      imports it, so the analysis modules still import without it (the FreeCAD
+#      worker's Python has no mcp).
 dependencies = [
     "numpy>=1.24",
+    "mcp>=1.10,<3",
 ]
+
+[project.scripts]
+ankusdrive-analysis = "ankusdrive_analysis.mcp_server:main"
 
 [project.urls]
 Repository = "https://github.com/gchen19/AnkusDrive"
