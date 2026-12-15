@@ -20,8 +20,8 @@ what keeps the two in step. Two tiers:
       - backend discovery: a good backend, a factory, a failed import, a missing
         method and a backend that cannot run are each reported, none hides another;
       - the sidecar tools on the worked example: a clean check, a changed STEP file,
-        a broken sidecar, and requirements (failed, passed, and unanswered never a
-        pass);
+        a broken sidecar, and requirements (failed, passed, unanswered never a pass,
+        and a value that is not a finite number refused in either row order);
       - the command line (``version``, ``tools``).
   * **live** (needs the ``mcp`` SDK; SKIPs without it) —
       - ``python -m ankusdrive_analysis mcp`` serves exactly those tools over stdio,
@@ -380,12 +380,16 @@ def test_sidecar_tools():
     assert r["passed"] is True and not r["failed"] and not r["unanswered"], r
     r = m.sidecar_requirements(str(side), [])
     assert r["passed"] is None and len(r["unanswered"]) == len(reqs), r
-    try:
-        m.sidecar_requirements(str(side), [{"value": 1}])
-    except ValueError as e:
-        assert "results[0]" in str(e)
-    else:
-        raise AssertionError("a result with no quantity was accepted")
+    good = dict(rows[0])
+    for bad in ({"value": 1}, {**good, "value": float("nan")}, {**good, "value": float("inf")},
+                {**good, "value": "120 MPa"}, {**good, "value": True}, {**good, "value": None}):
+        for order in ([bad, good], [good, bad]):
+            try:
+                m.sidecar_requirements(str(side), order)
+            except ValueError as e:
+                assert f"results[{order.index(bad)}]" in str(e), str(e)
+            else:
+                raise AssertionError(f"a result row {bad!r} was accepted")
 
 
 def test_own_tool_docstrings():

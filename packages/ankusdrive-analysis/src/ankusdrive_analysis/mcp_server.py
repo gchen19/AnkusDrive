@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import functools
+import math
 import sys
 from pathlib import Path
 
@@ -90,6 +91,13 @@ def sidecar_requirements(sidecar_path: str, results: list[dict]) -> dict:
     for i, row in enumerate(results):
         if not isinstance(row, dict) or "quantity" not in row or "value" not in row:
             raise ValueError(f"results[{i}] needs a quantity and a value, got {row!r}")
+        value = row["value"]
+        # A NaN would make the worst-of-several check depend on row order, a string
+        # fails deep inside the comparison, and True would count as 1.
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value)):
+            raise ValueError(f"results[{i}].value must be a finite number in the "
+                             f"quantity's unit, got {value!r}")
     rows = _sidecar.check_requirements(doc, results)
     failed = [r["id"] for r in rows if r["passed"] is False]
     unanswered = [r["id"] for r in rows if r["passed"] is None]
