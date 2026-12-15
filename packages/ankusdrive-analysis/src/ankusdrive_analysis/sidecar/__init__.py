@@ -4,7 +4,7 @@ A STEP file carries geometry and nothing about intent. A sidecar
 (format ``ankusdrive.sidecar/1``, JSON) names what an analysis needs and the STEP file
 leaves out: the material of each body, named sets of faces ("regions"), the loads and
 constraints applied to those regions, and the requirements the results are checked
-against. Any CAD tool can write one; docs/sidecar.md is the spec, ``schema.json`` beside
+against. Any CAD tool can write one; docs/SIDECAR.md is the spec, ``schema.json`` beside
 this file is its JSON Schema, and ``examples/sidecar/`` in this package's source tree has
 a worked pair.
 

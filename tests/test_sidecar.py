@@ -108,9 +108,16 @@ def test_schema():
     _check("every requirement quantity has exactly one unit",
            set(schema["$defs"]["requirement"]["properties"]["quantity"]["enum"])
            == set(S.QUANTITY_UNITS))
-    docs = re.findall(r"docs/[\w.-]+\.md", schema["description"])
+    have = set(os.listdir(REPO / "docs"))
+    docs = re.findall(r"docs/([\w.-]+\.md)", schema["description"])
     _check("every docs path the schema names exists, with its exact case",
-           docs and all(d.split("/")[1] in os.listdir(REPO / "docs") for d in docs), docs)
+           docs and all(d in have for d in docs), docs)
+    src = REPO / "packages" / "ankusdrive-analysis" / "src"
+    stale = [f"{p.relative_to(REPO)}: docs/{d}" for p in sorted(src.rglob("*.py"))
+             for d in re.findall(r"docs/([\w.-]+\.md)", p.read_text(encoding="utf-8"))
+             if d not in have]
+    _check("every docs path the package's code names exists, with its exact case",
+           not stale, stale)
     bad = copy.deepcopy(schema)
     bad["$defs"]["vec3"]["uniqueItems"] = True
     try:
