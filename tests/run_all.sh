@@ -68,6 +68,12 @@ echo "== Sidecar format ankusdrive.sidecar/1 (#573; live half needs freecadcmd) 
 python3 tests/test_sidecar.py
 
 echo
+echo "== Analysis MCP server: ankusdrive-analysis mcp serves the pure tools as ankusdrive does (#573) =="
+# Static parity runs anywhere; the live tier needs the mcp SDK and probes for an
+# interpreter that has it (#317), SKIPping only if none does.
+if [ -x "$VENV_PY" ]; then "$VENV_PY" tests/test_analysis_mcp.py; else python3 tests/test_analysis_mcp.py; fi
+
+echo
 echo "== Naming: the pre-rename name stays gone (#295; no FreeCAD) =="
 # Greps every tracked file and path for the old project name against a small,
 # self-validating allowlist. Cheap insurance against a pre-rename branch merging

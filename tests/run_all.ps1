@@ -157,6 +157,7 @@ $env:RUN_RELIABILITY = $savedRel
 Test-Module 'Static contracts (registry parity + docstrings + determinism coverage)' 'test_contracts.py'
 Test-Module 'Workspace (ankusdrive on top of ankusdrive-analysis)' 'test_workspace.py'
 Test-Module 'Sidecar format ankusdrive.sidecar/1 (live half needs freecadcmd)' 'test_sidecar.py'
+Test-Module 'Analysis MCP server: pure tools served as ankusdrive serves them (#573)' 'test_analysis_mcp.py'
 # Builds a wheel + sdist into a temp dir and asserts every runtime corpus is inside
 # (#234, #249). Cross-platform: it shells out to the SAME interpreter it runs under,
 # needs no FreeCAD, and SKIPs cleanly if that interpreter has no build backend.

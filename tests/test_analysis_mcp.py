@@ -1,0 +1,561 @@
+"""The analysis package's own MCP server, ``ankusdrive-analysis mcp`` (#573, step 4).
+
+``ankusdrive_analysis.mcp_tools`` holds copies of 43 ``ankusdrive`` tools (the hand
+calculations and manufacturing checks whose worker handler is one call into the
+analysis package), which the analysis server runs in-process with no FreeCAD. Until
+step 5 makes ``ankusdrive`` register those copies instead of its own, this file is
+what keeps the two in step. Two tiers:
+
+  * **static** (stdlib; runs everywhere, fast-checks included) —
+      - every copy has the ankusdrive tool's name, parameters, annotations, defaults,
+        return annotation and docstring, and the same body with ``_call("name", ...)``
+        replaced by the analysis function the worker's handler calls;
+      - ``TARGETS`` names that function, and it exists;
+      - every ankusdrive hand-calc or manufacturing tool whose handler is one such
+        call is copied, so a new one cannot be left off the analysis server;
+      - titles match ankusdrive's, and every tool is read-only and closed-world there;
+      - the server's own modules import neither FreeCAD nor ankusdrive, and the
+        server module imports with numpy, mcp, pydantic, FreeCAD and ankusdrive all
+        blocked;
+      - backend discovery: a good backend, a factory, a failed import, a missing
+        method and a backend that cannot run are each reported, none hides another;
+      - the sidecar tools on the worked example: a clean check, a changed STEP file,
+        a broken sidecar, and requirements (failed, passed, and unanswered never a
+        pass);
+      - the command line (``version``, ``tools``).
+  * **live** (needs the ``mcp`` SDK; SKIPs without it) —
+      - ``python -m ankusdrive_analysis mcp`` serves exactly those tools over stdio,
+        each titled and read-only, inside its tools/list budget;
+      - each copied tool's description and input schema there equal what
+        ``ankusdrive mcp`` serves for it, less ankusdrive's per-call ``workspace``;
+      - a call returns what the analysis function returns, a bad call returns the
+        function's own error message, and the sidecar check runs end to end.
+
+Run:  python3 tests/test_analysis_mcp.py
+"""
+import ast
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+MEMBER_SRC = REPO / "packages" / "ankusdrive-analysis" / "src"
+PKG = MEMBER_SRC / "ankusdrive_analysis"
+MCP_TOOLS = PKG / "mcp_tools.py"
+SERVER = PKG / "mcp_server.py"
+HOST_SERVER = REPO / "ankusdrive" / "mcp_server.py"
+WORKER = REPO / "ankusdrive" / "worker.py"
+EXAMPLE = REPO / "packages" / "ankusdrive-analysis" / "examples" / "sidecar"
+
+sys.path.insert(0, str(MEMBER_SRC))
+sys.path.insert(0, str(REPO / "tests"))      # the shared _mcp_python helper
+
+# What the analysis server's whole tools/list may cost, in JSON characters (the unit
+# test_toolsets_budget.py uses). Measured at 80,824 for 46 tools on 2026-12-15.
+BUDGET_CHARS = 90_000
+
+SERVED_FAMILIES = ("hand_calcs", "manufacturing")
+
+
+# --- parsing (no imports of the code under test) ------------------------------------
+
+def _tree(path):
+    return ast.parse(path.read_text(encoding="utf-8"))
+
+
+def _host_tools():
+    """{name: FunctionDef} for every @mcp.tool() in ankusdrive/mcp_server.py."""
+    return {n.name: n for n in _tree(HOST_SERVER).body
+            if isinstance(n, ast.FunctionDef)
+            and any(ast.unparse(d) == "mcp.tool()" for d in n.decorator_list)}
+
+
+def _literal_dict(path, name):
+    for node in _tree(path).body:
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == name
+                                                for t in node.targets):
+            return node.value
+    raise AssertionError(f"{path.name} has no {name} = {{...}}")
+
+
+def _copies():
+    """{name: FunctionDef} for each tool in mcp_tools.TOOLS, plus TOOLS' titles."""
+    funcs = {n.name: n for n in _tree(MCP_TOOLS).body if isinstance(n, ast.FunctionDef)}
+    table = _literal_dict(MCP_TOOLS, "TOOLS")
+    out, titles = {}, {}
+    for k, v in zip(table.keys, table.values):
+        name = k.value
+        fn, title = v.elts
+        assert fn.id == name, f"TOOLS[{name!r}] points at {fn.id}"
+        out[name] = funcs[name]
+        titles[name] = title.value
+    return out, titles
+
+
+def _targets():
+    table = _literal_dict(MCP_TOOLS, "TARGETS")
+    return {k.value: tuple(e.value for e in v.elts) for k, v in zip(table.keys, table.values)}
+
+
+def _splat_handlers():
+    """{handler name: (module, function)} for worker handlers whose whole body (past
+    the docstring) is one import from the analysis package and one call that splats
+    the request into a function of it."""
+    out = {}
+    for node in _tree(WORKER).body:
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        names = [d.args[0].value for d in node.decorator_list
+                 if isinstance(d, ast.Call) and getattr(d.func, "id", "") == "handler"
+                 and d.args and isinstance(d.args[0], ast.Constant)]
+        if not names:
+            continue
+        body = [b for b in node.body
+                if not (isinstance(b, ast.Expr) and isinstance(b.value, ast.Constant))]
+        if len(body) != 2:
+            continue
+        imp, ret = body
+        if not (isinstance(imp, ast.ImportFrom) and len(imp.names) == 1
+                and imp.module in ("ankusdrive.analysis", "ankusdrive_analysis")):
+            continue
+        if not (isinstance(ret, ast.Return) and isinstance(ret.value, ast.Call)
+                and isinstance(ret.value.func, ast.Attribute)):
+            continue
+        call, pname = ret.value, node.args.args[0].arg
+        alias = imp.names[0].asname or imp.names[0].name
+        if (call.args or len(call.keywords) != 1 or call.keywords[0].arg is not None
+                or getattr(call.keywords[0].value, "id", None) != pname
+                or getattr(call.func.value, "id", None) != alias):
+            continue
+        for n in names:
+            out[n] = (imp.names[0].name, call.func.attr)
+    return out
+
+
+def _families():
+    """ankusdrive.toolsets.FAMILIES, read without importing ankusdrive."""
+    src = (REPO / "ankusdrive" / "toolsets.py").read_text(encoding="utf-8")
+    for node in ast.parse(src).body:
+        # FAMILIES: dict = {"core": """...""", ...}, split into frozensets afterwards
+        if (isinstance(node, ast.AnnAssign) and getattr(node.target, "id", None) == "FAMILIES"
+                and isinstance(node.value, ast.Dict)):
+            return {k.value: set(v.value.split())
+                    for k, v in zip(node.value.keys, node.value.values)}
+    raise AssertionError("ankusdrive/toolsets.py has no FAMILIES")
+
+
+def _host_annotations():
+    """ankusdrive.tool_annotations, run from its source (it imports nothing)."""
+    ns = {"__name__": "tool_annotations_probe"}
+    exec(compile((REPO / "ankusdrive" / "tool_annotations.py").read_text(encoding="utf-8"),
+                 "tool_annotations.py", "exec"), ns)
+    return ns
+
+
+def _body_with_calls_mapped(fn, name, target):
+    """The statements after the docstring, with ``_call("name", ...)`` rewritten to
+    ``module.function(...)``, as an ast dump."""
+    module, function = target
+
+    class Map(ast.NodeTransformer):
+        def visit_Call(self, node):
+            self.generic_visit(node)
+            if (getattr(node.func, "id", None) == "_call" and node.args
+                    and isinstance(node.args[0], ast.Constant) and node.args[0].value == name):
+                node.func = ast.Attribute(value=ast.Name(id=module, ctx=ast.Load()),
+                                          attr=function, ctx=ast.Load())
+                node.args = node.args[1:]
+            return node
+
+    body = ast.Module(body=[Map().visit(s) for s in fn.body[1:]], type_ignores=[])
+    return ast.dump(body, include_attributes=False)
+
+
+def _signature(fn):
+    a = fn.args
+    return {
+        "args": [(x.arg, ast.unparse(x.annotation) if x.annotation else None) for x in a.args],
+        "defaults": [ast.unparse(d) for d in a.defaults],
+        "posonly": [x.arg for x in a.posonlyargs],
+        "kwonly": [(x.arg, ast.unparse(x.annotation) if x.annotation else None)
+                   for x in a.kwonlyargs],
+        "kw_defaults": [ast.unparse(d) if d else None for d in a.kw_defaults],
+        "vararg": a.vararg and a.vararg.arg, "kwarg": a.kwarg and a.kwarg.arg,
+        "returns": ast.unparse(fn.returns) if fn.returns else None,
+    }
+
+
+# --- static tier --------------------------------------------------------------------
+
+def test_copies_match_ankusdrive():
+    host = _host_tools()
+    copies, _ = _copies()
+    targets = _targets()
+    assert len(copies) >= 40, f"only {len(copies)} copied tools parsed"
+    assert set(targets) == set(copies), f"TARGETS and TOOLS differ: {sorted(set(targets) ^ set(copies))}"
+    for name, copy in copies.items():
+        assert name in host, f"{name}: no ankusdrive tool of that name"
+        orig = host[name]
+        assert _signature(copy) == _signature(orig), (
+            f"{name}: parameters differ from ankusdrive's\n  ours:   {_signature(copy)}\n"
+            f"  theirs: {_signature(orig)}")
+        assert ast.get_docstring(copy, clean=False) == ast.get_docstring(orig, clean=False), \
+            f"{name}: docstring differs from ankusdrive's"
+        ours = ast.dump(ast.Module(body=copy.body[1:], type_ignores=[]), include_attributes=False)
+        theirs = _body_with_calls_mapped(orig, name, targets[name])
+        assert ours == theirs, (
+            f"{name}: body differs from ankusdrive's (with _call({name!r}, ...) read as "
+            f"{'.'.join(targets[name])}(...))")
+
+
+def test_targets_are_what_the_worker_calls():
+    handlers = _splat_handlers()
+    for name, (module, function) in _targets().items():
+        assert handlers.get(name) == (module, function), (
+            f"{name}: ankusdrive's worker handler calls {handlers.get(name)}, "
+            f"the analysis server calls {(module, function)}")
+        src = PKG / f"{module}.py"
+        assert src.is_file(), f"{name}: no module {src}"
+        defs = {n.name for n in _tree(src).body if isinstance(n, ast.FunctionDef)}
+        assert function in defs, f"{name}: {module}.py defines no {function}"
+
+
+def test_every_pure_tool_is_served():
+    """A hand-calc or manufacturing tool whose worker handler is one call into the
+    analysis package runs fine without FreeCAD, so the analysis server must serve it.
+    Copy the new tool into mcp_tools.py (signature, docstring, body; the call to
+    _call becomes the analysis function) and add it to TOOLS and TARGETS."""
+    fams = _families()
+    host = _host_tools()
+    handlers = _splat_handlers()
+    copies, _ = _copies()
+    want = set()
+    for fam in SERVED_FAMILIES:
+        for name in fams[fam]:
+            fn = host.get(name)
+            if fn is None or name not in handlers:
+                continue
+            calls = [n for n in ast.walk(fn)
+                     if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "_call"]
+            if len(calls) == 1 and calls[0].args and getattr(calls[0].args[0], "value", None) == name:
+                want.add(name)
+    missing = sorted(want - set(copies))
+    assert not missing, f"pure tools the analysis server does not serve: {missing}"
+    stray = sorted(set(copies) - want)
+    assert not stray, f"served tools that are not pure {SERVED_FAMILIES} tools: {stray}"
+
+
+def test_titles_and_hints_match_ankusdrive():
+    ta = _host_annotations()
+    _, titles = _copies()
+    for name, title in titles.items():
+        assert title == ta["title_for"](name), f"{name}: title {title!r}, ankusdrive {ta['title_for'](name)!r}"
+        assert ta["hints_for"](name) == {"readOnlyHint": True, "openWorldHint": False}, \
+            f"{name}: ankusdrive does not class it read-only and closed-world"
+
+
+def test_server_modules_import_no_cad():
+    for path in (MCP_TOOLS, SERVER, PKG / "backends.py", PKG / "__main__.py"):
+        for node in ast.walk(_tree(path)):
+            mods = []
+            if isinstance(node, ast.Import):
+                mods = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                mods = [node.module or ""]
+            for m in mods:
+                top = m.split(".")[0]
+                assert top not in ("FreeCAD", "FreeCADGui", "Part", "ankusdrive"), \
+                    f"{path.name} imports {m}"
+    probe = r'''
+import sys
+class Block:
+    def find_spec(self, name, path=None, target=None):
+        if name.split(".")[0] in ("numpy", "mcp", "pydantic", "FreeCAD", "Part", "ankusdrive"):
+            raise ImportError("blocked " + name)
+sys.meta_path.insert(0, Block())
+import ankusdrive_analysis.mcp_server as m
+print("TOOLS", len(m.all_tools()))
+'''
+    env = {**os.environ, "PYTHONPATH": str(MEMBER_SRC)}
+    out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True,
+                         timeout=120, env=env, cwd=tempfile.gettempdir())
+    assert out.returncode == 0 and "TOOLS " in out.stdout, out.stdout + out.stderr
+
+
+class _EP:
+    """Enough of importlib.metadata.EntryPoint for discover()."""
+    def __init__(self, name, value, obj=None, exc=None):
+        self.name, self.value, self._obj, self._exc = name, value, obj, exc
+
+    def load(self):
+        if self._exc:
+            raise self._exc
+        return self._obj
+
+
+def _fake_backend(ok=True, drop=None):
+    methods = {m: (lambda self, *a, **k: None) for m in (
+        "open_step", "solids", "faces", "mass_properties", "clearance", "interference",
+        "dfm_descriptors", "fem_solve", "close")}
+    methods["status"] = (lambda self: {"ok": True, "version": "1.1.3"} if ok
+                         else {"ok": False, "reason": "freecadcmd not found"})
+    methods["name"] = "fake"
+    if drop:
+        methods.pop(drop)
+    return type("Fake", (), methods)
+
+
+def test_backend_discovery():
+    from ankusdrive_analysis import backends
+    good = _fake_backend()
+    rows = backends.discover([
+        _EP("zz_class", "pkg:Good", good),
+        _EP("factory", "pkg:make", lambda: good()),
+        _EP("instance", "pkg:inst", good()),
+        _EP("broken", "pkg:Broken", exc=ImportError("no module named pkg")),
+        _EP("partial", "pkg:Partial", _fake_backend(drop="faces")),
+        _EP("offline", "pkg:Offline", _fake_backend(ok=False)),
+    ])
+    by = {r["name"]: r for r in rows}
+    assert [r["name"] for r in rows] == sorted(by), "rows are not in name order"
+    for name in ("zz_class", "factory", "instance"):
+        assert by[name]["ok"] and isinstance(by[name]["backend"], backends.GeometryBackend), by[name]
+        assert by[name]["version"] == "1.1.3"
+    assert not by["broken"]["ok"] and "ImportError" in by["broken"]["reason"]
+    assert not by["partial"]["ok"] and "missing faces" in by["partial"]["reason"]
+    assert not by["offline"]["ok"] and by["offline"]["reason"] == "freecadcmd not found"
+    plain = backends.describe(rows)
+    assert all("backend" not in r for r in plain)
+    json.dumps(plain)                                 # a tool result must serialize
+    assert backends.discover([]) == []
+
+
+def test_sidecar_tools():
+    from ankusdrive_analysis import mcp_server as m
+    side = EXAMPLE / "cantilever_block.sidecar.json"
+    r = m.sidecar_check(str(side))
+    assert r["ok"] and r["step_checked"] and r["problems"] == [], r
+    assert r["bodies"] == ["block"] and "tip" in r["regions"], r
+    json.dumps(r)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        shutil.copy(side, tmp / side.name)
+        (tmp / "cantilever_block.step").write_bytes(
+            (EXAMPLE / "cantilever_block.step").read_bytes() + b"\n")
+        r = m.sidecar_check(str(tmp / side.name))
+        assert not r["ok"] and r["problems"][0]["path"] == "/geometry/sha256", r
+        r = m.sidecar_check(str(tmp / side.name), check_step=False)
+        assert r["ok"] and not r["step_checked"], r
+        doc = json.loads(side.read_text(encoding="utf-8"))
+        del doc["regions"]
+        (tmp / "bad.json").write_text(json.dumps(doc), encoding="utf-8")
+        r = m.sidecar_check(str(tmp / "bad.json"))
+        assert not r["ok"] and r["problems"] and "bodies" not in r, r
+    doc = json.loads(side.read_text(encoding="utf-8"))
+    reqs = doc["requirements"]
+    first, rest = reqs[0], reqs[1:]
+    over = {"quantity": first["quantity"], "value": first["limit"] * 2 if first["comparison"] == "<="
+            else first["limit"] / 2}
+    for k in ("region", "body", "load_case"):
+        if k in first:
+            over[k] = first[k]
+    r = m.sidecar_requirements(str(side), [over])
+    assert r["passed"] is False and r["failed"] == [first["id"]], r
+    assert set(r["unanswered"]) == {q["id"] for q in rest}, r
+    rows = []
+    for q in reqs:
+        row = {"quantity": q["quantity"], "value": q["limit"]}
+        for k in ("region", "body", "load_case"):
+            if k in q:
+                row[k] = q[k]
+        rows.append(row)
+    r = m.sidecar_requirements(str(side), rows)
+    assert r["passed"] is True and not r["failed"] and not r["unanswered"], r
+    r = m.sidecar_requirements(str(side), [])
+    assert r["passed"] is None and len(r["unanswered"]) == len(reqs), r
+    try:
+        m.sidecar_requirements(str(side), [{"value": 1}])
+    except ValueError as e:
+        assert "results[0]" in str(e)
+    else:
+        raise AssertionError("a result with no quantity was accepted")
+
+
+def test_own_tool_docstrings():
+    from ankusdrive_analysis import mcp_server as m
+    for name, (fn, title) in m.OWN_TOOLS.items():
+        doc = fn.__doc__ or ""
+        assert "Returns" in doc and len(doc) > 120, f"{name}: docstring has no Returns"
+        assert title and title[0].isupper(), name
+
+
+def test_command_line():
+    env = {**os.environ, "PYTHONPATH": str(MEMBER_SRC)}
+    ver = (PKG / "__init__.py").read_text(encoding="utf-8")
+    out = subprocess.run([sys.executable, "-m", "ankusdrive_analysis", "version"],
+                         capture_output=True, text=True, timeout=60, env=env)
+    assert out.returncode == 0 and f'"{out.stdout.strip()}"' in ver, out.stdout + out.stderr
+    out = subprocess.run([sys.executable, "-m", "ankusdrive_analysis", "tools"],
+                         capture_output=True, text=True, timeout=60, env=env)
+    names = [ln.split()[0] for ln in out.stdout.splitlines() if ln.strip()]
+    copies, _ = _copies()
+    assert out.returncode == 0 and set(copies) | {"sidecar_check"} <= set(names), out.stderr
+    pyproject = (REPO / "packages" / "ankusdrive-analysis" / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'ankusdrive-analysis = "ankusdrive_analysis.mcp_server:main"' in pyproject
+
+
+# --- live tier (mcp) ----------------------------------------------------------------
+
+def _serve(argv, env_extra=None):
+    """tools/list from a stdio MCP server, plus a function to call tools on it."""
+    env = {**os.environ, **(env_extra or {})}
+    p = subprocess.Popen(argv, cwd=REPO, env=env, stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+    ids = iter(range(1, 10_000))
+
+    def rpc(method, params):
+        i = next(ids)
+        p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": i, "method": method,
+                                  "params": params}) + "\n")
+        p.stdin.flush()
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            line = p.stdout.readline()
+            if not line:
+                raise RuntimeError(f"server exited before answering {method}")
+            msg = json.loads(line)
+            if msg.get("id") == i:
+                if "error" in msg:
+                    raise RuntimeError(f"{method}: {msg['error']}")
+                return msg["result"]
+        raise TimeoutError(method)
+
+    rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                       "clientInfo": {"name": "test_analysis_mcp", "version": "1"}})
+    p.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+    p.stdin.flush()
+    tools = rpc("tools/list", {})["tools"]
+    return p, tools, lambda name, args: rpc("tools/call", {"name": name, "arguments": args})
+
+
+def _stop(p):
+    p.stdin.close()
+    try:
+        p.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        p.kill()
+
+
+def _analysis_env():
+    return {"PYTHONPATH": os.pathsep.join([str(MEMBER_SRC), os.environ.get("PYTHONPATH", "")])}
+
+
+def test_live_tools_list_and_calls():
+    from ankusdrive_analysis import mcp_server as m
+    from ankusdrive_analysis import machine_elements
+    p, tools, call = _serve([sys.executable, "-m", "ankusdrive_analysis", "mcp"], _analysis_env())
+    try:
+        names = {t["name"] for t in tools}
+        assert names == set(m.all_tools()), f"served {sorted(names ^ set(m.all_tools()))}"
+        for t in tools:
+            ann = t.get("annotations") or {}
+            assert ann.get("readOnlyHint") is True and ann.get("openWorldHint") is False, t["name"]
+            assert t.get("title") == m.all_tools()[t["name"]][1], t["name"]
+            assert "workspace" not in t["inputSchema"].get("properties", {}), t["name"]
+        chars = len(json.dumps(tools))
+        print(f"    analysis server: {len(tools)} tools, {chars} chars (~{chars // 4} tokens), "
+              f"budget {BUDGET_CHARS}")
+        assert chars <= BUDGET_CHARS, f"tools/list is {chars} chars, over {BUDGET_CHARS}"
+
+        args = {"bolt_size": "M8", "property_class": "8.8", "torque_nm": 25}
+        res = call("bolted_joint_check", args)
+        assert not res.get("isError") and not res.get("is_error"), res
+        got = res.get("structuredContent")
+        if got is None:
+            got = json.loads(res["content"][0]["text"])
+        got = got.get("result", got) if isinstance(got, dict) and set(got) == {"result"} else got
+        want = machine_elements.bolted_joint_check(
+            bolt_size="M8", property_class="8.8", torque_nm=25)
+        assert json.loads(json.dumps(want)) == got, (got, want)
+
+        res = call("bolted_joint_check", {"bolt_size": "M8"})       # no torque, no preload
+        assert res.get("isError") or res.get("is_error"), res
+        text = res["content"][0]["text"]
+        try:
+            machine_elements.bolted_joint_check(bolt_size="M8")
+        except Exception as e:
+            assert str(e) in text, f"the error lost its message: {text!r} vs {e}"
+        else:
+            raise AssertionError("bolted_joint_check(bolt_size='M8') did not raise")
+
+        res = call("sidecar_check", {"sidecar_path": str(EXAMPLE / "cantilever_block.sidecar.json")})
+        body = res.get("structuredContent") or json.loads(res["content"][0]["text"])
+        assert body.get("ok") is True, body
+    finally:
+        _stop(p)
+
+
+def test_live_schemas_match_ankusdrive():
+    """What a client sees for each copied tool is what ankusdrive mcp shows for it,
+    less the per-call workspace argument that only ankusdrive has."""
+    copies, _ = _copies()
+    p, ours, _call_a = _serve([sys.executable, "-m", "ankusdrive_analysis", "mcp"], _analysis_env())
+    _stop(p)
+    env = {"ANKUSDRIVE_TOOLSETS": "all", "ANKUSDRIVE_ALLOW_RUN_SCRIPT": "false",
+           "ANKUSDRIVE_CONFIG": str(REPO / "tests" / "no-such-config.toml")}
+    p, theirs, _call_h = _serve([sys.executable, "-m", "ankusdrive", "mcp"], env)
+    _stop(p)
+    ours = {t["name"]: t for t in ours}
+    theirs = {t["name"]: t for t in theirs}
+    for name in copies:
+        a, h = ours[name], json.loads(json.dumps(theirs[name]))
+        h["inputSchema"].get("properties", {}).pop("workspace", None)
+        if "workspace" in h["inputSchema"].get("required", []):
+            h["inputSchema"]["required"].remove("workspace")
+        for key in ("description", "inputSchema", "title", "outputSchema"):
+            assert a.get(key) == h.get(key), (
+                f"{name}: {key} differs from ankusdrive's\n  ours:   {json.dumps(a.get(key))[:300]}"
+                f"\n  theirs: {json.dumps(h.get(key))[:300]}")
+
+
+# --- runner -------------------------------------------------------------------------
+
+STATIC = [test_copies_match_ankusdrive, test_targets_are_what_the_worker_calls,
+          test_every_pure_tool_is_served, test_titles_and_hints_match_ankusdrive,
+          test_server_modules_import_no_cad, test_backend_discovery, test_sidecar_tools,
+          test_own_tool_docstrings, test_command_line]
+LIVE = [test_live_tools_list_and_calls, test_live_schemas_match_ankusdrive]
+
+
+def main():
+    from _mcp_python import HOST_DEPS, ensure_mcp_interpreter, mcp_skip_reason
+    # The live tier needs mcp and ankusdrive's host deps (its server is compared
+    # against); re-exec into an interpreter that has them, or SKIP that tier.
+    ensure_mcp_interpreter(__file__, needs=HOST_DEPS)
+    have_mcp = all(importlib.util.find_spec(m) is not None for m in HOST_DEPS)
+    failures = []
+    for fn in STATIC + (LIVE if have_mcp else []):
+        t0 = time.time()
+        try:
+            fn()
+            print(f"  PASS {fn.__name__} ({time.time() - t0:.1f}s)")
+        except Exception:
+            failures.append(fn.__name__)
+            print(f"  FAIL {fn.__name__}")
+            traceback.print_exc()
+    if not have_mcp:
+        print(f"  SKIP live tier ({', '.join(f.__name__ for f in LIVE)}) — {mcp_skip_reason()}")
+    print(f"{len(STATIC) + (len(LIVE) if have_mcp else 0) - len(failures)} passed, "
+          f"{len(failures)} failed")
+    sys.exit(1 if failures else 0)
+
+
+if __name__ == "__main__":
+    main()
