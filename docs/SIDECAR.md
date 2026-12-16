@@ -34,6 +34,11 @@ holds one object per body, named after it, at the file's own coordinates, and th
 reply gives each body's handle and each region's faces as `{handle, tag, face}`
 refs. In the FEM tools, `{"region": "<name>"}` stands for every face of that region
 (for example `fem_add_constraint(kind="fixed", refs=[{"region": "root"}])`).
+Each face is found again by its tag on the body's current shape, as a tag ref is,
+so an edit that renumbers the faces keeps the region on its own faces, and one that
+removes a face makes the region an error instead of moving it. The journal records
+the STEP file as well as the sidecar, with both hashes, and a replay lists both as
+prerequisites.
 
 FreeCAD's STEP reader does not report STEP entity ids, so through FreeCAD a listed
 face binds by its fingerprint alone, and the `step_id` entries are not compared. A

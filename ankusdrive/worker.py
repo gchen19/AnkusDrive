@@ -3632,9 +3632,10 @@ def _h_open_document(p):
 # --- STEP + sidecar (#573, step 5) -------------------------------------------------
 
 # FreeCAD document name -> what step_open bound in it: {"sidecar", "bodies":
-# {body id: object Name}, "regions": {name: [(object Name, "FaceN"), ...]}}. Region
-# refs (`{"region": name}` in an FEM constraint) resolve through it; close_document
-# drops it and a rolled-back call restores it (_state_snapshot).
+# {body id: object Name}, "regions": {name: [(body handle, object Name, face tag,
+# "FaceN"), ...]}}. Region refs (`{"region": name}` in an FEM constraint) resolve each
+# face's tag against the body's live shape, as tag refs do; close_document drops the
+# binding and a rolled-back call restores it (_state_snapshot).
 _sidecar_bindings = {}
 
 
@@ -3742,7 +3743,8 @@ def _h_step_open(p):
         for key in r["faces"]:
             bid, face, tag = where[key]
             refs.append({"handle": out_bodies[bid]["handle"], "tag": tag, "face": face})
-        bound[name] = [(objs[where[k][0]].Name, where[k][1]) for k in r["faces"]]
+        bound[name] = [(out_bodies[where[k][0]]["handle"], objs[where[k][0]].Name,
+                        where[k][2], where[k][1]) for k in r["faces"]]
         out_regions[name] = {"faces": refs, "bound_by": r["bound_by"]}
     _sidecar_bindings[doc.Name] = {
         "sidecar": path, "bodies": {bid: o.Name for bid, o in objs.items()},
@@ -3766,12 +3768,27 @@ def _region_refs(name):
         raise KeyError(f"no region {name!r} in {os.path.basename(binding['sidecar'])}; "
                        f"it has {sorted(binding['regions'])}")
     out = []
-    for obj_name, face in binding["regions"][name]:
+    for handle, obj_name, tag, face in binding["regions"][name]:
         obj = doc.getObject(obj_name)
         if obj is None:
             raise KeyError(f"region {name!r}: body object {obj_name!r} is gone from "
                            f"{doc.Name!r}")
-        out.append((obj, face))
+        # Resolve by tag against the live shape, as a tag ref does, so an edit that
+        # renumbers the faces can't move the region onto another face unnoticed.
+        try:
+            out.append((obj, _h_resolve_face({"handle": handle, "tag": tag})["index"]))
+        except KeyError:
+            raise KeyError(f"region {name!r}: face {face} of {obj.Label!r} (tag {tag}) "
+                           "is no longer on the body's shape") from None
+        except RuntimeError:
+            # Two faces share the tag. The face step_open bound still counts if it
+            # carries the tag; otherwise the region is ambiguous.
+            idx = int(face[4:]) - 1
+            faces = obj.Shape.Faces
+            if not (0 <= idx < len(faces)
+                    and f"f_{_hash_sig(_face_signature(faces[idx]))}" == tag):
+                raise
+            out.append((obj, face))
     return out
 
 

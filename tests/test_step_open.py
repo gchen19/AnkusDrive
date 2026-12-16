@@ -71,6 +71,25 @@ def _face(w, handle, tag):
     return next((f for f in w.call("list_faces", handle=handle) if f["tag"] == tag), None)
 
 
+# run_script bodies that change body a's Shape in place (``obj`` is the object)
+_REVERSED_FACES = ("s = obj.Shape\n"
+                   "obj.Shape = Part.Solid(Part.Shell(list(reversed(s.Faces))))\n")
+_SHORTER = "obj.Shape = Part.makeBox(20, 10, 10, App.Vector(5, 0, 0))\n"
+
+
+def _set_shape(w, obj_name, body):
+    code = ("import Part\nobj = App.ActiveDocument.getObject(%r)\n" % obj_name) + body \
+        + "App.ActiveDocument.recompute()\n__result__ = len(obj.Shape.Faces)\n"
+    return w.call("run_script", code=code, auto_register=False)
+
+
+def _face_centroid(w, obj_name, face):
+    code = ("f = App.ActiveDocument.getObject(%r).Shape.getElement(%r)\n"
+            "c = f.CenterOfMass\n__result__ = [c.x, c.y, c.z]\n" % (obj_name, face))
+    out = w.call("run_script", code=code, auto_register=False)
+    return out.get("result", out) if isinstance(out, dict) else out
+
+
 def test_example_sidecar_opens_and_binds():
     print("test_example_sidecar_opens_and_binds")
     with Worker() as w:
@@ -231,6 +250,28 @@ def test_two_bodies_and_refusals():
                        gap["status"] == "clear"
                        and abs(gap["clearance_mm"] - 20.0) < 1e-6, gap)
 
+                # A region follows its face's tag, as a tag ref does: renumber a's faces
+                # and {"region": "a_end"} still lands on the end face; take that face
+                # away and the region is refused rather than moved to another face.
+                an = w.call("fem_new_analysis", name="Analysis")["handle"]
+                _set_shape(w, a["name"], _REVERSED_FACES)
+                c = w.call("fem_add_constraint", analysis=an, kind="fixed",
+                           refs=[{"region": "a_end"}], name="AfterRenumber")
+                got = _refs_of(w, c["name"])
+                face = got[0][1][0] if len(got) == 1 and len(got[0][1]) == 1 else None
+                centroid = _face_centroid(w, a["name"], face) if face else None
+                _check("after the faces are renumbered, a_end is still the end face",
+                       centroid is not None and _close(centroid, [0.0, 5.0, 5.0], 1e-6),
+                       (got, centroid))
+                _set_shape(w, a["name"], _SHORTER)
+                try:
+                    w.call("fem_add_constraint", analysis=an, kind="fixed",
+                           refs=[{"region": "a_end"}])
+                    _check("a region whose face is gone is refused", False, "no error")
+                except WorkerError as e:
+                    _check("a region whose face is gone is refused",
+                           "a_end" in str(e) and "no longer" in str(e), str(e))
+
             def bad_volume(d):
                 d["geometry"]["bodies"][0]["volume_mm3"] = 2100.0
 
@@ -274,10 +315,13 @@ def test_two_bodies_and_refusals():
             _check("check_step=false opens the changed file", r.get("ok") is True
                    and r.get("step_checked") is False, r)
 
-            # close_document forgets the binding
+            # close_document forgets the binding: a new document under the closed
+            # one's name must not inherit its regions
             if r.get("ok"):
                 w.call("close_document", name=r["doc"])
-                w.call("new_document", name="Plain")
+                reopened = w.call("new_document", name=r["doc"])
+                _check("the new document reuses the closed one's name",
+                       reopened.get("name", reopened.get("doc")) == r["doc"], reopened)
                 w.call("add_primitive", kind="box", w=10, d=10, h=10)
                 an = w.call("fem_new_analysis", name="Analysis")["handle"]
                 try:

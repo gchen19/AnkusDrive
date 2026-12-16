@@ -257,7 +257,18 @@ def _inputs_of(tool: str, kwargs: dict) -> list:
         value = kwargs.get(key)
         if isinstance(value, str) and value:
             out.append((key, value))
+    if tool == "step_open":
+        # the STEP file the sidecar names: with check_step=false the sidecar alone
+        # doesn't pin the geometry, so it is hashed too, and replay lists it
+        try:
+            from ankusdrive import provenance
+            step = provenance.sidecar_step_file(kwargs.get("sidecar_path"))
+        except Exception:
+            step = None
+        if step:
+            out.append(("geometry.file", step))
     return out
+
 
 
 def input_files(tool: str, kwargs: dict) -> list:

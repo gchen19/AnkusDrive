@@ -783,6 +783,17 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
                     if f.get("path") == v and f.get("sha256"):
                         input_sha[rel] = f["sha256"]
                         break
+        # a file the call reads that no argument names: the STEP file step_open's
+        # sidecar points at (journal input_files arg "geometry.file")
+        for f in e.get("input_files") or []:
+            v = f.get("path")
+            if f.get("arg") != "geometry.file" or not isinstance(v, str) or v in written:
+                continue
+            rel = "/".join(paths.rel(v))
+            if rel not in prerequisites:
+                prerequisites.append(rel)
+                if f.get("sha256"):
+                    input_sha[rel] = f["sha256"]
 
     # 5. emit --------------------------------------------------------------------------
     names: dict[str, str] = {}                  # linked value -> variable
