@@ -334,7 +334,8 @@ _EXPECT_KEY = ("ok", "pass", "fidelity", "basis", "correlation", "solver", "stat
 # slice); the solver also WRITES its output into a case dir, but what matters for a
 # replay is that the deck has to be there first (#437).
 _INPUT_PARAMS = {"registry", "manifest", "manifest_path", "input", "source", "src", "file",
-                 "lockfile", "case_dir", "cooling_case_dir", "sif", "stl_path"}
+                 "lockfile", "case_dir", "cooling_case_dir", "sif", "stl_path",
+                 "sidecar_path"}
 _RESERVED = {"s", "sys", "Path", "Session", "WORKDIR"}
 
 

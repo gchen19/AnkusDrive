@@ -25,6 +25,12 @@ separately, so this file is the source and the release page is the copy.
 
 ### Added
 
+- `step_open`: open a STEP file with its `ankusdrive.sidecar/1` sidecar. It checks the
+  file's hash, binds every body by volume and centroid and every region to exactly
+  the faces it declares, and refuses the whole open, with the stage and the
+  problems, rather than guess. Each body becomes an object with a handle at the
+  file's own coordinates, and `{"region": name}` works as a face ref in
+  `fem_add_constraint`. In the `core` family. (#573, step 5)
 - `ankusdrive-analysis mcp`, an MCP server of its own for the analysis package, that
   runs with no FreeCAD. It serves the 43 hand calculations and manufacturing checks
   that need no geometry, with the names, parameters, descriptions and answers they

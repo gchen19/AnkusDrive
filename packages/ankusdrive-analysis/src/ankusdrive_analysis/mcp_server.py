@@ -83,12 +83,14 @@ def sidecar_requirements(sidecar_path: str, results: list[dict],
     with several, the worst one is checked. A requirement no result answers is
     reported as unanswered, never as a pass. With check_step (default true) the
     STEP file must still have the hash the sidecar was written for; if it does not,
-    the sidecar may describe other geometry, and passed is null.
+    the sidecar may describe other geometry, and passed is null unless a
+    requirement fails, which still gives false.
 
     Args: sidecar_path, results, check_step.
 
-    Returns {ok, passed (true / false; null when any is unanswered, the sidecar has
-    no requirements, or the STEP check fails), failed:[id], unanswered:[id],
+    Returns {ok, passed (false when any requirement fails; otherwise null when any
+    is unanswered, the sidecar has no requirements, or the STEP check fails; else
+    true), failed:[id], unanswered:[id],
     step_problems:[{path, message}], requirements:[{id, quantity, unit, comparison,
     limit, value, passed, margin, region?, body?, load_case?, results?}]}."""
     path = Path(sidecar_path).expanduser()

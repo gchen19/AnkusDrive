@@ -125,7 +125,8 @@ _OPEN, _CLOSE = "transaction_open", ("transaction_commit", "transaction_abort")
 # ``open_document``'s ``path`` is its input; for every other tool ``path`` is where it
 # writes, so only these keys count (the same read-side names replay.py lists under
 # Prerequisites). ``add_part``'s ``source`` is a dict whose ``path`` is the part file.
-INPUT_ARGS = {"open_document": ("path",), "add_part": ("source.path",)}
+INPUT_ARGS = {"open_document": ("path",), "add_part": ("source.path",),
+              "step_open": ("sidecar_path",)}
 INPUT_KEYS = ("stl_path", "sif", "manifest", "manifest_path", "registry", "lockfile",
               "input", "src", "file")
 # Diagnostics a formal-mode refusal must not block: how else would an agent find out

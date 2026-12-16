@@ -545,6 +545,20 @@ def open_document(path: str, max_objects: int = 200) -> dict:
 
 
 @mcp.tool()
+def step_open(sidecar_path: str, check_step: bool = True) -> dict:
+    """Open the STEP file an ankusdrive.sidecar/1 file describes and bind its body and
+    region names to the geometry, refusing rather than guessing. The sidecar names the
+    STEP file; check_step (default true) refuses a file whose hash has changed.
+    Returns {ok, doc, bodies: {id: {handle, name, volume_mm3, centroid, material?}},
+    regions: {name: {faces: [{handle, tag, face}], bound_by}}, loads, constraints,
+    requirements} in a new active document, one object per body. Use
+    {"region": name} as an FEM ref (fem_add_constraint). On any problem: {ok: false,
+    stage: sidecar|step_file|bodies|regions, problems} and nothing is opened."""
+    return _call("step_open", _timeout=7200.0, sidecar=sidecar_path,
+                 check_step=check_step)
+
+
+@mcp.tool()
 def save_document(path: str, visibility_hygiene: bool = True,
                   attach_provenance: bool = False) -> dict:
     """Save the active document to the given .FCStd path.
@@ -3560,7 +3574,8 @@ def fem_add_constraint(
       thermal:    'temperature' | 'heatflux' | 'initial_temperature'
     refs: list of {handle, tag} dicts; 'tag' may be a face tag (f_...) or
           edge tag (e_...). Resolved against the live shape so refs survive
-          unrelated geometry edits.
+          unrelated geometry edits. After step_open, {"region": name} stands
+          for every face of that sidecar region.
 
     For 'force': force (N), optional direction {handle, edge|tag}.
     For 'pressure': pressure (MPa).

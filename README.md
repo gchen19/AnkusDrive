@@ -566,7 +566,7 @@ every day.
 
 | Domain | What's covered |
 |---|---|
-| Document lifecycle | `new_document`, `open_document` (a `.FCStd`, or a STEP / IGES / BREP import that keeps the assembly tree; an A2plus assembly is adopted as one), `save_document`, `list_documents`, `set_active_document`, `close_document`, `restart_worker` |
+| Document lifecycle | `new_document`, `open_document` (a `.FCStd`, or a STEP / IGES / BREP import that keeps the assembly tree; an A2plus assembly is adopted as one), `step_open` (a STEP file with its [analysis sidecar](docs/SIDECAR.md): bodies and named face regions bound, or refused), `save_document`, `list_documents`, `set_active_document`, `close_document`, `restart_worker` |
 | Geometry primitives | `add_primitive` (box/cyl/sphere), `boolean_op`, `export_shape` (STEP/IGES/BREP/STL) |
 | Selection (stable refs) | `list_faces`, `list_edges`, `query_faces`, `resolve_face`, `resolve_edge`, `register_handle`, `verify_feature` |
 | PartDesign | `make_body`, `make_datum_plane`, `make_sketch`, `add_sketch_geometry`, `add_sketch_constraint`, `add_sketch_external`, `close_sketch`, `pad`, `pocket`, `revolve`, `hole`, `loft`, `sweep`, `helix`, `partdesign_fillet`, `partdesign_chamfer`, `linear_pattern`, `polar_pattern`, `mirrored`, `thickness`, `draft` |

@@ -15,8 +15,30 @@ is a JSON file beside the STEP file that carries those, bound to that one STEP f
   STEP id and fingerprint and one by geometric rules.
 - Tests: [`tests/test_sidecar.py`](../tests/test_sidecar.py).
 
-This is step 3 of [#573](https://github.com/gchen19/AnkusDrive/issues/573). No tool
-reads a sidecar yet; step 5 makes the FreeCAD backend open a STEP file with one.
+This is step 3 of [#573](https://github.com/gchen19/AnkusDrive/issues/573).
+
+## Opening a STEP file with its sidecar
+
+`ankusdrive`'s `step_open` tool takes the sidecar's path, opens the STEP file it
+names, and binds every name, refusing rather than guessing:
+
+1. the sidecar must validate;
+2. the STEP file must still have the SHA-256 in `geometry.sha256` (pass
+   `check_step: false` to open a changed file on purpose);
+3. every solid must bind to exactly one body by volume and centroid;
+4. every region must bind to exactly the faces it declares.
+
+Any problem returns `{"ok": false, "stage", "problems"}` (stage `sidecar`,
+`step_file`, `bodies` or `regions`) and opens nothing. On success a new document
+holds one object per body, named after it, at the file's own coordinates, and the
+reply gives each body's handle and each region's faces as `{handle, tag, face}`
+refs. In the FEM tools, `{"region": "<name>"}` stands for every face of that region
+(for example `fem_add_constraint(kind="fixed", refs=[{"region": "root"}])`).
+
+FreeCAD's STEP reader does not report STEP entity ids, so through FreeCAD a listed
+face binds by its fingerprint alone, and the `step_id` entries are not compared. A
+fingerprint that fits two faces is refused as ambiguous, as it is without ids.
+Tests: [`tests/test_step_open.py`](../tests/test_step_open.py) (needs FreeCAD).
 
 ## Units
 

@@ -3628,6 +3628,153 @@ def _h_open_document(p):
     return out
 
 
+
+# --- STEP + sidecar (#573, step 5) -------------------------------------------------
+
+# FreeCAD document name -> what step_open bound in it: {"sidecar", "bodies":
+# {body id: object Name}, "regions": {name: [(object Name, "FaceN"), ...]}}. Region
+# refs (`{"region": name}` in an FEM constraint) resolve through it; close_document
+# drops it and a rolled-back call restores it (_state_snapshot).
+_sidecar_bindings = {}
+
+
+def _sidecar_doc_name(path):
+    stem = os.path.basename(path)
+    for ext in (".json", ".sidecar"):
+        if stem.lower().endswith(ext):
+            stem = stem[: -len(ext)]
+    stem = re.sub(r"\W", "_", stem) or "Sidecar"
+    return ("_" + stem if stem[0].isdigit() else stem)[:60]
+
+
+@handler("step_open")
+def _h_step_open(p):
+    """Open the STEP file an ankusdrive.sidecar/1 file describes, and bind its names.
+
+    Nothing is guessed: the sidecar must validate, the STEP file must still have the
+    hash the sidecar was written for (unless check_step is false), every solid must be
+    claimed by exactly one body whose volume and centroid match, and every region must
+    bind to exactly the faces it declares. Any problem refuses the whole open: the
+    reply is {ok: false, stage, problems} and no document is created, so a half-bound
+    model can never be analysed by mistake.
+
+    On success a new document holds one Part::Feature per body (named after the body,
+    at the file's own coordinates), each with a handle, and the region names resolve in
+    FEM refs as {"region": name}. FreeCAD's STEP reader reports no STEP entity ids, so
+    faces and solids bind by their geometric fingerprint alone."""
+    from ankusdrive.analysis import sidecar as _sc
+
+    path = os.path.abspath(os.path.expanduser(p["sidecar"]))
+    try:
+        doc_json = _sc.load(path)
+    except _sc.SidecarError as e:
+        return {"ok": False, "stage": "sidecar", "sidecar": path,
+                "problems": e.problems}
+    step = _sc.step_path(doc_json, path)
+    check_step = bool(p.get("check_step", True))
+    out = {"sidecar": path, "step_file": str(step), "step_checked": check_step}
+    if not os.path.isfile(str(step)):
+        return {**out, "ok": False, "stage": "step_file",
+                "problems": [{"path": "/geometry/file",
+                              "message": f"no STEP file at {step}"}]}
+    if check_step:
+        problems = _sc.check_step_file(doc_json, step)
+        if problems:
+            return {**out, "ok": False, "stage": "step_file", "problems": problems}
+
+    shape = Part.read(str(step))
+    solids = list(shape.Solids)
+    if not solids:
+        return {**out, "ok": False, "stage": "bodies",
+                "problems": [{"problem": "no_solids",
+                              "detail": "the STEP file holds no solid"}]}
+    described = [{"index": f"Solid{i}", "volume": s.Volume,
+                  "centroid": list(_vec3(s.CenterOfMass))}
+                 for i, s in enumerate(solids, 1)]
+    bodies = _sc.resolve_bodies(doc_json, described)
+    if not bodies["ok"]:
+        return {**out, "ok": False, "stage": "bodies", "problems": bodies["problems"],
+                "solids": described}
+    solid_of = {bid: solids[int(idx[len("Solid"):]) - 1]
+                for bid, idx in bodies["bodies"].items()}
+
+    faces, where = [], {}
+    for bid, solid in solid_of.items():
+        for j, face in enumerate(solid.Faces, 1):
+            d = _face_descriptor(face, j)
+            key = f"{bid}/Face{j}"
+            faces.append({**d, "index": key, "body": bid})
+            where[key] = (bid, f"Face{j}", d["tag"])
+    regions = _sc.resolve_regions(doc_json, faces)
+    if not regions["ok"]:
+        return {**out, "ok": False, "stage": "regions", "problems": regions["problems"]}
+
+    doc = App.newDocument(_sidecar_doc_name(path))
+    try:
+        objs, out_bodies = {}, {}
+        spec = {b["id"]: b for b in doc_json["geometry"]["bodies"]}
+        for bid, solid in solid_of.items():
+            obj = doc.addObject("Part::Feature", re.sub(r"\W", "_", bid)[:60] or "Body")
+            obj.Label = bid
+            obj.Shape = solid
+            objs[bid] = obj
+        doc.recompute()
+        for bid, obj in objs.items():
+            out_bodies[bid] = {
+                "handle": _register("body", obj), "name": obj.Name,
+                "volume_mm3": _round(obj.Shape.Volume),
+                "centroid": list(_vec3(obj.Shape.CenterOfMass)),
+            }
+            if "material" in spec[bid]:
+                out_bodies[bid]["material"] = spec[bid]["material"]
+    except Exception:
+        App.closeDocument(doc.Name)
+        raise
+    App.setActiveDocument(doc.Name)
+    _imported_docs.add(doc.Name)
+    meta = dict(doc.Meta)
+    meta[_IMPORTED_META_KEY] = os.path.basename(str(step))
+    doc.Meta = meta
+
+    out_regions, bound = {}, {}
+    for name, r in regions["regions"].items():
+        refs = []
+        for key in r["faces"]:
+            bid, face, tag = where[key]
+            refs.append({"handle": out_bodies[bid]["handle"], "tag": tag, "face": face})
+        bound[name] = [(objs[where[k][0]].Name, where[k][1]) for k in r["faces"]]
+        out_regions[name] = {"faces": refs, "bound_by": r["bound_by"]}
+    _sidecar_bindings[doc.Name] = {
+        "sidecar": path, "bodies": {bid: o.Name for bid, o in objs.items()},
+        "regions": bound}
+    return {**out, "ok": True, "doc": doc.Name, "bodies": out_bodies,
+            "regions": out_regions,
+            "loads": [ld["id"] for ld in doc_json.get("loads", [])],
+            "constraints": [c["id"] for c in doc_json.get("constraints", [])],
+            "requirements": [r["id"] for r in doc_json.get("requirements", [])],
+            "step_ids": False}
+
+
+def _region_refs(name):
+    """The (object, "FaceN") pairs a step_open region names in the active document."""
+    doc = _active_doc()
+    binding = _sidecar_bindings.get(doc.Name)
+    if binding is None:
+        raise KeyError(f"region {name!r}: the active document {doc.Name!r} was not "
+                       "opened with step_open, so it has no sidecar regions")
+    if name not in binding["regions"]:
+        raise KeyError(f"no region {name!r} in {os.path.basename(binding['sidecar'])}; "
+                       f"it has {sorted(binding['regions'])}")
+    out = []
+    for obj_name, face in binding["regions"][name]:
+        obj = doc.getObject(obj_name)
+        if obj is None:
+            raise KeyError(f"region {name!r}: body object {obj_name!r} is gone from "
+                           f"{doc.Name!r}")
+        out.append((obj, face))
+    return out
+
+
 _A2PLUS_VIEW = "AnkusDriveA2plusView"
 
 
@@ -13647,11 +13794,14 @@ def _resolve_edge_ref(handle, ref):
 
 
 def _build_references(refs):
-    """refs is a list of {handle, tag} dicts (face) or {handle, edge} dicts.
-    Returns the FreeCAD-style References list."""
+    """refs is a list of {handle, tag} dicts (face), {handle, edge} dicts, or
+    {region: name} for every face of a step_open sidecar region in the active
+    document. Returns the FreeCAD-style References list."""
     out = []
     for r in refs:
-        if "face" in r:
+        if "region" in r:
+            out.extend(_region_refs(r["region"]))
+        elif "face" in r:
             out.append(_resolve_face_ref(r["handle"], r["face"]))
         elif "edge" in r:
             out.append(_resolve_edge_ref(r["handle"], r["edge"]))
@@ -13664,7 +13814,7 @@ def _build_references(refs):
             else:
                 raise ValueError(f"unknown tag prefix: {tag!r}")
         else:
-            raise ValueError(f"reference dict needs 'face', 'edge', or 'tag': {r!r}")
+            raise ValueError(f"reference dict needs 'face', 'edge', 'tag' or 'region': {r!r}")
     return out
 
 
@@ -14989,6 +15139,7 @@ def _h_close_document(p):
     closed_object_names = {o.Name for o in doc.Objects}
     App.closeDocument(name)
     _imported_docs.discard(name)
+    _sidecar_bindings.pop(name, None)
     # Drop any handles that pointed into the closed doc.
     invalidated = []
     for hname in list(_handles.keys()):
@@ -22709,6 +22860,7 @@ def _call_snapshot():
         # had, which is the name a replay that skips the failed call gives it.
         "handles": dict(_handles), "counters": dict(_counters),
         "sheet_models": dict(_sheet_models), "imported_docs": set(_imported_docs),
+        "sidecar_bindings": dict(_sidecar_bindings),
     }
 
 
@@ -22917,7 +23069,8 @@ def _rollback(snap):
         report["handles_dropped"] = sorted(set(_handles) - set(snap["handles"]))
         for live, saved in ((_handles, snap["handles"]), (_counters, snap["counters"]),
                             (_sheet_models, snap["sheet_models"]),
-                            (_imported_docs, snap["imported_docs"])):
+                            (_imported_docs, snap["imported_docs"]),
+                            (_sidecar_bindings, snap["sidecar_bindings"])):
             live.clear()
             live.update(saved)
     return {k: v for k, v in report.items() if v}
