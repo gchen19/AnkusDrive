@@ -20,8 +20,9 @@ what keeps the two in step. Two tiers:
       - backend discovery: a good backend, a factory, a failed import, a missing
         method and a backend that cannot run are each reported, none hides another;
       - the sidecar tools on the worked example: a clean check, a changed STEP file,
-        a broken sidecar, and requirements (failed, passed, unanswered never a pass,
-        and a value that is not a finite number refused in either row order);
+        a broken sidecar, and requirements (failed, passed; unanswered, no
+        requirements at all and a changed STEP file are never a pass; a value that is
+        not a finite number is refused in either row order);
       - the command line (``version``, ``tools``).
   * **live** (needs the ``mcp`` SDK; SKIPs without it) —
       - ``python -m ankusdrive_analysis mcp`` serves exactly those tools over stdio,
@@ -380,6 +381,23 @@ def test_sidecar_tools():
     assert r["passed"] is True and not r["failed"] and not r["unanswered"], r
     r = m.sidecar_requirements(str(side), [])
     assert r["passed"] is None and len(r["unanswered"]) == len(reqs), r
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        shutil.copy(EXAMPLE / "cantilever_block.step", tmp / "cantilever_block.step")
+        none = dict(doc)
+        none.pop("requirements")
+        (tmp / "none.json").write_text(json.dumps(none), encoding="utf-8")
+        r = m.sidecar_requirements(str(tmp / "none.json"), rows)
+        assert r["passed"] is None and r["requirements"] == [], \
+            f"no requirements checked is not a pass: {r}"
+        (tmp / "cantilever_block.step").write_bytes(
+            (EXAMPLE / "cantilever_block.step").read_bytes() + b"\n")
+        shutil.copy(side, tmp / side.name)
+        r = m.sidecar_requirements(str(tmp / side.name), rows)
+        assert r["passed"] is None and r["step_problems"], \
+            f"a changed STEP file still passed: {r}"
+        r = m.sidecar_requirements(str(tmp / side.name), rows, check_step=False)
+        assert r["passed"] is True and r["step_problems"] == [], r
     good = dict(rows[0])
     for bad in ({"value": 1}, {**good, "value": float("nan")}, {**good, "value": float("inf")},
                 {**good, "value": "120 MPa"}, {**good, "value": True}, {**good, "value": None}):

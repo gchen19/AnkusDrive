@@ -74,20 +74,25 @@ def sidecar_check(sidecar_path: str, check_step: bool = True) -> dict:
     return out
 
 
-def sidecar_requirements(sidecar_path: str, results: list[dict]) -> dict:
+def sidecar_requirements(sidecar_path: str, results: list[dict],
+                         check_step: bool = True) -> dict:
     """Judge results against an ankusdrive.sidecar/1 file's requirements. Each
     result is {quantity, value, region?, body?, load_case?} in the units the
-    sidecar spec gives each quantity (stress MPa, displacement mm, mass g, ...).
+    sidecar spec gives each quantity (max_von_mises MPa, max_displacement mm, mass kg, ...).
     A requirement takes the results with its quantity, region, body and load case;
     with several, the worst one is checked. A requirement no result answers is
-    reported as unanswered, never as a pass.
+    reported as unanswered, never as a pass. With check_step (default true) the
+    STEP file must still have the hash the sidecar was written for; if it does not,
+    the sidecar may describe other geometry, and passed is null.
 
-    Args: sidecar_path, results.
+    Args: sidecar_path, results, check_step.
 
-    Returns {ok, passed (true / false / null when any is unanswered), failed:[id],
-    unanswered:[id], requirements:[{id, quantity, unit, comparison, limit, value,
-    passed, margin, region?, body?, load_case?, results?}]}."""
-    doc = _sidecar.load(Path(sidecar_path).expanduser())
+    Returns {ok, passed (true / false; null when any is unanswered, the sidecar has
+    no requirements, or the STEP check fails), failed:[id], unanswered:[id],
+    step_problems:[{path, message}], requirements:[{id, quantity, unit, comparison,
+    limit, value, passed, margin, region?, body?, load_case?, results?}]}."""
+    path = Path(sidecar_path).expanduser()
+    doc = _sidecar.load(path)
     for i, row in enumerate(results):
         if not isinstance(row, dict) or "quantity" not in row or "value" not in row:
             raise ValueError(f"results[{i}] needs a quantity and a value, got {row!r}")
@@ -98,12 +103,19 @@ def sidecar_requirements(sidecar_path: str, results: list[dict]) -> dict:
                 or not math.isfinite(value)):
             raise ValueError(f"results[{i}].value must be a finite number in the "
                              f"quantity's unit, got {value!r}")
+    step_problems = (_sidecar.check_step_file(doc, _sidecar.step_path(doc, path))
+                     if check_step else [])
     rows = _sidecar.check_requirements(doc, results)
     failed = [r["id"] for r in rows if r["passed"] is False]
     unanswered = [r["id"] for r in rows if r["passed"] is None]
-    passed = False if failed else (None if unanswered else True)
+    if failed:
+        passed = False
+    elif unanswered or not rows or step_problems:
+        passed = None                     # nothing checked is never a pass
+    else:
+        passed = True
     return {"ok": True, "passed": passed, "failed": failed, "unanswered": unanswered,
-            "requirements": rows}
+            "step_problems": step_problems, "requirements": rows}
 
 
 def geometry_backends() -> dict:
