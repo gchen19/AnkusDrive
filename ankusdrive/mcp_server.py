@@ -400,26 +400,22 @@ def session_transcript(workspace: str | None = None, include_read_only: bool = F
                        checkpoints: bool = True, prune_aborted: bool = False,
                        provenance: bool = True) -> dict:
     """Export this session as a Python script that regenerates it (model, drawings,
-    simulations) by calling these same tools in a fresh worker — and, with it, the
-    record of what computed each number. Read-only, writes nothing: returns the script.
+    simulations) through these same tools in a fresh worker: the record of what
+    computed each number. Read-only: returns the script.
 
-    Covers one workspace (default: the current one). In the script, handles are
-    variables, job polls are one s.wait(job), and inspection calls are dropped unless
-    a later call used their result. Absolute paths become WORKDIR-relative. The header
-    lists failed calls, run_script use, input files and lost-worker GAPs.
+    One workspace (default: the current). Handles become variables, job polls one
+    s.wait(job); inspection calls are dropped unless a later call used them; paths
+    are WORKDIR-relative. The header lists failed calls, run_script use, input files
+    and lost-worker GAPs.
 
-    THE AUDIT SURFACE. Analysis calls are never dropped — every hand-calc, FEM read
-    and *_submit is in the script, because they are the derivation, not inspection.
-    Each analysis and solve result is checked whole: every number it reported becomes
-    an s.check() and its verdict fields (fidelity, correlation, solver, gate pass)
-    become s.expect(), so a replay that reached a different solver or fell back to a
-    different correlation stops there instead of returning a plausible number.
-    run_script code is carried verbatim with its SHA-256. With provenance (default),
-    the script opens with a PROVENANCE record — AnkusDrive/FreeCAD/platform/substrate
-    plus every solver the session reached, with its resolved path, substrate and
-    probed version — and calls s.provenance(), which re-resolves that on the replaying
-    machine and prints every difference. Hand this to anyone who has to answer "what
-    exactly produced this figure?".
+    THE AUDIT SURFACE. Analysis calls (hand-calcs, FEM reads, *_submit) are never
+    dropped. Every number an analysis or solve reported becomes an s.check() and its
+    verdict fields (fidelity, correlation, solver, gate pass) an s.expect(), so a
+    replay that reached another solver or correlation stops there. run_script code is
+    carried verbatim with its SHA-256. With provenance (default) the script opens with
+    a PROVENANCE record (AnkusDrive/FreeCAD/platform/substrate and each solver's path,
+    substrate and version) and calls s.provenance(), which re-resolves it on the
+    replaying machine and prints every difference.
 
     include_read_only: keep every inspection call. checkpoints: emit s.check()/s.expect().
     prune_aborted: drop calls a transaction_abort undid. provenance=False skips the
@@ -546,14 +542,11 @@ def open_document(path: str, max_objects: int = 200) -> dict:
 
 @mcp.tool()
 def step_open(sidecar_path: str, check_step: bool = True) -> dict:
-    """Open the STEP file an ankusdrive.sidecar/1 file describes and bind its body and
-    region names to the geometry, refusing rather than guessing. The sidecar names the
-    STEP file; check_step (default true) refuses a file whose hash has changed.
-    Returns {ok, doc, bodies: {id: {handle, name, volume_mm3, centroid, material?}},
-    regions: {name: {faces: [{handle, tag, face}], bound_by}}, loads, constraints,
-    requirements} in a new active document, one object per body. Use
-    {"region": name} as an FEM ref (fem_add_constraint). On any problem: {ok: false,
-    stage: sidecar|step_file|bodies|regions, problems} and nothing is opened."""
+    """Open the STEP file an ankusdrive.sidecar/1 file names in a new document, binding
+    its bodies and regions or refusing (check_step: refuse a changed file). Returns
+    {ok, doc, bodies: {id: {handle, ...}}, regions: {name: {faces}}, loads,
+    constraints, requirements}; or {ok: false, stage, problems}, nothing opened. FEM
+    ref: {"region": name}."""
     return _call("step_open", _timeout=7200.0, sidecar=sidecar_path,
                  check_step=check_step)
 
@@ -1297,7 +1290,7 @@ def measure_angle(a: str, a_ref: str, b: str, b_ref: str) -> dict:
 def bounding_box(handle: str, oriented: bool = False, tight: bool = False,
                  deflection: float | None = None) -> dict:
     """Axis-aligned bounding box (AABB) of a shaped object, mm, world coordinates.
-    A measurement: returns numbers, creates nothing.
+    Creates nothing.
 
     QUIRK: min/max/size are OCC's ANALYTIC box, an UPPER bound. A trimmed
     face is boxed by its untrimmed carrier surface, so cuts through fillets,
@@ -3385,18 +3378,16 @@ def render_capabilities() -> dict:
 @mcp.tool()
 def solve_capabilities() -> dict:
     """Report which P2 external solvers (CFD/MBD/topology/transient-thermal/optics)
-    are usable right now — so you can pick a working solver for a *_submit family
-    instead of finding out by trial and error. The solver twin of render_capabilities.
+    are usable right now, to pick a working solver for a *_submit family.
 
     Resolves each solver side-effect-free: a binary by ANKUSDRIVE_<SOLVER>_PATH env
     -> PATH -> per-OS install dirs; a pip-wheel solver by importability. Executes
     and installs nothing.
 
-    `families[*].any_available` is the gate to trust: AnkusDrive can actually DRIVE that
-    family here, not just resolve a binary. A solver that resolves
-    but that no AnkusDrive tool can build a case for is listed under the family's
-    `prepared_case_only` (with the reason on the solver entry) and does NOT set
-    `any_available` — today SU2, which only runs a `case_dir` you prepared
+    `families[*].any_available` is the gate to trust: AnkusDrive can DRIVE that family
+    here. A solver that resolves but that no tool can build a case for is under the
+    family's `prepared_case_only` (reason on the solver entry) and does NOT set
+    `any_available`: today SU2, which only runs a `case_dir` you prepared
     (*.cfg + *.su2); every built-in CFD case mode is OpenFOAM-only.
 
     Returns {platform, available (sorted ready names), unwired,
@@ -3410,10 +3401,9 @@ def solve_capabilities() -> dict:
     `toolsets.disabled` has no tools registered in this session — tell the user its
     `enable` instruction rather than concluding the capability does not exist.
 
-    `cases` is where every generated solver deck is written (one managed root) and the
-    retention it is held to: at most `keep` directories and `max_gb` GB, reaped
-    oldest-first, never touching one younger than `grace_s` seconds. Point a user at
-    `cases.root` when they ask where a solve's files went."""
+    `cases.root` is where every solver deck is written (tell a user who asks where a
+    solve's files went); at most `keep` dirs and `max_gb` GB, reaped oldest-first,
+    none younger than `grace_s` s."""
     out = _call("solve_capabilities")
     if isinstance(out, dict):
         out["toolsets"] = TOOLSETS
@@ -3431,22 +3421,17 @@ def setup_status(verify_freecad_boot: bool = False, verify_image: bool = False) 
     additionally boots FreeCAD once, time-boxed, purely to read back its version — leave it False unless the
     user doubts the install actually runs).
 
-    `verify_image=True` additionally checks, OVER THE NETWORK, that the solver
-    container's image was signed by this repository — use it when the user asks
-    whether the solvers they are running are authentic. It adds
-    `container_image.verification` = {status, reason, repo, workflow,
-    allowed_by_config, self_declared}, where status is:
-      • `verified`   — provenance names this repository's image workflow;
-      • `unsigned`   — no attestation: an image the user built themselves (common and
-        legitimate), one published before signing existed, or no network/`gh`. Relay
-        it as expected-for-a-custom-image, and mention
-        ANKUSDRIVE_ALLOW_UNVERIFIED_IMAGE=1 silences it;
-      • `mismatch`   — an attestation exists but names a DIFFERENT repository. Say so
-        plainly: that is an image claiming to be ours. No setting silences it;
-      • `unavailable` — the check could not run (`reason` says why). Never report
-        this as authentic.
-    `self_declared` is what the image says about itself and is never evidence —
-    only the signature is.
+    `verify_image=True` checks, OVER THE NETWORK, that the solver container's image
+    was signed by this repository (when the user asks if their solvers are
+    authentic), adding `container_image.verification` = {status, reason, repo,
+    workflow, allowed_by_config, self_declared}. status: `verified` (provenance names
+    this repository's image workflow); `unsigned` (no attestation: a self-built image,
+    common and legitimate, one published before signing, or no network/`gh`; relay it
+    as expected for a custom image; ANKUSDRIVE_ALLOW_UNVERIFIED_IMAGE=1 silences it);
+    `mismatch` (the attestation names a DIFFERENT repository: say plainly that it is
+    an image claiming to be ours; nothing silences it); `unavailable` (the check could
+    not run, `reason` says why; never report it as authentic). `self_declared` is
+    what the image says about itself and is never evidence; only the signature is.
 
     Returns {platform: {system, machine}, freecad: {available, path, source,
     version?, fix?}, install: {kind, source} (venv | pipx | uv_tool | uvx | mcpb —
@@ -3456,11 +3441,9 @@ def setup_status(verify_freecad_boot: bool = False, verify_image: bool = False) 
     run_script tool may execute agent-written code here), image_results: {mode},
     journal: {mode, dir, error?}, solvers: {available, unwired, prepared_case_only, solvers:
     {name: {..., install_hint | wire_hint}}, families: {family: {solvers, available,
-    unwired, prepared_case_only, any_available}}, extras}} —
-    `families[*].any_available` is what gates each *_submit family, and every
-    unavailable item carries its own fix string. A solver under
-    `prepared_case_only` resolves but no AnkusDrive tool can build it a case, so it
-    does not make its family available (SU2/cfd — issue #237)."""
+    unwired, prepared_case_only, any_available}}, extras}}. Every unavailable item
+    carries its own fix; `families[*].any_available` gates each *_submit family, and
+    a `prepared_case_only` solver does not count (as in solve_capabilities)."""
     from ankusdrive import doctor
     return doctor.build_report(probe_version=verify_freecad_boot,
                                verify_image=verify_image)
@@ -3574,8 +3557,7 @@ def fem_add_constraint(
       thermal:    'temperature' | 'heatflux' | 'initial_temperature'
     refs: list of {handle, tag} dicts; 'tag' may be a face tag (f_...) or
           edge tag (e_...). Resolved against the live shape so refs survive
-          unrelated geometry edits. After step_open, {"region": name} stands
-          for every face of that sidecar region.
+          unrelated geometry edits. After step_open: {"region": name}.
 
     For 'force': force (N), optional direction {handle, edge|tag}.
     For 'pressure': pressure (MPa).
@@ -3688,11 +3670,10 @@ def fem_set_nonlinear_material(
     name: str = "NonlinearMaterial",
 ) -> dict:
     """Attach an elastoplastic (`*PLASTIC`) hardening curve to a linear FEM material
-    and switch the CalculiX solve to nonlinear — the material-nonlinearity half of
-    the nonlinear FEM path (`contact_setup` is the geometric/contact half). No new
-    solver: this promotes the CCX `MaterialNonlinearity` / `GeometricalNonlinearity`
-    flags the FEM path already exposes. `base_material` is the handle from
-    `fem_set_material` (its YoungsModulus/PoissonRatio stay the elastic branch).
+    and switch the CalculiX solve to nonlinear (`contact_setup` is the contact half),
+    through CCX's `MaterialNonlinearity` / `GeometricalNonlinearity` flags.
+    `base_material` is the handle from `fem_set_material` (its YoungsModulus /
+    PoissonRatio stay the elastic branch).
 
     Give the post-yield curve either as `yield_points` ([[stress_MPa,
     plastic_strain], ...], first point at plastic_strain 0 = initial yield) or from
