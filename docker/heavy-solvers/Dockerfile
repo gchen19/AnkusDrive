@@ -234,6 +234,13 @@ RUN BEMPP_VENV=/opt/venv-bempp bash /src/ankusdrive/scripts/install-solvers.sh a
 
 # ---------------------------------------------------------------------------------
 FROM system AS final
+# Ubuntu security updates, as the slim image's `runtime` stage takes them. HERE and not
+# in `system`: every solver compiles on `system`, so upgrading it would recompile all of
+# them. The monthly scheduled build skips the cache for this stage (heavy-image.yml,
+# no-cache-filters), so the upgrade re-runs there.
+RUN apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
+ && rm -rf /var/lib/apt/lists/*
 COPY --from=yade    /opt/yade          /opt/yade
 COPY --from=openems /opt/openEMS       /opt/openEMS
 COPY --from=openems /opt/venv-openems  /opt/venv-openems
@@ -256,8 +263,9 @@ COPY scripts /src/ankusdrive/scripts
 # PATH is this venv, so run_all.sh (with no .venv in the checkout) runs every suite
 # under it — the same one-env collapse test.yml uses. ankusdrive pins its analysis
 # package (#573) at a version only the checkout has until it is published, so the
-# two go in one command.
-ENV VIRTUAL_ENV=/opt/venv PATH=/opt/venv/bin:$PATH
+# two go in one command. No pip cache: it is dead weight in an image, and PyJWT's
+# README example in it reads as a leaked token to the secret scan.
+ENV VIRTUAL_ENV=/opt/venv PATH=/opt/venv/bin:$PATH PIP_NO_CACHE_DIR=1
 RUN python3 -m venv /opt/venv \
  && pip install -q --upgrade pip \
  && pip install -q /src/ankusdrive/packages/ankusdrive-analysis \
@@ -312,6 +320,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends povray povray-i
  && rm -rf /var/lib/apt/lists/* \
  && RENDER_ADDON_DIR=/opt/freecad/squashfs-root/usr/Mod/Render \
       bash /src/ankusdrive/scripts/install-renderers.sh render-addon
+
+# FreeCAD and Blender each bundle their own Python, which apt cannot update. These are
+# the bundled packages with a fixed CRITICAL or HIGH CVE (trivy, Dec 2026). Minimums,
+# not pins: a later rebuild takes the current release. Left alone: svglib (held <1.6
+# above) and the copies setuptools vendors inside itself. Blender is amd64-only.
+RUN /opt/freecad/squashfs-root/usr/bin/python -m pip install -q --upgrade \
+      "certifi>=2026.10.18" "Brotli>=1.2.1" "urllib3>=2.8.0" "requests>=2.33.0" \
+      "aiohttp>=3.14.4" "msgpack>=1.2.3" "lxml>=6.1.0" \
+ && /opt/freecad/squashfs-root/usr/bin/python -m pip check \
+ && for py in /opt/blender-*/*/python/bin/python3.*; do \
+      [ -x "$py" ] || continue; \
+      "$py" -m pip install -q --upgrade \
+        "certifi>=2026.10.18" "urllib3>=2.8.0" "requests>=2.33.0" \
+      && "$py" -m pip check || exit 1; \
+    done
 
 # Arch-neutral path to the ESI build (linux64… on amd64, linuxARM64… on arm64), so the
 # ANKUSDRIVE_* values below — which lanes and users copy out of the image — are the

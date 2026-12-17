@@ -191,8 +191,12 @@ jobs:
           target: final
           platforms: linux/${{ matrix.platform.arch }}
           # Never from a PR. On main each arch is pushed untagged, by digest; the
-          # `manifest` job below joins them under the tags.
-          outputs: ${{ github.event_name != 'pull_request' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) || 'type=cacheonly' }}
+          # `manifest` job below joins them under the tags. A PR writes a docker archive
+          # instead (~5 GB, the compressed layers), which the `scan` job checks (#490).
+          outputs: >-
+            ${{ github.event_name != 'pull_request'
+              && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE)
+              || format('type=docker,name=ankusdrive-heavy:pr-scan,dest={0}/scan-image.tar', runner.temp) }}
           cache-from: |
             type=registry,ref=${{ env.IMAGE }}:cache-system-${{ matrix.platform.arch }}
             type=registry,ref=${{ env.IMAGE }}:cache-yade-${{ matrix.platform.arch }}
@@ -208,6 +212,9 @@ jobs:
             type=registry,ref=${{ env.IMAGE }}:cache-oims
             type=registry,ref=${{ env.IMAGE }}:cache-final
           cache-to: ${{ env.CAN_WRITE == 'true' && format('type=registry,ref={0}:cache-final-{1},mode=max', env.IMAGE, matrix.platform.arch) || '' }}
+          # As in the slim job: a cached layer never re-runs its apt-get upgrade, so the
+          # monthly run rebuilds this stage. The solver stages it copies stay cached.
+          no-cache-filters: ${{ github.event_name == 'schedule' && 'final' || '' }}
       - name: Record this architecture's digest
         if: github.event_name != 'pull_request'
         run: |
@@ -220,6 +227,26 @@ jobs:
           name: digest-${{ matrix.platform.arch }}
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
+          retention-days: 1
+      # The PR build the `scan` job checks, plus its digest so that job's log can name
+      # exactly what it scanned.
+      - name: Hand the PR build to the scan job
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          echo "${{ steps.build.outputs.digest }}" > "$RUNNER_TEMP/scan-image.digest"
+          ls -l "$RUNNER_TEMP"/scan-image.*
+          echo "PR scan archive: $(du -m "$RUNNER_TEMP/scan-image.tar" | cut -f1) MB" >> "$GITHUB_STEP_SUMMARY"
+          df -h /
+      - if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scan-image-heavy-${{ matrix.platform.arch }}
+          path: |
+            ${{ runner.temp }}/scan-image.tar
+            ${{ runner.temp }}/scan-image.digest
+          if-no-files-found: error
+          compression-level: 0
           retention-days: 1
 
   manifest:
@@ -401,7 +428,7 @@ jobs:
           # list is complete on THIS arch) and every solver must actually run. A PR
           # builds without pushing; main pushes by digest for the manifest below.
           #
-          # A PR's full/amd64 leg writes the image to a docker-archive tarball instead
+          # A PR's `full` legs write the image to a docker-archive tarball instead
           # of discarding it, so the `scan` job checks THIS build, not whatever :latest
           # happens to be (#490). Its blobs are the compressed layers a user downloads —
           # 1.15 GB on amd64 — so the file and its artifact are about that size, against
@@ -411,8 +438,8 @@ jobs:
           outputs: >-
             ${{ github.event_name != 'pull_request'
               && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.SLIM_IMAGE)
-              || (matrix.set == 'full' && matrix.platform.arch == 'amd64'
-                  && format('type=docker,name=ankusdrive-solvers:pr-scan,dest={0}/slim-full-amd64.tar', runner.temp)
+              || (matrix.set == 'full'
+                  && format('type=docker,name=ankusdrive-solvers:pr-scan,dest={0}/scan-image.tar', runner.temp)
                   || 'type=cacheonly') }}
           cache-from: |
             type=registry,ref=${{ env.IMAGE }}:cache-system-${{ matrix.platform.arch }}
@@ -454,20 +481,20 @@ jobs:
       # exactly what it scanned. The layers are already gzip'd: zipping them again
       # costs CPU and saves nothing.
       - name: Hand the PR build to the scan job
-        if: github.event_name == 'pull_request' && matrix.set == 'full' && matrix.platform.arch == 'amd64'
+        if: github.event_name == 'pull_request' && matrix.set == 'full'
         run: |
           set -euo pipefail
-          echo "${{ steps.build.outputs.digest }}" > "$RUNNER_TEMP/slim-full-amd64.digest"
-          ls -l "$RUNNER_TEMP"/slim-full-amd64.*
-          echo "PR scan archive: $(du -m "$RUNNER_TEMP/slim-full-amd64.tar" | cut -f1) MB" >> "$GITHUB_STEP_SUMMARY"
+          echo "${{ steps.build.outputs.digest }}" > "$RUNNER_TEMP/scan-image.digest"
+          ls -l "$RUNNER_TEMP"/scan-image.*
+          echo "PR scan archive: $(du -m "$RUNNER_TEMP/scan-image.tar" | cut -f1) MB" >> "$GITHUB_STEP_SUMMARY"
           df -h /
-      - if: github.event_name == 'pull_request' && matrix.set == 'full' && matrix.platform.arch == 'amd64'
+      - if: github.event_name == 'pull_request' && matrix.set == 'full'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: slim-scan-image
+          name: scan-image-slim-${{ matrix.platform.arch }}
           path: |
-            ${{ runner.temp }}/slim-full-amd64.tar
-            ${{ runner.temp }}/slim-full-amd64.digest
+            ${{ runner.temp }}/scan-image.tar
+            ${{ runner.temp }}/scan-image.digest
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
@@ -562,8 +589,10 @@ jobs:
           bash scripts/ci-container-preflight.sh
 
   scan:
-    name: Scan the slim image (vulnerabilities + secrets)
-    # The image users pull is the one worth scanning: it is what runs their geometry.
+    name: Scan ${{ matrix.image }} ${{ matrix.arch }} (vulnerabilities + secrets)
+    # Every image this workflow publishes, on both architectures: slim runs users'
+    # geometry, heavy runs the whole CI suite. Each (image, arch) uploads under its own
+    # code-scanning category, so an alert names the image it is in.
     # Two questions, one tool (#423):
     #   secrets — did a build step bake a credential in? Any finding fails, because
     #             there is no acceptable number of secrets in a published image.
@@ -579,20 +608,31 @@ jobs:
     # passed a PR that introduced a CRITICAL as long as the old image was clean; on
     # main it raced slim-manifest, which moves :latest, and usually scanned the
     # previous image.
-    #   PR    — the docker archive the slim full/amd64 leg exported (~1.15 GB, the
-    #           compressed layers), handed over as an artifact and read with --input.
-    #   main  — the full/amd64 digest that leg pushed, from its slim-digest artifact.
-    #           A separate job, not a step in `slim`, so a CVE gate never holds back
+    #   PR    — the docker archive the build job exported (compressed layers: ~1.15 GB
+    #           slim, ~5 GB heavy), handed over as an artifact and read with --input.
+    #   main  — the digest that job pushed, from its digest artifact.
+    #           A separate job, not a step in the build, so a CVE gate never holds back
     #           the publish; the monthly rebuild is what learns about upstream CVEs.
-    # amd64 + `full` only, as before: same packages per arch, and `openfoam` is a
-    # strict subset of `full`.
-    needs: slim
+    # `full` only: the `openfoam` set is a strict subset of it.
+    needs: [slim, image]
+    # One image failing to build must not leave the other unscanned; a leg whose image
+    # is missing then fails at its download step.
+    if: ${{ !cancelled() && (needs.slim.result == 'success' || needs.image.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: read
       packages: read
       security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        # `trivy-slim-image` keeps its original name: renaming it would orphan its alerts.
+        include:
+          - { image: slim, repo: ankusdrive-solvers, arch: amd64, digest: slim-digest-full-amd64, category: trivy-slim-image }
+          - { image: slim, repo: ankusdrive-solvers, arch: arm64, digest: slim-digest-full-arm64, category: trivy-slim-image-arm64 }
+          - { image: heavy, repo: ankusdrive-heavy, arch: amd64, digest: digest-amd64, category: trivy-heavy-image }
+          - { image: heavy, repo: ankusdrive-heavy, arch: arm64, digest: digest-arm64, category: trivy-heavy-image-arm64 }
     steps:
       - name: Free disk space
         run: |
@@ -623,13 +663,13 @@ jobs:
         if: github.event_name == 'pull_request'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: slim-scan-image
+          name: scan-image-${{ matrix.image }}-${{ matrix.arch }}
           path: ${{ runner.temp }}/scan
       - name: Fetch the digest this run pushed
         if: github.event_name != 'pull_request'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: slim-digest-full-amd64
+          name: ${{ matrix.digest }}
           path: ${{ runner.temp }}/scan
       - name: Which image to scan
         id: img
@@ -638,15 +678,16 @@ jobs:
           set -euo pipefail
           if [ "${{ github.event_name }}" = pull_request ]; then
             # the image this PR built: the archive, plus the digest buildx reported
-            config=$(tar -xOf slim-full-amd64.tar manifest.json | jq -r '.[0].Config') || config=unknown
-            echo "Scanning this PR's build: digest $(cat slim-full-amd64.digest), config ${config}, archive $(du -m slim-full-amd64.tar | cut -f1) MB"
-            echo "args=--input $RUNNER_TEMP/scan/slim-full-amd64.tar" >> "$GITHUB_OUTPUT"
+            config=$(tar -xOf scan-image.tar manifest.json | jq -r '.[0].Config') || config=unknown
+            echo "Scanning this PR's build: digest $(cat scan-image.digest), config ${config}, archive $(du -m scan-image.tar | cut -f1) MB"
+            echo "args=--input $RUNNER_TEMP/scan/scan-image.tar" >> "$GITHUB_OUTPUT"
           else
             n=$(ls | wc -l)
-            [ "$n" -eq 1 ] || { echo "expected 1 full/amd64 digest, got $n" >&2; exit 1; }
-            ref="${SLIM_IMAGE}@sha256:$(ls)"
+            [ "$n" -eq 1 ] || { echo "expected 1 digest, got $n" >&2; exit 1; }
+            ref="ghcr.io/${{ github.repository_owner }}/${{ matrix.repo }}@sha256:$(ls)"
             echo "Scanning the image this run pushed: $ref"
-            echo "args=$ref" >> "$GITHUB_OUTPUT"
+            # the runner is amd64: without --platform an arm64 digest has no match
+            echo "args=--platform linux/${{ matrix.arch }} $ref" >> "$GITHUB_OUTPUT"
           fi
       # pipefail: the default shell has none, so `tee` would return 0 and a found
       # secret would pass
@@ -663,7 +704,7 @@ jobs:
           ./trivy image --scanners vuln --no-progress --format table \
             --severity CRITICAL,HIGH ${{ steps.img.outputs.args }} | tee vulns.txt
           {
-            echo '### Vulnerability scan'
+            echo '### Vulnerability scan: ${{ matrix.image }} ${{ matrix.arch }}'
             echo '```'
             tail -40 vulns.txt
             echo '```'
@@ -676,7 +717,7 @@ jobs:
         uses: github/codeql-action/upload-sarif@977e6ceaea7361825998245d787fa3b4d6b9e5df # codeql-bundle-v2.27.0
         with:
           sarif_file: trivy.sarif
-          category: trivy-slim-image
+          category: ${{ matrix.category }}
 
   slim-manifest:
     name: Publish slim multi-arch manifest (${{ matrix.set }})

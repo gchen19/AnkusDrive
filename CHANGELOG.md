@@ -108,6 +108,12 @@ separately, so this file is the source and the release page is the copy.
   expiry: pip does not ship the vulnerable modules. Ubuntu's own `python3-setuptools`
   does, and takes its fixes from the upgrade.
 
+- **The heavy CI image is scanned, and takes security updates too.** Only the slim
+  amd64 image was ever scanned. `ankusdrive-heavy`, and both images' arm64 builds, now
+  go through the same secret and CVE gate, each under its own code-scanning category.
+  The heavy image upgrades its Ubuntu packages and the fixable CVEs in the Python
+  packages FreeCAD and Blender bundle (three critical), and no longer ships a pip cache.
+
 - **A second `through="wall"` pocket in a Body no longer fails.** After the first
   pocket, FreeCAD hands back the Body's shape as a compound wrapping one solid, and
   the wall-depth probe read its `CenterOfMass`, which a compound does not have. The
