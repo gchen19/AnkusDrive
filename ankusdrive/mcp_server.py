@@ -401,7 +401,7 @@ def session_transcript(workspace: str | None = None, include_read_only: bool = F
                        provenance: bool = True) -> dict:
     """Export this session as a Python script that regenerates it (model, drawings,
     simulations) through these same tools in a fresh worker: the record of what
-    computed each number. Read-only: returns the script.
+    computed each number. Read-only, writes nothing: returns the script.
 
     One workspace (default: the current). Handles become variables, job polls one
     s.wait(job); inspection calls are dropped unless a later call used them; paths
