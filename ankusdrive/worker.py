@@ -3768,27 +3768,26 @@ def _region_refs(name):
         raise KeyError(f"no region {name!r} in {os.path.basename(binding['sidecar'])}; "
                        f"it has {sorted(binding['regions'])}")
     out = []
-    for handle, obj_name, tag, face in binding["regions"][name]:
+    for _handle, obj_name, tag, face in binding["regions"][name]:
         obj = doc.getObject(obj_name)
         if obj is None:
             raise KeyError(f"region {name!r}: body object {obj_name!r} is gone from "
                            f"{doc.Name!r}")
         # Resolve by tag against the live shape, as a tag ref does, so an edit that
-        # renumbers the faces can't move the region onto another face unnoticed.
-        try:
-            out.append((obj, _h_resolve_face({"handle": handle, "tag": tag})["index"]))
-        except KeyError:
+        # renumbers the faces can't move the region onto another face unnoticed. The
+        # object itself is searched, so a dropped handle can't be misread as a
+        # missing face.
+        faces = obj.Shape.Faces
+        hits = [i + 1 for i, f in enumerate(faces)
+                if f"f_{_hash_sig(_face_signature(f))}" == tag]
+        if not hits:
             raise KeyError(f"region {name!r}: face {face} of {obj.Label!r} (tag {tag}) "
-                           "is no longer on the body's shape") from None
-        except RuntimeError:
-            # Two faces share the tag. The face step_open bound still counts if it
-            # carries the tag; otherwise the region is ambiguous.
-            idx = int(face[4:]) - 1
-            faces = obj.Shape.Faces
-            if not (0 <= idx < len(faces)
-                    and f"f_{_hash_sig(_face_signature(faces[idx]))}" == tag):
-                raise
-            out.append((obj, face))
+                           "is no longer on the body's shape")
+        if len(hits) > 1 and face not in {f"Face{h}" for h in hits}:
+            raise RuntimeError(f"region {name!r}: tag {tag} fits faces {hits} of "
+                               f"{obj.Label!r}; cannot tell which is {face}")
+        # one hit, or several of which the bound face is one: keep the bound face
+        out.append((obj, face if len(hits) > 1 else f"Face{hits[0]}"))
     return out
 
 
