@@ -506,6 +506,10 @@ echo "== Interchange import + assembly scaling (issue #498 — STEP/IGES/BREP im
 python3 tests/test_step_import.py
 
 echo
+echo "== STEP + sidecar (#573 step 5 — step_open binds bodies and regions, refuses rather than guesses, FEM refs by region) =="
+python3 tests/test_step_open.py
+
+echo
 echo "== OCP third-party fixtures (issues #497/#498 — opt-in: scripts/fetch-ocp-fixtures.sh; skip when absent) =="
 python3 tests/test_ocp_discovery.py
 python3 tests/test_ocp_evenstar.py

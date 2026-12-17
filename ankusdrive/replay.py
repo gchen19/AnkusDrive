@@ -334,7 +334,8 @@ _EXPECT_KEY = ("ok", "pass", "fidelity", "basis", "correlation", "solver", "stat
 # slice); the solver also WRITES its output into a case dir, but what matters for a
 # replay is that the deck has to be there first (#437).
 _INPUT_PARAMS = {"registry", "manifest", "manifest_path", "input", "source", "src", "file",
-                 "lockfile", "case_dir", "cooling_case_dir", "sif", "stl_path"}
+                 "lockfile", "case_dir", "cooling_case_dir", "sif", "stl_path",
+                 "sidecar_path"}
 _RESERVED = {"s", "sys", "Path", "Session", "WORKDIR"}
 
 
@@ -782,6 +783,17 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
                     if f.get("path") == v and f.get("sha256"):
                         input_sha[rel] = f["sha256"]
                         break
+        # a file the call reads that no argument names: the STEP file step_open's
+        # sidecar points at (journal input_files arg "geometry.file")
+        for f in e.get("input_files") or []:
+            v = f.get("path")
+            if f.get("arg") != "geometry.file" or not isinstance(v, str) or v in written:
+                continue
+            rel = "/".join(paths.rel(v))
+            if rel not in prerequisites:
+                prerequisites.append(rel)
+                if f.get("sha256"):
+                    input_sha[rel] = f["sha256"]
 
     # 5. emit --------------------------------------------------------------------------
     names: dict[str, str] = {}                  # linked value -> variable

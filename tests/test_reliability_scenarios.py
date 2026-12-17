@@ -12,7 +12,7 @@ tests/reliability_scenarios.py.
 
 What is different from Layer D:
   - the model gets the server's own ``tools/list`` (the Claude Desktop bundle's
-    core + drawings + fem families, 115 tools, by default), and every call goes
+    core + drawings + fem families, 116 tools, by default), and every call goes
     through ``python -m ankusdrive mcp`` over stdio. A change to a tool's
     description, schema, validation or error text moves the score here.
   - each trial gets a fresh server, so one trial's geometry can't leak into the next.

@@ -529,6 +529,32 @@ def _freecad_available() -> bool:
     return bool(path and Path(path).exists())
 
 
+def test_step_open_records_the_sidecar_and_its_step_file():
+    """step_open reads two files: the sidecar it is given and the STEP file the sidecar
+    names. Both are hashed, so a journal that opened with check_step=false still says
+    which geometry it read."""
+    import hashlib
+    import json
+    import tempfile
+    j = _journal()
+    with tempfile.TemporaryDirectory() as tmp:
+        step = os.path.join(tmp, "part.step")
+        with open(step, "wb") as fh:
+            fh.write(b"ISO-10303-21;\n")
+        sidecar = os.path.join(tmp, "part.sidecar.json")
+        with open(sidecar, "w", encoding="utf-8") as fh:
+            json.dump({"geometry": {"file": "part.step"}}, fh)
+        got = j.input_files("step_open", {"sidecar_path": sidecar})
+        assert [f["arg"] for f in got] == ["sidecar_path", "geometry.file"], got
+        assert got[1]["path"] == step, got
+        assert got[1]["sha256"].endswith(hashlib.sha256(b"ISO-10303-21;\n").hexdigest()), got
+        # an unreadable sidecar records only what exists, and never raises
+        with open(sidecar, "w", encoding="utf-8") as fh:
+            fh.write("{not json")
+        assert [f["arg"] for f in j.input_files("step_open", {"sidecar_path": sidecar})] \
+            == ["sidecar_path"]
+
+
 def _tests():
     g = globals()
     out = [(n, g[n]) for n in sorted(g) if n.startswith("test_") and callable(g[n])]

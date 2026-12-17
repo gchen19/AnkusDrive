@@ -84,7 +84,7 @@ eco_validate baseline_verify
 """.split())
 
 ADDITIVE = frozenset("""
-use_workspace open_document set_active_document new_document register_handle
+use_workspace open_document step_open set_active_document new_document register_handle
 add_primitive add_gear add_rack add_sprocket add_pulley add_spring add_fastener
 add_bearing oring_groove add_thread add_rib shell_solid scale_shape copy_shape
 section_view chamfer_edges fillet_edges engrave_text boolean_op

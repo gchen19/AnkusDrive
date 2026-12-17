@@ -196,6 +196,7 @@ NOT_YET_CLASSIFIED = {
     'optics_lens_optimize', 'optics_moldability_check', 'optics_raytrace',
     'optics_solid_trace', 'oring_groove', 'pad', 'partdesign_chamfer', 'partdesign_fillet',
     'ping', 'pocket', 'polar_pattern', 'press_fit_stress', 'project_check_references',
+    'step_open',    # opens a caller's STEP + sidecar: classed with open_document
     'project_resolve_manifest', 'project_validate', 'publish_interface',
     'query_faces', 'recipe', 'recipe_list', 'recipe_schema', 'recipe_validate',
     'scaffold_project',

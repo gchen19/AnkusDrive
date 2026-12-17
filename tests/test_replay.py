@@ -510,6 +510,22 @@ def _freecad_available() -> bool:
     return bool(path and Path(path).exists())
 
 
+def test_step_open_lists_the_sidecars_step_file():
+    """The STEP file a step_open sidecar names is no argument, but a replay needs it
+    beside the sidecar: it is a prerequisite, with the hash the session read."""
+    e = E(1, "step_open", {"sidecar_path": "/Users/you/parts/bracket.sidecar.json"},
+          {"ok": True, "doc": "bracket"})
+    e["input_files"] = [
+        {"arg": "sidecar_path", "path": "/Users/you/parts/bracket.sidecar.json",
+         "sha256": "a" * 64, "bytes": 10},
+        {"arg": "geometry.file", "path": "/Users/you/parts/bracket.step",
+         "sha256": "b" * 64, "bytes": 20}]
+    out = R.export([e])
+    assert out["prerequisites"] == ["bracket.sidecar.json", "bracket.step"], \
+        out["prerequisites"]
+    assert "/Users" not in out["script"], out["script"]
+
+
 def _tests():
     g = globals()
     out = [(n, g[n]) for n in sorted(g) if n.startswith("test_") and callable(g[n])]

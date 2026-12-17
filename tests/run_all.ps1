@@ -236,6 +236,7 @@ Test-Module 'Drawing gate: legibility regression'        'test_drawing_legibilit
 Test-Module 'Sheet metal: bends/unfold/DXF (pure core)'   'test_sheetmetal.py'
 Test-Module 'Sheet metal: bends/unfold/DXF (worker)'      'test_sheetmetal_worker.py'
 Test-Module 'Interchange import + assembly scaling'       'test_step_import.py'
+Test-Module 'STEP + sidecar: step_open, region FEM refs (#573)' 'test_step_open.py'
 Test-Module 'OCP Discovery fixture (opt-in, skips)'       'test_ocp_discovery.py'
 Test-Module 'OCP Evenstar fixture (opt-in, skips)'        'test_ocp_evenstar.py'
 Test-Module 'Inspection: balloons/plan/FAI (pure core)'  'test_inspection.py'

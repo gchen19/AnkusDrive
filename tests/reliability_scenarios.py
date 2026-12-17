@@ -4,7 +4,7 @@ Layer D (tests/test_reliability_tasks.py) is four easy tasks on a hand-written l
 of nine tools, and sits at 100%. These are what a user actually asks for: holes on
 a pattern, fillets on chosen edges, a shelled housing, a drawing exported to a
 file, a static FEM solve whose answer has to agree with beam theory. Each one takes
-a dozen or more calls and a choice among the 115 tools of the Claude Desktop
+a dozen or more calls and a choice among the 116 tools of the Claude Desktop
 bundle (core, drawings, fem).
 
 Each scenario has:

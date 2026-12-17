@@ -394,6 +394,20 @@ HASH_MAX_BYTES = 16 * 1024 ** 3        # past this, say so rather than read for 
 _CHUNK = 1024 * 1024
 
 
+def sidecar_step_file(sidecar) -> str | None:
+    """The STEP file an ``ankusdrive.sidecar/1`` file names (``geometry.file``,
+    relative to the sidecar), or None when the sidecar can't be read. Never raises."""
+    import json
+    try:
+        with open(os.path.expanduser(sidecar), encoding="utf-8") as fh:
+            name = json.load(fh)["geometry"]["file"]
+    except Exception:
+        return None
+    if not isinstance(name, str) or not name:
+        return None
+    return name if os.path.isabs(name) else os.path.join(os.path.dirname(sidecar), name)
+
+
 def file_digest(path: str) -> dict:
     """``{sha256: "sha256:<hex>", bytes}`` of the file at ``path``, streamed in 1 MiB
     chunks (memory stays flat for a 200 MB STEP; hashing runs at ~1 GB/s, against
