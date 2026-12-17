@@ -2205,6 +2205,11 @@ def _h_min_clearance(p):
     """
     _, sa = _shape_of(p["a"])
     _, sb = _shape_of(p["b"])
+    return _clearance(sa, sb)
+
+
+def _clearance(sa, sb):
+    """min_clearance's measurement of two shapes; step_distance uses it too."""
     # interpenetration first: a non-trivial boolean intersection means the
     # solids share material, so there is no positive clearance to report.
     try:
@@ -3789,6 +3794,106 @@ def _region_refs(name):
         # one hit, or several of which the bound face is one: keep the bound face
         out.append((obj, face if len(hits) > 1 else f"Face{hits[0]}"))
     return out
+
+
+# STEP models a geometry backend opened (ankusdrive.backend, #573 step 5): model id ->
+# [Part.Solid, ...]. They live outside any document, so the analysis server's calls
+# can't disturb, or be disturbed by, what a session has open. step_forget drops one.
+_step_models = {}
+_step_counter = [0]
+
+
+def _step_part(model, index):
+    """The solid or face a step_read index ("Solid2", "Solid2/Face5") names."""
+    solids = _step_models.get(model)
+    if solids is None:
+        raise KeyError(f"no STEP model {model!r} is open; call step_read first")
+    m = re.fullmatch(r"Solid(\d+)(?:/Face(\d+))?", str(index))
+    if not m or not 1 <= int(m.group(1)) <= len(solids):
+        raise KeyError(f"{index!r} names no solid or face of model {model!r} "
+                       f"(it has Solid1..Solid{len(solids)})")
+    solid = solids[int(m.group(1)) - 1]
+    if m.group(2) is None:
+        return solid
+    j = int(m.group(2))
+    if not 1 <= j <= len(solid.Faces):
+        raise KeyError(f"{index!r}: Solid{m.group(1)} has {len(solid.Faces)} faces")
+    return solid.Faces[j - 1]
+
+
+@handler("step_read")
+def _h_step_read(p):
+    """Read a STEP file for a geometry backend and describe its solids and faces.
+
+    Internal: ankusdrive.backend.FreeCADBackend calls it; no MCP tool does. The
+    solids stay in the worker under the returned model id, outside any document.
+    Faces are described as step_open describes them (_face_descriptor), so the two
+    bind a sidecar's fingerprints the same way.
+
+    Returns {model, solids:[{index "Solid<i>", volume, centroid}], faces:[{index
+    "Solid<i>/Face<j>", solid, tag, kind, area, centroid, normal?, axis?, radius?}]}."""
+    path = os.path.abspath(os.path.expanduser(p["path"]))
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"step_read: no file at {path}")
+    solids = list(Part.read(path).Solids)
+    if not solids:
+        raise ValueError(f"step_read: {os.path.basename(path)} holds no solid")
+    _step_counter[0] += 1
+    model = f"step{_step_counter[0]}"
+    _step_models[model] = solids
+    out_solids, out_faces = [], []
+    for i, s in enumerate(solids, 1):
+        out_solids.append({"index": f"Solid{i}", "volume": s.Volume,
+                           "centroid": list(_vec3(s.CenterOfMass))})
+        for j, face in enumerate(s.Faces, 1):
+            out_faces.append({**_face_descriptor(face, j),
+                              "index": f"Solid{i}/Face{j}", "solid": f"Solid{i}"})
+    return {"model": model, "solids": out_solids, "faces": out_faces}
+
+
+@handler("step_measure")
+def _h_step_measure(p):
+    """Mass properties of one solid of a step_read model. Internal (see step_read).
+    density_kg_m3 is optional.
+
+    Returns {volume_mm3, area_mm2, centroid, inertia_mm5 (geometric, about the
+    centroid), and with a density mass_kg and inertia_kg_mm2}."""
+    solid = _step_part(p["model"], p["solid"])
+    if solid.ShapeType != "Solid":
+        raise ValueError(f"{p['solid']!r} is a face; mass properties need a solid")
+    m = solid.MatrixOfInertia
+    tensor = [[m.A11, m.A12, m.A13], [m.A21, m.A22, m.A23], [m.A31, m.A32, m.A33]]
+    out = {"volume_mm3": solid.Volume, "area_mm2": solid.Area,
+           "centroid": list(_vec3(solid.CenterOfMass)), "inertia_mm5": tensor}
+    if p.get("density_kg_m3") is not None:
+        rho = float(p["density_kg_m3"]) * 1e-9          # kg/m3 -> kg/mm3
+        out["mass_kg"] = solid.Volume * rho
+        out["inertia_kg_mm2"] = [[v * rho for v in row] for row in tensor]
+    return out
+
+
+@handler("step_distance")
+def _h_step_distance(p):
+    """Clearance between two sets of solids or faces of a step_read model, named by
+    their step_read indexes. Internal (see step_read). Measured as min_clearance
+    measures two objects.
+
+    Returns {status clear|contact|interference, clearance_mm, overlap_volume_mm3?,
+    point_on_a?, point_on_b?}."""
+    sides = []
+    for key in ("a", "b"):
+        names = p[key]
+        if not names:
+            raise ValueError(f"step_distance: {key} names nothing")
+        parts = [_step_part(p["model"], n) for n in names]
+        sides.append(parts[0] if len(parts) == 1 else Part.makeCompound(parts))
+    return _clearance(*sides)
+
+
+@handler("step_forget")
+def _h_step_forget(p):
+    """Drop a step_read model. Internal (see step_read). Returns {forgotten: bool}."""
+    return {"forgotten": _step_models.pop(p["model"], None) is not None}
 
 
 _A2PLUS_VIEW = "AnkusDriveA2plusView"

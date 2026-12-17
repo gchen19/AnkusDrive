@@ -8,8 +8,8 @@ It serves, with no FreeCAD and no worker process:
 * ``sidecar_check`` and ``sidecar_requirements``, which read an
   ``ankusdrive.sidecar/1`` file (see docs/SIDECAR.md);
 * ``geometry_backends``, which lists the geometry backends installed (see
-  :mod:`.backends`). Tools that open the STEP file itself come with the first
-  backend, in step 5 of #573.
+  :mod:`.backends`), and ``step_check``, which opens a sidecar's STEP file with one
+  and checks what geometry alone answers (see :mod:`.step_geometry`).
 
 The server speaks MCP over stdio, on either line of the ``mcp`` SDK (1.10 and up, or
 2.x), like ``ankusdrive mcp`` does.
@@ -107,6 +107,11 @@ def sidecar_requirements(sidecar_path: str, results: list[dict],
                              f"quantity's unit, got {value!r}")
     step_problems = (_sidecar.check_step_file(doc, _sidecar.step_path(doc, path))
                      if check_step else [])
+    return {"ok": True, **_verdict(doc, results, step_problems)}
+
+
+def _verdict(doc: dict, results: list[dict], step_problems: list) -> dict:
+    """sidecar_requirements' judgement, which step_check gives too."""
     rows = _sidecar.check_requirements(doc, results)
     failed = [r["id"] for r in rows if r["passed"] is False]
     unanswered = [r["id"] for r in rows if r["passed"] is None]
@@ -116,8 +121,40 @@ def sidecar_requirements(sidecar_path: str, results: list[dict],
         passed = None                     # nothing checked is never a pass
     else:
         passed = True
-    return {"ok": True, "passed": passed, "failed": failed, "unanswered": unanswered,
+    return {"passed": passed, "failed": failed, "unanswered": unanswered,
             "step_problems": step_problems, "requirements": rows}
+
+
+def step_check(sidecar_path: str, check_step: bool = True) -> dict:
+    """Open the STEP file an ankusdrive.sidecar/1 file names, with a geometry backend
+    (see geometry_backends), and check it against the sidecar: every body binds to
+    one solid and every region to its faces, then each body's volume and mass (from
+    its material's density) and the clearances are measured and the requirements
+    those answer are judged. A body's min_clearance is how close any other body
+    comes; a region's, how close any body other than its own comes; neither, any
+    two bodies. FEM quantities stay unanswered: pass this call's results with the
+    FEM results to sidecar_requirements. Any binding problem refuses the whole
+    check: {ok: false, stage (sidecar, step_file, bodies or regions), problems}.
+
+    Args: sidecar_path, check_step (the STEP file must have the sidecar's SHA-256).
+
+    Returns {ok, backend, sidecar, step_file, bodies:{id: {solid, volume_mm3, mass_kg?,
+    density_kg_m3?, centroid, material}}, regions:{name: {faces, bound_by}},
+    pairs:[{a, b, status, clearance_mm, overlap_volume_mm3?}], interfering:[[a, b]],
+    results:[{quantity, value, body?, region?}], notes, and sidecar_requirements'
+    passed, failed, unanswered, requirements}."""
+    from . import step_geometry as _geo
+
+    result, state = _geo.bind(_geo.pick_backend(), sidecar_path, check_step)
+    if state is None:
+        return result
+    try:
+        measured = _geo.measure(state)
+    finally:
+        _geo.close(state)
+    bodies = {bid: measured["bodies"][bid] for bid in result["bodies"]}
+    return {**result, **measured, "bodies": bodies,
+            **_verdict(state["doc"], measured["results"], [])}
 
 
 def geometry_backends() -> dict:
@@ -136,6 +173,7 @@ OWN_TOOLS = {
     "sidecar_check": (sidecar_check, "Sidecar Check"),
     "sidecar_requirements": (sidecar_requirements, "Sidecar Requirements"),
     "geometry_backends": (geometry_backends, "Geometry Backends"),
+    "step_check": (step_check, "STEP Check"),
 }
 
 

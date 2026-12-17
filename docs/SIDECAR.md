@@ -45,6 +45,33 @@ face binds by its fingerprint alone, and the `step_id` entries are not compared.
 fingerprint that fits two faces is refused as ambiguous, as it is without ids.
 Tests: [`tests/test_step_open.py`](../tests/test_step_open.py) (needs FreeCAD).
 
+## Checking a STEP file with no CAD session: `step_check`
+
+The `ankusdrive-analysis` MCP server's `step_check` tool takes the same sidecar path
+and binds it the same way, through a *geometry backend*: a package registered under
+the `ankusdrive_analysis.backends` entry point. Installing `ankusdrive` registers
+FreeCAD's (`ankusdrive.backend`), which runs a FreeCAD worker of its own; the
+server's `geometry_backends` tool lists what is installed. It refuses on the same
+four stages, and never leaves the model open.
+
+Once every name binds, it answers what geometry alone can, as result rows
+`sidecar_requirements` takes, and judges the requirements with them:
+
+- `volume` (mm3) and `mass` (kg, from the material's density: the material object's
+  `density_kg_m3`, or the library card's) per body, and for the whole model in rows
+  with no `body`;
+- `min_clearance` (mm) when there are two or more bodies. With `body`, it is how
+  close any other body comes to that body; with `region`, how close any body other
+  than the region's own comes to its faces (measured for each region a
+  `min_clearance` requirement names); with neither, how close any two bodies come.
+  Overlapping bodies have clearance 0 and are listed under `interfering`. A model
+  with one body leaves its clearance requirements unanswered.
+
+FEM quantities stay unanswered, so `passed` is null until they are answered: pass
+`step_check`'s `results` with the FEM results to `sidecar_requirements`.
+Tests: [`tests/test_step_backend.py`](../tests/test_step_backend.py) (needs FreeCAD)
+and, with a stand-in backend, [`tests/test_analysis_mcp.py`](../tests/test_analysis_mcp.py).
+
 ## Units
 
 Lengths are millimetres everywhere (`length_unit` must say `"mm"`). Every other
