@@ -3,7 +3,9 @@ Static contract tests for the two parallel command registries.
 
 AnkusDrive exposes every capability twice: a worker-side handler (`@handler("x")`
 in ankusdrive/worker.py) and an MCP tool (`@mcp.tool()` in ankusdrive/mcp_server.py)
-that marshals to it via `_call("x")`. These two registries are authored by hand
+that marshals to it via `_call("x")`. The hand calculations and pure manufacturing
+checks are written in ankusdrive_analysis/mcp_tools.py instead, with `_run("x")`,
+which the server binds to `_call` (#573); tests/_tooldefs.py reads both files. These two registries are authored by hand
 and MUST stay in lockstep — a forgotten tool wrapper, a copy-pasted `_call`
 target, or a double-pasted handler is a silent break.
 
@@ -23,6 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import determinism_registry as detreg  # noqa: E402
+import _tooldefs  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 WORKER = REPO / "ankusdrive" / "worker.py"
@@ -99,29 +102,26 @@ def _is_tool_decorator(d):
 
 
 def _call_target(func):
-    """The string literal X in the first `_call("X", ...)` inside func, or None."""
+    """The string literal X in the first `_call("X", ...)` (or `_run("X", ...)`, in
+    the analysis package's tools) inside func, or None."""
     for sub in ast.walk(func):
-        if isinstance(sub, ast.Call) and getattr(sub.func, "id", None) == "_call":
+        if isinstance(sub, ast.Call) and getattr(sub.func, "id", None) in _tooldefs.DISPATCH:
             if sub.args and isinstance(sub.args[0], ast.Constant):
                 return sub.args[0].value
     return None
 
 
 def _tool_defs():
-    """One dict per @mcp.tool function: {name, target, doc, params, lineno}."""
-    tree = ast.parse(MCP.read_text(encoding="utf-8"))
+    """One dict per tool the server registers: {name, target, doc, params, lineno}."""
     out = []
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and any(
-            _is_tool_decorator(d) for d in node.decorator_list
-        ):
-            out.append({
-                "name": node.name,
-                "target": _call_target(node),
-                "doc": ast.get_docstring(node) or "",
-                "params": [a.arg for a in node.args.args],
-                "lineno": node.lineno,
-            })
+    for node in _tooldefs.tool_defs().values():
+        out.append({
+            "name": node.name,
+            "target": _call_target(node),
+            "doc": ast.get_docstring(node) or "",
+            "params": [a.arg for a in node.args.args],
+            "lineno": node.lineno,
+        })
     return out
 
 
@@ -443,10 +443,10 @@ def _handler_splat_targets():
 
 
 def _forwarded_kwargs(func):
-    """Named kwargs the tool hands to `_call`, or None when it splats `**params`
-    (which forwards whatever it was given, so no drift is possible)."""
+    """Named kwargs the tool hands to `_call` (or `_run`), or None when it splats
+    `**params` (which forwards whatever it was given, so no drift is possible)."""
     for sub in ast.walk(func):
-        if isinstance(sub, ast.Call) and getattr(sub.func, "id", None) == "_call":
+        if isinstance(sub, ast.Call) and getattr(sub.func, "id", None) in _tooldefs.DISPATCH:
             if any(k.arg is None for k in sub.keywords):
                 return None
             return [k.arg for k in sub.keywords if k.arg]
@@ -488,12 +488,8 @@ def test_no_mcp_tool_hides_an_optional_parameter_of_its_analysis_function():
     asserts it actually CHECKED something, because a silently-empty sweep is the
     failure mode a contract test exists to prevent."""
     splat = _handler_splat_targets()
-    tree = ast.parse(MCP.read_text(encoding="utf-8"))
     drift, checked = [], 0
-    for node in tree.body:
-        if not (isinstance(node, ast.FunctionDef)
-                and any(_is_tool_decorator(d) for d in node.decorator_list)):
-            continue
+    for node in _tooldefs.tool_defs().values():
         target = _call_target(node)
         if target not in splat:
             continue

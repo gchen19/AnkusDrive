@@ -1,44 +1,50 @@
-"""The tools ``ankusdrive-analysis mcp`` runs in-process (issue #573, step 4).
+"""The hand calculations and pure manufacturing checks, written once for both servers
+(issue #573).
 
-Each function has the name, parameters and docstring of the ``ankusdrive`` tool of the
-same name. Its body is that tool's body with one change: where ``ankusdrive`` sends
-the call to its FreeCAD worker, this calls the analysis function the worker's handler
-calls, with the same arguments. Nothing here needs FreeCAD, so the analysis server
-answers these in-process.
+Each function here is the MCP tool of that name: its parameters and docstring are what
+a client sees, from ``ankusdrive-analysis mcp`` and from ``ankusdrive mcp`` alike. Its
+body checks and gathers the arguments, then hands them to ``_run(name, **params)``.
 
-These are copies for now: ``ankusdrive`` still defines its own, and
-``tests/test_analysis_mcp.py`` fails when a name, parameter, default, annotation,
-docstring, body or target here drifts from the copy there. Step 5 of #573 has
-``ankusdrive`` register these definitions instead, so each tool is written once.
+* ``ankusdrive-analysis mcp`` registers these functions as they are: ``_run`` calls the
+  analysis function ``TARGETS[name]`` names, in-process, with no FreeCAD.
+* ``ankusdrive mcp`` registers the copies ``bound(call)`` returns, whose ``_run`` is
+  ``call``: its FreeCAD worker, whose handler of the same name calls that same
+  analysis function. So the worker's journal, call guard and timeouts still apply.
+
+``tests/test_analysis_mcp.py`` fails when a worker handler calls something other than
+``TARGETS`` says, or when ``ankusdrive`` stops registering exactly these tools.
 """
 from __future__ import annotations
 
-from typing import Any
+import importlib
+import types
+from typing import Any, Callable
 
-from . import (
-    acoustics,
-    acoustics_bem,
-    buckling,
-    cfd,
-    convection,
-    cost,
-    dfx,
-    durability,
-    em_fullwave,
-    fsi,
-    impact,
-    laminate,
-    machine_elements,
-    molding,
-    nonlinear,
-    plates,
-    slicing,
-    thermal,
-    tolerance,
-    verification,
-    vibration,
-)
 
+def _run(name: str, **params: Any) -> Any:
+    """Call the analysis function behind tool ``name`` with ``params``, in-process."""
+    module, function = TARGETS[name]
+    return getattr(importlib.import_module(f"{__package__}.{module}"), function)(**params)
+
+
+def bound(call: Callable[..., Any]) -> dict:
+    """``{name: (function, title)}`` like ``TOOLS``, but each function hands its
+    arguments to ``call(name, **params)`` instead of running them here. Each is a new
+    function object (same code, defaults, docstring and annotations), so the functions
+    in ``TOOLS`` keep running in-process for the analysis server in the same process."""
+    out = {}
+    for name, (fn, title) in TOOLS.items():
+        scope = dict(fn.__globals__)
+        scope["_run"] = call
+        copy = types.FunctionType(fn.__code__, scope, fn.__name__, fn.__defaults__,
+                                  fn.__closure__)
+        copy.__kwdefaults__ = fn.__kwdefaults__
+        copy.__doc__ = fn.__doc__
+        copy.__annotations__ = dict(fn.__annotations__)
+        copy.__module__ = fn.__module__
+        copy.__qualname__ = fn.__qualname__
+        out[name] = (copy, title)
+    return out
 
 def bolted_joint_check(
     bolt_dia_mm: float | None = None,
@@ -72,7 +78,7 @@ def bolted_joint_check(
                  ("bolt_size", bolt_size), ("property_class", property_class)):
         if v is not None:
             params[k] = v
-    return machine_elements.bolted_joint_check(**params)
+    return _run("bolted_joint_check", **params)
 
 
 def bearing_life(
@@ -95,7 +101,7 @@ def bearing_life(
                  ("designation", designation), ("target_hours", target_hours)):
         if v is not None:
             params[k] = v
-    return machine_elements.bearing_life(**params)
+    return _run("bearing_life", **params)
 
 
 def spring_check(
@@ -126,7 +132,7 @@ def spring_check(
                  ("allowable_shear_mpa", allowable_shear_mpa)):
         if v is not None:
             params[k] = v
-    return machine_elements.spring_check(**params)
+    return _run("spring_check", **params)
 
 
 def gear_rating(
@@ -154,7 +160,7 @@ def gear_rating(
                  ("allowable_bending_mpa", allowable_bending_mpa)):
         if v is not None:
             params[k] = v
-    return machine_elements.gear_rating(**params)
+    return _run("gear_rating", **params)
 
 
 def belt_drive(
@@ -179,7 +185,7 @@ def belt_drive(
                  ("tight_side_limit_n", tight_side_limit_n)):
         if v is not None:
             params[k] = v
-    return machine_elements.belt_drive(**params)
+    return _run("belt_drive", **params)
 
 
 def press_fit_stress(
@@ -207,7 +213,7 @@ def press_fit_stress(
     Returns {contact_pressure_mpa, hub_hoop_stress_mpa, torque_capacity_nm,
     axial_force_n, hub_yield_sf, youngs_modulus_mpa, youngs_basis, hub_yield_basis,
     pass, warnings}."""
-    return machine_elements.press_fit_stress(shaft_dia_mm=shaft_dia_mm,
+    return _run("press_fit_stress", shaft_dia_mm=shaft_dia_mm,
                  hub_outer_dia_mm=hub_outer_dia_mm, interference_mm=interference_mm,
                  engagement_length_mm=engagement_length_mm, material=material,
                  friction_coef=friction_coef,
@@ -226,7 +232,7 @@ def seal_check(
     15-30%, dynamic 10-20%), fill below max_gland_fill_pct. Returns {squeeze_mm,
     squeeze_pct, gland_fill_pct, squeeze_range_pct, within_squeeze, within_fill,
     pass}."""
-    return machine_elements.seal_check(cross_section_dia_mm=cross_section_dia_mm,
+    return _run("seal_check", cross_section_dia_mm=cross_section_dia_mm,
                  groove_depth_mm=groove_depth_mm, groove_width_mm=groove_width_mm,
                  application=application, max_gland_fill_pct=max_gland_fill_pct)
 
@@ -254,7 +260,7 @@ def chain_drive(
                  ("power_w", power_w), ("k_r", k_r)):
         if v is not None:
             params[k] = v
-    return machine_elements.chain_drive(**params)
+    return _run("chain_drive", **params)
 
 
 def weld_group(
@@ -278,7 +284,7 @@ def weld_group(
               "allowable_shear_mpa": allowable_shear_mpa, "weld_type": weld_type}
     if leg_mm is not None:
         params["leg_mm"] = leg_mm
-    return machine_elements.weld_group(**params)
+    return _run("weld_group", **params)
 
 
 def fatigue_check(
@@ -311,7 +317,7 @@ def fatigue_check(
         params["endurance_mpa"] = endurance_mpa
     if uts_mpa is not None:
         params["uts_mpa"] = uts_mpa
-    return durability.fatigue_check(**params)
+    return _run("fatigue_check", **params)
 
 
 def fracture_check(
@@ -330,7 +336,7 @@ def fracture_check(
               "material": material, "geometry_factor": geometry_factor}
     if fracture_toughness_mpa_sqrt_m is not None:
         params["fracture_toughness_mpa_sqrt_m"] = fracture_toughness_mpa_sqrt_m
-    return durability.fracture_check(**params)
+    return _run("fracture_check", **params)
 
 
 def wear_estimate(
@@ -355,7 +361,7 @@ def wear_estimate(
                  ("max_depth_mm", max_depth_mm)):
         if v is not None:
             params[k] = v
-    return durability.wear_estimate(**params)
+    return _run("wear_estimate", **params)
 
 
 def creep_flag(
@@ -372,7 +378,7 @@ def creep_flag(
     params = {"stress_mpa": stress_mpa, "temp_c": temp_c, "material": material}
     if max_service_temp_c is not None:
         params["max_service_temp_c"] = max_service_temp_c
-    return durability.creep_flag(**params)
+    return _run("creep_flag", **params)
 
 
 def h_estimate(
@@ -413,7 +419,7 @@ def h_estimate(
                  ("beta_per_k", beta_per_k)):
         if v is not None:
             params[k] = v
-    return convection.h_estimate(**params)
+    return _run("h_estimate", **params)
 
 
 def plate_check(
@@ -447,7 +453,7 @@ def plate_check(
                  ("youngs_gpa", youngs_gpa), ("material", material)):
         if v is not None:
             params[k] = v
-    return plates.plate_check(**params)
+    return _run("plate_check", **params)
 
 
 def beam_buckling(
@@ -485,7 +491,7 @@ def beam_buckling(
                  ("load_n", load_n)):
         if v is not None:
             params[k] = v
-    return buckling.beam_buckling(**params)
+    return _run("beam_buckling", **params)
 
 
 def plastic_collapse(
@@ -521,7 +527,7 @@ def plastic_collapse(
                  ("load_n", load_n)):
         if v is not None:
             params[k] = v
-    return nonlinear.plastic_collapse(**params)
+    return _run("plastic_collapse", **params)
 
 
 def elastica_deflection(
@@ -551,7 +557,7 @@ def elastica_deflection(
                  ("height_mm", height_mm), ("i_mm4", i_mm4), ("material", material)):
         if v is not None:
             params[k] = v
-    return nonlinear.elastica_deflection(**params)
+    return _run("elastica_deflection", **params)
 
 
 def hertz_contact(
@@ -585,7 +591,7 @@ def hertz_contact(
                  ("material2", material2)):
         if v is not None:
             params[k] = v
-    return nonlinear.hertz_contact(**params)
+    return _run("hertz_contact", **params)
 
 
 def laminate_properties(
@@ -632,7 +638,7 @@ def laminate_properties(
                  ("moment_nmm", moment_nmm)):
         if v is not None:
             params[k] = v
-    return laminate.laminate_properties(**params)
+    return _run("laminate_properties", **params)
 
 
 def beam_modal(
@@ -662,7 +668,7 @@ def beam_modal(
                  ("material", material)):
         if v is not None:
             params[k] = v
-    return vibration.beam_natural_frequencies(**params)
+    return _run("beam_modal", **params)
 
 
 def drop_impact(
@@ -691,7 +697,7 @@ def drop_impact(
                  ("mass_g", mass_g)):
         if v is not None:
             params[k] = v
-    return impact.drop_impact(**params)
+    return _run("drop_impact", **params)
 
 
 def bar_impact(
@@ -725,7 +731,7 @@ def bar_impact(
                  ("yield_mpa", yield_mpa), ("tangent_mpa", tangent_mpa)):
         if v is not None:
             params[k] = v
-    return impact.bar_impact(**params)
+    return _run("bar_impact", **params)
 
 
 def harmonic_response(
@@ -753,7 +759,7 @@ def harmonic_response(
                  ("static_deflection_mm", static_deflection_mm)):
         if v is not None:
             params[k] = v
-    return vibration.harmonic_response(**params)
+    return _run("harmonic_response", **params)
 
 
 def thermal_lumped(
@@ -781,7 +787,7 @@ def thermal_lumped(
     for k, v in (("c_p", c_p), ("material", material), ("duration_s", duration_s)):
         if v is not None:
             params[k] = v
-    return thermal.thermal_lumped(**params)
+    return _run("thermal_lumped", **params)
 
 
 def thermal_transient_1d(
@@ -815,7 +821,7 @@ def thermal_transient_1d(
                    ("material", material)):
         if v is not None:
             params[key] = v
-    return thermal.thermal_transient_1d(**params)
+    return _run("thermal_transient_1d", **params)
 
 
 def waveguide_cutoff(
@@ -844,7 +850,7 @@ def waveguide_cutoff(
     for k, v in (("b_mm", b_mm), ("freq_ghz", freq_ghz)):
         if v is not None:
             params[k] = v
-    return em_fullwave.waveguide_cutoff(**params)
+    return _run("waveguide_cutoff", **params)
 
 
 def dipole_resonance(
@@ -869,7 +875,7 @@ def dipole_resonance(
     for k, v in (("length_mm", length_mm), ("freq_ghz", freq_ghz)):
         if v is not None:
             params[k] = v
-    return em_fullwave.dipole_resonance(**params)
+    return _run("dipole_resonance", **params)
 
 
 def monopole_sphere(
@@ -897,7 +903,7 @@ def monopole_sphere(
     params = {"a_m": a_m, "freq_hz": freq_hz, "u_amp": u_amp, "rho": rho, "c": c}
     if r_m is not None:
         params["r_m"] = r_m
-    return acoustics_bem.monopole_sphere(**params)
+    return _run("monopole_sphere", **params)
 
 
 def rigid_sphere_scattering(
@@ -921,7 +927,7 @@ def rigid_sphere_scattering(
     params = {"ka": ka, "theta_deg": theta_deg}
     if a_m is not None:
         params["a_m"] = a_m
-    return acoustics_bem.rigid_sphere_scattering(**params)
+    return _run("rigid_sphere_scattering", **params)
 
 
 def acoustic_screen(
@@ -966,7 +972,7 @@ def acoustic_screen(
                  ("duct_diameter_mm", duct_diameter_mm), ("c_m_s", c_m_s)):
         if v is not None:
             params[k] = v
-    return acoustics.acoustic_screen(**params)
+    return _run("acoustic_screen", **params)
 
 
 def cfd_pipe_flow(
@@ -998,7 +1004,7 @@ def cfd_pipe_flow(
                  ("mu_pa_s", mu_pa_s), ("rho_kg_m3", rho_kg_m3)):
         if v is not None:
             params[k] = v
-    return cfd.pipe_pressure_drop(**params)
+    return _run("cfd_pipe_flow", **params)
 
 
 def grid_convergence(
@@ -1042,7 +1048,7 @@ def grid_convergence(
     for k, v in (("cell_sizes", cell_sizes), ("cell_counts", cell_counts)):
         if v is not None:
             params[k] = v
-    return verification.grid_convergence(**params)
+    return _run("grid_convergence", **params)
 
 
 def fsi_plate_deflection(
@@ -1077,7 +1083,7 @@ def fsi_plate_deflection(
                  ("i_mm4", i_mm4)):
         if v is not None:
             params[k] = v
-    return fsi.plate_deflection(**params)
+    return _run("fsi_plate_deflection", **params)
 
 
 def fsi_interface_balance(
@@ -1105,7 +1111,7 @@ def fsi_interface_balance(
                  ("fluid_force_n", fluid_force_n)):
         if v is not None:
             params[k] = v
-    return fsi.interface_balance(**params)
+    return _run("fsi_interface_balance", **params)
 
 
 def fsi_channel_pressure(
@@ -1125,7 +1131,7 @@ def fsi_channel_pressure(
 
     Returns {pressure_pa, pressure_drop_pa, reynolds, regime, velocity_m_s,
     wall_shear_pa, fidelity, valid_range_ok, warnings, escalate_to}."""
-    return fsi.channel_pressure_load(velocity_m_s=velocity_m_s,
+    return _run("fsi_channel_pressure", velocity_m_s=velocity_m_s,
                  length_mm=length_mm, gap_mm=gap_mm, mu_pa_s=mu_pa_s,
                  rho_kg_m3=rho_kg_m3)
 
@@ -1162,7 +1168,7 @@ def molding_screen(
                  ("flow_ratio_limit", flow_ratio_limit)):
         if v is not None:
             params[k] = v
-    return molding.molding_screen(**params)
+    return _run("molding_screen", **params)
 
 
 def moldability_screen(
@@ -1200,7 +1206,7 @@ def moldability_screen(
                  ("t_solidify_c", t_solidify_c)):
         if v is not None:
             params[k] = v
-    return molding.moldability_screen(**params)
+    return _run("moldability_screen", **params)
 
 
 def dfa_check(
@@ -1222,7 +1228,7 @@ def dfa_check(
               "insertion_axes": insertion_axes, "symmetric_fraction": symmetric_fraction}
     if unique_part_count is not None:
         params["unique_part_count"] = unique_part_count
-    return dfx.dfa_check(**params)
+    return _run("dfa_check", **params)
 
 
 def pack_check(
@@ -1237,7 +1243,7 @@ def pack_check(
     vol(carton cm³)/dim_factor (default 5000 metric DIM); billable_weight_kg =
     max(actual, dimensional). Returns {fits, void_fraction, dim_weight_kg,
     actual_mass_kg, billable_weight_kg, pass}."""
-    return dfx.pack_check(part_bbox_mm=part_bbox_mm, carton_mm=carton_mm,
+    return _run("pack_check", part_bbox_mm=part_bbox_mm, carton_mm=carton_mm,
                  mass_g=mass_g, dim_factor=dim_factor)
 
 
@@ -1286,7 +1292,7 @@ def cost_estimate(
     tolerance_class, tolerance_factor, tolerance_applied, tolerance_basis}}. Errors
     on a material with no usable density/price and no override, an unknown
     process/tolerance class, or a non-positive volume/quantity/machine time."""
-    return cost.cost_estimate(volume_mm3=volume_mm3, material=material,
+    return _run("cost_estimate", volume_mm3=volume_mm3, material=material,
                  process=process, quantity=quantity, tooling_usd=tooling_usd,
                  machine_rate_usd_hr=machine_rate_usd_hr, setup_min=setup_min,
                  scrap_fraction=scrap_fraction, density_kg_m3=density_kg_m3,
@@ -1323,7 +1329,7 @@ def slice_estimate(
     Returns {mass_g, filament_g, deposited_volume_mm3, layer_count, print_time_min,
     infill_fraction}. Errors on a material with no density and no override, a
     negative volume, a bbox shorter than [x,y,z], or a non-positive layer height."""
-    return slicing.slice_estimate(volume_mm3=volume_mm3, bbox_mm=bbox_mm,
+    return _run("slice_estimate", volume_mm3=volume_mm3, bbox_mm=bbox_mm,
                  material=material, infill_fraction=infill_fraction,
                  layer_height_mm=layer_height_mm, wall_fraction=wall_fraction,
                  print_speed_mm_s=print_speed_mm_s, nozzle_mm=nozzle_mm,
@@ -1352,7 +1358,7 @@ def gdt_check(
         params["offset"] = offset
     if datum_refs is not None:
         params["datum_refs"] = datum_refs
-    return tolerance.gdt_check(**params)
+    return _run("gdt_check", **params)
 
 
 # name -> (function, display title). Every tool here is read-only and closed-world:

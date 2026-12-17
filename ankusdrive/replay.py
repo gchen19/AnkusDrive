@@ -31,7 +31,8 @@ that script. It is pure Python (no FreeCAD, no ``mcp``):
   not an inspection — it is the derivation, and a transcript that drops it is not an
   audit record of anything (#433).
 * **Arguments equal to the tool's default are omitted** (defaults read from
-  ``mcp_server.py`` by ``ast``, so the exporter never imports the server).
+  the tools' source by ``ast``, through ``tool_sources``, so the exporter never
+  imports the server).
 * **Checkpoints:** numeric volume / area / mass / ``max_*`` / ``min_*`` / frequency
   results become ``s.check(...)``. Relative tolerance is 1e-6 for geometry and 1e-3
   for solver output (job results, and ``*_results`` / ``*_result_probe`` reads).
@@ -341,14 +342,10 @@ _RESERVED = {"s", "sys", "Path", "Session", "WORKDIR"}
 
 @functools.lru_cache(maxsize=1)
 def tool_defaults() -> dict:
-    """``{tool: {param: default}}`` for every ``@mcp.tool()``, read by ``ast``."""
-    tree = ast.parse((_PKG / "mcp_server.py").read_text(encoding="utf-8"))
+    """``{tool: {param: default}}`` for every tool the server registers, read by ``ast``
+    from mcp_server.py and from the analysis package's mcp_tools.py (tool_sources)."""
     out = {}
-    for n in tree.body:
-        if not (isinstance(n, ast.FunctionDef) and any(
-                isinstance(d, ast.Call) and getattr(d.func, "attr", None) == "tool"
-                for d in n.decorator_list)):
-            continue
+    for n in _load_sibling("tool_sources").tool_defs().values():
         params, defs = n.args.args, n.args.defaults
         table = {}
         for p, d in zip(params[len(params) - len(defs):], defs):

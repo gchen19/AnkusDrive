@@ -45,9 +45,7 @@ separately, so this file is the source and the release page is the copy.
   have in `ankusdrive`; `sidecar_check` and `sidecar_requirements` for the sidecar
   format; and `geometry_backends`, which lists the packages that can open STEP files
   for it, found through the `ankusdrive_analysis.backends` entry point. None ships
-  yet. `ankusdrive` itself is unchanged; a test holds each copied tool to the
-  `ankusdrive` one until the next step has `ankusdrive` register the copies instead.
-  (#573, step 4)
+  yet. (#573, step 4)
 - The analysis sidecar format, `ankusdrive.sidecar/1`, in `ankusdrive-analysis`: a
   JSON file beside a STEP export that names what STEP leaves out (materials per
   body, face regions, loads, constraints, requirements) and is locked to its STEP
@@ -76,6 +74,14 @@ separately, so this file is the source and the release page is the copy.
 
 ### Changed
 
+- The 43 hand calculations and manufacturing checks that need no geometry are now
+  written once, in `ankusdrive-analysis` (`ankusdrive_analysis/mcp_tools.py`).
+  `ankusdrive mcp` registers them from there and still runs each through its FreeCAD
+  worker, so names, parameters, descriptions, answers and the journal are unchanged;
+  `ankusdrive-analysis mcp` runs the same functions in-process. They now come one
+  after another in `ankusdrive`'s tools/list. Code that read the tools from
+  `mcp_server.py` by `ast` (the replay exporter, the static tests) reads both files
+  through `ankusdrive/tool_sources.py`. (#573, step 5)
 - The repository is now a uv workspace with a second, still empty package,
   `packages/ankusdrive-analysis`, the first step of splitting the CAD-neutral
   analysis layer out of the FreeCAD server. Nothing installs or imports it yet; the

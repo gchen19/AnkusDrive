@@ -63,6 +63,7 @@ from types import SimpleNamespace
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "tests"))
+import _tooldefs  # noqa: E402
 from _mcp_python import HOST_DEPS, ensure_mcp_interpreter, mcp_skip_reason  # noqa: E402
 from orchestration.claude_models import (  # noqa: E402
     PRICING, cost_of, resolve_model, response_cache_name, usage_dict)
@@ -125,18 +126,13 @@ TS = _toolsets()
 # --- the registry, two ways ---------------------------------------------------
 
 def static_registry() -> dict:
-    """{tool name: docstring} for every ``@mcp.tool()`` in mcp_server.py, by ``ast``.
+    """{tool name: docstring} for every tool the server registers, by ``ast``: the
+    ``@mcp.tool()`` functions in mcp_server.py and the analysis package's tools
+    (tests/_tooldefs.py reads both files).
 
     FastMCP's description is the function docstring, so this is what tools/list
     serves, without importing the server (fast-checks has no ``mcp``)."""
-    src = (REPO / "ankusdrive" / "mcp_server.py").read_text(encoding="utf-8")
-    out = {}
-    for n in ast.parse(src).body:
-        if isinstance(n, ast.FunctionDef) and any(
-                isinstance(d, ast.Call) and isinstance(d.func, ast.Attribute) and d.func.attr == "tool"
-                for d in n.decorator_list):
-            out[n.name] = ast.get_docstring(n) or ""
-    return out
+    return {name: ast.get_docstring(n) or "" for name, n in _tooldefs.tool_defs().items()}
 
 
 def live_tools_list() -> list:

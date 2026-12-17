@@ -29,6 +29,9 @@ import time
 import traceback
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _tooldefs  # noqa: E402  (every registered tool, both files: #573)
+
 REPO = Path(__file__).resolve().parent.parent
 PKG = REPO / "ankusdrive"
 
@@ -52,14 +55,9 @@ def _ta():
 
 
 def _tools():
-    src = (PKG / "mcp_server.py").read_text(encoding="utf-8")
-    out = {}
-    for n in ast.parse(src).body:
-        if isinstance(n, ast.FunctionDef) and any(
-                isinstance(d, ast.Call) and isinstance(d.func, ast.Attribute) and d.func.attr == "tool"
-                for d in n.decorator_list):
-            out[n.name] = ast.get_source_segment(src, n)
-    return out
+    """{name: source} for every tool the server registers, from mcp_server.py and the
+    analysis package's mcp_tools.py (whose bodies reach the worker through _run)."""
+    return _tooldefs.tool_segments()
 
 
 @functools.lru_cache(maxsize=1)
@@ -109,7 +107,7 @@ def test_read_only_tools_do_not_visibly_mutate():
     ta, tools, handlers = _ta(), _tools(), _handler_closure()
     suspicious = {}
     for name in sorted(ta.READ_ONLY):
-        body = tools[name] + "\n".join(handlers.get(h, "") for h in re.findall(r'_call\(\s*"([a-z0-9_]+)"', tools[name]))
+        body = tools[name] + "\n".join(handlers.get(h, "") for h in re.findall(r'_(?:call|run)\(\s*"([a-z0-9_]+)"', tools[name]))
         m = MUTATION.search(body)
         if m and name not in READ_ONLY_DESPITE_SIGNAL:
             suspicious[name] = m.group(0)
@@ -119,7 +117,7 @@ def test_read_only_tools_do_not_visibly_mutate():
     stale = [n for n in READ_ONLY_DESPITE_SIGNAL if n not in ta.READ_ONLY]
     assert not stale, f"READ_ONLY_DESPITE_SIGNAL entries that are no longer READ_ONLY: {stale}"
     for name in READ_ONLY_DESPITE_SIGNAL:
-        body = tools[name] + "\n".join(handlers.get(h, "") for h in re.findall(r'_call\(\s*"([a-z0-9_]+)"', tools[name]))
+        body = tools[name] + "\n".join(handlers.get(h, "") for h in re.findall(r'_(?:call|run)\(\s*"([a-z0-9_]+)"', tools[name]))
         assert MUTATION.search(body), f"{name} no longer shows a mutation signal — drop its exemption"
 
 
@@ -128,7 +126,7 @@ def test_known_mutators_are_not_read_only():
     honesty check above passes vacuously."""
     tools, handlers = _tools(), _handler_closure()
     for name in ("close_document", "transform", "fem_run", "run_script", "save_document"):
-        body = tools[name] + "\n".join(handlers.get(h, "") for h in re.findall(r'_call\(\s*"([a-z0-9_]+)"', tools[name]))
+        body = tools[name] + "\n".join(handlers.get(h, "") for h in re.findall(r'_(?:call|run)\(\s*"([a-z0-9_]+)"', tools[name]))
         assert MUTATION.search(body), f"mutation signal does not fire on {name}"
 
 
@@ -152,6 +150,8 @@ def test_server_applies_the_registry_after_the_last_tool():
     apply_at = src.find("_tool_annotations.apply(mcp)")
     assert apply_at != -1, "mcp_server.py never applies the tool annotations"
     assert src.rfind("@mcp.tool(") < apply_at, "a tool is registered after the annotations are applied"
+    assert -1 < src.find("_analysis_tools.bound(") < apply_at, \
+        "the analysis package's tools are not registered before the annotations are applied"
 
 
 def test_mcp_floor_supports_titles():

@@ -27,6 +27,9 @@ import time
 import traceback
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _tooldefs  # noqa: E402  (tools from mcp_server.py and the analysis package, #573)
+
 REPO = Path(__file__).resolve().parent.parent
 PKG = REPO / "ankusdrive"
 sys.path.insert(0, str(REPO))
@@ -190,7 +193,8 @@ def test_every_tool_has_a_signature():
     src = (PKG / "mcp_server.py").read_text(encoding="utf-8")
     tools = {n.name for n in ast.parse(src).body if isinstance(n, ast.FunctionDef) and any(
         isinstance(x, ast.Call) and getattr(x.func, "attr", None) == "tool" for x in n.decorator_list)}
-    assert tools and tools == set(R.tool_defaults()), set(tools) ^ set(R.tool_defaults())
+    tools |= set(_tooldefs.analysis_names())     # registered from the analysis package (#573)
+    assert len(tools) > 280 and tools == set(R.tool_defaults()), set(tools) ^ set(R.tool_defaults())
 
 
 def test_paths_redacted():

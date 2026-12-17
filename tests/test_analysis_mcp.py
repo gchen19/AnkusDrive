@@ -1,18 +1,23 @@
-"""The analysis package's own MCP server, ``ankusdrive-analysis mcp`` (#573, step 4).
+"""The analysis package's own MCP server, ``ankusdrive-analysis mcp`` (#573, steps 4-5).
 
-``ankusdrive_analysis.mcp_tools`` holds copies of 43 ``ankusdrive`` tools (the hand
-calculations and manufacturing checks whose worker handler is one call into the
-analysis package), which the analysis server runs in-process with no FreeCAD. Until
-step 5 makes ``ankusdrive`` register those copies instead of its own, this file is
-what keeps the two in step. Two tiers:
+``ankusdrive_analysis.mcp_tools`` writes 43 tools once (the hand calculations and
+manufacturing checks whose worker handler is one call into the analysis package).
+The analysis server runs them in-process with no FreeCAD; ``ankusdrive mcp``
+registers ``mcp_tools.bound(...)`` copies that send the same arguments to its FreeCAD
+worker instead. Two tiers:
 
   * **static** (stdlib; runs everywhere, fast-checks included) —
-      - every copy has the ankusdrive tool's name, parameters, annotations, defaults,
-        return annotation and docstring, and the same body with ``_call("name", ...)``
-        replaced by the analysis function the worker's handler calls;
-      - ``TARGETS`` names that function, and it exists;
-      - every ankusdrive hand-calc or manufacturing tool whose handler is one such
-        call is copied, so a new one cannot be left off the analysis server;
+      - ``ankusdrive/mcp_server.py`` writes none of these tools itself and registers
+        the bound copies before annotations and toolsets apply; each tool's body
+        reaches its handler only through ``_run("its own name", ...)``;
+      - ``TARGETS`` names the function the worker's handler of that name calls, and
+        it exists;
+      - every hand-calc or manufacturing tool whose handler is one such call is
+        written here, not in mcp_server.py, so a new one cannot be left off the
+        analysis server;
+      - ``bound(call)`` copies have each tool's signature, annotations and docstring,
+        hand ``call`` the tool's name and arguments, and leave the originals running
+        in-process;
       - titles match ankusdrive's, and every tool is read-only and closed-world there;
       - the server's own modules import neither FreeCAD nor ankusdrive, and the
         server module imports with numpy, mcp, pydantic, FreeCAD and ankusdrive all
@@ -27,8 +32,8 @@ what keeps the two in step. Two tiers:
   * **live** (needs the ``mcp`` SDK; SKIPs without it) —
       - ``python -m ankusdrive_analysis mcp`` serves exactly those tools over stdio,
         each titled and read-only, inside its tools/list budget;
-      - each copied tool's description and input schema there equal what
-        ``ankusdrive mcp`` serves for it, less ankusdrive's per-call ``workspace``;
+      - ``ankusdrive mcp`` serves each of them too, with the same description and
+        input schema, less its per-call ``workspace``;
       - a call returns what the analysis function returns, a bad call returns the
         function's own error message, and the sidecar check runs end to end.
 
@@ -72,7 +77,7 @@ def _tree(path):
 
 
 def _host_tools():
-    """{name: FunctionDef} for every @mcp.tool() in ankusdrive/mcp_server.py."""
+    """{name: FunctionDef} for every @mcp.tool() written in ankusdrive/mcp_server.py."""
     return {n.name: n for n in _tree(HOST_SERVER).body
             if isinstance(n, ast.FunctionDef)
             and any(ast.unparse(d) == "mcp.tool()" for d in n.decorator_list)}
@@ -160,60 +165,37 @@ def _host_annotations():
     return ns
 
 
-def _body_with_calls_mapped(fn, name, target):
-    """The statements after the docstring, with ``_call("name", ...)`` rewritten to
-    ``module.function(...)``, as an ast dump."""
-    module, function = target
-
-    class Map(ast.NodeTransformer):
-        def visit_Call(self, node):
-            self.generic_visit(node)
-            if (getattr(node.func, "id", None) == "_call" and node.args
-                    and isinstance(node.args[0], ast.Constant) and node.args[0].value == name):
-                node.func = ast.Attribute(value=ast.Name(id=module, ctx=ast.Load()),
-                                          attr=function, ctx=ast.Load())
-                node.args = node.args[1:]
-            return node
-
-    body = ast.Module(body=[Map().visit(s) for s in fn.body[1:]], type_ignores=[])
-    return ast.dump(body, include_attributes=False)
-
-
-def _signature(fn):
-    a = fn.args
-    return {
-        "args": [(x.arg, ast.unparse(x.annotation) if x.annotation else None) for x in a.args],
-        "defaults": [ast.unparse(d) for d in a.defaults],
-        "posonly": [x.arg for x in a.posonlyargs],
-        "kwonly": [(x.arg, ast.unparse(x.annotation) if x.annotation else None)
-                   for x in a.kwonlyargs],
-        "kw_defaults": [ast.unparse(d) if d else None for d in a.kw_defaults],
-        "vararg": a.vararg and a.vararg.arg, "kwarg": a.kwarg and a.kwarg.arg,
-        "returns": ast.unparse(fn.returns) if fn.returns else None,
-    }
+def _calls_named(fn, names):
+    return [n for n in ast.walk(fn)
+            if isinstance(n, ast.Call) and getattr(n.func, "id", None) in names]
 
 
 # --- static tier --------------------------------------------------------------------
 
-def test_copies_match_ankusdrive():
+def test_ankusdrive_registers_these_tools():
     host = _host_tools()
     copies, _ = _copies()
     targets = _targets()
-    assert len(copies) >= 40, f"only {len(copies)} copied tools parsed"
+    assert len(copies) >= 40, f"only {len(copies)} tools parsed"
     assert set(targets) == set(copies), f"TARGETS and TOOLS differ: {sorted(set(targets) ^ set(copies))}"
-    for name, copy in copies.items():
-        assert name in host, f"{name}: no ankusdrive tool of that name"
-        orig = host[name]
-        assert _signature(copy) == _signature(orig), (
-            f"{name}: parameters differ from ankusdrive's\n  ours:   {_signature(copy)}\n"
-            f"  theirs: {_signature(orig)}")
-        assert ast.get_docstring(copy, clean=False) == ast.get_docstring(orig, clean=False), \
-            f"{name}: docstring differs from ankusdrive's"
-        ours = ast.dump(ast.Module(body=copy.body[1:], type_ignores=[]), include_attributes=False)
-        theirs = _body_with_calls_mapped(orig, name, targets[name])
-        assert ours == theirs, (
-            f"{name}: body differs from ankusdrive's (with _call({name!r}, ...) read as "
-            f"{'.'.join(targets[name])}(...))")
+    twice = sorted(set(host) & set(copies))
+    assert not twice, f"written both in ankusdrive/mcp_server.py and in mcp_tools.py: {twice}"
+    modules = {m for m, _ in targets.values()}
+    for name, fn in copies.items():
+        runs = _calls_named(fn, {"_run"})
+        assert len(runs) == 1 and runs[0].args and getattr(runs[0].args[0], "value", None) == name \
+            and len(runs[0].args) == 1, f"{name}: the body must reach its handler through one _run({name!r}, ...)"
+        assert not _calls_named(fn, {"_call"}), f"{name}: calls _call; use _run"
+        direct = [n for n in ast.walk(fn) if isinstance(n, ast.Call)
+                  and isinstance(n.func, ast.Attribute) and getattr(n.func.value, "id", None) in modules]
+        assert not direct, f"{name}: calls an analysis module directly, which ankusdrive would run outside its worker"
+    src = HOST_SERVER.read_text(encoding="utf-8")
+    assert "from .analysis import mcp_tools as _analysis_tools" in src, \
+        "ankusdrive/mcp_server.py does not import the analysis package's tools"
+    at = src.find("_analysis_tools.bound(")
+    assert at != -1, "ankusdrive/mcp_server.py never registers the analysis package's tools"
+    for later in ("_tool_annotations.apply(mcp)", "TOOLSETS = _toolsets.apply(mcp)"):
+        assert at < src.find(later), f"the analysis tools are registered after {later}"
 
 
 def test_targets_are_what_the_worker_calls():
@@ -230,27 +212,50 @@ def test_targets_are_what_the_worker_calls():
 
 def test_every_pure_tool_is_served():
     """A hand-calc or manufacturing tool whose worker handler is one call into the
-    analysis package runs fine without FreeCAD, so the analysis server must serve it.
-    Copy the new tool into mcp_tools.py (signature, docstring, body; the call to
-    _call becomes the analysis function) and add it to TOOLS and TARGETS."""
+    analysis package runs fine without FreeCAD, so it belongs in mcp_tools.py, where
+    both servers take it from. Move a new one there (signature and docstring as they
+    are; its ``_call("name", ...)`` becomes ``_run("name", ...)``) and add it to TOOLS
+    and TARGETS."""
     fams = _families()
     host = _host_tools()
     handlers = _splat_handlers()
     copies, _ = _copies()
-    want = set()
+    pure_here = []
     for fam in SERVED_FAMILIES:
         for name in fams[fam]:
             fn = host.get(name)
             if fn is None or name not in handlers:
                 continue
-            calls = [n for n in ast.walk(fn)
-                     if isinstance(n, ast.Call) and getattr(n.func, "id", None) == "_call"]
+            calls = _calls_named(fn, {"_call"})
             if len(calls) == 1 and calls[0].args and getattr(calls[0].args[0], "value", None) == name:
-                want.add(name)
-    missing = sorted(want - set(copies))
-    assert not missing, f"pure tools the analysis server does not serve: {missing}"
-    stray = sorted(set(copies) - want)
-    assert not stray, f"served tools that are not pure {SERVED_FAMILIES} tools: {stray}"
+                pure_here.append(name)
+    assert not pure_here, f"pure tools still written in ankusdrive/mcp_server.py: {sorted(pure_here)}"
+    served = set().union(*(fams[f] for f in SERVED_FAMILIES))
+    stray = sorted(n for n in copies if n not in served or n not in handlers)
+    assert not stray, f"tools in mcp_tools.py that are not pure {SERVED_FAMILIES} tools: {stray}"
+
+
+def test_bound_copies_send_to_the_worker():
+    import inspect
+    from ankusdrive_analysis import mcp_tools as m
+    from ankusdrive_analysis import machine_elements
+    sent = []
+    bound = m.bound(lambda name, **params: sent.append((name, params)) or {"sent": name})
+    assert list(bound) == list(m.TOOLS)
+    for name, (copy, title) in bound.items():
+        fn, want_title = m.TOOLS[name]
+        assert copy is not fn and title == want_title, name
+        assert inspect.signature(copy) == inspect.signature(fn), name
+        assert copy.__doc__ == fn.__doc__ and copy.__name__ == name, name
+        assert copy.__annotations__ == fn.__annotations__, name
+    args = {"bolt_size": "M8", "property_class": "8.8", "torque_nm": 25}
+    assert bound["bolted_joint_check"][0](**args) == {"sent": "bolted_joint_check"}
+    assert sent == [("bolted_joint_check", {**args, "k_factor": 0.2, "external_load_n": 0.0,
+                                            "joint_stiffness_ratio": 0.3,
+                                            "material": "Steel-4140-QT",
+                                            "preload_target_pct": 0.75})], sent
+    assert m.bolted_joint_check(**args) == machine_elements.bolted_joint_check(**args), \
+        "binding a copy changed the in-process original"
 
 
 def test_titles_and_hints_match_ankusdrive():
@@ -695,8 +700,8 @@ def test_live_tools_list_and_calls():
 
 
 def test_live_schemas_match_ankusdrive():
-    """What a client sees for each copied tool is what ankusdrive mcp shows for it,
-    less the per-call workspace argument that only ankusdrive has."""
+    """Each of these tools is served by ankusdrive mcp too, and a client sees the same
+    there, less the per-call workspace argument that only ankusdrive has."""
     copies, _ = _copies()
     p, ours, _call_a = _serve([sys.executable, "-m", "ankusdrive_analysis", "mcp"], _analysis_env())
     _stop(p)
@@ -706,6 +711,8 @@ def test_live_schemas_match_ankusdrive():
     _stop(p)
     ours = {t["name"]: t for t in ours}
     theirs = {t["name"]: t for t in theirs}
+    missing = sorted(set(copies) - set(theirs))
+    assert not missing, f"ankusdrive mcp does not serve {missing}"
     for name in copies:
         a, h = ours[name], json.loads(json.dumps(theirs[name]))
         h["inputSchema"].get("properties", {}).pop("workspace", None)
@@ -719,8 +726,8 @@ def test_live_schemas_match_ankusdrive():
 
 # --- runner -------------------------------------------------------------------------
 
-STATIC = [test_copies_match_ankusdrive, test_targets_are_what_the_worker_calls,
-          test_every_pure_tool_is_served, test_titles_and_hints_match_ankusdrive,
+STATIC = [test_ankusdrive_registers_these_tools, test_targets_are_what_the_worker_calls,
+          test_every_pure_tool_is_served, test_bound_copies_send_to_the_worker, test_titles_and_hints_match_ankusdrive,
           test_server_modules_import_no_cad, test_backend_discovery, test_sidecar_tools,
           test_step_check_with_a_stand_in_backend, test_no_backend_is_named_in_the_error,
           test_freecad_backend_is_registered, test_own_tool_docstrings, test_command_line]
