@@ -15,10 +15,11 @@ What a backend hands back is plain data. Faces and solids come in the shapes
 :mod:`ankusdrive_analysis.sidecar.match` takes, so a sidecar's names bind to them with
 no backend code involved. Lengths are millimetres, as everywhere in this package.
 
-The protocol is provisional. Step 5 of #573 writes the first backend (FreeCAD, shipped
-with ``ankusdrive``) and the protocol changes with it where that first implementation
-needs it to, so nothing outside this repository should implement it yet. No backend is
-registered today, and the analysis server then serves its in-process tools only.
+The protocol is provisional: nothing outside this repository should implement it yet.
+The first backend is FreeCAD's, shipped with ``ankusdrive`` (``ankusdrive.backend``,
+#573 step 5). It covers what geometry alone answers (binding, mass properties,
+clearance); FEM and manufacturing descriptors join the protocol when a backend
+implements them. With no backend installed, the analysis server's STEP tools say so.
 """
 from __future__ import annotations
 
@@ -55,35 +56,26 @@ class GeometryBackend(Protocol):
         ...
 
     def faces(self, model: str) -> list[dict]:
-        """One dict per face: ``{"index", "kind", "area", "centroid", "normal"?,
-        "axis"?, "radius"?, "step_id"?, "body"?}``, as
-        :func:`ankusdrive_analysis.sidecar.resolve_regions` takes them."""
+        """One dict per face: ``{"index", "solid", "kind", "area", "centroid",
+        "normal"?, "axis"?, "radius"?, "step_id"?}``, as
+        :func:`ankusdrive_analysis.sidecar.resolve_regions` takes them, where
+        ``solid`` is the ``index`` of the solid the face bounds. The caller adds
+        ``body`` once the bodies are bound."""
         ...
 
-    def mass_properties(self, model: str, density_kg_m3: float | None = None) -> dict:
-        """Volume (mm3), area (mm2), centroid (mm) and, given a density, mass (g)
-        and inertia (g*mm2) of the whole model."""
+    def mass_properties(self, model: str, solid: str,
+                        density_kg_m3: float | None = None) -> dict:
+        """Mass properties of one solid, named by the ``index`` :meth:`solids`
+        reported: ``{"volume_mm3", "area_mm2", "centroid", "mass_kg"?}``, with
+        ``mass_kg`` when a density is given."""
         ...
 
     def clearance(self, model: str, first: list[str], second: list[str]) -> dict:
-        """Minimum distance (mm) between two sets of faces or solids, named by the
-        ``index`` values :meth:`faces` and :meth:`solids` report."""
-        ...
-
-    def interference(self, model: str) -> dict:
-        """Every pair of solids that overlap, with the overlap volume (mm3)."""
-        ...
-
-    def dfm_descriptors(self, model: str) -> list[dict]:
-        """Per-face manufacturing descriptors, the ones ``dfx`` scores."""
-        ...
-
-    def fem_solve(self, model: str, sidecar: dict, regions: dict, bodies: dict,
-                  load_case: str = "default") -> dict:
-        """Mesh and solve one load case of a validated sidecar, with its names
-        already bound (the ``regions`` and ``bodies`` results of
-        ``resolve_regions`` / ``resolve_bodies``). Returns result rows in the
-        shape :func:`ankusdrive_analysis.sidecar.check_requirements` takes."""
+        """Closest approach between two sets of solids or faces, named by the
+        ``index`` values :meth:`faces` and :meth:`solids` report: ``{"status":
+        "clear" | "contact" | "interference", "clearance_mm",
+        "overlap_volume_mm3"?}``. ``clearance_mm`` is 0 when they touch or
+        overlap."""
         ...
 
     def close(self, model: str) -> None:

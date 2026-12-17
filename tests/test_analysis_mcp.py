@@ -59,7 +59,7 @@ sys.path.insert(0, str(MEMBER_SRC))
 sys.path.insert(0, str(REPO / "tests"))      # the shared _mcp_python helper
 
 # What the analysis server's whole tools/list may cost, in JSON characters (the unit
-# test_toolsets_budget.py uses). Measured at 80,824 for 46 tools on 2026-12-15.
+# test_toolsets_budget.py uses). Measured at 80,824 for 46 tools on 2026-12-15, 82,842 for 47 on 2026-12-17.
 BUDGET_CHARS = 90_000
 
 SERVED_FAMILIES = ("hand_calcs", "manufacturing")
@@ -303,8 +303,7 @@ class _EP:
 
 def _fake_backend(ok=True, drop=None):
     methods = {m: (lambda self, *a, **k: None) for m in (
-        "open_step", "solids", "faces", "mass_properties", "clearance", "interference",
-        "dfm_descriptors", "fem_solve", "close")}
+        "open_step", "solids", "faces", "mass_properties", "clearance", "close")}
     methods["status"] = (lambda self: {"ok": True, "version": "1.1.3"} if ok
                          else {"ok": False, "reason": "freecadcmd not found"})
     methods["name"] = "fake"
@@ -408,6 +407,177 @@ def test_sidecar_tools():
                 assert f"results[{order.index(bad)}]" in str(e), str(e)
             else:
                 raise AssertionError(f"a result row {bad!r} was accepted")
+
+
+class _StandIn:
+    """A geometry backend that reports the example block's solid and faces from the
+    sidecar's own fingerprints, plus whatever solids a test adds, and measures by
+    table. It records what is open so a test can see every model closed."""
+    name = "stand-in"
+
+    def __init__(self, extra_solids=(), gaps=None):
+        doc = json.loads((EXAMPLE / "cantilever_block.sidecar.json").read_text(encoding="utf-8"))
+        block = doc["geometry"]["bodies"][0]
+        self._solids = [{"index": "S1", "volume": block["volume_mm3"],
+                         "centroid": block["centroid"]}, *extra_solids]
+        self._faces = [{"index": f"S1/F{i}", "solid": "S1", **r["faces"][0]["fingerprint"]}
+                       for i, r in enumerate(doc["regions"].values(), 1)]
+        self._gaps = gaps or {}
+        self.open, self.calls = set(), []
+
+    def status(self):
+        return {"ok": True}
+
+    def open_step(self, path):
+        self.open.add("m1")
+        return "m1"
+
+    def solids(self, model):
+        return [dict(x) for x in self._solids]
+
+    def faces(self, model):
+        return [dict(x) for x in self._faces]
+
+    def mass_properties(self, model, solid, density_kg_m3=None):
+        v = next(x["volume"] for x in self._solids if x["index"] == solid)
+        out = {"volume_mm3": v, "area_mm2": 1.0, "centroid": [0, 0, 0]}
+        if density_kg_m3 is not None:
+            out["mass_kg"] = v * density_kg_m3 * 1e-9
+        return out
+
+    def clearance(self, model, first, second):
+        self.calls.append((tuple(first), tuple(second)))
+        gap = min(self._gaps[(f.split("/")[0], s)] for f in first for s in second)
+        if gap < 0:
+            return {"status": "interference", "clearance_mm": 0.0,
+                    "overlap_volume_mm3": -gap}
+        return {"status": "clear" if gap else "contact", "clearance_mm": float(gap)}
+
+    def close(self, model):
+        self.open.discard(model)
+
+
+def test_step_check_with_a_stand_in_backend():
+    """step_check's binding, measuring and judging, with no CAD program."""
+    from ankusdrive_analysis import mcp_server as m
+    from ankusdrive_analysis import step_geometry as geo
+    side = EXAMPLE / "cantilever_block.sidecar.json"
+    real_pick = geo.pick_backend
+    try:
+        be = _StandIn()
+        geo.pick_backend = lambda name=None: be
+        r = m.step_check(str(side))
+        assert r["ok"] and r["backend"] == "stand-in" and r["bodies"]["block"]["solid"] == "S1", r
+        assert abs(r["bodies"]["block"]["mass_kg"] - 0.054) < 1e-12, r["bodies"]
+        assert {"quantity": "volume", "value": 20000.0, "body": "block"} in r["results"], r
+        assert r["pairs"] == [] and any("one body" in n for n in r["notes"]), r
+        assert r["failed"] == [] and r["passed"] is None, r          # FEM still unanswered
+        assert sorted(r["unanswered"]) == ["REQ-DEF-01", "REQ-STR-01"], r
+        assert not be.open, "the model was left open"
+        json.dumps(r)
+
+        # a second solid the sidecar does not claim: refused, and closed
+        be = _StandIn(extra_solids=[{"index": "S2", "volume": 5.0, "centroid": [0, 0, 50]}])
+        r = m.step_check(str(side))
+        assert not r["ok"] and r["stage"] == "bodies" and not be.open, r
+
+        # a region that no longer matches: refused at regions, and closed
+        be = _StandIn()
+        be._faces = be._faces[1:]
+        r = m.step_check(str(side))
+        assert not r["ok"] and r["stage"] == "regions" and not be.open, r
+
+        # a changed STEP file never reaches the backend
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            shutil.copy(side, tmp / side.name)
+            (tmp / "cantilever_block.step").write_bytes(
+                (EXAMPLE / "cantilever_block.step").read_bytes() + b"\n")
+            be = _StandIn()
+            r = m.step_check(str(tmp / side.name))
+            assert not r["ok"] and r["stage"] == "step_file" and not be.calls, r
+
+        # two bodies: pairs, per-body and overall clearance, a region's clearance
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            shutil.copy(EXAMPLE / "cantilever_block.step", tmp / "cantilever_block.step")
+            doc = json.loads(side.read_text(encoding="utf-8"))
+            doc["geometry"]["bodies"].append({"id": "pin", "volume_mm3": 100.0,
+                                              "centroid": [200.0, 0.0, 0.0],
+                                              "material": "AL6061-T6"})
+            for reg in doc["regions"].values():
+                reg["body"] = "block"
+            doc["requirements"] = [
+                {"id": "TIP-GAP", "quantity": "min_clearance", "comparison": ">=",
+                 "limit": 5.0, "unit": "mm", "region": "tip"},
+                {"id": "PIN-GAP", "quantity": "min_clearance", "comparison": ">=",
+                 "limit": 5.0, "unit": "mm", "body": "pin"},
+                {"id": "TOTAL", "quantity": "mass", "comparison": "<=", "limit": 1.0,
+                 "unit": "kg"}]
+            (tmp / "two.json").write_text(json.dumps(doc), encoding="utf-8")
+            be = _StandIn(extra_solids=[{"index": "S2", "volume": 100.0,
+                                         "centroid": [200.0, 0.0, 0.0]}],
+                          gaps={("S1", "S2"): 3.0})
+            r = m.step_check(str(tmp / "two.json"))
+            assert r["ok"], r
+            assert r["pairs"] == [{"a": "block", "b": "pin", "status": "clear",
+                                   "clearance_mm": 3.0}], r["pairs"]
+            by = {q["id"]: q for q in r["requirements"]}
+            assert by["PIN-GAP"]["value"] == 3.0 and by["PIN-GAP"]["passed"] is False, by
+            assert by["TIP-GAP"]["value"] == 3.0 and by["TIP-GAP"]["passed"] is False, by
+            assert (("S1/F2",), ("S2",)) in be.calls, be.calls        # tip's faces vs pin
+            assert by["TOTAL"]["passed"] is True and r["passed"] is False, r
+            assert not be.open
+
+            be = _StandIn(extra_solids=[{"index": "S2", "volume": 100.0,
+                                         "centroid": [200.0, 0.0, 0.0]}],
+                          gaps={("S1", "S2"): -40.0})
+            r = m.step_check(str(tmp / "two.json"))
+            assert r["interfering"] == [["block", "pin"]], r
+            assert {"quantity": "min_clearance", "value": 0.0} in r["results"], r["results"]
+    finally:
+        geo.pick_backend = real_pick
+
+
+def test_no_backend_is_named_in_the_error():
+    from ankusdrive_analysis import backends
+    from ankusdrive_analysis import step_geometry as geo
+    real = backends._entry_points
+    try:
+        backends._entry_points = lambda: []
+        try:
+            geo.pick_backend()
+        except RuntimeError as e:
+            assert "no geometry backend is installed" in str(e) and "ankusdrive" in str(e), e
+        else:
+            raise AssertionError("pick_backend() found a backend in an empty list")
+        backends._entry_points = lambda: [_EP("offline", "pkg:Offline", _fake_backend(ok=False))]
+        try:
+            geo.pick_backend()
+        except RuntimeError as e:
+            assert "offline: freecadcmd not found" in str(e), e
+        else:
+            raise AssertionError("pick_backend() used a backend that cannot run")
+    finally:
+        backends._entry_points = real
+
+
+def test_freecad_backend_is_registered():
+    """ankusdrive registers its backend, and the class has every protocol method
+    (parsed, so no FreeCAD and no ankusdrive import is needed)."""
+    from ankusdrive_analysis import backends
+    import tomllib
+    meta = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
+    eps = meta["project"]["entry-points"][backends.ENTRY_POINT_GROUP]
+    assert eps == {"freecad": "ankusdrive.backend:FreeCADBackend"}, eps
+    cls = next(n for n in _tree(REPO / "ankusdrive" / "backend.py").body
+               if isinstance(n, ast.ClassDef) and n.name == "FreeCADBackend")
+    have = {n.name for n in cls.body if isinstance(n, ast.FunctionDef)}
+    have |= {t.id for n in cls.body if isinstance(n, ast.Assign) for t in n.targets
+             if isinstance(t, ast.Name)}
+    want = [n for n in backends.GeometryBackend.__dict__
+            if not n.startswith("_") and callable(backends.GeometryBackend.__dict__[n])]
+    assert set(want) | {"name"} <= have, sorted(set(want) | {"name"} - have)
 
 
 def test_own_tool_docstrings():
@@ -552,7 +722,8 @@ def test_live_schemas_match_ankusdrive():
 STATIC = [test_copies_match_ankusdrive, test_targets_are_what_the_worker_calls,
           test_every_pure_tool_is_served, test_titles_and_hints_match_ankusdrive,
           test_server_modules_import_no_cad, test_backend_discovery, test_sidecar_tools,
-          test_own_tool_docstrings, test_command_line]
+          test_step_check_with_a_stand_in_backend, test_no_backend_is_named_in_the_error,
+          test_freecad_backend_is_registered, test_own_tool_docstrings, test_command_line]
 LIVE = [test_live_tools_list_and_calls, test_live_schemas_match_ankusdrive]
 
 

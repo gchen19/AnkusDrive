@@ -25,6 +25,13 @@ separately, so this file is the source and the release page is the copy.
 
 ### Added
 
+- `step_check` in `ankusdrive-analysis mcp`: open the STEP file a sidecar names with a
+  geometry backend, bind it as `step_open` does, measure each body's volume and mass
+  and the clearance between bodies and from regions to other bodies, and judge the
+  requirements those answer (FEM ones stay unanswered). `ankusdrive` now registers
+  its FreeCAD backend under the `ankusdrive_analysis.backends` entry point; it runs
+  a FreeCAD worker of its own. The provisional backend protocol drops the FEM, DFM
+  and interference methods until a backend implements them. (#573, step 5)
 - `step_open`: open a STEP file with its `ankusdrive.sidecar/1` sidecar. It checks the
   file's hash, binds every body by volume and centroid and every region to exactly
   the faces it declares, and refuses the whole open, with the stage and the

@@ -24,8 +24,9 @@ It has its own MCP server, `ankusdrive-analysis mcp` (or
 - `sidecar_check` and `sidecar_requirements`, which check a sidecar file and judge
   results against its requirements;
 - `geometry_backends`, which lists the installed packages that can open STEP files
-  for it. None ships yet: the FreeCAD one, and the tools that open the STEP file
-  itself, come in the next step of the split.
+  for it, and `step_check`, which opens a sidecar's STEP file with one, binds every
+  body and region, measures volume, mass and clearance, and judges the requirements
+  those answer. Installing `ankusdrive` (with FreeCAD) registers the FreeCAD backend.
 
 `ankusdrive-analysis tools` lists what it serves.
 

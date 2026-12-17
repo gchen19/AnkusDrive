@@ -57,7 +57,10 @@ _NAME_DIFFERS_OK = {
 }
 
 # Handlers intentionally NOT surfaced as an MCP tool (worker-internal only).
-_INTERNAL_HANDLERS = {"recompute_stress"}   # list_handles: note_rationale checks a handle with it
+# list_handles: note_rationale checks a handle with it. The step_* four are the FreeCAD
+# geometry backend's calls (ankusdrive/backend.py, #573).
+_INTERNAL_HANDLERS = {"recompute_stress",
+                      "step_read", "step_measure", "step_distance", "step_forget"}
 
 # Docstring ratchet: tools that predate the "document your return value" rule.
 # New tools are held to the standard (test_tools_document_return_value); these
