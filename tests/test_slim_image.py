@@ -504,10 +504,12 @@ def test_the_heavy_image_takes_security_updates_without_recompiling_the_solvers(
     The upgrade belongs in `final`: in `system`, the base every solver compiles on, it
     would invalidate every stage cache. Bundled Pythons need pip; apt cannot reach them."""
     final, system = _stage("final"), _stage("system")
-    assert "apt-get upgrade -y" in final, "the heavy image must take security updates"
-    assert "apt-get upgrade" not in system, \
+    assert "apt-get $ubuntu upgrade -y" in final, \
+        "the heavy image must take security updates, from Ubuntu's own sources only"
+    assert "sourcelist=/etc/apt/sources.list.d/ubuntu.sources" in final
+    assert not re.search(r"apt-get [^\n]*upgrade", system), \
         "upgrading the compile base recompiles every solver; upgrade in `final`"
-    assert final.index("apt-get upgrade") < final.index("COPY --from=yade")
+    assert final.index("apt-get $ubuntu upgrade") < final.index("COPY --from=yade")
     image = _job(WORKFLOW.read_text(encoding="utf-8"), "image")
     assert "no-cache-filters: ${{ github.event_name == 'schedule' && 'final' || '' }}" in image, \
         "the monthly heavy build must rebuild the cached layer, or it never upgrades"

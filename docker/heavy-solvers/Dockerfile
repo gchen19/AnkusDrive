@@ -237,9 +237,13 @@ FROM system AS final
 # Ubuntu security updates, as the slim image's `runtime` stage takes them. HERE and not
 # in `system`: every solver compiles on `system`, so upgrading it would recompile all of
 # them. The monthly scheduled build skips the cache for this stage (heavy-image.yml,
-# no-cache-filters), so the upgrade re-runs there.
-RUN apt-get update \
- && apt-get upgrade -y --no-install-recommends \
+# no-cache-filters), so the upgrade re-runs there. Ubuntu's own sources only: `system`
+# has already added the ESI repo and the Elmer PPA, and an upgrade from those would swap
+# in a solver build other than the one the stages compiled against.
+RUN ubuntu="-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-" \
+ && test -f /etc/apt/sources.list.d/ubuntu.sources \
+ && apt-get $ubuntu update \
+ && apt-get $ubuntu upgrade -y --no-install-recommends \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=yade    /opt/yade          /opt/yade
 COPY --from=openems /opt/openEMS       /opt/openEMS
