@@ -425,6 +425,11 @@ jobs:
             type=registry,ref=${{ env.SLIM_IMAGE }}:cache-slim-${{ matrix.platform.arch }}
           # only `full` writes the slim cache; a subset writing it would evict full's layers
           cache-to: ${{ env.CAN_WRITE == 'true' && matrix.set == 'full' && format('type=registry,ref={0}:cache-slim-{1},mode=max', env.SLIM_IMAGE, matrix.platform.arch) || '' }}
+          # The monthly run is the "apt drift guard", but a cached `runtime` layer never
+          # re-runs its apt-get upgrade, so security fixes published since that layer was
+          # built (glibc 2.39-0ubuntu8.13, Dec 2026) never reached the published image.
+          # Rebuild that stage, and the cheap copy stages after it, on the schedule only.
+          no-cache-filters: ${{ github.event_name == 'schedule' && 'runtime' || '' }}
       - name: Report the size a user downloads
         run: |
           docker buildx imagetools inspect "${{ env.SLIM_IMAGE }}@${{ steps.build.outputs.digest }}" \
