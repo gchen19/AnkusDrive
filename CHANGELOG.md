@@ -95,10 +95,11 @@ separately, so this file is the source and the release page is the copy.
   installed packages on whatever the `ubuntu:24.04` tag carried, and the registry
   cache kept that layer through the monthly rebuild, so the image shipped glibc
   2.39-0ubuntu8.12 with a privilege-escalation fix (8.13) already published. The
-  stage now runs `apt-get upgrade`, and the scheduled build rebuilds it. A setuptools
-  CVE that trivy attributes to pip's vendored `pkg_resources` is waived in
-  `.trivyignore` with its reason and an expiry: the vulnerable module is not in the
-  image.
+  stage now runs `apt-get upgrade`, and the scheduled build rebuilds it. Three setuptools
+  advisories (CVE-2025-47273, CVE-2026-59890, GHSA-xmj3-9gf7-h52w) that trivy reads
+  from pip's bundled SBOM are waived in `.trivyignore`, each with its reason and an
+  expiry: pip does not ship the vulnerable modules. Ubuntu's own `python3-setuptools`
+  does, and takes its fixes from the upgrade.
 
 - **A second `through="wall"` pocket in a Body no longer fails.** After the first
   pocket, FreeCAD hands back the Body's shape as a compound wrapping one solid, and
