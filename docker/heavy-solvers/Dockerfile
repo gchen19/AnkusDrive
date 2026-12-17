@@ -443,7 +443,9 @@ FROM src-elmer-${WITH_ELMER}     AS src-elmer
 FROM src-bempp-${WITH_BEMPP}     AS src-bempp
 
 # ---------------------------------------------------------------------------------
-# Runtime base: the libraries the solvers LINK, with no toolchain and no headers.
+# Runtime base: the libraries the solvers LINK, with no toolchain and no headers of our
+# own choosing. One exception: on amd64 the elmerfem-csc package depends on gfortran,
+# which brings gcc, libc6-dev and linux-libc-dev (the kernel headers) with it.
 #
 # The library list is DERIVED, not hand-written: tools/container_runtime_deps.sh ldd's
 # every ELF in the solver prefixes and maps each dependency to its apt package. It is
@@ -662,6 +664,6 @@ RUN set -eu \
    ; fi
 
 LABEL org.opencontainers.image.title="ankusdrive-solvers" \
-      org.opencontainers.image.description="AnkusDrive slim solver image for ANKUSDRIVE_SUBSTRATE=container, amd64 + arm64 (OpenFOAM, Elmer, YADE, openEMS, preCICE FSI, openInjMoldSim, Bempp) — runtime only: no FreeCAD, no toolchain" \
+      org.opencontainers.image.description="AnkusDrive slim solver image for ANKUSDRIVE_SUBSTRATE=container, amd64 + arm64 (OpenFOAM, Elmer, YADE, openEMS, preCICE FSI, openInjMoldSim, Bempp) — no FreeCAD, no -dev solver packages" \
       org.opencontainers.image.source="https://github.com/gchen19/AnkusDrive" \
       org.opencontainers.image.licenses="See /licenses/README.md (bundles GPL-3.0, LGPL-3.0 and other components)"

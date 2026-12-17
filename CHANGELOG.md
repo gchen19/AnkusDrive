@@ -113,6 +113,8 @@ separately, so this file is the source and the release page is the copy.
   go through the same secret and CVE gate, each under its own code-scanning category.
   The heavy image upgrades its Ubuntu packages and the fixable CVEs in the Python
   packages FreeCAD and Blender bundle (three critical), and no longer ships a pip cache.
+  `docs/CONTAINER_SUBSTRATE.md` now says what the scan reports, which image each
+  kernel-header finding belongs to, and that the kernel to patch is the host's.
 
 - **A second `through="wall"` pocket in a Body no longer fails.** After the first
   pocket, FreeCAD hands back the Body's shape as a compound wrapping one solid, and

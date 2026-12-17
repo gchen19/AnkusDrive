@@ -16,9 +16,12 @@ Stdlib only; reads files; no Docker.
 
 Run:  python3 tests/test_slim_image.py
 """
+import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -511,6 +514,33 @@ def test_the_heavy_image_takes_security_updates_without_recompiling_the_solvers(
     for python in ("/opt/freecad/squashfs-root/usr/bin/python", "/opt/blender-*/*/python/bin/"):
         assert python in final[final.index("certifi>=") - 400:], f"{python} is not upgraded"
     assert "PIP_NO_CACHE_DIR=1" in final, "a shipped pip cache trips the secret scan"
+
+
+def test_the_sarif_split_keeps_every_result_and_names_the_image():
+    """GitHub keeps 5,000 results per upload and the heavy image has more, so the
+    kernel-header rows upload separately. Every row must survive, under its image."""
+    def row(rule, package, uri):
+        return {"ruleId": rule, "message": {"text": f"Package: {package}\nInstalled Version: 1"},
+                "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}]}
+    # CVE-2 is in an OS and a Python package at once, as setuptools CVEs are
+    rows = [row("CVE-1", "linux-libc-dev", "gchen19/ankusdrive-heavy"),
+            row("CVE-2", "python3-setuptools", "tmp/scan-image.tar"),
+            row("CVE-2", "setuptools", "Python"),
+            row("CVE-3", "certifi", "opt/x/certifi-1.dist-info/METADATA")]
+    with tempfile.TemporaryDirectory() as d:
+        src, other, kernel = (Path(d) / n for n in ("in", "other", "kernel"))
+        src.write_text(json.dumps({"version": "2.1.0", "runs": [
+            {"tool": {"driver": {"name": "Trivy", "rules": []}}, "results": rows}]}), encoding="utf-8")
+        subprocess.run([sys.executable, str(REPO / "scripts" / "ci-sarif-per-image.py"),
+                        str(src), "heavy-amd64", str(other), str(kernel)], check=True, capture_output=True)
+        got = [[(r["ruleId"], r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"])
+                for r in json.loads(f.read_text(encoding="utf-8"))["runs"][0]["results"]]
+               for f in (other, kernel)]
+    assert got[1] == [("CVE-1", "heavy-amd64")]
+    assert got[0] == [("CVE-2", "heavy-amd64"), ("CVE-2", "heavy-amd64/Python"),
+                      ("CVE-3", "heavy-amd64/opt/x/certifi-1.dist-info/METADATA")]
+    scan = _job(WORKFLOW.read_text(encoding="utf-8"), "scan")
+    assert "category: ${{ matrix.category }}-kernel" in scan, "the kernel rows are never uploaded"
 
 
 def test_every_trivy_waiver_has_a_reason_and_an_expiry():

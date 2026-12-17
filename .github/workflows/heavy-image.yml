@@ -712,6 +712,21 @@ jobs:
           # the gate: fixable CRITICAL only
           ./trivy image --scanners vuln --no-progress --exit-code 1 \
             --severity CRITICAL --ignore-unfixed ${{ steps.img.outputs.args }}
+      # GitHub keeps the 5,000 most severe results of an upload, and heavy has more:
+      # its kernel-header rows go up as their own category so none is dropped. Slim
+      # amd64 fits, and keeps trivy's own locations so its existing alerts carry on.
+      - name: Name the image in every alert, and split out the kernel headers
+        if: ${{ !cancelled() && matrix.category != 'trivy-slim-image' }}
+        run: |
+          mv trivy.sarif trivy-all.sarif
+          python3 scripts/ci-sarif-per-image.py trivy-all.sarif \
+            "${{ matrix.repo }}-${{ matrix.arch }}" trivy.sarif trivy-kernel.sarif
+      - name: Upload the kernel-header SARIF to code scanning
+        if: ${{ !cancelled() && matrix.category != 'trivy-slim-image' }}
+        uses: github/codeql-action/upload-sarif@977e6ceaea7361825998245d787fa3b4d6b9e5df # codeql-bundle-v2.27.0
+        with:
+          sarif_file: trivy-kernel.sarif
+          category: ${{ matrix.category }}-kernel
       - name: Upload SARIF to code scanning
         if: always()
         uses: github/codeql-action/upload-sarif@977e6ceaea7361825998245d787fa3b4d6b9e5df # codeql-bundle-v2.27.0
