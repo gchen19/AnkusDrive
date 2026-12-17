@@ -463,6 +463,11 @@ COPY docker/heavy-solvers/runtime-deps /usr/local/share/ankusdrive/runtime-deps
 COPY tools/select_runtime_deps.sh /usr/local/bin/ankusdrive-select-deps
 COPY scripts/add-openfoam-repo.sh /tmp/add-openfoam-repo.sh
 # The ESI repo goes in with its key pinned (#423) — see scripts/add-openfoam-repo.sh.
+# `apt-get upgrade` takes the Ubuntu security updates published since the base tag
+# was last refreshed. Without it the image ships whatever the `ubuntu:24.04` tag
+# carried that day: the Dec 2026 scan found libc6 2.39-0ubuntu8.12 with the fix
+# (8.13) already in noble-security. The monthly scheduled build skips the cache for
+# this stage (heavy-image.yml, no-cache-filters), so the upgrade re-runs there.
 RUN set -eu \
  ; sel="" \
  ; [ "$WITH_OPENFOAM" = on ] && sel="$sel openfoam" || true \
@@ -479,6 +484,7 @@ RUN set -eu \
  ; case "$sel" in *openfoam*|*fsi*) bash /tmp/add-openfoam-repo.sh ;; esac \
  ; case "$sel:$TARGETARCH" in *elmer*:amd64) add-apt-repository -y ppa:elmer-csc-ubuntu/elmer-csc-ppa ;; esac \
  ; apt-get update \
+ ; apt-get upgrade -y --no-install-recommends \
  ; export RUNTIME_DEPS_DIR=/usr/local/share/ankusdrive/runtime-deps \
  ; pkgs=$(bash /usr/local/bin/ankusdrive-select-deps "$TARGETARCH" $sel) \
  ; echo "$pkgs" | tr '\n' ' ' \

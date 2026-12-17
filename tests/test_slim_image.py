@@ -473,6 +473,32 @@ def test_the_image_is_scanned_for_secrets_and_cves():
     assert (REPO / ".trivyignore").is_file(), "waivers need a reviewed home"
 
 
+def test_the_published_image_takes_ubuntu_security_updates():
+    """A Dec 2026 scan found libc6 2.39-0ubuntu8.12 in the slim image with the fix
+    (8.13) already in noble-security: the runtime stage installed packages on top of
+    whatever the `ubuntu:24.04` tag carried, and the registry cache kept that layer
+    across the monthly "drift guard" rebuild. The stage must upgrade, and the
+    scheduled build must re-run it."""
+    runtime = _stage("runtime")
+    assert "apt-get upgrade -y" in runtime, "the runtime stage must take security updates"
+    assert runtime.index("apt-get upgrade") < runtime.index("apt-get install -y --no-install-recommends $pkgs"), \
+        "upgrade before installing the solver packages, after the repos are added"
+    wf = WORKFLOW.read_text(encoding="utf-8")
+    slim = wf[wf.index("\n  slim:"):wf.index("\n  slim-subset:")]
+    assert "no-cache-filters: ${{ github.event_name == 'schedule' && 'runtime' || '' }}" in slim, \
+        "the monthly slim build must rebuild the cached runtime layer, or it never upgrades"
+
+
+def test_every_trivy_waiver_has_a_reason_and_an_expiry():
+    lines = (REPO / ".trivyignore").read_text(encoding="utf-8").splitlines()
+    entries = [ln for ln in lines if ln.strip() and not ln.lstrip().startswith("#")]
+    for i, ln in enumerate(lines):
+        if ln in entries:
+            assert i > 0 and lines[i - 1].startswith("#") and lines[i - 1].strip() != "#", \
+                f"waiver without a reason above it: {ln}"
+            assert re.search(r"\bexp:\d{4}-\d{2}-\d{2}\b", ln), f"waiver without an expiry: {ln}"
+
+
 def test_the_scan_checks_the_image_this_run_built():
     """#490: scanning `:latest` failed PRs that could not touch the image whenever the
     published one went stale, passed PRs that added a CRITICAL, and on main raced the
