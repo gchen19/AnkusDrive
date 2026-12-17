@@ -478,7 +478,7 @@ def test_the_image_is_scanned_for_secrets_and_cves():
             f"no scan leg reports as {category}: every published image is scanned"
     assert "category: ${{ matrix.category }}" in job, \
         "legs sharing one category would overwrite each other's alerts"
-    assert (REPO / ".trivyignore").is_file(), "waivers need a reviewed home"
+    assert (REPO / ".trivyignore.yaml").is_file(), "waivers need a reviewed home"
 
 
 def test_the_published_image_takes_ubuntu_security_updates():
@@ -525,34 +525,45 @@ def test_the_sarif_split_keeps_every_result_and_names_the_image():
         return {"ruleId": rule, "message": {"text": f"Package: {package}\nInstalled Version: 1"},
                 "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}]}
     # CVE-2 is in an OS and a Python package at once, as setuptools CVEs are
-    rows = [row("CVE-1", "linux-libc-dev", "gchen19/ankusdrive-heavy"),
-            row("CVE-2", "python3-setuptools", "tmp/scan-image.tar"),
+    rows = [row("CVE-1", "linux-libc-dev", "/tmp/scan-image.tar"),
+            row("CVE-2", "python3-setuptools", "/tmp/scan-image.tar"),
+            row("CVE-4", "stdlib", "usr/local/bin/some-go-binary"),
             row("CVE-2", "setuptools", "Python"),
             row("CVE-3", "certifi", "opt/x/certifi-1.dist-info/METADATA")]
     with tempfile.TemporaryDirectory() as d:
         src, other, kernel = (Path(d) / n for n in ("in", "other", "kernel"))
         src.write_text(json.dumps({"version": "2.1.0", "runs": [
-            {"tool": {"driver": {"name": "Trivy", "rules": []}}, "results": rows}]}), encoding="utf-8")
+            {"tool": {"driver": {"name": "Trivy", "rules": []}}, "results": rows,
+             "properties": {"imageName": "/tmp/scan-image.tar"}}]}), encoding="utf-8")
         subprocess.run([sys.executable, str(REPO / "scripts" / "ci-sarif-per-image.py"),
                         str(src), "heavy-amd64", str(other), str(kernel)], check=True, capture_output=True)
         got = [[(r["ruleId"], r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"])
                 for r in json.loads(f.read_text(encoding="utf-8"))["runs"][0]["results"]]
                for f in (other, kernel)]
     assert got[1] == [("CVE-1", "heavy-amd64")]
-    assert got[0] == [("CVE-2", "heavy-amd64"), ("CVE-2", "heavy-amd64/Python"),
+    assert got[0] == [("CVE-2", "heavy-amd64"), ("CVE-4", "heavy-amd64/usr/local/bin/some-go-binary"),
+                      ("CVE-2", "heavy-amd64/Python"),
                       ("CVE-3", "heavy-amd64/opt/x/certifi-1.dist-info/METADATA")]
     scan = _job(WORKFLOW.read_text(encoding="utf-8"), "scan")
     assert "category: ${{ matrix.category }}-kernel" in scan, "the kernel rows are never uploaded"
 
 
 def test_every_trivy_waiver_has_a_reason_and_an_expiry():
-    lines = (REPO / ".trivyignore").read_text(encoding="utf-8").splitlines()
-    entries = [ln for ln in lines if ln.strip() and not ln.lstrip().startswith("#")]
-    for i, ln in enumerate(lines):
-        if ln in entries:
-            assert i > 0 and lines[i - 1].startswith("#") and lines[i - 1].strip() != "#", \
-                f"waiver without a reason above it: {ln}"
-            assert re.search(r"\bexp:\d{4}-\d{2}-\d{2}\b", ln), f"waiver without an expiry: {ln}"
+    """And a package: a waiver by bare ID also hid CVE-2026-59890 in Ubuntu's own
+    python3-setuptools, which really had it. Parsed by hand: this lane has no yaml."""
+    assert not (REPO / ".trivyignore").exists(), \
+        ".trivyignore waives by bare ID; use .trivyignore.yaml, which names the package"
+    body = (REPO / ".trivyignore.yaml").read_text(encoding="utf-8").split("\nvulnerabilities:\n", 1)[1]
+    entries = re.split(r"(?m)^  - ", body)[1:]
+    assert len(entries) == len(re.findall(r"\bid:", body)), "an entry this test cannot read"
+    for entry in entries:
+        assert re.match(r"id: \S+\n", entry), entry
+        assert re.search(r'(?m)^    purls: \["pkg:[^"]+@[^"]+"\]$', entry), f"waiver for no package: {entry}"
+        assert re.search(r"(?m)^    expired_at: \d{4}-\d{2}-\d{2}$", entry), f"waiver without an expiry: {entry}"
+        assert re.search(r"(?m)^    statement: \S.{20,}", entry), f"waiver without a reason: {entry}"
+    scan = _job(WORKFLOW.read_text(encoding="utf-8"), "scan")
+    assert scan.count("--scanners vuln") == scan.count("--ignorefile .trivyignore.yaml --scanners vuln") == 3, \
+        "trivy does not read .trivyignore.yaml unless told to"
 
 
 def test_the_scan_checks_the_image_this_run_built():

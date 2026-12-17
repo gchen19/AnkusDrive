@@ -18,8 +18,6 @@ import json
 import sys
 
 KEPT_BY_GITHUB = 5000
-LANGUAGE_TARGETS = ("Python", "Node.js")
-LANGUAGE_FILES = ("/METADATA", "/PKG-INFO", ".egg-info", "/package.json")
 
 
 def split(sarif: dict, image: str) -> tuple[dict, dict]:
@@ -27,16 +25,17 @@ def split(sarif: dict, image: str) -> tuple[dict, dict]:
     other, kernel = copy.deepcopy(sarif), copy.deepcopy(sarif)
     for doc, want_kernel in ((other, False), (kernel, True)):
         for run in doc["runs"]:
+            scanned = run["properties"]["imageName"]
             kept = [r for r in run.get("results") or []
                     if r["message"]["text"].startswith("Package: linux-libc-dev\n") == want_kernel]
             for result in kept:
                 for loc in result.get("locations", []):
                     art = loc["physicalLocation"]["artifactLocation"]
-                    # A language package is at its metadata file, or at its ecosystem's
-                    # name. Anything else is an OS package, which trivy puts at the
-                    # image's name, or a PR archive's path: use one name for both.
-                    in_image = art["uri"] in LANGUAGE_TARGETS or art["uri"].endswith(LANGUAGE_FILES)
-                    art["uri"] = f"{image}/{art['uri']}" if in_image else image
+                    # Trivy puts an OS package at the name of what it scanned (the
+                    # registry name, or a PR archive's path): use one name for both. Any
+                    # other location is a path inside the image, which must survive.
+                    os_package = art["uri"].strip("/") in scanned
+                    art["uri"] = image if os_package else f"{image}/{art['uri']}"
             run["results"] = kept
     return other, kernel
 

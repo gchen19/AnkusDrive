@@ -104,7 +104,7 @@ separately, so this file is the source and the release page is the copy.
   2.39-0ubuntu8.12 with a privilege-escalation fix (8.13) already published. The
   stage now runs `apt-get upgrade`, and the scheduled build rebuilds it. Three setuptools
   advisories (CVE-2025-47273, CVE-2026-59890, GHSA-xmj3-9gf7-h52w) that trivy reads
-  from pip's bundled SBOM are waived in `.trivyignore`, each with its reason and an
+  from pip's bundled SBOM are waived in `.trivyignore.yaml`, for that package only, each with its reason and an
   expiry: pip does not ship the vulnerable modules. Ubuntu's own `python3-setuptools`
   does, and takes its fixes from the upgrade.
 

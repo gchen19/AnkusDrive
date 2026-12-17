@@ -600,7 +600,7 @@ jobs:
     #             These images bundle solvers whose upstreams move slowly; failing on
     #             every unfixable CVE in a vendored Fortran library would wedge the
     #             pipeline and teach everyone to skip the job. Waivers live in
-    #             .trivyignore, in the open, with a reason each.
+    #             .trivyignore.yaml, in the open, with a reason each.
     #
     # WHAT IT SCANS is the image THIS run built, never a floating tag (#490). It used
     # to scan :latest everywhere: a PR then failed whenever the published image went
@@ -699,9 +699,9 @@ jobs:
       - name: Vulnerabilities — report all, fail on fixable CRITICAL
         run: |
           set -euo pipefail
-          ./trivy image --scanners vuln --no-progress --format sarif \
+          ./trivy image --ignorefile .trivyignore.yaml --scanners vuln --no-progress --format sarif \
             --output trivy.sarif ${{ steps.img.outputs.args }}
-          ./trivy image --scanners vuln --no-progress --format table \
+          ./trivy image --ignorefile .trivyignore.yaml --scanners vuln --no-progress --format table \
             --severity CRITICAL,HIGH ${{ steps.img.outputs.args }} | tee vulns.txt
           {
             echo '### Vulnerability scan: ${{ matrix.image }} ${{ matrix.arch }}'
@@ -710,7 +710,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           # the gate: fixable CRITICAL only
-          ./trivy image --scanners vuln --no-progress --exit-code 1 \
+          ./trivy image --ignorefile .trivyignore.yaml --scanners vuln --no-progress --exit-code 1 \
             --severity CRITICAL --ignore-unfixed ${{ steps.img.outputs.args }}
       # GitHub keeps the 5,000 most severe results of an upload, and heavy has more:
       # its kernel-header rows go up as their own category so none is dropped. Slim
