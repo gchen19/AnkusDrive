@@ -481,7 +481,7 @@ def test_the_published_image_takes_ubuntu_security_updates():
     scheduled build must re-run it."""
     runtime = _stage("runtime")
     assert "apt-get upgrade -y" in runtime, "the runtime stage must take security updates"
-    assert runtime.index("apt-get upgrade") < runtime.index("add-openfoam-repo.sh ;"), \
+    assert runtime.index("; apt-get upgrade -y") < runtime.index("add-openfoam-repo.sh ;"), \
         "upgrade before the third-party repos go in, so it takes only Ubuntu's own builds"
     wf = WORKFLOW.read_text(encoding="utf-8")
     slim = wf[wf.index("\n  slim:"):wf.index("\n  slim-subset:")]
