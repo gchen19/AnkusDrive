@@ -465,9 +465,10 @@ COPY scripts/add-openfoam-repo.sh /tmp/add-openfoam-repo.sh
 # The ESI repo goes in with its key pinned (#423) — see scripts/add-openfoam-repo.sh.
 # `apt-get upgrade` takes the Ubuntu security updates published since the base tag
 # was last refreshed. It runs BEFORE the ESI repo and the Elmer PPA are added, so it
-# can only take Ubuntu's own builds, never a third-party rebuild of a base library. Without it the image ships whatever the `ubuntu:24.04` tag
-# carried that day: the Dec 2026 scan found libc6 2.39-0ubuntu8.12 with the fix
-# (8.13) already in noble-security. The monthly scheduled build skips the cache for
+# can only take Ubuntu's own builds, never a third-party rebuild of a base library.
+# Without it the image ships whatever the `ubuntu:24.04` tag carried that day: the
+# Dec 2026 scan found libc6 2.39-0ubuntu8.12 with the fix (8.13) already in
+# noble-security. The monthly scheduled build skips the cache for
 # this stage (heavy-image.yml, no-cache-filters), so the upgrade re-runs there.
 RUN set -eu \
  ; sel="" \
