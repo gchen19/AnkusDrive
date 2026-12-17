@@ -197,7 +197,8 @@ def test_fsi_crosses_the_relay_from_the_real_tmpdir():
 def test_stdin_never_crosses_the_relay():
     """With this process's stdin a readable pipe, every product launch still hands the
     relay /dev/null — the stub fails any that does not (#223)."""
-    log = tempfile.mktemp(prefix="shim-", suffix=".jsonl")
+    # a path in a directory only this process can write, not a guessable free name
+    log = os.path.join(tempfile.mkdtemp(prefix="shim-"), "shim.jsonl")
     with _shim(MULTIPASS_SHIM_LOG=log), _stdin_is_a_pipe():
         d = _case()
         res = fsi_case.run_coupled_fsi(d, timeout_s=60)
