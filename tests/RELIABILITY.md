@@ -343,7 +343,8 @@ agent the `l_bracket` bracket as a STEP file with an `ankusdrive.sidecar/1` file
 naming its faces, and asks for a static FEM of 500 N toward -Y on the top of the
 upright with the base's underside fixed. Its setup builds and exports the bracket
 on the trial's own server and solves the same load case natively once; the checker
-wants a max displacement within 15% of that run. The free tier replays it with the
+wants the `bracket` body that `step_open` creates (so a rebuild from the prompt
+fails) and a max displacement within 15% of that run. The free tier replays it with the
 rest, but it is not in the six-scenario paid panel, so that panel and its baseline
 are unchanged: a paid run takes it only when `SCENARIOS=step_in_bracket_fem` names it.
 

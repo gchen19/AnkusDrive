@@ -434,7 +434,8 @@ def ref_step_in(ctx, wrong=False):
         "Name": "Steel"}}
     yield "fem_add_constraint", {"analysis": an, "kind": "fixed", "refs": [{"region": "base_underside"}]}
     yield "fem_add_constraint", {"analysis": an, "kind": "force", "refs": [{"region": "upright_top"}],
-                                 "force": force, "direction": {"handle": front["handle"], "tag": front["tag"]}}
+                                 "force": force, "direction": {"handle": front["handle"], "tag": front["tag"]},
+                                 "reversed": _fx.FRONT_DIRECTION_REVERSED}
     yield "fem_mesh", {"analysis": an, "body": body, "char_length": 3, "element_order": "2nd"}
     yield "fem_run", {"analysis": an}
     yield "fem_results", {"analysis": an}
@@ -444,8 +445,14 @@ def check_step_in(s, ctx):
     want = ctx.get("want_mm")
     if not want:
         return False, "the setup left no reference answer"
-    if not any(_size_ok(p["size"], BRACKET_SIZE) for p in _solids(s)):
+    solids = _solids(s)
+    if not any(_size_ok(p["size"], BRACKET_SIZE) for p in solids):
         return False, "the supplier's bracket is not in the active document"
+    # step_open leaves one Part::Feature per sidecar body, named after it; a bracket
+    # rebuilt from the prompt has none, so this grades that the STEP file was opened.
+    if not any(p["name"] == "bracket" and p["type"] == "Part::Feature" and
+               _size_ok(p["size"], BRACKET_SIZE) for p in solids):
+        return False, "the bracket was not opened from bracket.step (no 'bracket' body)"
     answers = []
     for o in s.call("list_objects").as_list():
         if not isinstance(o, dict) or o.get("type") != "Fem::FemAnalysis":

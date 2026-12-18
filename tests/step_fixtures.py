@@ -123,6 +123,9 @@ def bracket_sidecar(step_path, mass_props, faces) -> dict:
                     "it was exported.")
 
 
+# FreeCAD takes a force directed by the upright's front face along +Y (into the
+# part, CI run on #596), so reverse it to push toward -Y as vector_N says.
+FRONT_DIRECTION_REVERSED = True
 BRACKET_MESH = {"char_length": 3.0, "element_order": "2nd"}
 
 
@@ -138,7 +141,7 @@ def solve_bracket(call, label, body, fixed, top, front, force=BRACKET_PUSH_N):
         "Density": f"{STEEL['density_kg_m3']:.0f} kg/m^3", "Name": "Steel"})
     call("fem_add_constraint", analysis=an, kind="fixed", refs=fixed)
     call("fem_add_constraint", analysis=an, kind="force", refs=top, force=force,
-         direction=front)
+         direction=front, reversed=FRONT_DIRECTION_REVERSED)
     mesh = call("fem_mesh", analysis=an, body=body, **BRACKET_MESH)
     call("fem_run", analysis=an)
     return mesh, call("fem_results", analysis=an)
