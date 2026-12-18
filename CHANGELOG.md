@@ -76,6 +76,9 @@ separately, so this file is the source and the release page is the copy.
 
 ### Changed
 
+- The heavy-solver CI lanes now run the images built with the security updates from
+  #588: `ankusdrive-heavy` and `ankusdrive-solvers:full`, both `sha-707f891`, pinned
+  by digest in `heavy-solves.yml`.
 - The repository is now a uv workspace with a second, still empty package,
   `packages/ankusdrive-analysis`, the first step of splitting the CAD-neutral
   analysis layer out of the FreeCAD server. Nothing installs or imports it yet; the
