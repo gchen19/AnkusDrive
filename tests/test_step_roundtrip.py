@@ -90,7 +90,10 @@ def build(w, reference, stop, out):
 
 def export(w, handle, step):
     """Export the native part; return its mass properties and faces."""
-    w.call("export_shape", path=str(step))
+    # By name: a part can leave an unconsumed helper solid beside its final shape
+    # (the enclosure keeps its Box), and export_shape then refuses to guess.
+    name = w.call("get_object", handle=handle)["name"]
+    w.call("export_shape", path=str(step), object=name)
     return w.call("mass_properties", handle=handle), w.call("list_faces", handle=handle)
 
 
@@ -171,7 +174,8 @@ def roundtrip(w, be, part, tmp):
         b = chk["bodies"][part]
         _check(f"{part}: step_check measures the native volume and centroid",
                _rel(b["volume_mm3"], mp["volume_mm3"], 1e-6)
-               and _vec(b["centroid"], mp["center_of_mass_mm"], 1e-5), b)
+               # step_check's centroid is rounded to 3 decimals (worker _vec3)
+               and _vec(b["centroid"], mp["center_of_mass_mm"], 1e-3), b)
         _check(f"{part}: and its mass, {mp['volume_mm3'] * 7.85e-6:.4f} kg of steel",
                _rel(b["mass_kg"], mp["volume_mm3"] * 7.85e-6, 1e-9), b)
         _check(f"{part}: every region binds in step_check",
@@ -246,9 +250,11 @@ def test_bracket_fem_native_vs_step():
             _check(f"the deflection is plausible against beam theory for the upright "
                    f"({BEAM_DELTA:.4f} mm; joint compliance adds to it)",
                    BEAM_DELTA * 0.8 <= ds <= BEAM_DELTA * 4, (ds, BEAM_DELTA))
-            vec = via_step.get("max_displacement_vector") or [0, 0, 0]
-            _check("the load pushes along Y, as the region's normal says",
-                   abs(vec[1]) >= 0.9 * math.sqrt(sum(v * v for v in vec)), vec)
+            vec = via_step.get("max_displacement_vector")
+            print(f"    max displacement vector (STEP run): {vec}")
+            _check("the load pushes toward -Y, as the sidecar's vector_N says",
+                   isinstance(vec, list) and len(vec) == 3 and vec[1] < 0
+                   and abs(vec[1]) >= 0.9 * math.sqrt(sum(v * v for v in vec)), vec)
 
             step_geometry.pick_backend = lambda name=None: be
             chk = mcp_server.step_check(str(side))
