@@ -511,6 +511,10 @@ python3 tests/test_step_open.py
 python3 tests/test_step_backend.py
 
 echo
+echo "== STEP round trip (#573 step 6 — the eval panel's parts exported and reopened: mass properties, every face by fingerprint, a bracket FEM native vs from STEP) =="
+python3 tests/test_step_roundtrip.py
+
+echo
 echo "== OCP third-party fixtures (issues #497/#498 — opt-in: scripts/fetch-ocp-fixtures.sh; skip when absent) =="
 python3 tests/test_ocp_discovery.py
 python3 tests/test_ocp_evenstar.py
