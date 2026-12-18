@@ -16,9 +16,12 @@ Stdlib only; reads files; no Docker.
 
 Run:  python3 tests/test_slim_image.py
 """
+import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -469,8 +472,13 @@ def test_the_image_is_scanned_for_secrets_and_cves():
     assert "--severity CRITICAL --ignore-unfixed" in job, \
         "the CVE gate is fixable CRITICALs; failing on unfixable ones wedges the pipeline"
     assert "upload-sarif" in job, "CVEs should land in code scanning, not just a log"
-    assert "category: trivy-slim-image" in job
-    assert (REPO / ".trivyignore").is_file(), "waivers need a reviewed home"
+    for category in ("trivy-slim-image", "trivy-slim-image-arm64",
+                     "trivy-heavy-image", "trivy-heavy-image-arm64"):
+        assert f"category: {category} }}" in job, \
+            f"no scan leg reports as {category}: every published image is scanned"
+    assert "category: ${{ matrix.category }}" in job, \
+        "legs sharing one category would overwrite each other's alerts"
+    assert (REPO / ".trivyignore.yaml").is_file(), "waivers need a reviewed home"
 
 
 def test_the_published_image_takes_ubuntu_security_updates():
@@ -491,14 +499,71 @@ def test_the_published_image_takes_ubuntu_security_updates():
         "the monthly slim build must rebuild the cached runtime layer, or it never upgrades"
 
 
+def test_the_heavy_image_takes_security_updates_without_recompiling_the_solvers():
+    """The heavy image was never scanned, and shipped the same unpatched glibc as slim.
+    The upgrade belongs in `final`: in `system`, the base every solver compiles on, it
+    would invalidate every stage cache. Bundled Pythons need pip; apt cannot reach them."""
+    final, system = _stage("final"), _stage("system")
+    assert "apt-get $ubuntu upgrade -y" in final, \
+        "the heavy image must take security updates, from Ubuntu's own sources only"
+    assert "sourcelist=/etc/apt/sources.list.d/ubuntu.sources" in final
+    assert not re.search(r"apt-get [^\n]*upgrade", system), \
+        "upgrading the compile base recompiles every solver; upgrade in `final`"
+    assert final.index("apt-get $ubuntu upgrade") < final.index("COPY --from=yade")
+    image = _job(WORKFLOW.read_text(encoding="utf-8"), "image")
+    assert "no-cache-filters: ${{ github.event_name == 'schedule' && 'final' || '' }}" in image, \
+        "the monthly heavy build must rebuild the cached layer, or it never upgrades"
+    for python in ("/opt/freecad/squashfs-root/usr/bin/python", "/opt/blender-*/*/python/bin/"):
+        assert python in final[final.index("certifi>=") - 400:], f"{python} is not upgraded"
+    assert "PIP_NO_CACHE_DIR=1" in final, "a shipped pip cache trips the secret scan"
+
+
+def test_the_sarif_split_keeps_every_result_and_names_the_image():
+    """GitHub keeps 5,000 results per upload and the heavy image has more, so the
+    kernel-header rows upload separately. Every row must survive, under its image."""
+    def row(rule, package, uri):
+        return {"ruleId": rule, "message": {"text": f"Package: {package}\nInstalled Version: 1"},
+                "locations": [{"physicalLocation": {"artifactLocation": {"uri": uri}}}]}
+    # CVE-2 is in an OS and a Python package at once, as setuptools CVEs are
+    rows = [row("CVE-1", "linux-libc-dev", "/tmp/scan-image.tar"),
+            row("CVE-2", "python3-setuptools", "/tmp/scan-image.tar"),
+            row("CVE-4", "stdlib", "usr/local/bin/some-go-binary"),
+            row("CVE-2", "setuptools", "Python"),
+            row("CVE-3", "certifi", "opt/x/certifi-1.dist-info/METADATA")]
+    with tempfile.TemporaryDirectory() as d:
+        src, other, kernel = (Path(d) / n for n in ("in", "other", "kernel"))
+        src.write_text(json.dumps({"version": "2.1.0", "runs": [
+            {"tool": {"driver": {"name": "Trivy", "rules": []}}, "results": rows,
+             "properties": {"imageName": "/tmp/scan-image.tar"}}]}), encoding="utf-8")
+        subprocess.run([sys.executable, str(REPO / "scripts" / "ci-sarif-per-image.py"),
+                        str(src), "heavy-amd64", str(other), str(kernel)], check=True, capture_output=True)
+        got = [[(r["ruleId"], r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"])
+                for r in json.loads(f.read_text(encoding="utf-8"))["runs"][0]["results"]]
+               for f in (other, kernel)]
+    assert got[1] == [("CVE-1", "heavy-amd64")]
+    assert got[0] == [("CVE-2", "heavy-amd64"), ("CVE-4", "heavy-amd64/usr/local/bin/some-go-binary"),
+                      ("CVE-2", "heavy-amd64/Python"),
+                      ("CVE-3", "heavy-amd64/opt/x/certifi-1.dist-info/METADATA")]
+    scan = _job(WORKFLOW.read_text(encoding="utf-8"), "scan")
+    assert "category: ${{ matrix.category }}-kernel" in scan, "the kernel rows are never uploaded"
+
+
 def test_every_trivy_waiver_has_a_reason_and_an_expiry():
-    lines = (REPO / ".trivyignore").read_text(encoding="utf-8").splitlines()
-    entries = [ln for ln in lines if ln.strip() and not ln.lstrip().startswith("#")]
-    for i, ln in enumerate(lines):
-        if ln in entries:
-            assert i > 0 and lines[i - 1].startswith("#") and lines[i - 1].strip() != "#", \
-                f"waiver without a reason above it: {ln}"
-            assert re.search(r"\bexp:\d{4}-\d{2}-\d{2}\b", ln), f"waiver without an expiry: {ln}"
+    """And a package: a waiver by bare ID also hid CVE-2026-59890 in Ubuntu's own
+    python3-setuptools, which really had it. Parsed by hand: this lane has no yaml."""
+    assert not (REPO / ".trivyignore").exists(), \
+        ".trivyignore waives by bare ID; use .trivyignore.yaml, which names the package"
+    body = (REPO / ".trivyignore.yaml").read_text(encoding="utf-8").split("\nvulnerabilities:\n", 1)[1]
+    entries = re.split(r"(?m)^  - ", body)[1:]
+    assert len(entries) == len(re.findall(r"\bid:", body)), "an entry this test cannot read"
+    for entry in entries:
+        assert re.match(r"id: \S+\n", entry), entry
+        assert re.search(r'(?m)^    purls: \["pkg:[^"]+@[^"]+"\]$', entry), f"waiver for no package: {entry}"
+        assert re.search(r"(?m)^    expired_at: \d{4}-\d{2}-\d{2}$", entry), f"waiver without an expiry: {entry}"
+        assert re.search(r"(?m)^    statement: \S.{20,}", entry), f"waiver without a reason: {entry}"
+    scan = _job(WORKFLOW.read_text(encoding="utf-8"), "scan")
+    assert scan.count("--scanners vuln") == scan.count("--ignorefile .trivyignore.yaml --scanners vuln") == 3, \
+        "trivy does not read .trivyignore.yaml unless told to"
 
 
 def test_the_scan_checks_the_image_this_run_built():
@@ -507,17 +572,25 @@ def test_the_scan_checks_the_image_this_run_built():
     job that moves the tag. The scan's input must be this run's build: a PR's own
     exported archive, or the digest main just pushed — never a floating tag."""
     wf = WORKFLOW.read_text(encoding="utf-8")
-    scan, slim = _job(wf, "scan"), _job(wf, "slim")
+    scan, slim, heavy = _job(wf, "scan"), _job(wf, "slim"), _job(wf, "image")
     assert ":latest" not in scan.split("    steps:", 1)[1], \
         "the scan must not read a floating tag"
-    # PR: the full/amd64 leg exports a docker archive and hands it over
+    # PR: each image's build exports a docker archive and hands it over
     assert "type=docker,name=ankusdrive-solvers:pr-scan,dest=" in slim
-    assert "name: slim-scan-image" in slim and "name: slim-scan-image" in scan
-    assert "--input $RUNNER_TEMP/scan/slim-full-amd64.tar" in scan
-    # main: the digest that leg pushed, not the tag slim-manifest moves later
-    assert "name: slim-digest-full-amd64" in scan
-    assert '${SLIM_IMAGE}@sha256:' in scan
-    assert "needs: slim\n" in scan, "the scan reads slim's own output"
+    assert "type=docker,name=ankusdrive-heavy:pr-scan,dest=" in heavy
+    assert "name: scan-image-slim-${{ matrix.platform.arch }}" in slim
+    assert "name: scan-image-heavy-${{ matrix.platform.arch }}" in heavy
+    assert "name: scan-image-${{ matrix.image }}-${{ matrix.arch }}" in scan
+    assert "--input $RUNNER_TEMP/scan/scan-image.tar" in scan
+    # main: the digest each build pushed, not the tag its manifest job moves later
+    for digest in ("slim-digest-full-amd64", "slim-digest-full-arm64",
+                   "digest-amd64", "digest-arm64"):
+        assert f"digest: {digest}," in scan, f"{digest} is never scanned"
+    assert "name: ${{ matrix.digest }}" in scan
+    assert "/${{ matrix.repo }}@sha256:" in scan
+    assert "--platform linux/${{ matrix.arch }}" in scan, \
+        "trivy on an amd64 runner finds no match in an arm64 digest"
+    assert "needs: [slim, image]\n" in scan, "the scan reads the builds' own output"
     # every trivy call reads the chosen input; `tee` must not swallow the secret gate
     assert scan.count("${{ steps.img.outputs.args }}") == 4
     secrets = scan[scan.index("Secrets — any finding fails"):]

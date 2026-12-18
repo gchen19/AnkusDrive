@@ -1,0 +1,27 @@
+# Vulnerabilities accepted, each with a reason and a date. Reviewed when the scan
+# job flags something new; an entry with no reason is a bug, not a waiver (#423).
+#
+# Only for rows the scanner gets WRONG. A genuine CVE stays reported, reachable or not.
+#
+# Every entry needs `purls`, so it covers one package: a bare ID would also hide the same
+# CVE in a package that really has it. `expired_at` makes trivy report it again after that
+# date. Trivy does not read this file by default: the scan job passes --ignorefile.
+#
+# The three entries are one finding. Trivy's "Python" target reports setuptools 70.3.0,
+# which is not installed: the row comes from pip's own SBOM (pip/_vendor/bom.cdx.json),
+# and of setuptools pip ships only pkg_resources/__init__.py. Ubuntu's real
+# python3-setuptools is a different purl (pkg:deb), so its rows stay. Remove all three
+# once pip vendors a setuptools >= 84.1.0.
+vulnerabilities:
+  - id: CVE-2025-47273
+    purls: ["pkg:pypi/setuptools@70.3.0"]
+    expired_at: 2027-06-30
+    statement: PackageIndex path traversal, in setuptools/package_index.py, which pip does not ship.
+  - id: CVE-2026-59890
+    purls: ["pkg:pypi/setuptools@70.3.0"]
+    expired_at: 2027-06-30
+    statement: MANIFEST.in exclusion bypass when building an sdist, in code pip does not ship.
+  - id: GHSA-xmj3-9gf7-h52w
+    purls: ["pkg:pypi/setuptools@70.3.0"]
+    expired_at: 2027-06-30
+    statement: Wheel.install_as_egg path escape on Windows, in setuptools/wheel.py, which pip does not ship.

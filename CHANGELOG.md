@@ -104,9 +104,17 @@ separately, so this file is the source and the release page is the copy.
   2.39-0ubuntu8.12 with a privilege-escalation fix (8.13) already published. The
   stage now runs `apt-get upgrade`, and the scheduled build rebuilds it. Three setuptools
   advisories (CVE-2025-47273, CVE-2026-59890, GHSA-xmj3-9gf7-h52w) that trivy reads
-  from pip's bundled SBOM are waived in `.trivyignore`, each with its reason and an
+  from pip's bundled SBOM are waived in `.trivyignore.yaml`, for that package only, each with its reason and an
   expiry: pip does not ship the vulnerable modules. Ubuntu's own `python3-setuptools`
   does, and takes its fixes from the upgrade.
+
+- **The heavy CI image is scanned, and takes security updates too.** Only the slim
+  amd64 image was ever scanned. `ankusdrive-heavy`, and both images' arm64 builds, now
+  go through the same secret and CVE gate, each under its own code-scanning category.
+  The heavy image upgrades its Ubuntu packages and the fixable CVEs in the Python
+  packages FreeCAD and Blender bundle (three critical), and no longer ships a pip cache.
+  `docs/CONTAINER_SUBSTRATE.md` now says what the scan reports, which image each
+  kernel-header finding belongs to, and that the kernel to patch is the host's.
 
 - **A second `through="wall"` pocket in a Body no longer fails.** After the first
   pocket, FreeCAD hands back the Body's shape as a compound wrapping one solid, and
