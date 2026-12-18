@@ -78,7 +78,8 @@ PARTS = {
 
 def _call(w):
     """The worker as step_fixtures calls it, with room for a slow import or solve."""
-    return lambda name, **args: w.call(name, _timeout=900.0, **args)
+    # positional-only: tools such as new_document and close_document take a 'name' argument
+    return lambda _tool, /, **args: w.call(_tool, _timeout=900.0, **args)
 
 
 def build(w, reference, stop, out):

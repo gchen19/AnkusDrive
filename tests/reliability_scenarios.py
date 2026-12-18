@@ -402,8 +402,8 @@ def setup_step_in(s, ctx):
     """Build the l_bracket scenario's bracket on this trial's server, export it to
     {out}/bracket.step with its sidecar, solve the reference load case once per
     process, and close the source document so the agent starts with none open."""
-    def call(name, **args):
-        return s.call_ok(name, args)
+    def call(_tool, /, **args):  # positional-only: several tools take a 'name' argument
+        return s.call_ok(_tool, args)
     out = Path(ctx["out"])
     handle = _fx.replay(call, ref_bracket, ctx)
     step = out / "bracket.step"

@@ -8,7 +8,7 @@ mass_properties, and each named region's fingerprint from list_faces. So when th
 STEP file is opened again, every number the binding checks was measured before the
 export, never after it.
 
-Pure: no FreeCAD, no mcp. ``call(name, **args)`` is whatever reaches the worker
+Pure: no FreeCAD, no mcp. ``call(tool, /, **args)`` is whatever reaches the worker
 (a Worker's ``call``, or a wrapper around an MCP session).
 """
 import hashlib
@@ -129,7 +129,7 @@ BRACKET_MESH = {"char_length": 3.0, "element_order": "2nd"}
 def solve_bracket(call, label, body, fixed, top, front, force=BRACKET_PUSH_N):
     """The bracket's load case as an FEM run: steel, ``fixed`` refs held, ``force`` N
     on the ``top`` refs along the normal of the ``front`` face, 2nd-order tets.
-    ``call(name, **args)`` returns the tool's answer. Returns (mesh, fem_results)."""
+    ``call(tool, /, **args)`` returns the tool's answer. Returns (mesh, fem_results)."""
     an = call("fem_new_analysis", name=label)["handle"]
     call("fem_set_solver", analysis=an, kind="ccx")
     call("fem_set_material", analysis=an, body=body, material={
