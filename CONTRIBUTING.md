@@ -157,6 +157,14 @@ the code you wrote.
    the calling agent ever sees: it needs a real summary line and it **must describe
    what the tool returns** — name the keys. There is a grandfather list for legacy
    tools; it is closed to new entries.
+
+   A hand calculation or manufacturing check whose handler is one call into the
+   analysis package is written instead in
+   `packages/ankusdrive-analysis/src/ankusdrive_analysis/mcp_tools.py`, with
+   `_run("your_tool", ...)` where the wrapper would call `_call`, and listed in its
+   `TOOLS` and `TARGETS`. Both servers take it from there: `ankusdrive mcp` sends it
+   to the worker, `ankusdrive-analysis mcp` runs it in-process.
+   `tests/test_analysis_mcp.py` fails if such a tool is written in `mcp_server.py`.
 4. **`tests/determinism_registry.py`** — classify it, or
    `test_every_tool_has_a_determinism_class` trips. A kwargs-only closed-form tool
    goes in `EXACT_TOOLS` **and** gets an `ANALYSIS_SWEEP` entry (that is the bitwise

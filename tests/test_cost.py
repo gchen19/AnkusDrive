@@ -12,6 +12,9 @@ import time
 import traceback
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _tooldefs  # noqa: E402  (tools from mcp_server.py and the analysis package, #573)
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ankusdrive.analysis import cost, materials  # noqa: E402
@@ -25,24 +28,21 @@ from ankusdrive.analysis import cost, materials  # noqa: E402
 # instruction ("pass price_usd_kg") got a schema rejection instead of a price.
 # Calling the analysis function directly cannot see that gap. These helpers bind a
 # call against the wrapper's parameter list AND the names it forwards to the
-# worker, read straight out of ankusdrive/mcp_server.py by ast — so the check stays
+# worker, read by ast from where the tool is written (tests/_tooldefs.py) — so the check stays
 # pure-Python (no mcp import, no FreeCAD worker) while still failing if the two
 # layers drift apart again.
 
-_MCP = Path(__file__).resolve().parent.parent / "ankusdrive" / "mcp_server.py"
 
 
 def _mcp_cost_estimate_signature():
     """(parameters the MCP cost_estimate tool accepts, parameters it forwards to
-    the worker handler), parsed statically out of mcp_server.py."""
-    tree = ast.parse(_MCP.read_text(encoding="utf-8"))
-    fn = next(n for n in tree.body
-              if isinstance(n, ast.FunctionDef) and n.name == "cost_estimate")
+    the worker handler), parsed statically from where it is written."""
+    fn = _tooldefs.tool_defs()["cost_estimate"]     # written in the analysis package since #573
     accepted = [a.arg for a in fn.args.args + fn.args.kwonlyargs]
     forwarded = []
     for node in ast.walk(fn):
         if (isinstance(node, ast.Call)
-                and getattr(node.func, "id", None) == "_call"
+                and getattr(node.func, "id", None) in _tooldefs.DISPATCH
                 and node.args
                 and getattr(node.args[0], "value", None) == "cost_estimate"):
             forwarded = [kw.arg for kw in node.keywords]

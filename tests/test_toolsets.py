@@ -31,6 +31,9 @@ import time
 import traceback
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _tooldefs  # noqa: E402  (every registered tool, both files: #573)
+
 REPO = Path(__file__).resolve().parent.parent
 PKG = REPO / "ankusdrive"
 # report()/enable_hint() import ankusdrive.install_kind; the package imports only the
@@ -50,10 +53,8 @@ def _ts():
 
 
 def _tools():
-    src = (PKG / "mcp_server.py").read_text(encoding="utf-8")
-    return {n.name for n in ast.parse(src).body if isinstance(n, ast.FunctionDef) and any(
-        isinstance(d, ast.Call) and isinstance(d.func, ast.Attribute) and d.func.attr == "tool"
-        for d in n.decorator_list)}
+    """Every tool the server registers: mcp_server.py's and the analysis package's."""
+    return set(_tooldefs.tool_defs())
 
 
 def _manifest():
@@ -107,6 +108,8 @@ def test_server_and_doctor_wire_it_in():
     assert at != -1, "mcp_server.py never applies toolsets"
     assert server.find("_tool_annotations.apply(mcp)") < at, "annotations must run before toolsets drop tools"
     assert server.rfind("@mcp.tool(") < at, "a tool is registered after toolsets are applied"
+    assert -1 < server.find("_analysis_tools.bound(") < at, \
+        "the analysis package's tools are not registered before toolsets are applied"
     assert 'out["toolsets"] = TOOLSETS' in server, "solve_capabilities does not report toolsets"
     doctor = (PKG / "doctor.py").read_text(encoding="utf-8")
     assert '"toolsets": _toolsets_report()' in doctor, "setup_status/doctor does not report toolsets"

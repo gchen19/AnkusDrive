@@ -13,6 +13,9 @@ import time
 import traceback
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _tooldefs  # noqa: E402  (tools from mcp_server.py and the analysis package, #573)
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ankusdrive.analysis import materials, slicing as sl  # noqa: E402
@@ -23,25 +26,22 @@ PLA_RHO = 1.24  # g/cc, from the Materials DB (asserted below)
 # --- the MCP-visible signature (issue #264) -----------------------------------
 #
 # Same shape as tests/test_cost.py's helper for #238: parse the tool's parameter
-# list AND its _call forwarding out of mcp_server.py, so this stays pure-Python
+# list AND its _call/_run forwarding from where it is written (tests/_tooldefs.py), so this stays pure-Python
 # (no mcp import, no FreeCAD worker) while still failing if the two layers drift
 # apart again. A test that calls slicing.slice_estimate directly cannot catch a
 # wrapper that never exposed the parameter.
 
-_MCP = Path(__file__).resolve().parent.parent / "ankusdrive" / "mcp_server.py"
 
 
 def _mcp_slice_estimate_signature():
     """(parameters the MCP slice_estimate tool accepts, parameters it forwards to
-    the worker handler), parsed statically out of mcp_server.py."""
-    tree = ast.parse(_MCP.read_text(encoding="utf-8"))
-    fn = next(n for n in tree.body
-              if isinstance(n, ast.FunctionDef) and n.name == "slice_estimate")
+    the worker handler), parsed statically from where it is written."""
+    fn = _tooldefs.tool_defs()["slice_estimate"]     # written in the analysis package since #573
     accepted = [a.arg for a in fn.args.args + fn.args.kwonlyargs]
     forwarded = []
     for node in ast.walk(fn):
         if (isinstance(node, ast.Call)
-                and getattr(node.func, "id", None) == "_call"
+                and getattr(node.func, "id", None) in _tooldefs.DISPATCH
                 and node.args
                 and getattr(node.args[0], "value", None) == "slice_estimate"):
             forwarded = [kw.arg for kw in node.keywords]

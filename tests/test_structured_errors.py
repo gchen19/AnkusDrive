@@ -35,6 +35,9 @@ import time
 import traceback
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _tooldefs  # noqa: E402
+
 REPO = Path(__file__).resolve().parent.parent
 PKG = REPO / "ankusdrive"
 sys.path.insert(0, str(REPO))
@@ -183,10 +186,7 @@ def test_classify_never_raises():
 
 def test_every_hint_names_real_tools():
     te = _load()
-    src = (PKG / "mcp_server.py").read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    tools = {n.name for n in tree.body if isinstance(n, ast.FunctionDef) and any(
-        isinstance(d, ast.Call) and getattr(d.func, "attr", None) == "tool" for d in n.decorator_list)}
+    tools = set(_tooldefs.tool_defs())       # mcp_server.py's and the analysis package's (#573)
     for code, (retryable, hint) in te.CODES.items():
         assert re.fullmatch(r"[a-z_]+", code), code
         assert isinstance(retryable, bool) and hint.endswith("."), (code, hint)

@@ -131,7 +131,10 @@ def measure(state) -> dict:
         results.append({"quantity": "volume", "value": props["volume_mm3"], "body": bid})
         if rho is None or props.get("mass_kg") is None:
             mass_known = False
-            notes.append(f"body {bid!r}: the material gives no density, so no mass")
+            notes.append(f"body {bid!r}: the material gives no density, so no mass"
+                         if rho is None else
+                         f"body {bid!r}: the {backend.name} backend returned no mass "
+                         f"for density {rho:g} kg/m3")
         else:
             row.update(density_kg_m3=rho, mass_kg=props["mass_kg"])
             total_mass += props["mass_kg"]

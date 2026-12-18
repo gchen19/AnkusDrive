@@ -13,6 +13,9 @@ import time
 import traceback
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _tooldefs  # noqa: E402  (tools from mcp_server.py and the analysis package, #573)
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ankusdrive.analysis import durability, machine_elements as me  # noqa: E402
@@ -24,17 +27,15 @@ from ankusdrive.analysis import durability, machine_elements as me  # noqa: E402
 # handlers, but the MCP tools never OFFERED them — the #238/#264 shape, in the
 # `**params` wrapper form that #268's contract test originally skipped. Same
 # binding trick as tests/test_cost.py and tests/test_slicing.py: parse the tool's
-# parameter list out of mcp_server.py so the check crosses the layer the bug lives
+# parameter list from where it is written (tests/_tooldefs.py) so the check crosses the layer the bug lives
 # in, while staying pure-Python.
 
-_MCP = Path(__file__).resolve().parent.parent / "ankusdrive" / "mcp_server.py"
 
 
 def _mcp_params(tool_name):
-    """Parameter names the named MCP tool accepts, parsed from mcp_server.py."""
-    tree = ast.parse(_MCP.read_text(encoding="utf-8"))
-    fn = next(n for n in tree.body
-              if isinstance(n, ast.FunctionDef) and n.name == tool_name)
+    """Parameter names the named MCP tool accepts, parsed from where it is written
+    (mcp_server.py, or the analysis package's mcp_tools.py since #573)."""
+    fn = _tooldefs.tool_defs()[tool_name]
     return [a.arg for a in fn.args.args + fn.args.kwonlyargs]
 
 

@@ -108,14 +108,23 @@ def test_schema():
     _check("every requirement quantity has exactly one unit",
            set(schema["$defs"]["requirement"]["properties"]["quantity"]["enum"])
            == set(S.QUANTITY_UNITS))
-    have = set(os.listdir(REPO / "docs"))
-    docs = re.findall(r"docs/([\w.-]+\.md)", schema["description"])
+    def doc_exists(rel):
+        # each part of the path, folders included, with its exact case (#580 review)
+        here = REPO / "docs"
+        for part in rel.split("/"):
+            if part not in os.listdir(here):
+                return False
+            here = here / part
+        return here.is_file()
+
+    doc_path = r"docs/((?:[\w.-]+/)*[\w.-]+\.md)"
+    docs = re.findall(doc_path, schema["description"])
     _check("every docs path the schema names exists, with its exact case",
-           docs and all(d in have for d in docs), docs)
+           docs and all(doc_exists(d) for d in docs), docs)
     src = REPO / "packages" / "ankusdrive-analysis" / "src"
     stale = [f"{p.relative_to(REPO)}: docs/{d}" for p in sorted(src.rglob("*.py"))
-             for d in re.findall(r"docs/([\w.-]+\.md)", p.read_text(encoding="utf-8"))
-             if d not in have]
+             for d in re.findall(doc_path, p.read_text(encoding="utf-8"))
+             if not doc_exists(d)]
     _check("every docs path the package's code names exists, with its exact case",
            not stale, stale)
     bad = copy.deepcopy(schema)

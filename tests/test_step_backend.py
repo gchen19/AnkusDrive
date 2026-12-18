@@ -52,9 +52,17 @@ def _near(a, b, tol=1e-6):
     return abs(a - b) <= tol * max(1.0, abs(b))
 
 
+_REAL_PICK = step_geometry.pick_backend
+
+
 def _with(backend):
-    """step_check with this backend instance, whatever is installed."""
+    """step_check with this backend instance, whatever is installed. Each test that
+    calls it puts the real pick_backend back in its finally (_restore)."""
     step_geometry.pick_backend = lambda name=None: backend
+
+
+def _restore():
+    step_geometry.pick_backend = _REAL_PICK
 
 
 def test_protocol_and_entry_point():
@@ -101,6 +109,7 @@ def test_example_block():
         json.dumps(r)
         _check("the model was closed in the worker", be._models == {}, be._models)
     finally:
+        _restore()
         be._shutdown()
 
 
@@ -221,6 +230,7 @@ def test_three_boxes_and_refusals():
                r.get("ok") is False and r.get("stage") == "bodies", r)
         _check("no model is left open in the worker", be._models == {}, be._models)
     finally:
+        _restore()
         be._shutdown()
         shutil.rmtree(tmp, ignore_errors=True)
 

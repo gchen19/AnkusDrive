@@ -38,6 +38,9 @@ import time
 import traceback
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _tooldefs  # noqa: E402
+
 REPO = Path(__file__).resolve().parent.parent
 BUNDLE = REPO / "mcpb"
 PLACEHOLDER = re.compile(r"\$\{user_config\.([^}]+)\}")
@@ -152,9 +155,9 @@ def test_one_name_for_the_freecad_path():
 
 
 def test_listed_tools_exist():
-    mcp_src = (REPO / "ankusdrive" / "mcp_server.py").read_text(encoding="utf-8")
+    defined = _tooldefs.tool_defs()      # mcp_server.py's tools and the analysis package's
     for tool in _manifest()["tools"]:
-        assert re.search(rf"^def {tool['name']}\(", mcp_src, re.M), f"manifest lists {tool['name']}, which the server does not define"
+        assert tool["name"] in defined, f"manifest lists {tool['name']}, which the server does not define"
     assert _manifest()["tools_generated"] is True, "the list is a sample — the server defines 280+"
 
 

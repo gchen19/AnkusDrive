@@ -19,8 +19,9 @@ It has its own MCP server, `ankusdrive-analysis mcp` (or
 `python -m ankusdrive_analysis mcp`), which runs with no FreeCAD:
 
 - the 43 hand calculations and manufacturing checks that need no geometry
-  (`bolted_joint_check`, `fatigue_check`, `cost_estimate`, ...), with the same names,
-  parameters and answers as in `ankusdrive`;
+  (`bolted_joint_check`, `fatigue_check`, `cost_estimate`, ...). They are written
+  once, in `mcp_tools.py`: `ankusdrive mcp` serves the same tools, sending each to
+  its FreeCAD worker;
 - `sidecar_check` and `sidecar_requirements`, which check a sidecar file and judge
   results against its requirements;
 - `geometry_backends`, which lists the installed packages that can open STEP files
