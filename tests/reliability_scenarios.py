@@ -29,11 +29,20 @@ Each scenario has:
 The checkers assert the property the prompt names, with tolerances a correct build
 clears with room (0.3 mm on positions, 0.5% on volumes; 15% on the FEM answer,
 which a coarse first-order mesh misses and a reasonable mesh meets).
+
+A scenario may also have a ``setup`` (session, ctx) that prepares its inputs on the
+trial's own server before the agent starts. ON_REQUEST scenarios (the STEP-in
+bracket, #573 step 6) are replayed by the free tier like the rest but are not in the
+default paid panel, so the paid panel and its baseline stay as they are: a paid run
+takes one only when SCENARIOS names it.
 """
 import math
 import os
 from dataclasses import dataclass
-from typing import Callable
+from pathlib import Path
+from typing import Callable, Optional
+
+import step_fixtures as _fx
 
 # --- helpers the checkers share -------------------------------------------------
 
@@ -383,6 +392,83 @@ def check_fem(s, ctx):
     return ok, f"max displacement {best:.4f} mm, beam theory {BAR_DELTA:.4f} ({err:.0%} off, allowed {BAR_TOL:.0%})"
 
 
+# --- 7 (on request). STEP in: a supplier's bracket, FEM by sidecar region name ------
+
+STEP_IN_TOL = 0.15
+_STEP_IN_WANT = {}   # the reference answer, solved once per process
+
+
+def setup_step_in(s, ctx):
+    """Build the l_bracket scenario's bracket on this trial's server, export it to
+    {out}/bracket.step with its sidecar, solve the reference load case once per
+    process, and close the source document so the agent starts with none open."""
+    def call(_tool, /, **args):  # positional-only: several tools take a 'name' argument
+        return s.call_ok(_tool, args)
+    out = Path(ctx["out"])
+    handle = _fx.replay(call, ref_bracket, ctx)
+    step = out / "bracket.step"
+    call("export_shape", path=str(step))
+    mp, faces = call("mass_properties", handle=handle), call("list_faces", handle=handle)
+    _fx.write(_fx.bracket_sidecar(step, mp, faces), out / "bracket.sidecar.json")
+    if "max_displacement_mm" not in _STEP_IN_WANT:
+        named = _fx.bracket_regions(faces)
+
+        def ref(name):
+            return [{"handle": handle, "tag": named[name][0]["tag"]}]
+        _, res = _fx.solve_bracket(call, "Reference", handle, ref("base_underside"),
+                                   ref("upright_top"), ref("upright_front")[0])
+        _STEP_IN_WANT["max_displacement_mm"] = float(res["max_displacement_mm"])
+    ctx["want_mm"] = _STEP_IN_WANT["max_displacement_mm"]
+    call("close_document", name="active")
+
+
+def ref_step_in(ctx, wrong=False):
+    force = 2 * _fx.BRACKET_PUSH_N if wrong else _fx.BRACKET_PUSH_N
+    res = yield "step_open", {"sidecar_path": os.path.join(ctx["out"], "bracket.sidecar.json")}
+    body = res["bodies"]["bracket"]["handle"]
+    front = res["regions"]["upright_front"]["faces"][0]
+    an = (yield "fem_new_analysis", {"name": "BracketAnalysis"})["handle"]
+    yield "fem_set_solver", {"analysis": an, "kind": "ccx"}
+    yield "fem_set_material", {"analysis": an, "body": body, "material": {
+        "YoungsModulus": "210000 MPa", "PoissonRatio": "0.30", "Density": "7850 kg/m^3",
+        "Name": "Steel"}}
+    yield "fem_add_constraint", {"analysis": an, "kind": "fixed", "refs": [{"region": "base_underside"}]}
+    yield "fem_add_constraint", {"analysis": an, "kind": "force", "refs": [{"region": "upright_top"}],
+                                 "force": force, "direction": {"handle": front["handle"], "tag": front["tag"]},
+                                 "reversed": _fx.FRONT_DIRECTION_REVERSED}
+    yield "fem_mesh", {"analysis": an, "body": body, "char_length": 3, "element_order": "2nd"}
+    yield "fem_run", {"analysis": an}
+    yield "fem_results", {"analysis": an}
+
+
+def check_step_in(s, ctx):
+    want = ctx.get("want_mm")
+    if not want:
+        return False, "the setup left no reference answer"
+    solids = _solids(s)
+    if not any(_size_ok(p["size"], BRACKET_SIZE) for p in solids):
+        return False, "the supplier's bracket is not in the active document"
+    # step_open leaves one Part::Feature per sidecar body, named after it; a bracket
+    # rebuilt from the prompt has none, so this grades that the STEP file was opened.
+    if not any(p["name"] == "bracket" and p["type"] == "Part::Feature" and
+               _size_ok(p["size"], BRACKET_SIZE) for p in solids):
+        return False, "the bracket was not opened from bracket.step (no 'bracket' body)"
+    answers = []
+    for o in s.call("list_objects").as_list():
+        if not isinstance(o, dict) or o.get("type") != "Fem::FemAnalysis":
+            continue
+        h = s.call("register_handle", {"object": o["name"], "prefix": "grade"})
+        res = s.call("fem_results", {"analysis": h.data["handle"]}) if h.ok else None
+        if res is not None and res.ok and isinstance(res.data, dict) and "max_displacement_mm" in res.data:
+            answers.append(float(res.data["max_displacement_mm"]))
+    if not answers:
+        return False, "no solved analysis with results"
+    best = min(answers, key=lambda d: abs(d - want))
+    err = abs(best - want) / want
+    return err <= STEP_IN_TOL, (f"max displacement {best:.4f} mm, the reference run "
+                                f"{want:.4f} ({err:.0%} off, allowed {STEP_IN_TOL:.0%})")
+
+
 # --- the panel ---------------------------------------------------------------------
 
 @dataclass
@@ -391,6 +477,7 @@ class Scenario:
     prompt: str
     reference: Callable
     checker: Callable
+    setup: Optional[Callable] = None
 
 
 SCENARIOS = [
@@ -435,7 +522,23 @@ SCENARIOS = [
         ref_fem, check_fem),
 ]
 
-BY_ID = {sc.id: sc for sc in SCENARIOS}
+# Replayed by the free tier, left out of the default paid panel (see the header).
+ON_REQUEST = [
+    Scenario(
+        "step_in_bracket_fem",
+        "A supplier sent a steel L-bracket as a STEP file, {out}/bracket.step, with an "
+        "AnkusDrive sidecar file, {out}/bracket.sidecar.json, that names its faces and "
+        "describes the load case. Open the STEP file through its sidecar so the named faces "
+        "come with it. The underside of the base is bolted down (fixed), and 500 N pushes on "
+        "the top face of the upright toward the front (the -Y direction). Steel: E = 210 GPa, "
+        "Poisson's ratio 0.3. Run a linear static finite-element analysis, meshed finely "
+        "enough for the deflection to be accurate to a few percent, and tell me the maximum "
+        "deflection and whether it meets the sidecar's 0.5 mm limit.",
+        ref_step_in, check_step_in, setup=setup_step_in),
+]
+
+ALL = SCENARIOS + ON_REQUEST
+BY_ID = {sc.id: sc for sc in ALL}
 
 # Every tool a reference calls: the free tier checks each is on the surface the
 # agent gets, so the panel never asks for something the agent can't reach.
@@ -443,7 +546,12 @@ REFERENCE_TOOLS = frozenset({
     "new_document", "add_primitive", "boolean_op", "list_edges", "fillet_edges", "query_faces",
     "shell_solid", "make_drawing_page", "add_projection_group", "add_dimension", "export_drawing",
     "fem_new_analysis", "fem_set_solver", "fem_set_material", "fem_add_constraint", "fem_mesh",
-    "fem_run", "fem_results"})
+    "fem_run", "fem_results", "step_open"})
 # Tools the checkers call. They are called by the harness, not offered to the model.
 CHECKER_TOOLS = frozenset({"list_objects", "register_handle", "check_shape", "bounding_box",
                            "list_faces", "fem_results"})
+# Tools a scenario's setup calls on the trial's server before the agent starts.
+SETUP_TOOLS = frozenset({
+    "new_document", "add_primitive", "boolean_op", "export_shape", "mass_properties",
+    "list_faces", "close_document", "fem_new_analysis", "fem_set_solver", "fem_set_material",
+    "fem_add_constraint", "fem_mesh", "fem_run", "fem_results"})
