@@ -55,6 +55,11 @@ def _rel(a, b, tol):
     return abs(a - b) <= tol * max(1.0, abs(b))
 
 
+def _pct(a, b, tol):
+    """Strictly relative: |a - b| <= tol * |b|, for small values like mm deflections."""
+    return b != 0 and abs(a - b) <= tol * abs(b)
+
+
 def _vec(a, b, tol):
     return len(a) == len(b) and all(abs(x - y) <= tol for x, y in zip(a, b))
 
@@ -234,9 +239,9 @@ def test_bracket_fem_native_vs_step():
                   f"STEP: {s_mesh.get('nodes')} nodes, {ds:.5f} mm, {ss:.1f} MPa; "
                   f"beam theory {BEAM_DELTA:.5f} mm")
             _check("the STEP run's max displacement is the native run's (within 2%)",
-                   _rel(ds, dn, 0.02) and dn > 0, (ds, dn))
+                   _pct(ds, dn, 0.02) and dn > 0, (ds, dn))
             _check("and its max von Mises (within 10%: the joint's sharp corner is "
-                   "mesh-sensitive)", _rel(ss, sn, 0.10) and sn > 0, (ss, sn))
+                   "mesh-sensitive)", _pct(ss, sn, 0.10) and sn > 0, (ss, sn))
             _check(f"the deflection is plausible against beam theory for the upright "
                    f"({BEAM_DELTA:.4f} mm; joint compliance adds to it)",
                    BEAM_DELTA * 0.8 <= ds <= BEAM_DELTA * 4, (ds, BEAM_DELTA))
