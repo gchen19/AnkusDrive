@@ -12,8 +12,9 @@ YADE, Elmer, openEMS and Bempp.
 
 It is the **slim** image (#422): solvers and the libraries they link, and nothing
 else. AnkusDrive, FreeCAD, CalculiX, PrusaSlicer, Blender and SU2 all run on the host
-under this substrate, so none of them is in it, and neither is a compiler — every
-solver is prebuilt. `ghcr.io/gchen19/ankusdrive-heavy` still exists and still works
+under this substrate, so none of them is in it. Every solver is prebuilt. (On amd64
+the Elmer package depends on `gfortran`, so a compiler comes with it; arm64 and
+`:openfoam` have none.) `ghcr.io/gchen19/ankusdrive-heavy` still exists and still works
 here, but it is the **CI** image: it runs the whole test suite inside itself, so it
 also carries FreeCAD, the driver venv and every `-dev` package — roughly four times
 the download for no extra solver. That
@@ -198,6 +199,28 @@ more than it protects.
 `setup_status(verify_image=True)` returns the same verdict for an agent that is asked
 whether the solvers are authentic. Both are opt-in: it is the one call here that
 reaches the network.
+
+## What the vulnerability scan reports
+
+Both published images are scanned on both architectures, and every finding is listed
+under the repository's code-scanning alerts in a category for that image. Known
+vulnerabilities stay listed until a fix ships, kernel ones included.
+
+Most of the list is one package, `linux-libc-dev`: about 2,400 Linux kernel CVEs. They
+are genuine, but the package holds only the kernel's C headers. The kernel code they
+describe is not in the image.
+
+| image | `linux-libc-dev` | brought in by |
+|---|---|---|
+| `ankusdrive-solvers` `:full`, amd64 | yes | Elmer's package, through `gfortran` |
+| `ankusdrive-solvers` `:full`, arm64 | no | Elmer is built from source there |
+| `ankusdrive-solvers` `:openfoam` | no | |
+| `ankusdrive-heavy`, both | yes | the build toolchain |
+
+**The kernel that matters is the one running the container, and updating the image does
+not patch it.** Keep it current: on Linux, your distribution's kernel updates and a
+reboot; on macOS, the latest Docker Desktop or OrbStack; on Windows, `wsl --update` and
+then `wsl --shutdown`.
 
 ## Building an image with only the solvers you want
 
