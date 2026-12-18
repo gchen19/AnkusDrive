@@ -299,6 +299,42 @@ def test_kraken_runner_subprocess_clean():
     assert "KrakenOS" not in sys.modules                # parent stayed clean
 
 
+def test_kraken_runs_without_pkg_resources():
+    """KrakenOS imports pkg_resources, which setuptools 81+ dropped; the fix for
+    CVE-2026-59890 is newer still, so the runner stands in for it (#594). The child
+    hides any real pkg_resources, so this holds whichever setuptools is installed."""
+    if not _has("KrakenOS"):
+        return                                        # SKIP: optics_gpl extra absent
+    import json as _json
+    import subprocess
+    runner = str(Path(__file__).resolve().parent.parent
+                 / "ankusdrive" / "optics_gpl_runner.py")
+    hide = ("import sys, runpy\n"
+            "class _Hide:\n"
+            "    def find_spec(self, name, path=None, target=None):\n"
+            "        if name == 'pkg_resources' or name.startswith('pkg_resources.'):\n"
+            "            raise ModuleNotFoundError(name)\n"
+            "sys.meta_path.insert(0, _Hide())\n"
+            "sys.argv = [sys.argv[1]]\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+    proc = subprocess.run([sys.executable, "-c", hide, runner],
+                          input=_json.dumps({"problem": "ping"}),
+                          capture_output=True, text=True, timeout=60)
+    body = proc.stdout.partition("@@JSON@@")[2].partition("@@END@@")[0]
+    res = _json.loads(body)
+    assert res.get("ok") and res.get("engine") == "KrakenOS", (res, proc.stderr[-500:])
+
+
+def test_optics_gpl_extra_does_not_hold_setuptools_back():
+    """`setuptools<81` in the extra kept every install on a setuptools with
+    CVE-2026-59890 (#594)."""
+    import re
+    text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+    extra = re.search(r"^optics_gpl = \[(.*?)^\]", text, re.S | re.M)  # no tomllib on 3.10
+    assert extra, "optics_gpl extra not found in pyproject.toml"
+    assert "setuptools" not in extra.group(1).lower(), extra.group(0)
+
+
 def test_kraken_prism_tir_gate():
     """A +Z bundle through a 45° BK7 prism STL totally-internally-reflects and exits
     +Y — a 90° corner turn — traced non-sequentially through real mesh geometry."""

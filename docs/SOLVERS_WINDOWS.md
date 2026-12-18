@@ -165,7 +165,7 @@ UNC form exists purely as the discovery probe vehicle.
 |---|---|---|
 | `dem` | YADE | `build_dem_gpl` is Linux-gated (apt toolchain) |
 | `em_fullwave` | openEMS | `build_openems` is Linux-gated |
-| `optics_nonseq` | KrakenOS | pip-installable — just not installed here. `& $FCPY -m pip install KrakenOS "setuptools<81"` |
+| `optics_nonseq` | KrakenOS | pip-installable — just not installed here. `& $FCPY -m pip install KrakenOS` |
 | `acoustics_bem` | bempp | needs a dedicated venv (`meshio>=5`); not set up here |
 | `slicing` | PrusaSlicer | `install-solvers.ps1 prusaslicer` not yet run |
 

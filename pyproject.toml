@@ -140,11 +140,11 @@ fluids = [
 # Non-sequential STL solid tracing runs on KrakenOS, which is GPL-3.0. It is a
 # SEPARATE, opt-in extra because AnkusDrive invokes it only out-of-process (via
 # ankusdrive/optics_gpl_runner.py) to keep the copyleft boundary clean — installing it
-# does not link GPL code into AnkusDrive. setuptools<81 restores pkg_resources, which
-# KrakenOS imports.
+# does not link GPL code into AnkusDrive. KrakenOS imports pkg_resources, which
+# setuptools 81+ no longer ships; the runner stands in for that unused import rather
+# than pinning setuptools<81, which would hold CVE-2026-59890 (#594).
 optics_gpl = [
     "KrakenOS",
-    "setuptools<81",
 ]
 # Exterior-acoustics BEM runs on bempp-cl, which is MIT (NOT copyleft). It is still
 # a SEPARATE, opt-in extra installed into a DEDICATED venv (.venv-bempp) and invoked

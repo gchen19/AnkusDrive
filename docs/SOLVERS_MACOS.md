@@ -108,7 +108,7 @@ FCPY="/Applications/FreeCAD.app/Contents/Resources/bin/python"
 $FCPY -m pip install "numpy<2" mujoco solidspy optiland
 
 # optics_nonseq (GPL-3.0; AnkusDrive only ever runs it in a subprocess)
-$FCPY -m pip install "numpy<2" KrakenOS "setuptools<81"
+$FCPY -m pip install "numpy<2" KrakenOS
 ```
 
 Verify numpy survived:

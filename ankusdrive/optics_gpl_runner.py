@@ -45,6 +45,29 @@ SENTINEL_HEAD = "@@JSON@@"
 SENTINEL_TAIL = "@@END@@"
 
 
+def _import_kraken():
+    """Import KrakenOS (GPL-3.0; this process only), standing in for pkg_resources
+    when the environment has none.
+
+    KrakenOS 1.0.0.24's ``__init__`` imports PSFMap and SphericalPSFCalc, and each
+    starts with a bare ``import pkg_resources`` that nothing in them uses. setuptools
+    stopped shipping pkg_resources in 81, and the setuptools that fixes
+    CVE-2026-59890 is newer still (#594), so pinning ``setuptools<81`` to keep the
+    import alive would keep the CVE too. An empty module satisfies the dead import.
+    A real pkg_resources, when one is installed, is used unchanged."""
+    import importlib.util
+    import types
+    try:
+        present = "pkg_resources" in sys.modules or importlib.util.find_spec("pkg_resources")
+    except (ImportError, ValueError):
+        present = False
+    if not present:
+        sys.modules["pkg_resources"] = types.ModuleType(
+            "pkg_resources", "empty stand-in: KrakenOS imports pkg_resources but never uses it")
+    import KrakenOS
+    return KrakenOS
+
+
 def _angle_between(a, b):
     na = math.sqrt(sum(x * x for x in a))
     nb = math.sqrt(sum(x * x for x in b))
@@ -56,7 +79,7 @@ def _angle_between(a, b):
 
 def _solid_trace(problem):
     import numpy as np
-    import KrakenOS as Kos                      # GPL-3.0 import isolated to this process
+    Kos = _import_kraken()                      # GPL-3.0 import isolated to this process
 
     stl = problem["stl_path"]
     glass = problem.get("glass")
@@ -119,7 +142,7 @@ def _solid_trace(problem):
 def _dispatch(problem):
     kind = problem.get("problem")
     if kind == "ping":
-        import KrakenOS as Kos
+        Kos = _import_kraken()
         return {"ok": True, "engine": "KrakenOS",
                 "version": getattr(Kos, "__version__", "unknown")}
     if kind == "solid_trace":
