@@ -261,7 +261,7 @@ _SOLVERS: dict = {
         "license": "GPL-3.0",
         "isolation": "subprocess",
         "install_hint": "pip install 'ankusdrive[optics_gpl]'  (pulls KrakenOS, GPL-3.0; "
-                        "run out-of-process only), or: pip install KrakenOS 'setuptools<81'",
+                        "run out-of-process only), or: pip install KrakenOS",
         # runs under a DEDICATED interpreter (issue #351): discovery probes the one
         # the worker will launch, not this process — see solver_python()
         "interpreter": {"env": "ANKUSDRIVE_OPTICS_GPL_PYTHON", "venv": ".venv",

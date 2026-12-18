@@ -268,12 +268,16 @@ COPY scripts /src/ankusdrive/scripts
 # under it — the same one-env collapse test.yml uses. ankusdrive pins its analysis
 # package (#573) at a version only the checkout has until it is published, so the
 # two go in one command. No pip cache: it is dead weight in an image, and PyJWT's
-# README example in it reads as a leaked token to the secret scan.
+# README example in it reads as a leaked token to the secret scan. setuptools is a
+# floor for CVE-2026-59890 and GHSA-xmj3-9gf7-h52w (#594). KrakenOS imports the
+# pkg_resources that 81+ dropped; optics_gpl_runner.py stubs that unused import.
 ENV VIRTUAL_ENV=/opt/venv PATH=/opt/venv/bin:$PATH PIP_NO_CACHE_DIR=1
 RUN python3 -m venv /opt/venv \
  && pip install -q --upgrade pip \
  && pip install -q /src/ankusdrive/packages/ankusdrive-analysis \
-      "/src/ankusdrive[mbd,topology,optics,fluids,optics_gpl]" "ruff==0.15.15" build
+      "/src/ankusdrive[mbd,topology,optics,fluids,optics_gpl]" "ruff==0.15.15" build \
+      "setuptools>=84.1.0" \
+ && pip check
 
 # Bempp comes from its own stage (#422). The gmsh CLI its shape generators shell out
 # to is a pip wheel everywhere except Linux aarch64, where arm64 takes it from apt —
@@ -326,17 +330,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends povray povray-i
       bash /src/ankusdrive/scripts/install-renderers.sh render-addon
 
 # FreeCAD and Blender each bundle their own Python, which apt cannot update. These are
-# the bundled packages with a fixed CRITICAL or HIGH CVE (trivy, Dec 2026). Minimums,
-# not pins: a later rebuild takes the current release. Left alone: svglib (held <1.6
-# above) and the copies setuptools vendors inside itself. Blender is amd64-only.
+# the bundled packages with a fixed CRITICAL or HIGH CVE (trivy, Dec 2026), plus
+# setuptools for CVE-2026-59890 and GHSA-xmj3-9gf7-h52w (#594). Neither bundle imports
+# pkg_resources (pytz falls back without it). Minimums, not pins: a later rebuild takes
+# the current release. Left alone: svglib (held <1.6 above) and the copies setuptools
+# vendors inside itself. Blender is amd64-only.
 RUN /opt/freecad/squashfs-root/usr/bin/python -m pip install -q --upgrade \
       "certifi>=2026.10.18" "Brotli>=1.2.1" "urllib3>=2.8.0" "requests>=2.33.0" \
-      "aiohttp>=3.14.4" "msgpack>=1.2.3" "lxml>=6.1.0" \
+      "aiohttp>=3.14.4" "msgpack>=1.2.3" "lxml>=6.1.0" "setuptools>=84.1.0" \
  && /opt/freecad/squashfs-root/usr/bin/python -m pip check \
  && for py in /opt/blender-*/*/python/bin/python3.*; do \
       [ -x "$py" ] || continue; \
       "$py" -m pip install -q --upgrade \
-        "certifi>=2026.10.18" "urllib3>=2.8.0" "requests>=2.33.0" \
+        "certifi>=2026.10.18" "urllib3>=2.8.0" "requests>=2.33.0" "setuptools>=84.1.0" \
       && "$py" -m pip check || exit 1; \
     done
 

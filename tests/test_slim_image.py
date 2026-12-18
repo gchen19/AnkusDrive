@@ -518,6 +518,26 @@ def test_the_heavy_image_takes_security_updates_without_recompiling_the_solvers(
     assert "PIP_NO_CACHE_DIR=1" in final, "a shipped pip cache trips the secret scan"
 
 
+def test_every_heavy_image_python_takes_the_setuptools_fix():
+    """The heavy image shipped setuptools 80.x, with CVE-2026-59890 (fixed in 83.0.0)
+    and GHSA-xmj3-9gf7-h52w (fixed in 84.1.0), in three Pythons: the driver venv,
+    FreeCAD's and Blender's (#594). The venv held it back via `setuptools<81` in the
+    optics_gpl extra, so the floor sits in the same command, where pip must satisfy
+    both, and `pip check` fails the build on a conflict."""
+    final = _stage("final")
+    floor = '"setuptools>=84.1.0"'
+    venv = final[final.index("python3 -m venv /opt/venv"):]
+    venv = venv[:venv.index("\n\n")]
+    assert floor in venv and "pip check" in venv, "the driver venv must take the setuptools fix"
+    bundled = final[final.index("certifi>=") - 400:]
+    bundled = bundled[:bundled.index("done")]
+    for python in ("/opt/freecad/squashfs-root/usr/bin/python", "/opt/blender-*/*/python/bin/"):
+        part = bundled[bundled.index(python):]
+        assert floor in part[:part.index("pip check")], f"{python} keeps the vulnerable setuptools"
+    assert '"setuptools<81"' not in (REPO / "pyproject.toml").read_text(encoding="utf-8"), \
+        "a setuptools<81 pin anywhere in the extras holds the venv on the CVE"
+
+
 def test_the_sarif_split_keeps_every_result_and_names_the_image():
     """GitHub keeps 5,000 results per upload and the heavy image has more, so the
     kernel-header rows upload separately. Every row must survive, under its image."""
