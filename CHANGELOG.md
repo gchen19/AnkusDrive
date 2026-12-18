@@ -107,6 +107,13 @@ separately, so this file is the source and the release page is the copy.
 
 ### Fixed
 
+- **The heavy image's real setuptools is patched, and the `optics_gpl` extra no
+  longer holds setuptools back.** The driver venv, FreeCAD's Python and Blender's
+  Python shipped setuptools 80.x, with CVE-2026-59890 and GHSA-xmj3-9gf7-h52w; all
+  three now take `>=84.1.0`. The venv was stuck because `optics_gpl` pinned
+  `setuptools<81` to keep KrakenOS's `import pkg_resources` working. KrakenOS never
+  uses that module, so the runner now supplies an empty one when none is installed,
+  and installing the extra no longer downgrades setuptools. (#594)
 - **The published solver image now takes Ubuntu security updates.** Its runtime stage
   installed packages on whatever the `ubuntu:24.04` tag carried, and the registry
   cache kept that layer through the monthly rebuild, so the image shipped glibc
