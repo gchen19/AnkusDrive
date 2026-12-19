@@ -113,7 +113,7 @@ jobs:
       # these lanes test until this line changes. heavy-image.yml's `manifest` job
       # summary prints the digest to pin. Keep heavy-vmdisk's pin in lockstep; lane B pins
       # the slim solver image separately (#422).
-      HEAVY_IMAGE: ghcr.io/gchen19/ankusdrive-heavy@sha256:aa85f226fd52eff0e57e3a36b66d1c284f2f0233aac40c6ae381b529d1f21265  # sha-707f891, linux/amd64 + linux/arm64 — SIGNED (#423)
+      HEAVY_IMAGE: ghcr.io/gchen19/ankusdrive-heavy@sha256:49c40da29eee2fc984b81527bbeb4b601dd511d3915aeb01b92ca33c7548004d  # sha-ed84659, linux/amd64 + linux/arm64 — SIGNED (#423)
     steps:
       # Not `container:` — that pulls the image before any step, leaving no chance to
       # free the runner's disk first, and this image plus the suite's case dirs need it.
@@ -192,7 +192,7 @@ jobs:
       # relay against the heavy image proved the relay, not what anyone ships with it.
       # Its own pin, bumped from the "Publish slim multi-arch manifest (full)" summary;
       # the heavy lanes' pins move separately.
-      SOLVER_IMAGE: ghcr.io/gchen19/ankusdrive-solvers@sha256:ed16dd38bb6b77bcd0c5647b98de5bbfbcea0da48799bfa94bf96c55a7deea40  # :full sha-707f891, linux/amd64 + linux/arm64 — SIGNED (#423)
+      SOLVER_IMAGE: ghcr.io/gchen19/ankusdrive-solvers@sha256:7ee879ed42b62f5075c2bd643c38d53415799f43127ce5c00b3a8c602c9a48c0  # :full sha-ed84659, linux/amd64 + linux/arm64 — SIGNED (#423)
     defaults:
       run:
         shell: bash -el {0}   # login shell so the conda env stays activated
@@ -396,7 +396,7 @@ jobs:
       packages: read
     env:
       # keep in lockstep with heavy-solves-hosted's pin
-      HEAVY_IMAGE: ghcr.io/gchen19/ankusdrive-heavy@sha256:aa85f226fd52eff0e57e3a36b66d1c284f2f0233aac40c6ae381b529d1f21265  # sha-707f891, linux/amd64 + linux/arm64 — SIGNED (#423)
+      HEAVY_IMAGE: ghcr.io/gchen19/ankusdrive-heavy@sha256:49c40da29eee2fc984b81527bbeb4b601dd511d3915aeb01b92ca33c7548004d  # sha-ed84659, linux/amd64 + linux/arm64 — SIGNED (#423)
     outputs:
       key: ${{ steps.key.outputs.key }}
     steps:

@@ -83,8 +83,9 @@ separately, so this file is the source and the release page is the copy.
   `mcp_server.py` by `ast` (the replay exporter, the static tests) reads both files
   through `ankusdrive/tool_sources.py`. (#573, step 5)
 - The heavy-solver CI lanes now run the images built with the security updates from
-  #588: `ankusdrive-heavy` and `ankusdrive-solvers:full`, both `sha-707f891`, pinned
-  by digest in `heavy-solves.yml`.
+  #588 and the setuptools fix from #594: `ankusdrive-heavy` and
+  `ankusdrive-solvers:full`, both `sha-ed84659`, pinned by digest in
+  `heavy-solves.yml`.
 - The repository is now a uv workspace with a second, still empty package,
   `packages/ankusdrive-analysis`, the first step of splitting the CAD-neutral
   analysis layer out of the FreeCAD server. Nothing installs or imports it yet; the
