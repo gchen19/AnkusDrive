@@ -25,6 +25,14 @@ separately, so this file is the source and the release page is the copy.
 
 ### Added
 
+- The release workflows publish `ankusdrive-analysis` before `ankusdrive`. It gets
+  its own `analysis-vA.B.C` tags and its own MCP Registry listing,
+  `io.github.gchen19/ankusdrive-analysis`, from `packages/ankusdrive-analysis/server.json`.
+  `scripts/prepare_release.py X.Y.Z --analysis A.B.C` bumps both packages and the
+  exact pin together, and it refuses an `ankusdrive` release whose pin is a `.dev`
+  version. On merge, `release-tag.yml` tags and publishes the analysis package
+  first, and `publish.yml` holds the `ankusdrive` upload until PyPI has the exact
+  pinned version. Nothing is released by this change. (#573)
 - STEP round-trip tests: the eval panel's six parts are built natively, exported to
   STEP with a sidecar measured before the export, and opened again through
   `step_open` and the analysis server's `step_check`. Mass properties and every
@@ -105,8 +113,8 @@ separately, so this file is the source and the release page is the copy.
   `ankusdrive.analysis.X` and `ankusdrive.sheetmetal` still work and are the same
   module objects as the new ones, and no tool changed. `ankusdrive` now depends on
   `ankusdrive-analysis` at an exact version, which is not on PyPI yet: from a clone,
-  install both with `pip install -e packages/ankusdrive-analysis -e .`, and do not
-  cut a release before the packaging step of #573 publishes it. (#573)
+  install both with `pip install -e packages/ankusdrive-analysis -e .`. The next
+  release publishes it first, with `scripts/prepare_release.py X.Y.Z --analysis A.B.C`. (#573)
 - The PyPI, MCP registry, Smithery and Claude Desktop bundle listings now give
   [www.ankusdrive.com](https://www.ankusdrive.com) as the project homepage, and the
   README links to it. (#561)

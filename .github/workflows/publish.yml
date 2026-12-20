@@ -15,22 +15,38 @@ name: Publish to PyPI
 #   3. Create matching GitHub environments (`pypi`, `testpypi`) under
 #      Settings → Environments. Add required reviewers if you want a
 #      manual gate before each upload.
+#   4. For `ankusdrive-analysis` (#573): add the same trusted publisher (this
+#      workflow, the same environments) for that project on PyPI and TestPyPI.
+#      Before its first upload that is a "pending publisher", which creates the
+#      project on first use. If the `pypi` environment limits which tags may
+#      deploy, admit `analysis-v*` beside `v*`.
+#
+# Two packages (#573). A `v*` tag publishes `ankusdrive`, an `analysis-v*` tag
+# publishes `ankusdrive-analysis` (built from packages/ankusdrive-analysis), each
+# with its own server.json on the MCP Registry. ankusdrive pins the analysis
+# package exactly, so its upload first waits until PyPI has that exact version:
+# release-tag.yml dispatches the analysis tag first, and a hand-pushed `v*` tag
+# whose pin is not on PyPI yet fails before uploading instead of shipping an
+# ankusdrive that cannot install. Only `ankusdrive` gets the MCPB bundle, the
+# GitHub release and the website ping.
 #
 # Releasing:
 #   - Normally: merge the release PR from scripts/prepare_release.py. Then
 #     release-tag.yml tags vX.Y.Z and dispatches this workflow on the tag with
 #     target=pypi. A tag pushed with the workflow token cannot trigger `push` here.
-#   - By hand, still supported: push a `vX.Y.Z` tag that matches __version__.
-#   - Either way the real PyPI upload runs only on a v* tag ref (checked below),
+#   - By hand, still supported: push a `vX.Y.Z` tag that matches __version__
+#     (or `analysis-vA.B.C` for ankusdrive-analysis; push that one first).
+#   - Either way the real PyPI upload runs only on a release tag ref (checked below),
 #     then the MCP Registry listing and the MCPB release, and last a dispatch
 #     that makes www.ankusdrive.com rebuild (needs SITE_DISPATCH_TOKEN; optional).
 #   - Run the workflow manually with target=testpypi to dry-run against
-#     TestPyPI without cutting a tag.
+#     TestPyPI without cutting a tag (`package` picks which one).
 
 on:
   push:
     tags:
       - "v*"
+      - "analysis-v*"
   workflow_dispatch:
     inputs:
       target:
@@ -40,6 +56,13 @@ on:
           - testpypi
           - pypi
         default: testpypi
+      package:
+        description: "Which package (on a tag, it must be the tag's own: v* = ankusdrive, analysis-v* = ankusdrive-analysis)"
+        type: choice
+        options:
+          - ankusdrive
+          - ankusdrive-analysis
+        default: ankusdrive
 
 permissions:
   contents: read
@@ -48,8 +71,43 @@ jobs:
   build:
     name: Build distributions
     runs-on: ubuntu-latest
+    outputs:
+      project: ${{ steps.pkg.outputs.project }}
+      server_json: ${{ steps.pkg.outputs.server_json }}
+      analysis_pin: ${{ steps.pkg.outputs.analysis_pin }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Which package
+        # The tag decides; on a branch dispatch, the `package` input does. A
+        # dispatch on a tag must name that tag's own package.
+        id: pkg
+        env:
+          INPUT_PACKAGE: ${{ inputs.package }}
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF" in
+            refs/tags/analysis-v*) project=ankusdrive-analysis ;;
+            refs/tags/v*)          project=ankusdrive ;;
+            *)                     project="${INPUT_PACKAGE:-ankusdrive}" ;;
+          esac
+          if [ -n "$INPUT_PACKAGE" ] && [ "$INPUT_PACKAGE" != "$project" ]; then
+            echo "::error::package=${INPUT_PACKAGE} on ${GITHUB_REF}, which releases ${project}"; exit 1
+          fi
+          if [ "$project" = ankusdrive-analysis ]; then
+            dir=packages/ankusdrive-analysis
+            init=packages/ankusdrive-analysis/src/ankusdrive_analysis/__init__.py
+            prefix=analysis-v
+          else
+            dir=.
+            init=ankusdrive/__init__.py
+            prefix=v
+          fi
+          pin="$(sed -nE 's/^ *"ankusdrive-analysis==([^"]+)",.*$/\1/p' pyproject.toml)"
+          {
+            echo "project=${project}"; echo "dir=${dir}"; echo "init=${init}"; echo "prefix=${prefix}"
+            echo "server_json=${dir}/server.json"; echo "analysis_pin=${pin}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -62,39 +120,57 @@ jobs:
       - name: Real PyPI only from a release tag
         # A dispatch with target=pypi from a branch would burn a PyPI version that
         # has no tag, no verified version match and no GitHub release to attach to.
-        if: github.event_name == 'workflow_dispatch' && inputs.target == 'pypi' && !startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'workflow_dispatch' && inputs.target == 'pypi' && !startsWith(github.ref, 'refs/tags/v') && !startsWith(github.ref, 'refs/tags/analysis-v')
         run: |
-          echo "::error::target=pypi must run on a v* tag (gh workflow run publish.yml --ref vX.Y.Z -f target=pypi), not ${GITHUB_REF}"
+          echo "::error::target=pypi must run on a release tag (gh workflow run publish.yml --ref vX.Y.Z -f target=pypi), not ${GITHUB_REF}"
           exit 1
 
       - name: Verify tag matches package version
-        # Version lives in ankusdrive/__init__.py (pyproject.toml reads it via
-        # setuptools dynamic). Grep the line directly so we don't need to
-        # import ankusdrive (which would require installing dependencies).
+        # Each version lives in its package's __init__.py (pyproject.toml reads it
+        # via setuptools dynamic). Grep the line directly so we don't need to
+        # import the package (which would require installing dependencies).
         # Keyed on the ref, not the event: release-tag.yml dispatches on the tag.
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/analysis-v')
+        env:
+          INIT: ${{ steps.pkg.outputs.init }}
+          PREFIX: ${{ steps.pkg.outputs.prefix }}
         run: |
-          tag="${GITHUB_REF_NAME#v}"
-          pkgver=$(grep -E '^__version__\s*=' ankusdrive/__init__.py | sed -E 's/.*"([^"]+)".*/\1/')
+          tag="${GITHUB_REF_NAME#"$PREFIX"}"
+          pkgver=$(grep -E '^__version__\s*=' "$INIT" | sed -E 's/.*"([^"]+)".*/\1/')
           if [ "$tag" != "$pkgver" ]; then
-            echo "::error::Tag $GITHUB_REF_NAME (=> $tag) does not match ankusdrive/__init__.py __version__ $pkgver"
+            echo "::error::Tag $GITHUB_REF_NAME (=> $tag) does not match $INIT __version__ $pkgver"
             exit 1
           fi
 
       - name: Build sdist + wheel
-        run: python -m build
+        env:
+          DIR: ${{ steps.pkg.outputs.dir }}
+        run: python -m build "$DIR" --outdir dist
 
       - name: Validate metadata
         run: python -m twine check --strict dist/*
 
       - name: Smoke-test the wheel (no FreeCAD required)
+        # ankusdrive installs beside the ankusdrive-analysis wheel built from the
+        # same commit, so the exact pin is checked against the code it ships with
+        # (a pin that names another version falls through to PyPI and fails here).
+        env:
+          PROJECT: ${{ steps.pkg.outputs.project }}
         run: |
+          set -euo pipefail
           python -m venv /tmp/smoke
           /tmp/smoke/bin/pip install --upgrade pip
-          /tmp/smoke/bin/pip install dist/*.whl
-          # CLI parser builds and entry point resolves without importing
-          # the MCP server or booting a worker.
-          /tmp/smoke/bin/ankusdrive --help > /dev/null
+          if [ "$PROJECT" = ankusdrive ]; then
+            python -m build packages/ankusdrive-analysis --wheel --outdir /tmp/pair
+            /tmp/smoke/bin/pip install --find-links /tmp/pair dist/*.whl
+            # CLI parser builds and entry point resolves without importing
+            # the MCP server or booting a worker.
+            /tmp/smoke/bin/ankusdrive --help > /dev/null
+          else
+            /tmp/smoke/bin/pip install dist/*.whl
+            /tmp/smoke/bin/ankusdrive-analysis version
+            /tmp/smoke/bin/ankusdrive-analysis tools > /dev/null
+          fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -109,7 +185,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: testpypi
-      url: https://test.pypi.org/project/ankusdrive/
+      url: https://test.pypi.org/project/${{ needs.build.outputs.project }}/
     permissions:
       id-token: write
     steps:
@@ -128,10 +204,29 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/project/ankusdrive/
+      url: https://pypi.org/project/${{ needs.build.outputs.project }}/
     permissions:
       id-token: write
     steps:
+      - name: Wait for the pinned ankusdrive-analysis on PyPI
+        # ankusdrive pins it exactly: uploading ankusdrive first would publish a
+        # release that `pip install` cannot resolve. release-tag.yml dispatched
+        # the analysis tag first; wait for it (up to 20 minutes), else stop here.
+        if: needs.build.outputs.project == 'ankusdrive'
+        env:
+          PIN: ${{ needs.build.outputs.analysis_pin }}
+        run: |
+          set -uo pipefail
+          url="https://pypi.org/pypi/ankusdrive-analysis/${PIN}/json"
+          for attempt in $(seq 1 40); do
+            if curl -fsS -o /dev/null "$url"; then
+              echo "::notice::PyPI has ankusdrive-analysis ${PIN}."; exit 0
+            fi
+            echo "ankusdrive-analysis ${PIN} not on PyPI yet (attempt ${attempt}/40); waiting 30s"
+            sleep 30
+          done
+          echo "::error::PyPI still has no ankusdrive-analysis ${PIN}, which this ankusdrive pins exactly. Publish analysis-v${PIN} first, then re-run this job. Nothing was uploaded."
+          exit 1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
@@ -140,14 +235,15 @@ jobs:
 
   publish-mcp-registry:
     # Lists the release on the official MCP Registry as io.github.gchen19/ankusdrive
-    # (#201). Runs only after PyPI has the release: the registry verifies the
+    # (#201), or io.github.gchen19/ankusdrive-analysis from that package's own
+    # server.json (#573). Runs only after PyPI has the release: the registry verifies the
     # package exists at server.json's version and that its uploaded README carries
     # the `mcp-name:` token. tests/test_mcp_registry.py holds server.json's version
     # to __version__ in the fast lane, so a mismatch fails the release PR, not here.
     # Auth is GitHub OIDC — the io.github.gchen19/* namespace is granted to this
     # repo's workflows, no stored token.
     name: Publish to MCP Registry
-    needs: publish-pypi
+    needs: [build, publish-pypi]
     runs-on: ubuntu-latest
     permissions:
       id-token: write
@@ -174,9 +270,11 @@ jobs:
         # PyPI's JSON API can trail the upload by a minute or two, and the
         # registry's package check reads it — retry rather than fail a release
         # whose PyPI half already landed.
+        env:
+          SERVER_JSON: ${{ needs.build.outputs.server_json }}
         run: |
           for attempt in 1 2 3 4 5; do
-            ./mcp-publisher publish server.json && exit 0
+            ./mcp-publisher publish "$SERVER_JSON" && exit 0
             echo "::warning::registry publish attempt $attempt failed; retrying in 30s"
             sleep 30
           done
@@ -194,7 +292,8 @@ jobs:
     # exist yet (the changelog is the source, the release page a copy), and only
     # replaces the asset when it does — so a hand-created release keeps its notes.
     name: Release MCPB bundle
-    needs: publish-pypi
+    needs: [build, publish-pypi]
+    if: needs.build.outputs.project == 'ankusdrive'
     runs-on: ubuntu-latest
     permissions:
       contents: write

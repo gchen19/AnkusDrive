@@ -252,6 +252,13 @@ For the maintainer, recorded here so it is not folklore:
    `version` and `ankusdrive==` pin in `mcpb/pyproject.toml`. It also renames the
    Unreleased section to the version with today's date and moves the compare links.
    It refuses, and writes nothing, if any of that is not where it expects.
+   **`ankusdrive-analysis` releases with it** (#573). `ankusdrive` pins it exactly,
+   so pass `--analysis A.B.C` whenever the analysis package changed or its pin is a
+   `.dev` version (the script refuses a release pinned to one, since `.dev` versions
+   are never on PyPI). That also bumps `__version__` in
+   `packages/ankusdrive-analysis/src/ankusdrive_analysis/__init__.py`, both `version`
+   fields in `packages/ankusdrive-analysis/server.json`, and the
+   `ankusdrive-analysis==` pin in `pyproject.toml`.
 2. Open the result as a PR titled `release: X.Y.Z` and merge it. **Merging is the
    release:** there is no separate tag step.
 3. `release-tag.yml` sees the new `__version__` on `main`, tags the merge commit
@@ -259,7 +266,18 @@ For the maintainer, recorded here so it is not folklore:
    matches the version and uploads to PyPI by OIDC trusted publishing — there is no
    API token to leak — then publishes `server.json` to the MCP Registry and builds
    `ankusdrive-X.Y.Z.mcpb`. Pushing a `vX.Y.Z` tag by hand still works the same way.
-   `workflow_dispatch` with `target=testpypi` dry-runs the PyPI half.
+   `workflow_dispatch` with `target=testpypi` dry-runs the PyPI half (`package`
+   picks which one).
+   When the pinned `ankusdrive-analysis` version has no `analysis-vA.B.C` tag yet,
+   the same run tags it too and publishes it **first**, to PyPI and as
+   `io.github.gchen19/ankusdrive-analysis` on the MCP Registry. The `ankusdrive`
+   upload waits up to 20 minutes for that exact version on PyPI and uploads nothing
+   if it never appears, so `pip install ankusdrive` never meets a pin it cannot
+   resolve. By hand, push `analysis-vA.B.C` before `vX.Y.Z`. One-time setup before
+   the first such release: add this workflow as a trusted publisher for
+   `ankusdrive-analysis` on PyPI and TestPyPI (a pending publisher, environments
+   `pypi` and `testpypi`), and, if the `pypi` environment limits deploying tags,
+   admit `analysis-v*`. The first release with both packages is `ankusdrive` 0.7.0.
    **Before tagging, it checks the two lanes that never run on a PR:** the latest
    completed `heavy-solves.yml` and `paid-evals.yml` runs on `main` must both have
    succeeded (`scripts/release_gate.py`). If either is red, cancelled or missing,

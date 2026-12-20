@@ -4,9 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ankusdrive-analysis"
-# Versions on its own (issue #573): bump __version__ in
-# src/ankusdrive_analysis/__init__.py. Not published yet; the release
-# workflow learns to publish it, ahead of `ankusdrive`, in a later step of #573.
+# Versions on its own (issue #573): __version__ in src/ankusdrive_analysis/__init__.py,
+# bumped by scripts/prepare_release.py --analysis together with ankusdrive's exact pin
+# and server.json here. An `analysis-vA.B.C` tag publishes it, ahead of `ankusdrive`
+# (.github/workflows/release-tag.yml, publish.yml). Not published yet.
 dynamic = ["version"]
 description = "CAD-neutral engineering analysis for AnkusDrive: checks on STEP plus a sidecar file, no FreeCAD needed for the pure-Python tools."
 readme = "README.md"
