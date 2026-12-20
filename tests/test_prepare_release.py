@@ -22,7 +22,9 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 FILES = ["ankusdrive/__init__.py", "server.json", "mcpb/manifest.json",
-         "mcpb/pyproject.toml", "CHANGELOG.md"]
+         "mcpb/pyproject.toml", "pyproject.toml",
+         "packages/ankusdrive-analysis/src/ankusdrive_analysis/__init__.py",
+         "packages/ankusdrive-analysis/server.json", "CHANGELOG.md"]
 
 _spec = importlib.util.spec_from_file_location("prepare_release",
                                                REPO / "scripts/prepare_release.py")
@@ -54,6 +56,13 @@ def _next(v):
     return f"{a}.{b}.{c + 1}"
 
 
+def _a(root):
+    """The --analysis a release of this tree needs: none once the pin is a release,
+    else the pinned version's own X.Y.Z (0.1.0.dev0 -> 0.1.0)."""
+    cur = pr.analysis_version(root)
+    return None if re.fullmatch(r"\d+\.\d+\.\d+", cur) else ".".join(map(str, pr._base(cur)))
+
+
 def _snapshot(root):
     return {rel: (root / rel).read_text(encoding="utf-8") for rel in FILES}
 
@@ -62,14 +71,14 @@ def test_bumps_every_copy_the_fast_lane_checks():
     root = _tree()
     old = pr.current_version(root)
     new = _next(old)
-    pr.prepare(root, new, "2026-01-02")
+    pr.prepare(root, new, "2026-01-02", _a(root))
     assert pr.current_version(root) == new
     server = json.loads((root / "server.json").read_text(encoding="utf-8"))
     assert server["version"] == new and server["packages"][0]["version"] == new
     assert json.loads((root / "mcpb/manifest.json").read_text(encoding="utf-8"))["version"] == new
     toml = (root / "mcpb/pyproject.toml").read_text(encoding="utf-8")
     assert f'version = "{new}"' in toml and f'"ankusdrive=={new}"' in toml
-    for rel in FILES[:-1]:
+    for rel in FILES[:4]:
         assert old not in (root / rel).read_text(encoding="utf-8"), f"{rel} still mentions {old}"
 
 
@@ -77,7 +86,7 @@ def test_changelog_heading_and_links_roll():
     root = _tree()
     old = pr.current_version(root)
     new = _next(old)
-    pr.prepare(root, new, "2026-01-02")
+    pr.prepare(root, new, "2026-01-02", _a(root))
     text = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     assert "## [Unreleased]" not in text
     assert f"## [{new}] — 2026-01-02\n" in text
@@ -90,7 +99,7 @@ def test_refuses_without_unreleased_section():
     root = _tree(unreleased=None)
     before = _snapshot(root)
     try:
-        pr.prepare(root, _next(pr.current_version(root)), "2026-01-02")
+        pr.prepare(root, _next(pr.current_version(root)), "2026-01-02", _a(root))
     except pr.ReleaseError as e:
         assert "Unreleased" in str(e)
     else:
@@ -102,7 +111,7 @@ def test_refuses_bullets_without_release_paragraph():
     root = _tree(unreleased="### Added\n\n- a thing (#1)\n")
     before = _snapshot(root)
     try:
-        pr.prepare(root, _next(pr.current_version(root)), "2026-01-02")
+        pr.prepare(root, _next(pr.current_version(root)), "2026-01-02", _a(root))
     except pr.ReleaseError as e:
         assert "paragraph" in str(e)
     else:
@@ -115,10 +124,78 @@ def test_refuses_same_or_lower_version_and_bad_format():
     old = pr.current_version(root)
     for bad in (old, "0.0.1", "1.0", "v9.9.9"):
         try:
-            pr.prepare(root, bad, "2026-01-02")
+            pr.prepare(root, bad, "2026-01-02", _a(root))
         except pr.ReleaseError:
             continue
         raise AssertionError(f"accepted {bad!r}")
+
+
+# --- ankusdrive-analysis releases with ankusdrive (#573, step 7) ---------------------
+
+def _refuses(root, *args, words):
+    before = _snapshot(root)
+    try:
+        pr.prepare(root, *args)
+    except pr.ReleaseError as e:
+        assert words in str(e), str(e)
+    else:
+        raise AssertionError(f"prepared {args}")
+    assert _snapshot(root) == before, "a refusal wrote files"
+
+
+def _set_analysis(root, version, pin=None):
+    for rel, old, new in (
+            (pr.ANALYSIS_INIT, f'"{pr.analysis_version(root)}"', f'"{version}"'),
+            ("pyproject.toml", f'"ankusdrive-analysis=={pr.analysis_pin(root)}"',
+             f'"ankusdrive-analysis=={pin or version}"'),
+            (pr.ANALYSIS_SERVER, f'"version": "{pr.analysis_version(root)}"', f'"version": "{version}"')):
+        path = root / rel
+        path.write_text(path.read_text(encoding="utf-8").replace(old, new), encoding="utf-8")
+
+
+def test_analysis_bumps_its_three_copies():
+    root = _tree()
+    new = _next(pr.current_version(root))
+    _set_analysis(root, "0.1.0")
+    pr.prepare(root, new, "2026-01-02", "0.2.0")
+    assert pr.analysis_version(root) == "0.2.0" and pr.analysis_pin(root) == "0.2.0"
+    server = json.loads((root / pr.ANALYSIS_SERVER).read_text(encoding="utf-8"))
+    assert server["version"] == "0.2.0" and server["packages"][0]["version"] == "0.2.0"
+    assert pr.current_version(root) == new
+
+
+def test_a_dev_analysis_releases_as_its_own_version():
+    root = _tree()
+    _set_analysis(root, "0.1.0.dev0")
+    pr.prepare(root, _next(pr.current_version(root)), "2026-01-02", "0.1.0")
+    assert pr.analysis_version(root) == pr.analysis_pin(root) == "0.1.0"
+
+
+def test_refuses_an_ankusdrive_release_pinned_to_a_dev_analysis():
+    # 0.1.0.dev0 is never on PyPI: `pip install ankusdrive` would fail to resolve.
+    root = _tree()
+    _set_analysis(root, "0.1.0.dev0")
+    _refuses(root, _next(pr.current_version(root)), "2026-01-02", words="--analysis")
+
+
+def test_without_analysis_a_released_pin_is_kept():
+    root = _tree()
+    _set_analysis(root, "0.3.0")
+    pr.prepare(root, _next(pr.current_version(root)), "2026-01-02")
+    assert pr.analysis_version(root) == pr.analysis_pin(root) == "0.3.0"
+
+
+def test_refuses_a_pin_that_is_not_the_package_version():
+    root = _tree()
+    _set_analysis(root, "0.2.0", pin="0.1.0")
+    _refuses(root, _next(pr.current_version(root)), "2026-01-02", "0.3.0", words="must match")
+
+
+def test_refuses_an_analysis_version_that_does_not_go_up():
+    root = _tree()
+    _set_analysis(root, "0.2.0")
+    for bad in ("0.2.0", "0.1.9", "0.3", "v0.3.0"):
+        _refuses(root, _next(pr.current_version(root)), "2026-01-02", bad, words="")
 
 
 def test_release_tag_workflow_reads_version_the_same_way():
@@ -239,8 +316,86 @@ def test_publish_tells_the_website_after_the_release_exists():
     assert re.search(r"if gh api .*?\n\s*else\n", run, re.S), "a failed dispatch must fall to a warning"
 
 
+PUB = REPO / ".github/workflows/publish.yml"
+
+
+def _step(job: str, name: str) -> str:
+    """One step of a job, from its `- name:` line to the next step."""
+    m = re.search(rf"^      - name: {re.escape(name)}\n(.*?)(?=^      - |\Z)", job, re.M | re.S)
+    assert m, f"no step {name!r}"
+    return m.group(1)
+
+
+def test_both_workflows_read_the_pin_as_the_script_does():
+    # The pin line's shape is read by sed in release-tag.yml and publish.yml and by
+    # prepare_release.analysis_pin; they must agree on the real pyproject.toml.
+    toml = (REPO / "pyproject.toml").read_text(encoding="utf-8")
+    sed = r"""sed -nE 's/^ *"ankusdrive-analysis==([^"]+)",.*$/\1/p' pyproject.toml"""
+    for wf in (WF, PUB):
+        assert sed in wf.read_text(encoding="utf-8"), f"{wf.name} reads the pin differently"
+    lines = re.findall(r'^ *"ankusdrive-analysis==([^"]+)",', toml, re.M)
+    assert lines == [pr.analysis_pin(REPO)], lines
+    init = (REPO / pr.ANALYSIS_INIT).read_text(encoding="utf-8")
+    assert re.search(r'^__version__ = "([^"]+)"$', init, re.M), "analysis __version__ line changed shape"
+
+
+def test_release_tag_publishes_analysis_before_ankusdrive():
+    wf = WF.read_text(encoding="utf-8")
+    assert "packages/ankusdrive-analysis/src/ankusdrive_analysis/__init__.py" in wf.split("jobs:")[0]
+    plan, tag = _job(wf, "plan"), _job(wf, "tag")
+    # a dev pin, a pin that is not the package's version, and an analysis-only bump all refuse
+    assert "which is not a release and is never on PyPI" in plan
+    assert '[ "$pin" != "$aver" ]' in plan and "they must match" in plan
+    assert "releases with it" in plan
+    # the analysis tag is pushed and published first, each publish names its package
+    a_tag = tag.index("Tag ankusdrive-analysis first")
+    a_pub = tag.index("-f package=ankusdrive-analysis")
+    v_tag = tag.index("- name: Tag the version")
+    v_pub = tag.index("-f package=ankusdrive\n")
+    assert a_tag < a_pub < v_tag < v_pub, (a_tag, a_pub, v_tag, v_pub)
+    assert 'git tag -a "$TAG" -m "ankusdrive-analysis $VERSION"' in tag
+
+
+def test_publish_builds_the_package_its_tag_names():
+    wf = PUB.read_text(encoding="utf-8")
+    assert re.search(r'tags:\n\s+- "v\*"\n\s+- "analysis-v\*"', wf), "publish.yml must run on both tag kinds"
+    build = _job(wf, "build")
+    pkg = _step(build, "Which package")
+    assert "refs/tags/analysis-v*) project=ankusdrive-analysis" in pkg
+    assert "refs/tags/v*)          project=ankusdrive" in pkg
+    assert 'package=${INPUT_PACKAGE} on ${GITHUB_REF}, which releases ${project}' in pkg
+    assert 'python -m build "$DIR" --outdir dist' in build
+    # ankusdrive's smoke install uses the analysis wheel from the same commit
+    smoke = _step(build, "Smoke-test the wheel (no FreeCAD required)")
+    assert "pip install --find-links /tmp/pair dist/*.whl" in smoke
+    assert "refs/tags/analysis-v" in _step(build, "Real PyPI only from a release tag")
+
+
+def test_ankusdrive_upload_waits_for_its_pinned_analysis():
+    wf = PUB.read_text(encoding="utf-8")
+    job = _job(wf, "publish-pypi")
+    wait = job.index("Wait for the pinned ankusdrive-analysis on PyPI")
+    upload = job.index("pypa/gh-action-pypi-publish@")
+    assert wait < upload, "the wait must come before the upload"
+    step = _step(job, "Wait for the pinned ankusdrive-analysis on PyPI")
+    assert "if: needs.build.outputs.project == 'ankusdrive'" in step
+    assert "https://pypi.org/pypi/ankusdrive-analysis/${PIN}/json" in step
+    assert "exit 1" in step and "Nothing was uploaded" in step
+    assert "url: https://pypi.org/project/${{ needs.build.outputs.project }}/" in job
+
+
+def test_each_package_lists_its_own_server_json_and_only_ankusdrive_gets_the_bundle():
+    wf = PUB.read_text(encoding="utf-8")
+    reg = _job(wf, "publish-mcp-registry")
+    assert './mcp-publisher publish "$SERVER_JSON"' in reg
+    assert "SERVER_JSON: ${{ needs.build.outputs.server_json }}" in reg
+    assert "server_json=${dir}/server.json" in _job(wf, "build")
+    assert (REPO / "packages/ankusdrive-analysis/server.json").is_file()
+    assert "if: needs.build.outputs.project == 'ankusdrive'" in _job(wf, "release-mcpb")
+
+
 def test_release_and_eval_workflows_pin_actions_to_commits():
-    for name in ("release-tag.yml", "paid-evals.yml"):
+    for name in ("release-tag.yml", "paid-evals.yml", "publish.yml"):
         text = (REPO / ".github/workflows" / name).read_text(encoding="utf-8")
         uses = re.findall(r"uses:\s+(\S+)", text)
         assert uses, name

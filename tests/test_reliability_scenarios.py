@@ -258,7 +258,7 @@ def server_test_live_surface_serves_the_panel():
         "add_projection_group": {"page", "body", "views"}, "add_dimension": {"page", "auto"},
         "export_drawing": {"page", "path"}, "fem_set_solver": {"analysis", "kind"},
         "fem_set_material": {"analysis", "body", "material"},
-        "fem_add_constraint": {"analysis", "kind", "refs", "force", "direction"},
+        "fem_add_constraint": {"analysis", "kind", "refs", "force", "direction", "reversed"},
         "fem_mesh": {"analysis", "body", "char_length", "element_order"},
         "register_handle": {"object", "prefix"}, "fem_results": {"analysis"},
         "step_open": {"sidecar_path"}, "export_shape": {"path"}, "mass_properties": {"handle"},

@@ -1,5 +1,7 @@
 # ankusdrive-analysis
 
+<!-- mcp-name: io.github.gchen19/ankusdrive-analysis -->
+
 AnkusDrive's CAD-neutral analysis layer: engineering checks on STEP plus a sidecar
 file, from any CAD. The FreeCAD server (`ankusdrive`) sits on top of it.
 

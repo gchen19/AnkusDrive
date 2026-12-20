@@ -92,8 +92,10 @@ classifiers = [
 dependencies = [
     # The CAD-neutral analysis layer, in this repo at packages/ankusdrive-analysis
     # (issue #573). Pinned exactly: the two version on their own, and ankusdrive
-    # bumps whenever this does. Until #573's packaging step publishes it, install
-    # both from a checkout: `pip install -e packages/ankusdrive-analysis -e .`.
+    # bumps whenever this does, so they release together (scripts/prepare_release.py
+    # X.Y.Z --analysis A.B.C; publish.yml uploads this one first). While the pin is a
+    # .dev version, which is never on PyPI, install both from a checkout:
+    # `pip install -e packages/ankusdrive-analysis -e .`.
     "ankusdrive-analysis==0.1.0.dev0",
     "mcp>=1.10,<3",
     "Pillow>=10.0",

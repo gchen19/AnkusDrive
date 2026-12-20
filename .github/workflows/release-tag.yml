@@ -15,6 +15,16 @@ name: Release tag
 # A changed __version__ whose tag already exists (a re-run, or a hand-tagged
 # release) is a no-op, not an error.
 #
+# TWO PACKAGES (#573). ankusdrive pins ankusdrive-analysis exactly
+# (`ankusdrive-analysis==A.B.C` in pyproject.toml) and bumps whenever it does, so
+# they release together from one release PR (scripts/prepare_release.py X.Y.Z
+# --analysis A.B.C). When the pinned version has no `analysis-vA.B.C` tag yet, this
+# tags it too and publishes it FIRST; publish.yml's ankusdrive upload then waits
+# until PyPI has that exact version, so `pip install ankusdrive` never meets a pin
+# it cannot resolve. It refuses, and tags nothing, when the pin is not the
+# analysis package's __version__, when the pin is not a plain A.B.C (0.1.0.dev0 is
+# never on PyPI), or when only ankusdrive-analysis changed version.
+#
 # RELEASE GATE. Two lanes never run on a pull request, so nothing else stops a
 # release while they are red: the live external-solver suite (heavy-solves.yml)
 # and the paid agent evals (paid-evals.yml). Before tagging, the `gate` job reads
@@ -34,7 +44,9 @@ name: Release tag
 on:
   push:
     branches: [main]
-    paths: [ankusdrive/__init__.py]
+    paths:
+      - ankusdrive/__init__.py
+      - packages/ankusdrive-analysis/src/ankusdrive_analysis/__init__.py
   workflow_dispatch:
     inputs:
       skip_release_gate:
@@ -64,6 +76,8 @@ jobs:
     outputs:
       version: ${{ steps.plan.outputs.version }}
       tag: ${{ steps.plan.outputs.tag }}
+      analysis_version: ${{ steps.plan.outputs.analysis_version }}
+      analysis_tag: ${{ steps.plan.outputs.analysis_tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -81,9 +95,27 @@ jobs:
           if [ -z "$version" ]; then
             echo "::error::No __version__ line in ankusdrive/__init__.py"; exit 1
           fi
+          # ankusdrive-analysis (#573): the version ankusdrive pins, and its own.
+          aver="$(sed -nE 's/^__version__ = "([^"]+)"$/\1/p' packages/ankusdrive-analysis/src/ankusdrive_analysis/__init__.py)"
+          pin="$(sed -nE 's/^ *"ankusdrive-analysis==([^"]+)",.*$/\1/p' pyproject.toml)"
+          atag="analysis-v${aver}"
+          if [ -z "$aver" ] || [ "$pin" != "$aver" ]; then
+            echo "::error::pyproject.toml pins ankusdrive-analysis==${pin} but the package's __version__ is ${aver}; they must match."
+            exit 1
+          fi
+          atag_new=true
+          if git rev-parse -q --verify "refs/tags/${atag}" >/dev/null; then atag_new=false; fi
           if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+            if [ "$atag_new" = true ] && [[ "$aver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::ankusdrive-analysis is now ${aver} but ankusdrive is still ${version}, which is released. ankusdrive pins it exactly and releases with it: run scripts/prepare_release.py X.Y.Z --analysis ${aver}."
+              exit 1
+            fi
             echo "::notice::${tag} already exists; nothing to release."
             echo "tag=" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if ! [[ "$aver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::ankusdrive ${version} pins ankusdrive-analysis==${aver}, which is not a release and is never on PyPI. Run scripts/prepare_release.py ${version} --analysis A.B.C."
+            exit 1
           fi
           # publish.yml builds the GitHub release from this section; fail here,
           # before any tag exists, rather than after PyPI has the version.
@@ -93,6 +125,13 @@ jobs:
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "analysis_version=${aver}" >> "$GITHUB_OUTPUT"
+          if [ "$atag_new" = true ]; then
+            echo "analysis_tag=${atag}" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::${atag} already exists; ankusdrive ${version} reuses it."
+            echo "analysis_tag=" >> "$GITHUB_OUTPUT"
+          fi
 
   gate:
     name: Heavy solves + paid evals green on main
@@ -140,6 +179,34 @@ jobs:
         with:
           fetch-depth: 0   # existing tags, to tell a new version from a re-run
 
+      - name: Tag ankusdrive-analysis first
+        # Tagged before ankusdrive so its publish run is dispatched first; the
+        # ankusdrive upload still waits for this version on PyPI (publish.yml).
+        id: atag
+        if: needs.plan.outputs.analysis_tag != ''
+        env:
+          VERSION: ${{ needs.plan.outputs.analysis_version }}
+          TAG: ${{ needs.plan.outputs.analysis_tag }}
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "::notice::${TAG} already exists."
+            echo "tag=" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" -m "ankusdrive-analysis $VERSION" "$GITHUB_SHA"
+          git push origin "refs/tags/${TAG}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "::notice::Tagged ${TAG} at ${GITHUB_SHA}"
+
+      - name: Publish ankusdrive-analysis
+        if: steps.atag.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.atag.outputs.tag }}
+        run: gh workflow run publish.yml --ref "$TAG" -f target=pypi -f package=ankusdrive-analysis
+
       - name: Tag the version
         id: tag
         env:
@@ -163,4 +230,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.tag.outputs.tag }}
-        run: gh workflow run publish.yml --ref "$TAG" -f target=pypi
+        run: gh workflow run publish.yml --ref "$TAG" -f target=pypi -f package=ankusdrive

@@ -1,13 +1,15 @@
 """MCP Registry contract (issue #201) — server.json must describe the release it ships with.
 
-AnkusDrive is listed on the official MCP Registry as ``io.github.gchen19/ankusdrive``.
-``publish.yml`` publishes ``server.json`` right after the PyPI upload on every
-``v*`` tag, and the registry accepts it only if three things line up — none of
-which fails anywhere *before* that tag is pushed, at which point the PyPI
-version is already burned:
+AnkusDrive is listed on the official MCP Registry twice (#573, step 7):
+``io.github.gchen19/ankusdrive`` from ``server.json``, published on every ``v*``
+tag, and ``io.github.gchen19/ankusdrive-analysis`` from
+``packages/ankusdrive-analysis/server.json``, published on every ``analysis-v*``
+tag. ``publish.yml`` publishes each right after its PyPI upload, and the registry
+accepts it only if three things line up — none of which fails anywhere *before*
+the tag is pushed, at which point the PyPI version is already burned:
 
   * **version** — ``server.json`` ``version`` and ``packages[0].version`` both
-    equal ``ankusdrive.__version__``. A release PR that bumps ``__init__.py`` and
+    equal the package's ``__version__``. A release PR that bumps ``__init__.py`` and
     forgets this file would publish a registry entry pointing at the previous
     release, or fail the job after PyPI has the new one.
   * **ownership** — PyPI ownership is proven by an ``mcp-name: <name>`` token in
@@ -30,86 +32,120 @@ import traceback
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
+ANALYSIS = REPO / "packages" / "ankusdrive-analysis"
 NAME = "io.github.gchen19/ankusdrive"
 
+# One row per registry listing. root: where its pyproject.toml and README.md live.
+LISTINGS = [
+    {"name": NAME, "root": REPO, "init": REPO / "ankusdrive" / "__init__.py",
+     "script": r'^ankusdrive\s*=\s*"ankusdrive\.cli:main"', "env_reader": REPO / "ankusdrive" / "client.py"},
+    {"name": "io.github.gchen19/ankusdrive-analysis", "root": ANALYSIS,
+     "init": ANALYSIS / "src" / "ankusdrive_analysis" / "__init__.py",
+     "script": r'^ankusdrive-analysis\s*=\s*"ankusdrive_analysis\.mcp_server:main"',
+     "env_reader": ANALYSIS / "src" / "ankusdrive_analysis" / "mcp_server.py"},
+]
+_TOKEN = re.compile(r"mcp-name:\s*(\S+?)(?=\s|-->|<|$)")
 
-def _server():
-    return json.loads((REPO / "server.json").read_text(encoding="utf-8"))
+
+def _server(row):
+    return json.loads((row["root"] / "server.json").read_text(encoding="utf-8"))
 
 
-def _package():
-    pkgs = _server()["packages"]
-    assert len(pkgs) == 1, f"expected exactly one package entry, found {len(pkgs)}"
+def _package(row):
+    pkgs = _server(row)["packages"]
+    assert len(pkgs) == 1, f"{row['name']}: expected exactly one package entry, found {len(pkgs)}"
     return pkgs[0]
 
 
-def _pkg_version():
-    src = (REPO / "ankusdrive" / "__init__.py").read_text(encoding="utf-8")
+def _pkg_version(row):
+    src = row["init"].read_text(encoding="utf-8")
     m = re.search(r'^__version__\s*=\s*"([^"]+)"', src, re.M)
-    assert m, "no __version__ line in ankusdrive/__init__.py"
+    assert m, f"no __version__ line in {row['init'].relative_to(REPO)}"
     return m.group(1)
 
 
+def _toml(row):
+    return (row["root"] / "pyproject.toml").read_text(encoding="utf-8")
+
+
 def test_versions_match_the_package():
-    want = _pkg_version()
-    s = _server()
-    assert s["version"] == want, \
-        f"server.json version {s['version']!r} != __version__ {want!r} — bump both together"
-    assert _package()["version"] == want, \
-        f"server.json packages[0].version {_package()['version']!r} != __version__ {want!r}"
+    for row in LISTINGS:
+        want, s = _pkg_version(row), _server(row)
+        assert s["version"] == want, \
+            f"{row['name']}: server.json version {s['version']!r} != __version__ {want!r} — bump both together"
+        assert _package(row)["version"] == want, \
+            f"{row['name']}: packages[0].version {_package(row)['version']!r} != __version__ {want!r}"
 
 
 def test_readme_proves_ownership():
-    readme = (REPO / "README.md").read_text(encoding="utf-8")
-    # The registry's rule: the token must be followed by a boundary, so a name
-    # glued to punctuation ("…/ankusdrive.") does not count. Mirror it exactly.
-    hits = re.findall(r"mcp-name:\s*(\S+?)(?=\s|-->|<|$)", readme)
-    assert hits, "README.md has no `mcp-name:` token — the registry will refuse the publish"
-    assert set(hits) == {NAME}, f"README mcp-name token(s) {hits} != {NAME!r}"
-    assert _server()["name"] == NAME, f"server.json name {_server()['name']!r} != {NAME!r}"
+    for row in LISTINGS:
+        readme = (row["root"] / "README.md").read_text(encoding="utf-8")
+        # The registry's rule: the token must be followed by a boundary, so a name
+        # glued to punctuation ("…/ankusdrive.") does not count. Mirror it exactly.
+        hits = _TOKEN.findall(readme)
+        assert hits, f"{row['name']}: its README has no `mcp-name:` token — the registry will refuse the publish"
+        assert set(hits) == {row["name"]}, f"README mcp-name token(s) {hits} != {row['name']!r}"
+        assert _server(row)["name"] == row["name"], \
+            f"server.json name {_server(row)['name']!r} != {row['name']!r}"
 
 
 def test_readme_is_the_uploaded_readme():
     """The token only proves anything if README.md is what PyPI receives."""
-    toml = (REPO / "pyproject.toml").read_text(encoding="utf-8")
-    assert re.search(r'^readme\s*=\s*"README\.md"', toml, re.M), \
-        "pyproject.toml no longer uploads README.md — the mcp-name token would not reach PyPI"
+    for row in LISTINGS:
+        assert re.search(r'^readme\s*=\s*"README\.md"', _toml(row), re.M), \
+            f"{row['name']}: pyproject.toml no longer uploads README.md — the mcp-name token would not reach PyPI"
 
 
 def test_package_identity():
-    toml = (REPO / "pyproject.toml").read_text(encoding="utf-8")
-    project = re.search(r'^name\s*=\s*"([^"]+)"', toml, re.M).group(1)
-    pkg = _package()
-    assert pkg["registryType"] == "pypi"
-    assert pkg["identifier"] == project, f"identifier {pkg['identifier']!r} != PyPI name {project!r}"
-    assert pkg["transport"] == {"type": "stdio"}
-    args = [a.get("value") for a in pkg.get("packageArguments", [])]
-    assert args == ["mcp"], f"launch args {args} — the stdio server is `ankusdrive mcp`"
-    assert re.search(r'^ankusdrive\s*=\s*"ankusdrive\.cli:main"', toml, re.M), \
-        "the `ankusdrive` console script moved — uvx would no longer launch the server"
+    for row in LISTINGS:
+        toml = _toml(row)
+        project = re.search(r'^name\s*=\s*"([^"]+)"', toml, re.M).group(1)
+        pkg = _package(row)
+        assert pkg["registryType"] == "pypi"
+        assert pkg["identifier"] == project, f"identifier {pkg['identifier']!r} != PyPI name {project!r}"
+        assert pkg["transport"] == {"type": "stdio"}
+        args = [a.get("value") for a in pkg.get("packageArguments", [])]
+        assert args == ["mcp"], f"{row['name']}: launch args {args} — the stdio server is `{project} mcp`"
+        assert re.search(row["script"], toml, re.M), \
+            f"the `{project}` console script moved — uvx would no longer launch the server"
+
+
+def test_the_analysis_server_has_an_mcp_subcommand():
+    src = (ANALYSIS / "src" / "ankusdrive_analysis" / "mcp_server.py").read_text(encoding="utf-8")
+    assert 'add_parser("mcp"' in src, "ankusdrive-analysis no longer has an `mcp` subcommand"
 
 
 def test_env_vars_are_real():
     """An advertised variable the code never reads is a silent no-op for the user."""
-    client = (REPO / "ankusdrive" / "client.py").read_text(encoding="utf-8")
-    for var in _package().get("environmentVariables", []):
-        assert f'"{var["name"]}"' in client, \
-            f"server.json advertises {var['name']} but ankusdrive/client.py never reads it"
-        assert var.get("isRequired") is False, \
-            f"{var['name']} marked required — FreeCAD is auto-discovered, nothing is mandatory"
+    for row in LISTINGS:
+        reader = row["env_reader"].read_text(encoding="utf-8")
+        for var in _package(row).get("environmentVariables", []):
+            assert f'"{var["name"]}"' in reader, \
+                f"server.json advertises {var['name']} but {row['env_reader'].name} never reads it"
+            assert var.get("isRequired") is False, \
+                f"{var['name']} marked required — FreeCAD is auto-discovered, nothing is mandatory"
 
 
 def test_description_fits():
-    d = _server()["description"]
-    assert 1 <= len(d) <= 100, f"description is {len(d)} chars; the registry schema caps it at 100"
+    for row in LISTINGS:
+        d = _server(row)["description"]
+        assert 1 <= len(d) <= 100, f"{row['name']}: description is {len(d)} chars; the registry caps it at 100"
+
+
+def test_listings_are_distinct():
+    """Two server.json files that named one listing would overwrite each other."""
+    names = [_server(row)["name"] for row in LISTINGS]
+    ids = [_package(row)["identifier"] for row in LISTINGS]
+    assert len(set(names)) == len(names) and len(set(ids)) == len(ids), (names, ids)
 
 
 def test_the_checks_can_fail():
     """Guard the guard: the ownership regex must reject what the registry rejects."""
-    pat = re.compile(r"mcp-name:\s*(\S+?)(?=\s|-->|<|$)")
-    assert pat.findall(f"<!-- mcp-name: {NAME} -->") == [NAME]
-    assert pat.findall(f"mcp-name: {NAME}\n") == [NAME]
-    assert pat.findall(f"see mcp-name: {NAME}.") != [NAME], "trailing punctuation must not match"
+    assert _TOKEN.findall(f"<!-- mcp-name: {NAME} -->") == [NAME]
+    assert _TOKEN.findall(f"mcp-name: {NAME}\n") == [NAME]
+    assert _TOKEN.findall(f"see mcp-name: {NAME}.") != [NAME], "trailing punctuation must not match"
+    # A README carrying the other listing's token proves nothing for this one.
+    assert set(_TOKEN.findall(f"<!-- mcp-name: {NAME}-analysis -->")) != {NAME}
 
 
 def _discover():
