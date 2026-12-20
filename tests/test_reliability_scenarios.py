@@ -39,6 +39,8 @@ Usage:
         python tests/test_reliability_scenarios.py                   # paid
 
     SCENARIOS=flange_bolt_circle,cantilever_fem   only these scenarios
+    SCENARIOS=step_in_bracket_fem                 the on-request STEP-in bracket (#573):
+                                                  replayed free, paid only when named
     SCENARIO_TOOLSETS=all                         every family, not the bundle's
 """
 import importlib.util
@@ -75,12 +77,14 @@ SYSTEM = (
 )
 
 
-def _selected():
+def _selected(default=None):
+    """The scenarios SCENARIOS names, else ``default`` (the paid panel, rs.SCENARIOS).
+    SCENARIOS may name an on-request scenario; the default panel never holds one."""
     want = [s.strip() for s in os.environ.get("SCENARIOS", "").split(",") if s.strip()]
     unknown = [s for s in want if s not in rs.BY_ID]
     if unknown:
         raise SystemExit(f"unknown scenario(s) {unknown}; known: {sorted(rs.BY_ID)}")
-    return [rs.BY_ID[s] for s in want] if want else list(rs.SCENARIOS)
+    return [rs.BY_ID[s] for s in want] if want else list(rs.SCENARIOS if default is None else default)
 
 
 def _surface():
@@ -160,6 +164,8 @@ def run_trial(client, model, sc, surface, tools=None):
         if not hasattr(client, "messages"):
             client = client(ctx)
         with _session(surface, tmp) as s:
+            if sc.setup is not None:   # the scenario's inputs, made before the agent starts
+                sc.setup(s, ctx)
             offered = tools if tools is not None else to_anthropic_tools(s.tools_list())
             result = agentkit.tool_loop(s, client, model, _prompt(sc, out), None, system=SYSTEM,
                                         tools=offered, dispatch=dispatcher(s), max_turns=MAX_TURNS,
@@ -185,9 +191,11 @@ def _bundle():
 
 
 def test_panel_is_well_formed():
-    ids = [sc.id for sc in rs.SCENARIOS]
-    assert len(ids) == len(set(ids)) >= 6, ids
-    for sc in rs.SCENARIOS:
+    ids = [sc.id for sc in rs.ALL]
+    assert len(ids) == len(set(ids)) >= 7, ids
+    assert len(rs.SCENARIOS) == 6, "the paid panel (and its baseline) is the six scenarios"
+    assert not {sc.id for sc in rs.ON_REQUEST} & {sc.id for sc in rs.SCENARIOS}
+    for sc in rs.ALL:
         assert inspect.isgeneratorfunction(sc.reference), f"{sc.id}: reference must be a generator"
         assert "wrong" in inspect.signature(sc.reference).parameters, f"{sc.id}: reference needs wrong="
         assert len(sc.prompt) > 80, f"{sc.id}: prompt too thin to be a real ask"
@@ -199,6 +207,7 @@ def test_references_only_use_bundle_tools():
     bundle = _bundle()
     assert rs.REFERENCE_TOOLS <= bundle, f"not on the bundle surface: {sorted(rs.REFERENCE_TOOLS - bundle)}"
     assert rs.CHECKER_TOOLS <= bundle, f"checker tools not served: {sorted(rs.CHECKER_TOOLS - bundle)}"
+    assert rs.SETUP_TOOLS <= bundle, f"setup tools not served: {sorted(rs.SETUP_TOOLS - bundle)}"
 
 
 def test_reference_tools_list_is_complete():
@@ -206,7 +215,7 @@ def test_reference_tools_list_is_complete():
     their source), so the bundle check above can't miss one."""
     import re
     called = set()
-    for sc in rs.SCENARIOS:
+    for sc in rs.ALL:
         called |= set(re.findall(r'yield\s+"([a-z_0-9]+)"', inspect.getsource(sc.reference)))
     assert called == set(rs.REFERENCE_TOOLS), (sorted(called - rs.REFERENCE_TOOLS),
                                                 sorted(rs.REFERENCE_TOOLS - called))
@@ -217,7 +226,7 @@ def test_prompts_name_no_tools():
     a copying test. One-word names (hole, pad, pocket) are ordinary English and stay
     allowed; a snake_case name in a prompt is a tool's name."""
     bundle = {t for t in _bundle() if "_" in t}
-    for sc in rs.SCENARIOS:
+    for sc in rs.ALL:
         words = set(sc.prompt.replace(".", " ").replace(",", " ").split())
         assert not (words & bundle), f"{sc.id} names tool(s) {sorted(words & bundle)}"
 
@@ -238,7 +247,7 @@ def test_expected_values_are_consistent():
 def server_test_live_surface_serves_the_panel():
     with tempfile.TemporaryDirectory() as tmp, _session("bundle", tmp) as s:
         tools = {t["name"]: t for t in s.tools_list()}
-    missing = (rs.REFERENCE_TOOLS | rs.CHECKER_TOOLS) - set(tools)
+    missing = (rs.REFERENCE_TOOLS | rs.CHECKER_TOOLS | rs.SETUP_TOOLS) - set(tools)
     assert not missing, f"the bundle server does not list {sorted(missing)}"
     assert "run_script" not in tools, "run_script is served with the switch off"
     # Every argument a reference passes is one the tool's schema declares.
@@ -252,6 +261,9 @@ def server_test_live_surface_serves_the_panel():
         "fem_add_constraint": {"analysis", "kind", "refs", "force", "direction"},
         "fem_mesh": {"analysis", "body", "char_length", "element_order"},
         "register_handle": {"object", "prefix"}, "fem_results": {"analysis"},
+        "step_open": {"sidecar_path"}, "export_shape": {"path"}, "mass_properties": {"handle"},
+        "list_faces": {"handle"}, "close_document": {"name"}, "fem_run": {"analysis"},
+        "fem_new_analysis": {"name"},
     }
     for name, args in used.items():
         props = set((tools[name].get("inputSchema") or {}).get("properties") or {})
@@ -376,7 +388,9 @@ def _tests():
     if not _freecad_available():
         print("  SKIP freecad tier — freecadcmd not resolvable")
         return out
-    out += [(f"freecad_test_{sc.id}", _freecad_case(sc)) for sc in _selected()]
+    # The free tier replays the on-request scenarios too: their builds and checkers
+    # must work before anyone pays to run one.
+    out += [(f"freecad_test_{sc.id}", _freecad_case(sc)) for sc in _selected(rs.ALL)]
     return out
 
 

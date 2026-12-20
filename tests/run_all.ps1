@@ -238,6 +238,7 @@ Test-Module 'Sheet metal: bends/unfold/DXF (worker)'      'test_sheetmetal_worke
 Test-Module 'Interchange import + assembly scaling'       'test_step_import.py'
 Test-Module 'STEP + sidecar: step_open, region FEM refs (#573)' 'test_step_open.py'
 Test-Module 'STEP + sidecar: FreeCAD backend, step_check (#573)' 'test_step_backend.py'
+Test-Module 'STEP round trip: native vs reopened, bracket FEM (#573)' 'test_step_roundtrip.py'
 Test-Module 'OCP Discovery fixture (opt-in, skips)'       'test_ocp_discovery.py'
 Test-Module 'OCP Evenstar fixture (opt-in, skips)'        'test_ocp_evenstar.py'
 Test-Module 'Inspection: balloons/plan/FAI (pure core)'  'test_inspection.py'

@@ -25,6 +25,14 @@ separately, so this file is the source and the release page is the copy.
 
 ### Added
 
+- STEP round-trip tests: the eval panel's six parts are built natively, exported to
+  STEP with a sidecar measured before the export, and opened again through
+  `step_open` and the analysis server's `step_check`. Mass properties and every
+  face (bound by fingerprint) must come back unchanged, and an L-bracket's static
+  FEM run from the STEP file, with faces named by sidecar region, must match the
+  native run. A STEP-in eval scenario, `step_in_bracket_fem`, is replayed free on
+  every CI run but stays out of the paid panel unless `SCENARIOS` names it
+  (#573, step 6).
 - `step_check` in `ankusdrive-analysis mcp`: open the STEP file a sidecar names with a
   geometry backend, bind it as `step_open` does, measure each body's volume and mass
   and the clearance between bodies and from regions to other bodies, and judge the

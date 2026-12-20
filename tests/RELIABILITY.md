@@ -338,6 +338,16 @@ real `tools/list`:
 | `spacer_drawing` | 60×40×10 spacer with Ø12 hole, 3-view drawing, dimensions, DXF | the part, ≥3 views, ≥2 dimensions, a DXF file written |
 | `cantilever_fem` | 120×12×8 steel bar, fixed at x=0, 50 N down at the tip, static FEM | max displacement within 15% of beam theory (0.268 mm) |
 
+One more scenario is **on request** (#573, step 6): `step_in_bracket_fem` hands the
+agent the `l_bracket` bracket as a STEP file with an `ankusdrive.sidecar/1` file
+naming its faces, and asks for a static FEM of 500 N toward -Y on the top of the
+upright with the base's underside fixed. Its setup builds and exports the bracket
+on the trial's own server and solves the same load case natively once; the checker
+wants the `bracket` body that `step_open` creates (so a rebuild from the prompt
+fails) and a max displacement within 15% of that run. The free tier replays it with the
+rest, but it is not in the six-scenario paid panel, so that panel and its baseline
+are unchanged: a paid run takes it only when `SCENARIOS=step_in_bracket_fem` names it.
+
 - **Real surface.** Each trial starts `python -m ankusdrive mcp` over stdio
   (`orchestration/mcp_stdio.py`) with the Claude Desktop bundle's families (core,
   drawings, fem: 114 tools with `run_script` off) and sends every call through it.
