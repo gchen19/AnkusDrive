@@ -136,7 +136,8 @@ real windows from a script inside FreeCAD. Screenshots are in
   and `repair()` clones without a branch. After a restart the workbench still loaded
   from the clone (through the root `package.xml`), and Check setup and Connect
   worked.
-- `python tests/test_freecad_addon.py`: 24/24 passed. Bandit (the scanner behind
+- `python tests/test_freecad_addon.py`: 24/24 passed on workbench 0.1.0, and 26/26
+  on 0.1.1 with the permissions-warning tests. Bandit (the scanner behind
   FreeCAD's public addon reports) found one Low note, `import subprocess`.
 
 Two problems in the test setup, not in the addon: the conda-forge `freecad=26.3`

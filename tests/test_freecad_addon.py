@@ -187,6 +187,14 @@ def test_connect_dialog_shows_the_permissions_warning():
     body = gui[gui.index("class ConnectAppDialog"):gui.index("def _exe_for_config")]
     assert "S.PERMISSIONS_WARNING" in body and "setToolTip(_tr(S.PERMISSIONS" not in body
     assert "lay.addWidget(risk)" in body
+    # lupdate only collects a literal inside QT_TRANSLATE_NOOP, in the context _tr uses.
+    tree = ast.parse((WB / "ankusdrive_wb_setup.py").read_text(encoding="utf-8"))
+    call = next(n.value for n in tree.body if isinstance(n, ast.Assign)
+                and getattr(n.targets[0], "id", "") == "PERMISSIONS_WARNING")
+    assert isinstance(call, ast.Call) and call.func.id == "QT_TRANSLATE_NOOP", call
+    assert [type(a) for a in call.args] == [ast.Constant, ast.Constant], call.args
+    assert call.args[0].value == "AnkusDrive" and '"AnkusDrive"' in gui[gui.index("def _tr"):]
+    assert "  " not in S.PERMISSIONS_WARNING and "\n" not in S.PERMISSIONS_WARNING
 
 
 def test_written_entries_never_auto_approve():
