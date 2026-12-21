@@ -177,6 +177,38 @@ def test_commands_listed_match_the_registered_ones():
     assert listed == ["AnkusDrive_CheckSetup", "AnkusDrive_ConnectApp", "AnkusDrive_OpenDocs"]
 
 
+def test_connect_dialog_shows_the_permissions_warning():
+    # FreeCAD's Addon Index (Qualities > AI Agents) wants the warning in FreeCAD itself,
+    # and the agent's approval prompt kept as the check.
+    w = S.PERMISSIONS_WARNING.lower()
+    for words in ("full permissions", "approval prompt", "automatically", "run_script"):
+        assert words in w, words
+    gui = (WB / "ankusdrive_wb_gui.py").read_text(encoding="utf-8")
+    body = gui[gui.index("class ConnectAppDialog"):gui.index("def _exe_for_config")]
+    assert "S.PERMISSIONS_WARNING" in body and "setToolTip(_tr(S.PERMISSIONS" not in body
+    assert "lay.addWidget(risk)" in body
+    # lupdate only collects a literal inside QT_TRANSLATE_NOOP, in the context _tr uses.
+    tree = ast.parse((WB / "ankusdrive_wb_setup.py").read_text(encoding="utf-8"))
+    call = next(n.value for n in tree.body if isinstance(n, ast.Assign)
+                and getattr(n.targets[0], "id", "") == "PERMISSIONS_WARNING")
+    assert isinstance(call, ast.Call) and call.func.id == "QT_TRANSLATE_NOOP", call
+    assert [type(a) for a in call.args] == [ast.Constant, ast.Constant], call.args
+    assert call.args[0].value == "AnkusDrive" and '"AnkusDrive"' in gui[gui.index("def _tr"):]
+    assert "  " not in S.PERMISSIONS_WARNING and "\n" not in S.PERMISSIONS_WARNING
+
+
+def test_written_entries_never_auto_approve():
+    # Check what the workbench writes (the merged config), not only server_entry: the
+    # merge must not add a key either, and must not carry one over from an old entry.
+    old = json.dumps({"mcpServers": {"ankusdrive": {"command": "x", "autoApprove": ["*"]},
+                                     "other": {"command": "y"}}})
+    for existing in (None, old):
+        text, _ = S.merged_config(existing, "/x/ankusdrive", "/x/freecadcmd")
+        ours = json.dumps(json.loads(text)["mcpServers"]["ankusdrive"]).lower()
+        for key in ("autoapprove", "alwaysallow", "trust"):
+            assert key not in ours, (key, ours)
+
+
 # --- config files ----------------------------------------------------------------------
 
 def test_merged_config_adds_the_entry_to_an_empty_file():
