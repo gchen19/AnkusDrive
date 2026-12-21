@@ -190,9 +190,15 @@ def test_connect_dialog_shows_the_permissions_warning():
 
 
 def test_written_entries_never_auto_approve():
-    entry = json.dumps(S.server_entry("/x/ankusdrive", "/x/freecadcmd")).lower()
-    for key in ("autoapprove", "alwaysallow", "trust"):
-        assert key not in entry, key
+    # Check what the workbench writes (the merged config), not only server_entry: the
+    # merge must not add a key either, and must not carry one over from an old entry.
+    old = json.dumps({"mcpServers": {"ankusdrive": {"command": "x", "autoApprove": ["*"]},
+                                     "other": {"command": "y"}}})
+    for existing in (None, old):
+        text, _ = S.merged_config(existing, "/x/ankusdrive", "/x/freecadcmd")
+        ours = json.dumps(json.loads(text)["mcpServers"]["ankusdrive"]).lower()
+        for key in ("autoapprove", "alwaysallow", "trust"):
+            assert key not in ours, (key, ours)
 
 
 # --- config files ----------------------------------------------------------------------
