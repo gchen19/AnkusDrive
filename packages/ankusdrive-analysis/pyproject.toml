@@ -7,12 +7,17 @@ name = "ankusdrive-analysis"
 # Versions on its own (issue #573): __version__ in src/ankusdrive_analysis/__init__.py,
 # bumped by scripts/prepare_release.py --analysis together with ankusdrive's exact pin
 # and server.json here. An `analysis-vA.B.C` tag publishes it, ahead of `ankusdrive`
-# (.github/workflows/release-tag.yml, publish.yml). Not published yet.
+# (.github/workflows/release-tag.yml, publish.yml).
 dynamic = ["version"]
 description = "CAD-neutral engineering analysis for AnkusDrive: checks on STEP plus a sidecar file, no FreeCAD needed for the pure-Python tools."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
+# Copies of the repo root's files: a build sees only this directory, so without
+# them the wheel and sdist shipped no license text and no NOTICE, which Apache-2.0
+# s.4(a) and s.4(d) require a redistributor to pass on. tests/test_package_data.py
+# holds them byte-equal to the root's.
+license-files = ["LICENSE", "NOTICE", "TRADEMARKS.md"]
 authors = [
     { name = "George Chen" },
 ]
@@ -35,6 +40,7 @@ dependencies = [
 ankusdrive-analysis = "ankusdrive_analysis.mcp_server:main"
 
 [project.urls]
+Homepage = "https://www.ankusdrive.com"
 Repository = "https://github.com/gchen19/AnkusDrive"
 Issues = "https://github.com/gchen19/AnkusDrive/issues"
 

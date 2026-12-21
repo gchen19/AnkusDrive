@@ -86,7 +86,7 @@ class Project:
 
 ROOT = Project("ankusdrive", REPO, PKG, ("pyproject.toml", "README.md", "LICENSE"))
 ANALYSIS = Project("ankusdrive-analysis", ANALYSIS_PROJECT, ANALYSIS_PKG,
-                   ("pyproject.toml", "README.md"))
+                   ("pyproject.toml", "README.md", "LICENSE", "NOTICE", "TRADEMARKS.md"))
 PROJECTS = (ROOT, ANALYSIS)
 
 # Never shipped, never expected: bytecode and editor/OS litter.
@@ -394,6 +394,25 @@ def _copy_project(dest, project=ROOT):
     return dest
 
 
+LICENSE_FILES = ("LICENSE", "NOTICE", "TRADEMARKS.md")
+
+
+def check_license_files(wheel, project=ANALYSIS):
+    """ankusdrive-analysis builds from its own directory, so it carries copies of
+    the root's license files (Apache-2.0 s.4(a) and s.4(d)). They must stay equal
+    to the root's and land in the wheel's dist-info/licenses."""
+    for name in LICENSE_FILES:
+        same = (project.root / name).read_bytes() == (REPO / name).read_bytes()
+        _ok(f"{project.name}: {name} matches the repo root's", same,
+            f"copy {name} from the repo root into {project.root}")
+    with zipfile.ZipFile(wheel) as zf:
+        names = set(zf.namelist())
+    for name in LICENSE_FILES:
+        _ok(f"{project.name}: the wheel ships {name}",
+            any(n.endswith(f".dist-info/licenses/{name}") for n in names),
+            "license-files in pyproject.toml")
+
+
 def check_trimmed_config_fails(derived, tmp):
     """Build a copy whose package-data has lost the standards glob. The identical
     assertion that passes above must now report the corpus missing — otherwise
@@ -458,6 +477,8 @@ def main():
             if project is ANALYSIS:
                 print("\n== The comparison itself is two-sided ==")
                 check_comparison_detects_a_drop(wmembers)
+                print(f"\n== {project.name}: the wheel carries the license files ==")
+                check_license_files(wheel, project)
             print()
 
         if negative:
