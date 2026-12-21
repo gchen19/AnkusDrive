@@ -20,7 +20,9 @@ The **AnkusDrive** workbench has one toolbar and one menu with three commands:
   Cursor with full paths, pointed at this FreeCAD's `freecadcmd`. It can add the
   entry to Claude Desktop's or Cursor's config file (the old file is kept as a
   `.bak-<time>` copy, and every other server in it is kept) or run Claude Code's
-  `claude mcp add` for you.
+  `claude mcp add` for you. The dialog says up front that the AI app will use
+  AnkusDrive with your full permissions: keep the app's approval prompt on and read
+  each tool call before you allow it.
 - **AnkusDrive website** opens the documentation.
 
 ## Requirements
