@@ -24,6 +24,20 @@ SERVER_NAME = "ankusdrive"
 FREECADCMD_ENV = "ANKUSDRIVE_FREECADCMD"
 SUPPORTED_FREECAD = ("1.1", "26.3")
 
+# Shown in the Connect dialog, in the dialog itself rather than a tooltip or the docs
+# (FreeCAD Addon Index, Qualities > AI Agents: a bridge warns inside FreeCAD that
+# connected agents act with the user's full permissions, and keeps the agent's own
+# approval prompt as the check).
+PERMISSIONS_WARNING = (
+    "Before you connect: the AI app will use AnkusDrive with your full permissions. "
+    "Its tools open, change and save FreeCAD documents and write files (exports, "
+    "drawings, reports) at paths the AI chooses, and, if you turn on run_script, run "
+    "Python code the AI writes. The AI app's approval prompt is your check: read each "
+    "tool call before you allow it, and don't set the app to approve AnkusDrive's "
+    "tools automatically. Documents and files the AI reads can contain instructions "
+    "planted by someone else."
+)
+
 # AI apps the workbench can connect. "file" apps keep their MCP servers in a JSON file
 # the workbench can update; "command" apps register servers with a command of their own.
 CLIENTS = {

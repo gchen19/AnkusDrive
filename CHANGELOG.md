@@ -87,6 +87,10 @@ separately, so this file is the source and the release page is the copy.
   through the Addon Manager in FreeCAD 1.1.3; the screenshots are in
   `docs/freecad-addon/`. Until it is in FreeCAD's addon index, add it in the Addon
   Manager as a custom repository. (#571)
+- The FreeCAD workbench's **Connect an AI app** dialog warns, in the dialog itself,
+  that the AI app uses AnkusDrive with the user's full permissions and that its
+  approval prompt is the check, as FreeCAD's addon index now requires of AI addons.
+  Workbench 0.1.1; tested in FreeCAD 26.3, screenshots in `docs/freecad-addon/`. (#571)
 
 ### Changed
 

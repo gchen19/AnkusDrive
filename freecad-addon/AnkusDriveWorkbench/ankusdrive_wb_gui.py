@@ -6,7 +6,8 @@ Three commands:
   drive, and runs ``ankusdrive doctor`` against this FreeCAD; when AnkusDrive is not
   installed it shows the one install step.
 * AnkusDrive_ConnectApp  - shows or writes the MCP config for Claude Desktop, Claude
-  Code or Cursor, with absolute paths, pointed at this FreeCAD's freecadcmd.
+  Code or Cursor, with absolute paths, pointed at this FreeCAD's freecadcmd, under a
+  warning that the AI app acts with the user's permissions.
 * AnkusDrive_OpenDocs    - opens the AnkusDrive website.
 
 The logic lives in ankusdrive_wb_setup (no FreeCAD, no Qt) so it can be tested alone.
@@ -210,7 +211,7 @@ class ConnectAppDialog(QtGui.QDialog):
         super().__init__(parent)
         self.setObjectName("AnkusDrive_ConnectAppDialog")
         self.setWindowTitle(_tr("Connect an AI app to AnkusDrive"))
-        self.resize(760, 520)
+        self.resize(760, 600)
         self.exe = S.find_executable()
         _version, self.freecadcmd, self.fc_note, _ok = this_freecad()
 
@@ -220,6 +221,12 @@ class ConnectAppDialog(QtGui.QDialog):
             "background. Pick the app; the entry below points it at this FreeCAD."))
         intro.setWordWrap(True)
         lay.addWidget(intro)
+        risk = QtGui.QLabel(_tr(S.PERMISSIONS_WARNING))
+        risk.setObjectName("AnkusDrive_PermissionsWarning")
+        risk.setWordWrap(True)
+        risk.setStyleSheet("QLabel { color: #5D4037; background: #FFF3E0; "
+                           "border: 1px solid #FFB74D; border-radius: 4px; padding: 6px; }")
+        lay.addWidget(risk)
         if self.exe is None:
             warn = QtGui.QLabel(_tr(
                 "ankusdrive was not found, so the entry uses the bare command name. "

@@ -177,6 +177,24 @@ def test_commands_listed_match_the_registered_ones():
     assert listed == ["AnkusDrive_CheckSetup", "AnkusDrive_ConnectApp", "AnkusDrive_OpenDocs"]
 
 
+def test_connect_dialog_shows_the_permissions_warning():
+    # FreeCAD's Addon Index (Qualities > AI Agents) wants the warning in FreeCAD itself,
+    # and the agent's approval prompt kept as the check.
+    w = S.PERMISSIONS_WARNING.lower()
+    for words in ("full permissions", "approval prompt", "automatically", "run_script"):
+        assert words in w, words
+    gui = (WB / "ankusdrive_wb_gui.py").read_text(encoding="utf-8")
+    body = gui[gui.index("class ConnectAppDialog"):gui.index("def _exe_for_config")]
+    assert "S.PERMISSIONS_WARNING" in body and "setToolTip(_tr(S.PERMISSIONS" not in body
+    assert "lay.addWidget(risk)" in body
+
+
+def test_written_entries_never_auto_approve():
+    entry = json.dumps(S.server_entry("/x/ankusdrive", "/x/freecadcmd")).lower()
+    for key in ("autoapprove", "alwaysallow", "trust"):
+        assert key not in entry, key
+
+
 # --- config files ----------------------------------------------------------------------
 
 def test_merged_config_adds_the_entry_to_an_empty_file():

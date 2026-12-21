@@ -11,8 +11,8 @@
 <package format="1" xmlns="https://wiki.freecad.org/Package_Metadata">
   <name>AnkusDrive</name>
   <description>Connect AI apps (Claude Desktop, Claude Code, Cursor) to FreeCAD through the AnkusDrive MCP server: find and check the server, run its doctor against this FreeCAD, and write the app's MCP config.</description>
-  <version>0.1.0</version>
-  <date>2026-12-13</date>
+  <version>0.1.1</version>
+  <date>2026-12-21</date>
   <maintainer email="4622700+gchen19@users.noreply.github.com">George Chen</maintainer>
   <author email="4622700+gchen19@users.noreply.github.com">George Chen</author>
   <license file="LICENSE">Apache-2.0</license>

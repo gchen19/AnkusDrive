@@ -148,7 +148,8 @@ connection check was pointed at a reachable URL.
 |---|---|
 | ![](screenshots/26.3/01-addon-manager-listing.png) Listing from the custom repository | ![](screenshots/26.3/02-addon-details.png) The addon's page |
 | ![](screenshots/26.3/04-workbench-selector.png) Workbench selector | ![](screenshots/26.3/05-workbench-menu.png) The AnkusDrive menu |
-| ![](screenshots/26.3/07-check-setup-doctor.png) Check setup running `doctor` | ![](screenshots/26.3/09-connect-cursor-written.png) Connect: Cursor config replaced, backup kept |
+| ![](screenshots/26.3/07-check-setup-doctor.png) Check setup running `doctor` | ![](screenshots/26.3/09-connect-cursor-written.png) Connect: Cursor config replaced, backup kept (0.1.0) |
+| ![](screenshots/26.3/10-connect-permissions-warning.png) Connect with the permissions warning (0.1.1) | |
 
 ## Listing it in FreeCAD's addon index
 
@@ -206,10 +207,12 @@ Met:
 
 To fix or decide before submitting:
 
-1. **Warn in FreeCAD that connected agents act with the user's permissions.** The
-   AI-agent rules ask a bridge to say so inside FreeCAD. Neither dialog does yet.
-   Connect is the place for it: one line saying the AI app can create, change and
-   save files with the user's permissions, and that its approval prompt is the check.
+1. **Done in workbench 0.1.1:** the AI-agent rules ask a bridge to warn, inside
+   FreeCAD, that connected agents act with the user's full permissions. The Connect
+   dialog now opens with that warning, in the dialog rather than a tooltip. It says
+   the AI app's approval prompt is the check and not to auto-approve AnkusDrive's
+   tools (screenshot `26.3/10-connect-permissions-warning.png`, checked in FreeCAD
+   26.3). Publish it to the `freecad-addon` branch after merge.
 2. **The root `package.xml` breaks one rule.** Qualities requires the
    `<url type="repository">` `branch` to match the branch the manifest lives on,
    and main's copy says `freecad-addon`. The re-clone above is why main has it, and
