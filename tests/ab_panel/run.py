@@ -27,10 +27,10 @@ import yaml
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
-RUNS = HERE / "runs"
+RUNS = REPO / "results" / "ab_panel"  # gitignored; outside tests/, whose lints read every .py an agent leaves
 IMAGE = "ankusdrive-ab"
-NET = "ankusdrive-ab-net"
-PROXY = "ankusdrive-ab-proxy"
+NET = f"ankusdrive-ab-net-{os.getpid()}"  # one per process, so two runs don't take each other's down
+PROXY = f"ankusdrive-ab-proxy-{os.getpid()}"
 SPEC = yaml.safe_load((HERE / "tasks.yaml").read_text(encoding="utf-8"))
 TASKS = {t["id"]: t for t in SPEC["tasks"]}
 
@@ -186,7 +186,7 @@ def run_trial(job, opts, key):
         shutil.rmtree(d)
     ws, trace = d / "ws", d / "trace.jsonl"
     prep(task, ws)
-    name = "ab-" + re.sub(r"[^a-z0-9]+", "-", "-".join(map(str, job)).lower())
+    name = "ab-" + re.sub(r"[^a-z0-9]+", "-", "-".join(map(str, (os.getpid(), *job))).lower())
     cmd = ["docker", *sandbox(name, arm["image"], ws, env=["ANTHROPIC_API_KEY"]), *claude_args(arm, model, opts.trial_usd)]
     t0, timed_out = time.time(), False
     with open(trace, "wb") as out, open(d / "stderr.txt", "wb") as err:
@@ -267,7 +267,7 @@ def cmd_check(_):
             ws.mkdir(parents=True)
             script = PROBE + (NO_TOOL if image == "control" else HAS_TOOL)
             env = ["ANKUSDRIVE_TOOLSETS=drawings,fem"] if image == "tools" else []
-            r = docker(*sandbox(f"ab-check-{image}", image, ws, env), "bash", "-s", input=script, check=False)
+            r = docker(*sandbox(f"ab-check-{os.getpid()}-{image}", image, ws, env), "bash", "-s", input=script, check=False)
             return image, r.stdout + (f"FAIL probe exited {r.returncode}: {r.stderr[-400:]}\n" if r.returncode else "")
         with ThreadPoolExecutor(2) as pool:
             for image, out in pool.map(probe, ("control", "tools")):

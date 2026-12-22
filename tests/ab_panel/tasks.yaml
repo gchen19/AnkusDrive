@@ -180,9 +180,10 @@ tasks:
     tests: Real overlap versus parts that only touch
     fixtures: [base.step, motor.step, shaft.step, mount.step, cover.step]
     prompt: |
-      The five STEP files are one assembly, already in position. Find every pair of parts whose solids overlap.
-      Parts that only touch do not count. Write answer.json as
-      {"interferences": [{"parts": ["name1", "name2"], "volume_mm3": 0.0}]}, using file names without .step.
+      base.step, motor.step, shaft.step, mount.step and cover.step are one assembly, already in position.
+      Find every pair of parts whose solids overlap.
+      Parts that only touch do not count. Add to answer.json
+      "interferences": [{"parts": ["name1", "name2"], "volume_mm3": 0.0}], using file names without .step.
     checks:
       pairs: [[base, mount, "30*40*0.5"], [motor, shaft, "pi*16*2"]]
 
@@ -224,8 +225,9 @@ tasks:
     tests: One part that must match two others, each measured
     fixtures: [housing.step, motor_flange.step]
     prompt: |
-      housing.step and motor_flange.step are in their assembled positions, with a gap between them along Z.
-      Design the adapter plate that fills the gap, touching both, with the same X-Y outline as the housing.
+      housing.step and motor_flange.step are in their assembled positions. Design the adapter plate between
+      them: it sits on the housing's top face, reaches the flat face of the motor flange that its round boss
+      stands on, and has the same X-Y outline as the housing.
       Through holes, all along Z:
       - 5.5 diameter, concentric with each 4.2 diameter hole in the housing.
       - 6.6 diameter, concentric with each 5.0 diameter hole in the motor flange.
@@ -363,8 +365,9 @@ tasks:
       H1 (15,30), H2 (35,4), H3 (55,30), H4 (75,30), H5 (95,30), H6 (115,30), H7 (135,5), H8 (150,30).
       Measure them against these rules. A value exactly on a limit is acceptable.
       R1: diameter at least 2.0. R2: material between the hole and the plate edge at least 2.0.
-      R3: material under a blind hole at least 1.5 (through holes exempt). R4: depth / diameter at most 4.0.
-      Write answer.json as {"violations": {"H1": ["R1"]}}, listing only holes that break a rule.
+      R3: material under a blind hole at least 1.5 (through holes exempt). R4: depth / diameter at most 4.0, for
+      every hole (the depth of a through hole is the plate thickness).
+      Add to answer.json "violations": {"H1": ["R1"]}, listing only holes that break a rule.
     checks:
       answer:
         violations: {H2: [R2], H4: [R3], H6: [R4], H8: [R1]}

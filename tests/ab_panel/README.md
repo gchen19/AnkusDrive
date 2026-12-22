@@ -27,7 +27,7 @@ Needs Docker, Python 3.10+ and PyYAML.
     python3 tests/ab_panel/run.py report pilot --blind    # failures without the arm: read this first
     python3 tests/ab_panel/run.py report pilot
 
-Transcripts, workspaces and verdicts land in `runs/NAME/` (gitignored).
+Transcripts, workspaces and verdicts land in `results/ab_panel/NAME/` (gitignored).
 
 ## Arms
 
@@ -65,6 +65,26 @@ never touch AnkusDrive: the report counts the runs that called it. If few did, `
    help more than more trials.
 4. A task control always passes can't show a benefit. Equal passes at lower cost or time is a result.
 5. A loss here doesn't say which tools to cut: the panel exercises few of them.
+
+## Pilot, December 22, 2026
+
+One trial per task and arm on Haiku 5.5, $0.56. It tests the panel, not AnkusDrive: one trial can't
+rank the arms. Three prompts (C2, C5, E2) were unclear in a first pass, and were reworded and rerun.
+
+| Arm | Passed | Mean cost | Mean turns | Runs that called AnkusDrive |
+|---|---|---|---|---|
+| `control` | 22/26 | $0.004 | 4.7 | n/a |
+| `tools` | 25/26 | $0.005 | 4.4 | 0/26 |
+| `mcp-only` | 19/26 | $0.013 | 17.9 | 17/26 |
+
+- **With a shell, the agent never used AnkusDrive.** So the 3-task gap between `control` and `tools`
+  is noise between two identical agents, and a measure of how much noise one trial has. Sonnet 5.6
+  didn't use it either, in 6 trials of `tools`, and passed all 6.
+- **`mcp-only` often picked the wrong tool to open a STEP file.** Four runs tried only `step_open`,
+  which needs a sidecar file, and gave up: all four failed (B3, B5, B6, C2). Six used
+  `open_document`, which imports plain STEP, and five passed.
+- **The panel is near its ceiling** for an agent with a shell. It needs harder tasks before a full
+  run of `control` against `tools` is worth paying for.
 
 ## Limits
 
