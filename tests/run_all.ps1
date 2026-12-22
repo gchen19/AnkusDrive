@@ -146,6 +146,8 @@ Test-Module 'Regeneration round trip (#410)' 'test_regeneration_roundtrip.py'
 Test-Module 'MCP tool suite driving the worker (#288)' 'test_mcp.py'
 # docs/REVIEWER_GUIDE.md's three example prompts, run in the extension's default configuration (#368).
 Test-Module 'Reviewer scenarios (#368)' 'test_reviewer_scenarios.py'
+# The with/without-AnkusDrive panel: arms, prompts, cap, statistics; grader self-test needs cadquery.
+Test-Module 'A/B panel - fair arms, honest grader (free)' 'test_ab_panel.py'
 # Review item 9's scenario panel, free tier: each correct build replayed through the
 # paid run's agent loop must pass its geometry checker, each wrong one must fail.
 $savedRel = $env:RUN_RELIABILITY

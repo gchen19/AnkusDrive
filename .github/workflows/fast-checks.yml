@@ -296,6 +296,31 @@ jobs:
         # FreeCAD-vs-venv Python mismatch check. No FreeCAD.
         run: python tests/test_worker_venv_shadowing.py
 
+  ab-panel:
+    # The panel that compares Claude with and without AnkusDrive (tests/ab_panel/). Its
+    # verdicts are only worth what its grader is, so every known-good part must pass and
+    # every known-bad one fail. No model, no API key, no FreeCAD. Its own job because
+    # CadQuery is a large install the lint lane doesn't need.
+    name: A/B panel grader
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install CadQuery (same version as tests/ab_panel/Dockerfile)
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libgl1
+          pip install "cadquery==2.8.0" "PyYAML==6.0.3"
+
+      - name: Arms, prompts, spend cap, and the grader's self-test
+        env:
+          AB_PANEL_REQUIRE_GRADER: "1"
+        run: python tests/test_ab_panel.py
+
   introspection-image:
     # Glama builds the root Dockerfile and reads the tool list over stdio; a failed
     # build drops the listing from search, and awesome-mcp-servers needs it passing

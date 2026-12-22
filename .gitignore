@@ -42,3 +42,6 @@ docs/*.docx
 # pick up, not project documentation. Root-anchored, so archived kickoff records under
 # docs/archive/ stay tracked.
 /KICKOFF_*.md
+
+# A/B panel transcripts, workspaces and results (tests/ab_panel/run.py)
+tests/ab_panel/runs/

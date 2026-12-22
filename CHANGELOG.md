@@ -25,6 +25,11 @@ separately, so this file is the source and the release page is the copy.
 
 ### Added
 
+- An A/B panel, `tests/ab_panel/`: 26 CAD and analysis tasks for the same agent with
+  and without AnkusDrive, graded from the exported files by CadQuery rather than by
+  AnkusDrive's own tools. The runner gives each trial a container that can reach only
+  the Claude API, and a spend cap is required. The grader's self-test runs in CI.
+  (#PRNUM)
 - The release workflows publish `ankusdrive-analysis` before `ankusdrive`. It gets
   its own `analysis-vA.B.C` tags and its own MCP Registry listing,
   `io.github.gchen19/ankusdrive-analysis`, from `packages/ankusdrive-analysis/server.json`.
