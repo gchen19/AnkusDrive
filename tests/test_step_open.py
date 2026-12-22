@@ -362,7 +362,7 @@ def test_a_plain_step_file_is_sent_to_open_document():
                    "not a sidecar" in r["problems"][0]["message"], r)
             r = w.call("open_document", path=str(step))
             _check("open_document, as the hint says, opens it",
-                   r.get("imported", {}).get("counts", {}).get("solids", len(r.get("objects", []))) >= 1, r)
+                   r.get("imported", {}).get("solids", 0) >= 1, r)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
