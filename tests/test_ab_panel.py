@@ -118,28 +118,64 @@ def test_trace_reading_and_outcomes():
     assert run.outcome({"subtype": "error_max_budget_usd", "is_error": True}, False) == "budget"
 
 
-def test_cap_holds_with_parallel_trials():
-    """Trials that each spend their whole limit must not take the run past --max-usd."""
+def _run_with(fake, sessions, *flags):
+    """`run` with run_trial replaced and no Docker, `sessions` times over: a run, then its resumes.
+    Returns the attempts each session made and what the ledger holds at the end."""
     import contextlib
     import io
     seen = []
 
-    def fake(job, opts, key):
-        time.sleep(0.01)
+    def trial(job, opts, key):
         seen.append(job)
-        return {"pass": True, "failures": [], "stop": "done", "charged_usd": 1.0, "turns": 1, "wall_s": 0, "server_calls": 0}
-    keep = run.run_trial, run.Network, run.write_manifest, run.load_results, run.RUNS
+        time.sleep(0.005)
+        return {"pass": True, "failures": [], "stop": "done", "turns": 1, "wall_s": 0, "server_calls": 0,
+                **fake(job, opts)}
+    names = ("run_trial", "Network", "write_manifest", "load_results", "RUNS")
+    keep = {n: getattr(run, n) for n in names}
     with tempfile.TemporaryDirectory() as d:
         try:
-            run.run_trial, run.Network, run.write_manifest = fake, contextlib.nullcontext, lambda *a: None
-            run.load_results, run.RUNS = lambda name: [], Path(d)
+            run.run_trial, run.Network, run.RUNS = trial, contextlib.nullcontext, Path(d)
+            run.write_manifest, run.load_results = lambda *a: None, lambda name: []
             key = Path(d) / "key"
             key.write_text("k", encoding="utf-8")
-            with contextlib.redirect_stdout(io.StringIO()):
-                short = run.main(["run", "t", "--max-usd", "5", "--trial-usd", "1", "--jobs", "8", "--key-file", str(key)])
+            counts = []
+            for _ in range(sessions):
+                before = len(seen)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    try:
+                        run.main(["run", "t", "--key-file", str(key), "--jobs", "8", *flags])
+                    except KeyboardInterrupt:
+                        pass
+                counts.append(len(seen) - before)
+            return counts, run.Ledger("t").total()
         finally:
-            run.run_trial, run.Network, run.write_manifest, run.load_results, run.RUNS = keep
-    assert len(seen) == 5 and short, (len(seen), short)
+            for n, v in keep.items():
+                setattr(run, n, v)
+
+
+CAP = ("--max-usd", "5", "--trial-usd", "1")
+
+
+def test_cap_holds_with_parallel_trials():
+    """Trials that each spend their whole limit must not take the run past --max-usd."""
+    assert _run_with(lambda j, o: {"charged_usd": 1.0}, 1, *CAP) == ([5], 5.0)
+
+
+def test_cap_counts_trials_lost_to_api_errors():
+    """A lost trial is run again, on retry and on resume, but its money stays spent."""
+    lost = lambda j, o: {"pass": None, "stop": "api_error", "charged_usd": 1.0}
+    assert _run_with(lost, 3, *CAP) == ([5, 0, 0], 5.0)
+
+
+def test_cap_counts_attempts_that_were_killed():
+    """An attempt that never came back is on the ledger at its full limit."""
+    def killed(job, opts):
+        raise KeyboardInterrupt
+    counts, total = _run_with(killed, 2, *CAP)
+    assert total == sum(counts) <= 5, (counts, total)
+    assert run.charge_for(None, 0.5) == 0.5
+    assert run.charge_for({"subtype": "success"}, 0.5) == 0.5
+    assert run.charge_for({"total_cost_usd": 0.0}, 0.5) == 0.0
 
 
 def test_gap_resamples_tasks():

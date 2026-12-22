@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -206,16 +207,44 @@ def run_trial(job, opts, key):
     if arm["toolsets"] and stop != "api_error" and (not mcp or mcp[0].get("status") in ("failed", "disconnected")):
         stop = "api_error"  # the arm never had its tools: not a trial of that arm
     graded = {"pass": None, "failures": []} if stop == "api_error" else grade(task_id, ws)
-    # A killed run reports no cost. Count the most it could have spent, so the cap stays a cap.
     cost = (result or {}).get("total_cost_usd")
     rec = {"model": model, "arm": arm_name, "task": task_id, "trial": trial, "pass": graded["pass"],
            "failures": graded["failures"], "stop": stop, "cost_usd": cost,
-           "charged_usd": cost if cost is not None else (opts.trial_usd if timed_out else 0.0),
+           "charged_usd": charge_for(result, opts.trial_usd),
            "turns": (result or {}).get("num_turns"), "wall_s": round(wall, 1), "tool_calls": calls,
            "server_calls": sum(n for t, n in calls.items() if t.startswith(f"mcp__{SERVER}__")),
            "claude_code": init.get("claude_code_version"), "mcp": mcp}
     (d / "result.json").write_text(json.dumps(rec, indent=2), encoding="utf-8")
     return rec
+
+
+def charge_for(result, trial_usd):
+    """What an attempt counts toward the cap. One that ended without reporting its cost (killed,
+    timed out, crashed) counts as the most it could have spent."""
+    cost = (result or {}).get("total_cost_usd")
+    return trial_usd if cost is None else cost
+
+
+class Ledger:
+    """Every attempt's charge, on disk. The cap reads this and not the results: an attempt lost to
+    an API error is run again and its result replaced, but its money is still spent. An attempt is
+    entered at its full limit before it starts, so a run that is killed can't lose it either."""
+
+    def __init__(self, name):
+        self.path = RUNS / name / "charges.jsonl"
+        self.charges = {}
+        if self.path.exists():
+            for line in self.path.read_text(encoding="utf-8").splitlines():
+                e = json.loads(line)
+                self.charges[e["attempt"]] = e["usd"]  # the later line for an attempt is the actual cost
+
+    def total(self):
+        return sum(self.charges.values())
+
+    def enter(self, attempt, usd):
+        self.charges[attempt] = usd
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({"attempt": attempt, "usd": usd}) + "\n")
 
 
 def trial_dir(name, job):
@@ -313,29 +342,27 @@ def cmd_run(opts):
     kept = [r for r in load_results(opts.name) if r["pass"] is not None]
     done = {(r["model"], r["arm"], r["task"], r["trial"]) for r in kept}
     todo = [j for j in jobs if j not in done]
-    state = {"spent": sum(r["charged_usd"] for r in kept), "held": 0.0}
-    lock = threading.Lock()
-    print(f"{len(jobs)} trials, {len(todo)} to run, ${state['spent']:.2f} of ${opts.max_usd:.2f} already spent")
+    lock, ledger = threading.Lock(), Ledger(opts.name)
+    print(f"{len(jobs)} trials, {len(todo)} to run, ${ledger.total():.2f} of ${opts.max_usd:.2f} already spent")
     (RUNS / opts.name).mkdir(parents=True, exist_ok=True)
     write_manifest(opts, models)
 
     def one(job):
-        with lock:
-            # Hold each trial's limit while it runs, so parallel trials can't pass the cap together.
-            if state["spent"] + state["held"] + opts.trial_usd > opts.max_usd:
-                return None
-            state["held"] += opts.trial_usd
         r = None
-        try:
-            for _attempt in range(2):
-                r = run_trial(job, opts, key)
-                with lock:
-                    state["spent"] += r["charged_usd"]
-                if r["stop"] != "api_error":
-                    break
-        finally:
+        for _ in range(2):  # a trial lost to an API error gets one more attempt
+            attempt = uuid.uuid4().hex
             with lock:
-                state["held"] -= opts.trial_usd
+                # Entered at its limit while it runs, so parallel trials can't pass the cap together.
+                if ledger.total() + opts.trial_usd > opts.max_usd:
+                    break
+                ledger.enter(attempt, opts.trial_usd)
+            r = run_trial(job, opts, key)
+            with lock:
+                ledger.enter(attempt, r["charged_usd"])
+            if r["stop"] != "api_error":
+                break
+        if r is None:
+            return None
         verdict = {True: "pass", False: "FAIL", None: "----"}[r["pass"]]
         print(f"{verdict} {'/'.join(map(str, job))} {r['stop']} ${r['charged_usd']:.3f} {r['turns']} turns "
               f"{r['wall_s']:.0f}s server_calls={r['server_calls']} {'; '.join(r['failures'])[:160]}", flush=True)
@@ -344,7 +371,7 @@ def cmd_run(opts):
     with Network(), ThreadPoolExecutor(opts.jobs) as pool:
         results = list(pool.map(one, todo))
     skipped, broken = sum(r is None for r in results), sum(r is not None and r["pass"] is None for r in results)
-    print(f"spent ${state['spent']:.2f}; {skipped} trials not started (cap), {broken} lost to API errors")
+    print(f"spent ${ledger.total():.2f}; {skipped} trials not started (cap), {broken} lost to API errors")
     return bool(skipped or broken)
 
 
@@ -421,7 +448,7 @@ def cmd_report(opts):
         lost = sum(r["pass"] is None for r in rs)
         if lost:
             print(f"\n{lost} trial(s) lost to API errors and not counted.")
-    print(f"\nTotal charged: ${sum(r['charged_usd'] for r in results):.2f}")
+    print(f"\nTotal charged, retries included: ${Ledger(opts.name).total():.2f}")
     return 0
 
 

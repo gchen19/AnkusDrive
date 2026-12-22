@@ -147,7 +147,7 @@ def grade(task_id, ws):
         for k, w in c.get("answer", {}).items():
             need(match(a.get(k), w), f"{k}: {a.get(k)!r}, want {w}")
         if "pairs" in c:
-            rows = a["interferences"]
+            rows = a.get("interferences") or []
             got = {frozenset(r["parts"]): r["volume_mm3"] for r in rows}
             want = {frozenset(p[:2]): num(p[2]) for p in c["pairs"]}
             need(len(rows) == len(want) and got.keys() == want.keys(),
