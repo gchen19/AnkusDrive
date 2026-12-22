@@ -1858,13 +1858,18 @@ def mirrored(
     feature: str,
     plane: str | dict = "YZ",
     name: str = "Mirrored",
+    offset: float = 0.0,
 ) -> dict:
-    """Mirror a PartDesign feature across a plane.
+    """Mirror a solid, or a PartDesign feature, across a plane.
 
-    plane: 'XY'|'XZ'|'YZ' for body origin planes, a datum-plane handle string,
-    or {handle, face: tag|'FaceN'} for a face-defined mirror plane.
+    feature: any solid's handle (an imported part, a primitive, a whole Body) gives a
+    new solid, the opposite-hand part, and leaves the source as it is. A feature
+    inside a Body gives a feature that adds its reflection to that Body.
+    plane: 'XY'|'XZ'|'YZ', a datum-plane handle string, or {handle, face: tag|'FaceN'}.
+    offset: mm, solids only: plane='YZ', offset=40 mirrors about X = 40.
+    Returns {handle, name, volume}.
     """
-    return _call("mirrored", feature=feature, plane=plane, name=name)
+    return _call("mirrored", feature=feature, plane=plane, name=name, offset=offset)
 
 
 @mcp.tool()
