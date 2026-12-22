@@ -10,6 +10,7 @@
 Keep this file away from the agent: it holds the answers.
 """
 import math
+import multiprocessing
 import os
 import sys
 import tempfile
@@ -108,7 +109,10 @@ def main():
             print(f"WRONG fixture {name}.step: {msg}")
     cases = [(kind, 0, t) for t in TASKS for kind in ("good", "bad", "empty")]
     cases += [("subtle", i, c[0]) for i, c in enumerate(SUBTLE)] + [("allowed", i, c[0]) for i, c in enumerate(ALLOWED)]
-    with ProcessPoolExecutor(max_workers=min(6, os.cpu_count() or 1)) as pool:
+    # spawn, not Linux's default fork: the fixture check above has started OpenCascade's threads,
+    # and a forked copy of a threaded process deadlocks in its first boolean.
+    spawn = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(max_workers=min(6, os.cpu_count() or 1), mp_context=spawn) as pool:
         for kind, i, task, expect, r in pool.map(run, cases):
             ok = r["pass"] == expect
             wrong += not ok

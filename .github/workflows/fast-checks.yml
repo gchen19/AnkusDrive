@@ -319,6 +319,7 @@ jobs:
       - name: Arms, prompts, spend cap, and the grader's self-test
         env:
           AB_PANEL_REQUIRE_GRADER: "1"
+        timeout-minutes: 4
         run: python tests/test_ab_panel.py
 
   introspection-image:

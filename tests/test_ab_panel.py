@@ -92,7 +92,7 @@ def test_agent_sandbox_has_one_way_out():
     args = run.sandbox("n", "control", "/ws", env=["ANTHROPIC_API_KEY"])
     assert args[args.index("--network") + 1] == run.NET
     mounts = [args[i + 1] for i, a in enumerate(args) if a == "-v"]
-    assert [m.split(":")[1] for m in mounts] == ["/work", "/etc/passwd"], mounts
+    assert [m.removesuffix(":ro").rsplit(":", 1)[1] for m in mounts] == ["/work", "/etc/passwd"], mounts
     import proxy
     assert proxy.ALLOWED == {"api.anthropic.com:443"}
 
