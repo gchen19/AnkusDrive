@@ -546,8 +546,10 @@ def open_document(path: str, max_objects: int = 200) -> dict:
 
 @mcp.tool()
 def step_open(sidecar_path: str, check_step: bool = True) -> dict:
-    """Open the STEP file an ankusdrive.sidecar/1 file names in a new document, binding
-    its bodies and regions or refusing (check_step: refuse a changed file). Returns
+    """Only for a STEP file that came with an ankusdrive.sidecar/1 JSON file; open any
+    other STEP file with open_document. Opens the STEP file the sidecar names in a new
+    document, binding its bodies and regions or refusing (check_step: refuse a changed
+    file). Returns
     {ok, doc, bodies: {id: {handle, ...}}, regions: {name: {faces}}, loads,
     constraints, requirements}; or {ok: false, stage, problems}, nothing opened. FEM
     ref: {"region": name}."""

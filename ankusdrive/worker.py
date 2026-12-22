@@ -3643,6 +3643,12 @@ def _h_open_document(p):
 # binding and a rolled-back call restores it (_state_snapshot).
 _sidecar_bindings = {}
 
+# Sent with every sidecar refusal. Without it, an agent holding a plain STEP file reads
+# the schema errors as instructions and writes a sidecar by hand, one error at a time.
+_NO_SIDECAR_HINT = (
+    "step_open needs a sidecar that came with the STEP file. If you only have a "
+    "STEP/IGES/BREP file, call open_document with its path; do not write a sidecar for it.")
+
 
 def _sidecar_doc_name(path):
     stem = os.path.basename(path)
@@ -3671,11 +3677,14 @@ def _h_step_open(p):
     from ankusdrive.analysis import sidecar as _sc
 
     path = os.path.abspath(os.path.expanduser(p["sidecar"]))
+    refused = {"ok": False, "stage": "sidecar", "sidecar": path, "hint": _NO_SIDECAR_HINT}
+    if os.path.splitext(path)[1].lower() in _IMPORT_EXT:
+        return {**refused, "problems": [{"path": "", "message":
+                f"{os.path.basename(path)} is a CAD file, not a sidecar"}]}
     try:
         doc_json = _sc.load(path)
     except _sc.SidecarError as e:
-        return {"ok": False, "stage": "sidecar", "sidecar": path,
-                "problems": e.problems}
+        return {**refused, "problems": e.problems}
     step = _sc.step_path(doc_json, path)
     check_step = bool(p.get("check_step", True))
     out = {"sidecar": path, "step_file": str(step), "step_checked": check_step}

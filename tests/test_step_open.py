@@ -336,9 +336,40 @@ def test_two_bodies_and_refusals():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_a_plain_step_file_is_sent_to_open_document():
+    """An agent with only a STEP file must be told which tool opens it, whether it passes
+    the STEP file itself, a sidecar that isn't there, or one it made up."""
+    print("test_a_plain_step_file_is_sent_to_open_document")
+    tmp = Path(tempfile.mkdtemp())
+    try:
+        step = tmp / "part.STEP"
+        shutil.copy(EXAMPLES / "cantilever_block.step", step)
+        made_up = tmp / "made_up.sidecar.json"
+        made_up.write_text(json.dumps({"schema": "ankusdrive.sidecar/1", "step": step.name}),
+                           encoding="utf-8")
+        with Worker() as w:
+            before = _docs(w)
+            for label, path in (("the STEP file itself", step),
+                                ("a sidecar that is not there", tmp / "part.sidecar.json"),
+                                ("a made-up sidecar", made_up)):
+                r = w.call("step_open", sidecar=str(path))
+                _check(f"{label} is refused with a pointer to open_document",
+                       r.get("ok") is False and r.get("stage") == "sidecar"
+                       and bool(r.get("problems")) and "open_document" in r.get("hint", ""), r)
+                _check(f"{label}: no document is opened", _docs(w) == before, _docs(w))
+            r = w.call("step_open", sidecar=str(step))
+            _check("a STEP file is named as one, not as bad JSON",
+                   "not a sidecar" in r["problems"][0]["message"], r)
+            r = w.call("open_document", path=str(step))
+            _check("open_document, as the hint says, opens it",
+                   r.get("imported", {}).get("counts", {}).get("solids", len(r.get("objects", []))) >= 1, r)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     for fn in (test_example_sidecar_opens_and_binds, test_rule_sidecar_opens,
-               test_two_bodies_and_refusals):
+               test_two_bodies_and_refusals, test_a_plain_step_file_is_sent_to_open_document):
         fn()
     print(f"\n{_PASS} passed, {_FAIL} failed")
     return 1 if _FAIL else 0
