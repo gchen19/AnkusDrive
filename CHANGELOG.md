@@ -21,11 +21,11 @@ Only the latest release is patched; there are no maintenance branches. See
 GitHub release notes are generated from the sections below rather than written
 separately, so this file is the source and the release page is the copy.
 
-## [0.7.0] — 2026-12-21
+## [0.7.0] — 2026-12-22
 
 0.7.0 splits AnkusDrive in two. The engineering math that never needed FreeCAD (the
 hand calculations, manufacturing checks, and materials and standards data) now lives
-in its own package, `ankusdrive-analysis`, whose first release, 0.1.0, ships with this
+in its own package, `ankusdrive-analysis`, first released as 0.1.0 just ahead of this
 one. It runs as an MCP server of its own, `ankusdrive-analysis mcp`, on a machine with
 no FreeCAD at all. `ankusdrive` pins it exactly, so `pip install ankusdrive` (and the
 Claude Desktop bundle) pulls it in, and an existing setup needs no change: every tool
@@ -136,9 +136,9 @@ one solid), and a solver image that takes Ubuntu's security updates.
   `ankusdrive_analysis`, together with the materials and standards corpora.
   `ankusdrive.analysis.X` and `ankusdrive.sheetmetal` still work and are the same
   module objects as the new ones, and no tool changed. `ankusdrive` now depends on
-  `ankusdrive-analysis` at an exact version, which is not on PyPI yet: from a clone,
-  install both with `pip install -e packages/ankusdrive-analysis -e .`. The next
-  release publishes it first, with `scripts/prepare_release.py X.Y.Z --analysis A.B.C`. (#573)
+  `ankusdrive-analysis` at an exact version, 0.1.0 for this release, which `pip`
+  installs from PyPI. From a clone, install both with
+  `pip install -e packages/ankusdrive-analysis -e .`. (#573)
 - The PyPI, MCP registry, Smithery and Claude Desktop bundle listings now give
   [www.ankusdrive.com](https://www.ankusdrive.com) as the project homepage, and the
   README links to it. (#561)

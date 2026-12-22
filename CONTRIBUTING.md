@@ -46,8 +46,8 @@ The repo is a [uv workspace](https://docs.astral.sh/uv/concepts/projects/workspa
 (issue #573). `ankusdrive`, the FreeCAD server, is the root package. The CAD-neutral
 analysis layer lives in `packages/ankusdrive-analysis` (import name
 `ankusdrive_analysis`), which versions on its own and must never import
-`ankusdrive`. `ankusdrive` pins it at an exact version that is not on PyPI yet, so
-install both from the clone in one command, as above:
+`ankusdrive`. `ankusdrive` pins it at an exact version, and between releases `main`
+can be ahead of what PyPI has, so install both from the clone in one command, as above:
 `pip install -e packages/ankusdrive-analysis -e .`.
 
 The pure-Python analysis modules and `sheetmetal` live there now. Import them as
@@ -273,11 +273,11 @@ For the maintainer, recorded here so it is not folklore:
    `io.github.gchen19/ankusdrive-analysis` on the MCP Registry. The `ankusdrive`
    upload waits up to 20 minutes for that exact version on PyPI and uploads nothing
    if it never appears, so `pip install ankusdrive` never meets a pin it cannot
-   resolve. By hand, push `analysis-vA.B.C` before `vX.Y.Z`. One-time setup before
-   the first such release: add this workflow as a trusted publisher for
-   `ankusdrive-analysis` on PyPI and TestPyPI (a pending publisher, environments
-   `pypi` and `testpypi`), and, if the `pypi` environment limits deploying tags,
-   admit `analysis-v*`. The first release with both packages is `ankusdrive` 0.7.0.
+   resolve. By hand, push `analysis-vA.B.C` before `vX.Y.Z`. The one-time PyPI setup
+   is done: 0.1.0 was published on 2026-12-22 from a hand-pushed tag, and the `pypi`
+   environment admits `analysis-v*` tags. TestPyPI has no `ankusdrive-analysis`
+   project yet; a dry run there needs a pending publisher first (environment
+   `testpypi`). The first `ankusdrive` that needs the package is 0.7.0.
    **Before tagging, it checks the two lanes that never run on a PR:** the latest
    completed `heavy-solves.yml` and `paid-evals.yml` runs on `main` must both have
    succeeded (`scripts/release_gate.py`). If either is red, cancelled or missing,
