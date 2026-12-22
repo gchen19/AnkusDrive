@@ -253,6 +253,10 @@ echo "== Reviewer scenarios: docs/REVIEWER_GUIDE.md's three example prompts (#36
 if [ -x "$VENV_PY" ]; then "$VENV_PY" tests/test_reviewer_scenarios.py; else python3 tests/test_reviewer_scenarios.py; fi
 
 echo
+echo "== A/B panel — fair arms, honest grader (free; SKIPs without pyyaml / cadquery) =="
+python3 tests/test_ab_panel.py
+
+echo
 echo "== Scenario panel — harder parts on the real tool surface, replayed (free, review item 9) =="
 # Each scenario's correct build, replayed through the paid run's agent loop and the
 # real server, must PASS its geometry checker and a wrong build must FAIL it. No
