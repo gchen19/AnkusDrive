@@ -135,6 +135,9 @@ separately, so this file is the source and the release page is the copy.
 - When `render_photoreal` through the Render add-on writes no image, the error now
   ends with the renderer's own last lines and its exit code, in place of a pointer
   to a FreeCAD report log that a headless run never shows. (#560)
+- `open_document` returns a handle with every object it lists, so an opened or imported
+  part goes straight into the next call. It used to return names only, which the other
+  tools refuse until `register_handle` is called on each. (#604)
 
 ### Fixed
 
