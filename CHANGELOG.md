@@ -141,7 +141,7 @@ separately, so this file is the source and the release page is the copy.
 
 ### Fixed
 
-- FEM stress at a peak, three faults that made it read low without saying so. (#PRNUM)
+- FEM stress at a peak, three faults that made it read low without saying so. (#605)
   - `fem_result_probe` on a curved face looked at a fraction of its nodes, usually not
     the most stressed one: the solver's file rounds coordinates, and the lookup did not
     allow for it. On a 5 mm fillet it reported 69.8 MPa where the same results hold 76.4.
