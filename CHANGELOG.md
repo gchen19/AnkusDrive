@@ -165,6 +165,10 @@ remeshes, and results warn when the mesh is too coarse at the peak.
 
 ### Fixed
 
+- `fem_mesh`, `fem_mesh_refinement` and `fem_cantilever_demo` raise an error, with
+  Gmsh's message, when Gmsh fails. FreeCAD keeps the old mesh in that case, so a failed
+  refinement was reported as done and the solve ran on the unrefined mesh. A failed
+  refinement leaves the mesh and its earlier refinements as they were. (#606)
 - FEM stress at a peak, three faults that made it read low without saying so. (#605)
   - `fem_result_probe` on a curved face looked at a fraction of its nodes, usually not
     the most stressed one: the solver's file rounds coordinates, and the lookup did not

@@ -14206,6 +14206,38 @@ def _h_fem_add_constraint(p):
     return {"handle": h, "name": c.Name, "kind": kind}
 
 
+def _create_fem_mesh(mesh_obj):
+    """Mesh a FreeCAD Gmsh object, or raise with what Gmsh said and leave it as it was.
+
+    When Gmsh exits with an error FreeCAD keeps the mesh the object already had and
+    reports nothing, so a failed refinement looked like a finished one. Empty the object
+    first: whatever is in it afterwards is from this run."""
+    import Fem
+    from femmesh.gmshtools import GmshTools
+    old = mesh_obj.FemMesh.copy()  # the property hands out the live mesh
+    mesh_obj.FemMesh = Fem.FemMesh()
+    said = ""
+    try:
+        # Serial: threaded Gmsh gave a different mesh (and a ~3% different solve) run to run.
+        with _gmsh_serial_meshing():
+            tool = GmshTools(mesh_obj)
+            said = tool.create_mesh() or ""
+        new = mesh_obj.FemMesh
+        solid = bool(mesh_obj.Shape is not None and mesh_obj.Shape.Shape.Solids)
+        if (new.VolumeCount if solid else new.NodeCount) > 0:
+            return
+        process = getattr(tool, "process", None)
+        if process is not None:
+            said = said or bytes(process.readAllStandardError()).decode("utf-8", "replace")
+        detail = " | ".join(ln.strip() for ln in said.splitlines() if ln.strip())[-600:]
+        raise RuntimeError(
+            f"Gmsh made no {'volume ' if solid else ''}mesh of {mesh_obj.Shape.Name if mesh_obj.Shape else '?'!r}"
+            f" ({detail or 'it gave no reason'}). Try a larger char_length, and check_shape on the body.")
+    except Exception:
+        mesh_obj.FemMesh = old
+        raise
+
+
 @handler("fem_mesh")
 def _h_fem_mesh(p):
     """Create a Gmsh mesh on a body handle and add it to an analysis.
@@ -14216,7 +14248,6 @@ def _h_fem_mesh(p):
     (mm); it defaults to char_length/10 so sliver edges in imported CAD cannot drive
     Gmsh to a runaway mesh (FreeCAD's own default floor is 0). Returns handle +
     node/element counts and the applied min_length."""
-    from femmesh.gmshtools import GmshTools
     doc = _active_doc()
     analysis = _resolve_analysis(p["analysis"])
     body_obj = _shape_handle_to_obj(p["body"])
@@ -14240,9 +14271,7 @@ def _h_fem_mesh(p):
     doc.recompute()
     analysis.addObject(mesh)
 
-    # Serial: threaded Gmsh gave a different mesh (and a ~3% different solve) run to run.
-    with _gmsh_serial_meshing():
-        GmshTools(mesh).create_mesh()
+    _create_fem_mesh(mesh)
     h = _register("mesh", mesh)
     return {
         "handle": h,
@@ -15330,12 +15359,16 @@ def _h_fem_mesh_refinement(p):
     """Refine an existing FEM mesh locally, and mesh it again so the refinement is in
     it. mesh: handle of the FEM mesh object. refs: list of {handle, face|edge|tag} to
     refine on. char_length: characteristic element length on those faces (mm); should
-    be smaller than the global setting on the mesh. The mesh's min_length is lowered to
-    it where needed: Gmsh would otherwise stop at that floor and say nothing."""
-    from femmesh.gmshtools import GmshTools
+    be smaller than the global setting on the mesh. A mesh whose min_length is above it
+    has that lowered to it, for the whole part (Gmsh has one floor, and would stop at it
+    and say nothing), so sliver edges elsewhere may mesh finer too. If Gmsh fails, the
+    mesh and its earlier refinements are left as they were."""
     doc = _active_doc()
     mesh_obj = _resolve(p["mesh"])
     char_length = float(p["char_length"])
+    # What this call changes on objects that were there before it; the rollback of a
+    # failed call removes new objects only.
+    undo = [(mesh_obj, "CharacteristicLengthMin", mesh_obj.CharacteristicLengthMin)]
     if mesh_obj.CharacteristicLengthMin.Value > char_length > 0:
         mesh_obj.CharacteristicLengthMin = char_length
     region = ObjectsFem.makeMeshRegion(
@@ -15348,6 +15381,8 @@ def _h_fem_mesh_refinement(p):
     for old in doc.Objects:
         if old is region or old not in mesh_obj.MeshRegionList:
             continue
+        undo += [(old, "References", old.References),
+                 (old, "CharacteristicLength", old.CharacteristicLength)]
         kept = [(o, [s for s in subs if (o.Name, s) not in new]) for o, subs in old.References]
         kept = [(o, subs) for o, subs in kept if subs]
         if kept:
@@ -15355,8 +15390,12 @@ def _h_fem_mesh_refinement(p):
         else:
             old.CharacteristicLength = char_length
     doc.recompute()
-    with _gmsh_serial_meshing():
-        GmshTools(mesh_obj).create_mesh()
+    try:
+        _create_fem_mesh(mesh_obj)
+    except Exception:
+        for obj, prop, value in undo:
+            setattr(obj, prop, value)
+        raise
     h = _register("mesh_region", region)
     return {
         "handle": h,
@@ -15498,7 +15537,6 @@ def _h_recompute_stress(p):
 @handler("fem_cantilever_demo")
 def _h_fem_cantilever(p):
     """Full FEM pipeline in one call. Proves the FEM stack is reachable through IPC."""
-    from femmesh.gmshtools import GmshTools
     from femtools import ccxtools
 
     doc = App.newDocument(p.get("doc_name", "Cantilever"))
@@ -15545,8 +15583,7 @@ def _h_fem_cantilever(p):
     mesh.CharacteristicLengthMax = float(p.get("mesh_size", 500.0))
     doc.recompute()
     analysis.addObject(mesh)
-    with _gmsh_serial_meshing():
-        GmshTools(mesh).create_mesh()
+    _create_fem_mesh(mesh)
 
     workdir = p.get("workdir") or _default_fem_workdir()
     os.makedirs(workdir, exist_ok=True)
