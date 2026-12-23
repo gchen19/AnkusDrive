@@ -141,6 +141,15 @@ separately, so this file is the source and the release page is the copy.
 
 ### Fixed
 
+- FEM stress at a peak, three faults that made it read low without saying so. (#PRNUM)
+  - `fem_result_probe` on a curved face looked at a fraction of its nodes, usually not
+    the most stressed one: the solver's file rounds coordinates, and the lookup did not
+    allow for it. On a 5 mm fillet it reported 69.8 MPa where the same results hold 76.4.
+  - `fem_mesh_refinement` noted the refinement and left the mesh as it was. It now meshes
+    again, returns the new `nodes` and `tets`, goes below the mesh's `min_length` when
+    asked to, and takes effect on a face that was refined before.
+  - `fem_results` and `fem_result_probe` return `warnings` when the mesh is too coarse at
+    the peak to trust the stress, or its elements there are linear.
 - `step_open`, given a STEP file that has no sidecar, now says to use `open_document`,
   in its description and in a `hint` on every sidecar refusal. It used to answer with
   JSON and schema errors only, and in the A/B panel's pilot agents took those as
