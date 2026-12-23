@@ -79,8 +79,8 @@ own bundled Python — AnkusDrive doesn't touch it.
 # 2. Install AnkusDrive. Pick one:
 pipx install ankusdrive                                       # from PyPI — isolated app, `ankusdrive` on PATH
 pip install ankusdrive                                        # or into an env you manage yourself
-# unreleased main, or for development from a clone. main also needs its analysis
-# package, packages/ankusdrive-analysis, which is not on PyPI yet:
+# unreleased main, or for development from a clone. Install its analysis package,
+# packages/ankusdrive-analysis, from the same source (main can be ahead of PyPI):
 pipx install --preinstall "git+https://github.com/gchen19/AnkusDrive.git#subdirectory=packages/ankusdrive-analysis" \
   git+https://github.com/gchen19/AnkusDrive.git
 git clone https://github.com/gchen19/AnkusDrive.git && cd AnkusDrive

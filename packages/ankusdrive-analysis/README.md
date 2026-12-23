@@ -14,7 +14,9 @@ It also defines the analysis sidecar, `ankusdrive.sidecar/1`: a JSON file beside
 STEP export that carries what STEP cannot (materials per body, named face regions,
 loads, constraints, requirements), locked to that STEP file by its SHA-256. The
 format, and how its names bind to faces without guessing, is in
-[docs/SIDECAR.md](../../docs/SIDECAR.md); `examples/sidecar/` has a worked pair.
+[docs/SIDECAR.md](https://github.com/gchen19/AnkusDrive/blob/main/docs/SIDECAR.md);
+[`examples/sidecar/`](https://github.com/gchen19/AnkusDrive/tree/main/packages/ankusdrive-analysis/examples/sidecar)
+has a worked pair.
 `python -m ankusdrive_analysis.sidecar FILE` checks one.
 
 It has its own MCP server, `ankusdrive-analysis mcp` (or
@@ -33,10 +35,19 @@ It has its own MCP server, `ankusdrive-analysis mcp` (or
 
 `ankusdrive-analysis tools` lists what it serves.
 
-The split is happening in steps; see
-[issue #573](https://github.com/gchen19/AnkusDrive/issues/573) for the plan. The
-package is not published yet, so from a clone install it next to AnkusDrive:
+Install it on its own, or run its server with no install:
+
+```bash
+pip install ankusdrive-analysis
+uvx ankusdrive-analysis mcp
+```
+
+`pip install ankusdrive` installs it too, at the exact version that release pins.
+From a git checkout, install both:
 
 ```bash
 pip install -e packages/ankusdrive-analysis -e .
 ```
+
+Why it is a separate package:
+[issue #573](https://github.com/gchen19/AnkusDrive/issues/573).

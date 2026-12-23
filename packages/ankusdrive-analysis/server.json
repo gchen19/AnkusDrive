@@ -3,7 +3,7 @@
   "name": "io.github.gchen19/ankusdrive-analysis",
   "title": "AnkusDrive Analysis",
   "description": "Engineering checks on STEP plus a sidecar file from any CAD: hand calcs, DFM, FEM by named region.",
-  "version": "0.1.0.dev0",
+  "version": "0.1.0",
   "websiteUrl": "https://www.ankusdrive.com",
   "repository": {
     "url": "https://github.com/gchen19/AnkusDrive",
@@ -16,7 +16,7 @@
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "ankusdrive-analysis",
-      "version": "0.1.0.dev0",
+      "version": "0.1.0",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

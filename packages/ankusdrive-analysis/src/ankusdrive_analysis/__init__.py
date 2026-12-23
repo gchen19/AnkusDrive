@@ -21,6 +21,6 @@ read from it.
 
 # Single source of truth for this package's version. It versions on its own;
 # ankusdrive pins it exactly and bumps whenever it does.
-__version__ = "0.1.0.dev0"
+__version__ = "0.1.0"
 
 __all__ = ["__version__"]

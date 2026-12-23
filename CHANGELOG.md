@@ -21,7 +21,31 @@ Only the latest release is patched; there are no maintenance branches. See
 GitHub release notes are generated from the sections below rather than written
 separately, so this file is the source and the release page is the copy.
 
-## [Unreleased]
+## [0.7.0] — 2026-12-22
+
+0.7.0 splits AnkusDrive in two. The engineering math that never needed FreeCAD (the
+hand calculations, manufacturing checks, and materials and standards data) now lives
+in its own package, `ankusdrive-analysis`, first released as 0.1.0 just ahead of this
+one. It runs as an MCP server of its own, `ankusdrive-analysis mcp`, on a machine with
+no FreeCAD at all. `ankusdrive` pins it exactly, so `pip install ankusdrive` (and the
+Claude Desktop bundle) pulls it in, and an existing setup needs no change: every tool
+keeps its name, parameters and answers, and `ankusdrive.analysis` still imports. The
+one visible difference is the order of the tools in `tools/list`. A git checkout now
+installs both packages, with `pip install -e packages/ankusdrive-analysis -e .`.
+
+The split is what lets analysis start from a STEP file instead of a FreeCAD document.
+A new sidecar format, `ankusdrive.sidecar/1`, carries what STEP leaves out (materials
+per body, named face regions, loads, constraints, requirements) and is locked to its
+STEP file by hash. `step_open` and `step_check` open a STEP file with its sidecar and
+bind every body and region, or refuse with the reason rather than guess, and FEM
+constraints can name faces by region. Alongside it: `mirrored` makes the opposite-hand
+version of any solid, imported STEP parts included; a FreeCAD workbench for the Addon
+Manager; a worked multi-agent assembly example; three modeling fixes (a second
+`through="wall"` pocket, a second `merge_assembly`, `check_shape` on a Body that is
+one solid); and a solver image that takes Ubuntu's security updates.
+It also fixes three faults that made FEM peak stress read low without saying so: a
+probe on a curved face missed most of its nodes, mesh refinement now actually
+remeshes, and results warn when the mesh is too coarse at the peak.
 
 ### Added
 
@@ -126,9 +150,9 @@ separately, so this file is the source and the release page is the copy.
   `ankusdrive_analysis`, together with the materials and standards corpora.
   `ankusdrive.analysis.X` and `ankusdrive.sheetmetal` still work and are the same
   module objects as the new ones, and no tool changed. `ankusdrive` now depends on
-  `ankusdrive-analysis` at an exact version, which is not on PyPI yet: from a clone,
-  install both with `pip install -e packages/ankusdrive-analysis -e .`. The next
-  release publishes it first, with `scripts/prepare_release.py X.Y.Z --analysis A.B.C`. (#573)
+  `ankusdrive-analysis` at an exact version, 0.1.0 for this release, which `pip`
+  installs from PyPI. From a clone, install both with
+  `pip install -e packages/ankusdrive-analysis -e .`. (#573)
 - The PyPI, MCP registry, Smithery and Claude Desktop bundle listings now give
   [www.ankusdrive.com](https://www.ankusdrive.com) as the project homepage, and the
   README links to it. (#561)
@@ -1401,7 +1425,8 @@ Before the first tag, in April 2026: the initial CLI and MCP scaffold over FreeC
 1.1.1, and Phase 2 — the full core mechanical-design surface, roughly 72 MCP tools.
 Those commits are in the git history rather than in this file.
 
-[Unreleased]: https://github.com/gchen19/AnkusDrive/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/gchen19/AnkusDrive/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/gchen19/AnkusDrive/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/gchen19/AnkusDrive/compare/v0.5.7...v0.6.0
 [0.5.7]: https://github.com/gchen19/AnkusDrive/compare/v0.5.6...v0.5.7
 [0.5.6]: https://github.com/gchen19/AnkusDrive/compare/v0.5.5...v0.5.6
