@@ -1566,6 +1566,62 @@ def test_fem_mesh_local_refinement():
         print(f"    nodes: {baseline_nodes} -> {region['nodes']} -> {finer['nodes']}")
 
 
+# Hands Gmsh a file it can't read, so that Gmsh itself fails: FAIL to start, else restore.
+_BREAK_GMSH = """
+from femmesh.gmshtools import GmshTools
+if FAIL:
+    GmshTools._real_prepare = GmshTools.prepare
+    def prepare(self):
+        self._real_prepare()
+        with open(self.temp_file_geo, "w", encoding="utf-8") as f:
+            f.write("this is not a geo file;\\n")
+    GmshTools.prepare = prepare
+else:
+    GmshTools.prepare = GmshTools._real_prepare
+"""
+
+
+def test_failed_meshing_is_an_error():
+    """When Gmsh fails, fem_mesh and fem_mesh_refinement must raise and say what it said,
+    and a failed refinement must leave the mesh, its floor and its regions as they were.
+    FreeCAD keeps the old mesh and says nothing, so both used to report success."""
+    with Worker() as w:
+        w.call("new_document", name="meshfail")
+        box = w.call("add_primitive", kind="box", w=40, d=20, h=20)["handle"]
+        an = w.call("fem_new_analysis", name="A")["handle"]
+        face = [{"handle": box, "face": "Face2"}]
+        mesh = w.call("fem_mesh", analysis=an, body=box, char_length=10)
+        first = w.call("fem_mesh_refinement", mesh=mesh["handle"], refs=face, char_length=4)
+
+        def state():
+            r = w.call("run_script", auto_register=False, code=(
+                "import FreeCAD as App\n"
+                "objs = App.ActiveDocument.Objects\n"
+                "m = [o for o in objs if hasattr(o, 'MeshRegionList')]\n"
+                "__result__ = [[o.Name for o in objs], [[o.FemMesh.NodeCount, o.FemMesh.TetraCount,"
+                " o.CharacteristicLengthMin.Value, [[r.Name, r.CharacteristicLength.Value,"
+                " str([(x.Name, s) for x, s in r.References])] for r in o.MeshRegionList]] for o in m]]"))
+            return r.get("result", r) if isinstance(r, dict) else r
+
+        before = state()
+        assert before[1][0][0] == first["nodes"], (before, first)
+        w.call("run_script", auto_register=False, code="FAIL = True\n" + _BREAK_GMSH)
+        for tool, args in (
+                ("fem_mesh_refinement", {"mesh": mesh["handle"], "refs": face, "char_length": 0.5}),
+                ("fem_mesh", {"analysis": an, "body": box, "char_length": 5})):
+            try:
+                got = w.call(tool, **args)
+            except WorkerError as e:
+                assert "Gmsh made no volume mesh" in str(e), str(e)
+                print(f"    {tool}: {str(e)[:150]}")
+            else:
+                raise AssertionError(f"{tool} reported success on a failed mesh: {got}")
+            assert state() == before, (tool, before, state())
+        w.call("run_script", auto_register=False, code="FAIL = False\n" + _BREAK_GMSH)
+        again = w.call("fem_mesh_refinement", mesh=mesh["handle"], refs=face, char_length=2)
+        assert again["nodes"] > first["nodes"], (first, again)
+
+
 def test_fem_peak_stress_at_a_hole():
     """A plate with a hole in tension: Kt is 2.51 on the net section (Peterson, d/w = 0.2),
     so the peak is 125.5 MPa. A coarse mesh must say its peak is not to be trusted; after

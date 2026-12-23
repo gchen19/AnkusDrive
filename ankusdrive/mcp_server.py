@@ -3750,8 +3750,9 @@ def fem_mesh_refinement(
     refs: list of {handle, face|edge|tag} dicts identifying the elements
     (faces/edges) to refine on.
     char_length: characteristic element length (mm) on those elements;
-    should be smaller than the global mesh setting to actually refine.
-    Solve again afterwards. Returns {handle, name, nodes, tets, char_length}.
+    should be smaller than the global mesh setting to actually refine. Below the
+    mesh's min_length it lowers that floor for the whole part.
+    Solve again afterwards. An error leaves the mesh as it was. Returns {handle, name, nodes, tets, char_length}.
     """
     return _call(
         "fem_mesh_refinement",
