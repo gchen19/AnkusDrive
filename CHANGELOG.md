@@ -99,6 +99,11 @@ separately, so this file is the source and the release page is the copy.
 
 ### Changed
 
+- `mirrored` makes the opposite-hand version of any solid, imported STEP parts and
+  whole Bodies included, as a new solid that leaves the source as it is. It used to
+  take only a PartDesign feature inside a Body, and no other tool could reflect a
+  part. `offset` moves a named plane, so `plane="YZ", offset=40` mirrors about X = 40.
+  Mirroring a feature inside a Body is unchanged. (#603)
 - The 43 hand calculations and manufacturing checks that need no geometry are now
   written once, in `ankusdrive-analysis` (`ankusdrive_analysis/mcp_tools.py`).
   `ankusdrive mcp` registers them from there and still runs each through its FreeCAD

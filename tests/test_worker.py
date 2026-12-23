@@ -932,6 +932,99 @@ def test_mirrored_half():
         )
 
 
+def test_mirrored_solid():
+    """The opposite-hand version of an imported STEP part: a true reflection (a turn would
+    keep the hand), valid, on the right side of the plane, and still right after a STEP
+    round trip. Also a whole Body, each kind of plane, and the refusals."""
+    import os
+    import tempfile
+    # Boxes of 20x10x6, 4x10x9 and 4x3x5 on a corner: no plane or turn maps it to itself.
+    parts = [((0, 0, 0), (20, 10, 6)), ((0, 0, 6), (4, 10, 9)), ((4, 0, 6), (4, 3, 5))]
+    volume = sum(x * y * z for _, (x, y, z) in parts)
+
+    def corner_code(at):
+        return ("import Part\nimport FreeCAD as App\ns = None\n"
+                f"for (o, d) in {parts!r}:\n"
+                "    b = Part.makeBox(*d, App.Vector(*o))\n"
+                "    s = b if s is None else s.fuse(b)\n"
+                f"s = s.removeSplitter()\n{at}\n")
+
+    def expect(w, handle, axis, about, label):
+        """The reflected solid must equal the reflected boxes, built without mirror()."""
+        chk = w.call("check_shape", handle=handle)
+        assert chk["valid"] and chk["solids"] == 1 and chk["watertight_solid"], (label, chk)
+        assert abs(chk["volume_mm3"] - volume) < 1e-6, (label, chk)
+        ref = None
+        for o, d in parts:
+            o = list(o)
+            o[axis] = 2 * about - o[axis] - d[axis]
+            h = w.call("add_primitive", kind="box", w=d[0], d=d[1], h=d[2])["handle"]
+            w.call("transform", handle=h, translate=o)
+            ref = h if ref is None else w.call("boolean_op", op="fuse", base=ref, tool=h)["handle"]
+        common = w.call("boolean_op", op="common", base=handle, tool=ref)
+        assert abs(common["volume"] - volume) < 1e-6, (label, common["volume"], volume)
+
+    def refused(w, words, **kw):
+        try:
+            w.call("mirrored", **kw)
+        except WorkerError as e:
+            assert words in str(e), (kw, str(e))
+        else:
+            raise AssertionError(f"expected a refusal for {kw}")
+
+    with tempfile.TemporaryDirectory() as tmp, Worker() as w:
+        step, back = os.path.join(tmp, "corner.step"), os.path.join(tmp, "back.step")
+        w.call("new_document", name="writer")
+        w.call("run_script", code=corner_code(f"s.exportStep({step!r})"), auto_register=False)
+
+        def imported(path):
+            doc = w.call("open_document", path=path)
+            name = next(o["name"] for o in doc["objects"] if o["type"] == "Part::Feature")
+            return w.call("register_handle", object=name)["handle"]
+
+        src = imported(step)
+        for plane, axis in (("YZ", 0), ("XZ", 1), ("XY", 2)):
+            r = w.call("mirrored", feature=src, plane=plane, offset=40)
+            assert abs(r["volume"] - volume) < 1e-6, r
+            expect(w, r["handle"], axis, 40, plane)
+        expect(w, w.call("mirrored", feature=src)["handle"], 0, 0, "default plane")
+        assert abs(w.call("check_shape", handle=src)["volume_mm3"] - volume) < 1e-6
+
+        # about its own end face at x = 20
+        end = next(f for f in w.call("list_faces", handle=src)
+                   if f["kind"] == "planar" and abs(f["centroid"][0] - 20) < 1e-6)
+        r = w.call("mirrored", feature=src, plane={"handle": src, "face": end["tag"]})
+        expect(w, r["handle"], 0, 20, "a face")
+
+        # a datum plane, and a feature that lives in a Body still goes the PartDesign way
+        body = w.call("make_body", name="Holder")["handle"]
+        datum = w.call("make_datum_plane", body=body, base="YZ", offset=40)["handle"]
+        expect(w, w.call("mirrored", feature=src, plane=datum)["handle"], 0, 40, "a datum plane")
+
+        out = w.call("mirrored", feature=src, plane="YZ", offset=40)
+        w.call("export_shape", object=out["name"], path=back)
+        expect(w, imported(back), 0, 40, "after a STEP round trip")
+
+        w.call("new_document", name="bodies")
+        cube = _build_pad_cube(w, side=20.0, height=10.0)
+        r = w.call("mirrored", feature=cube["body"], plane="YZ", offset=30)
+        bb = w.call("bounding_box", handle=r["handle"])
+        assert abs(r["volume"] - 4000.0) < 1e-6 and abs(bb["min"][0] - 40) < 1e-6, (r, bb)
+
+        refused(w, "make_datum_plane", feature=cube["pad"], plane="YZ", offset=5)
+        cyl = w.call("add_primitive", kind="cylinder", r=5, h=10)["handle"]
+        side = next(f for f in w.call("list_faces", handle=cyl) if f["kind"] == "cylindrical")
+        refused(w, "not planar", feature=cyl, plane={"handle": cyl, "face": side["tag"]})
+        refused(w, "not a datum plane", feature=cyl, plane=cube["pad"])
+        refused(w, "offset goes with", feature=cyl, plane={"handle": cyl, "face": "Face2"}, offset=5)
+        try:
+            w.call("scale_shape", handle=cyl, factor=[-1, 1, 1])
+        except WorkerError as e:
+            assert "mirrored" in str(e), str(e)
+        else:
+            raise AssertionError("a negative scale factor must be refused")
+
+
 def test_tag_survives_linear_pattern():
     """Tag a face on the original feature, apply a linear pattern, confirm the
     tag still resolves on the original feature handle (not on the pattern)."""
@@ -3986,6 +4079,7 @@ def _producer_specs(font=None):
         ("chamfer_edges", "chamfer_edges", _ws_chamfer),
         ("shell_solid", "shell_solid", _ws_shell),
         ("scale_shape", "scale_shape", lambda w: w.call("scale_shape", handle=_ws_box(w), factor=2.0)["handle"]),
+        ("mirrored", "mirrored_solid", lambda w: w.call("mirrored", feature=_ws_box(w), plane="YZ", offset=40)["handle"]),
         ("copy_shape", "copy_shape", lambda w: w.call("copy_shape", handle=_ws_box(w), placement=[50, 0, 0])["handle"]),
         ("boolean_op", "boolean_cut", _ws_bool_cut),
         ("boolean_op", "boolean_fuse", _ws_bool_fuse),

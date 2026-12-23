@@ -1767,7 +1767,8 @@ def _h_scale_shape(p):
                 f"factor must be a number or [sx, sy, sz], got {factor!r}")
         sx, sy, sz = (float(factor[0]), float(factor[1]), float(factor[2]))
     if sx <= 0 or sy <= 0 or sz <= 0:
-        raise ValueError(f"scale factors must be > 0, got [{sx}, {sy}, {sz}]")
+        raise ValueError(f"scale factors must be > 0, got [{sx}, {sy}, {sz}]; "
+                         "to reflect a part, use mirrored")
 
     center = p.get("center")
     m = App.Matrix()
@@ -5137,12 +5138,60 @@ def _h_polar_pattern(p):
     return {"handle": h, "name": pp.Name, "volume": pp.Shape.Volume}
 
 
+def _mirror_solid(doc, p, offset):
+    """The `mirrored` tool for a shape that is not a feature in a Body."""
+    _obj, shape = _shape_of(p["feature"])
+    if not shape.Solids:
+        raise ValueError(f"mirrored needs a solid; {p['feature']!r} has none")
+    base, normal = _mirror_plane_geometry(p.get("plane", "YZ"), offset)
+    out = doc.addObject("Part::Feature", p.get("name", "Mirrored"))
+    out.Shape = shape.mirror(base, normal)
+    doc.recompute()
+    return {"handle": _register("mirrored", out), "name": out.Name,
+            "volume": out.Shape.Volume}
+
+
+def _mirror_plane_geometry(ref, offset):
+    """(point, normal) of a `mirrored` plane reference, for a shape outside any Body."""
+    if isinstance(ref, str) and ref.upper() in ("XY", "XZ", "YZ"):
+        normal = App.Vector(*{"YZ": (1, 0, 0), "XZ": (0, 1, 0), "XY": (0, 0, 1)}[ref.upper()])
+        return normal * offset, normal
+    if offset:
+        raise ValueError("offset goes with 'XY', 'XZ' or 'YZ', not with a plane handle or face")
+    if isinstance(ref, str):
+        plane = _resolve(ref)
+        if not (plane.isDerivedFrom("PartDesign::Plane") or plane.isDerivedFrom("App::Plane")):
+            raise ValueError(f"{ref!r} is not a datum plane; for a face pass {{handle, face}}")
+        pl = plane.getGlobalPlacement()
+        return pl.Base, pl.Rotation.multVec(App.Vector(0, 0, 1))
+    if isinstance(ref, dict):
+        obj, (index,) = _resolve_mirror_plane_ref(None, ref)
+        surface = obj.Shape.getElement(index).Surface
+        if not isinstance(surface, Part.Plane):
+            raise ValueError(f"mirror face {index} is not planar")
+        return surface.Position, surface.Axis
+    raise ValueError(f"unrecognized mirror plane ref: {ref!r}")
+
+
 @handler("mirrored")
 def _h_mirrored(p):
     """Mirror a feature across a plane. feature: handle. plane: 'XY'|'XZ'|'YZ',
-    a datum-plane handle, or {handle, face: tag|'FaceN'}."""
+    a datum-plane handle, or {handle, face: tag|'FaceN'}.
+
+    A feature inside a Body gets a PartDesign::Mirrored, which adds the reflection to
+    the Body. Anything else with a solid (an imported part, a primitive, a boolean, a
+    whole Body) is reflected into a new Part::Feature that holds the reflection alone,
+    the opposite-hand part; the source is untouched. offset (mm, solids only) moves a
+    named plane along its axis: 'YZ' with offset 40 is the plane X = 40."""
     doc = _active_doc()
     feature = _resolve(p["feature"])
+    offset = float(p.get("offset") or 0.0)
+    if not any(o.isDerivedFrom("PartDesign::Body") and feature in o.Group
+               for o in doc.Objects):
+        return _mirror_solid(doc, p, offset)
+    if offset:
+        raise ValueError("offset applies to mirroring a whole solid; for a feature in a "
+                         "Body, pass a make_datum_plane handle as the plane")
     body = _body_of(feature)
     mr = doc.addObject("PartDesign::Mirrored", p.get("name", "Mirrored"))
     body.addObject(mr)
