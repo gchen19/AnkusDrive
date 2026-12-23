@@ -93,6 +93,17 @@ def test_import_keeps_structure(w, tmp):
     _check("format, size and read time reported",
            imp["format"] == ".step" and imp["size"] == os.path.getsize(path)
            and imp["seconds"] >= 0)
+    handles = [o.get("handle") for o in doc["objects"]]
+    _check("every listed object has its own handle", all(handles)
+           and len(set(handles)) == len(handles), str(doc["objects"]))
+    plate = next(o for o in doc["objects"] if o["label"] == "Plate")
+    vol = w.call("check_shape", handle=plate["handle"])["volume_mm3"]
+    _check("a part's handle works without register_handle", abs(vol - 24000.0) < 1e-6, str(vol))
+    byname = {o["name"]: o["handle"] for o in doc["objects"]}
+    _check("a root has the handle it is listed with",
+           all(r["handle"] == byname[r["name"]] for r in imp["roots"]), str(imp["roots"]))
+    _check("and it works in the assembly tools", len(w.call(
+           "interference_check", assembly=imp["roots"][0]["handle"])) == 1)
     capped = w.call("open_document", path=path, max_objects=2)
     _check("a capped listing says it is truncated, and still counts everything",
            len(capped["objects"]) == 2 and capped.get("objects_truncated")
@@ -129,7 +140,10 @@ def test_placements_apply_once(w, doc, path):
     again = w.call("open_document", path=saved)
     _check("a saved import remembers where it came from",
            again.get("imported_from") == "rack.step", str(again)[:200])
-    root = w.call("register_handle", object=doc["imported"]["roots"][0]["name"])
+    root = next(o for o in again["objects"] if o["name"] == doc["imported"]["roots"][0]["name"])
+    _check("a reopened .FCStd lists handles, but none for origin axes and planes",
+           all(("handle" in o) != (o["type"] in ("App::Origin", "App::Line", "App::Plane", "App::Point"))
+               for o in again["objects"]), str(again["objects"])[:300])
     rows2 = {r["part"]: r["count"]
              for r in w.call("bom_extract", assembly=root["handle"])}
     _check("and its BOM is still grouped by geometry", rows2 == rows,

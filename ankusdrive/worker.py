@@ -3533,8 +3533,8 @@ def _import_interchange(path, ext, p):
 
     A real assembly holds thousands of objects, so the listing is capped at
     `max_objects` (leaf parts and assemblies first, datum clutter never) and the
-    rest is summarised in `imported`: counts by type, the root objects to register
-    a handle on, and how long the read took."""
+    rest is summarised in `imported`: counts by type, the root objects, and how long
+    the read took. Every object listed comes with a handle."""
     import time
     if not os.path.isfile(path):
         raise FileNotFoundError(f"open_document: no such file {path!r}")
@@ -3579,10 +3579,13 @@ def _import_interchange(path, ext, p):
     # assemblies first, then leaves: a truncated listing still shows the structure
     ordered = [o for o in objs if o.TypeId == "App::Part"] + \
         [o for o in objs if o.TypeId != "App::Part"]
+    # One handle per object: a root is usually in the listing too, under the same one.
+    listed = {o.Name: {"name": o.Name, "type": o.TypeId, "label": o.Label,
+                       "handle": _register("obj", o)}
+              for o in ordered[:limit] + [r for r in roots[:limit] if r not in ordered[:limit]]}
     out = {
         "doc": doc.Name,
-        "objects": [{"name": o.Name, "type": o.TypeId, "label": o.Label}
-                    for o in ordered[:limit]],
+        "objects": [listed[o.Name] for o in ordered[:limit]],
         "imported": {
             "format": ext, "size": os.path.getsize(path),
             "seconds": round(seconds, 2),
@@ -3590,8 +3593,7 @@ def _import_interchange(path, ext, p):
             "parts": len(shaped),
             "solids": sum(len(o.Shape.Solids) for o in shaped),
             "assemblies": counts.get("App::Part", 0),
-            "roots": [{"name": o.Name, "type": o.TypeId, "label": o.Label}
-                      for o in roots[:limit]],
+            "roots": [listed[o.Name] for o in roots[:limit]],
         },
     }
     if len(ordered) > limit:
@@ -3605,9 +3607,10 @@ def _h_open_document(p):
 
     A .FCStd opens natively. An interchange file is imported with its assembly
     structure kept (see _import_interchange) and the reply gains an `imported`
-    block; register_handle on a root (or any listed object) brings it into the
-    tool surface. Anything else is refused by name rather than left to FreeCAD's
-    bare "Invalid project file ... iostream error"."""
+    block. Every listed object comes with a handle, except an origin's axes and planes
+    in a .FCStd; register_handle reaches those, and what a capped listing left out.
+    Any other file is refused by name rather than left to FreeCAD's bare "Invalid
+    project file ... iostream error"."""
     path = p["path"]
     ext = os.path.splitext(path)[1].lower()
     if ext in _IMPORT_EXT:
@@ -3622,7 +3625,10 @@ def _h_open_document(p):
     App.setActiveDocument(doc.Name)
     out = {
         "doc": doc.Name,
-        "objects": [{"name": o.Name, "type": o.TypeId} for o in doc.Objects],
+        "objects": [{"name": o.Name, "type": o.TypeId}
+                    if o.TypeId in _IMPORT_DATUM_TYPES else
+                    {"name": o.Name, "type": o.TypeId, "handle": _register("obj", o)}
+                    for o in doc.Objects],
     }
     source = dict(doc.Meta).get(_IMPORTED_META_KEY)
     if source:

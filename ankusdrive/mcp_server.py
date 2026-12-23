@@ -532,9 +532,10 @@ def new_document(name: str = "part") -> dict:
 @mcp.tool()
 def open_document(path: str, max_objects: int = 200) -> dict:
     """Open a .FCStd, or IMPORT a STEP/IGES/BREP file as a new document; make it
-    active. Returns {doc, objects}. An import keeps the assembly tree, adds
-    `imported` {counts, parts, solids, roots} and caps `objects` at max_objects;
-    register_handle a root to use the assembly tools."""
+    active. Returns {doc, objects: [{name, type, handle}]}; other tools take the
+    handle, not the name. An import keeps the assembly tree, adds `imported` {counts,
+    parts, solids, roots} and caps `objects` at max_objects; a root's handle works in
+    the assembly tools."""
     if os.path.splitext(path)[1].lower() in (".step", ".stp", ".iges", ".igs",
                                              ".brep", ".brp"):
         # OCC's STEP translator is single-threaded and superlinear: 4 MB reads in
@@ -2196,9 +2197,8 @@ def run_script(code: str, auto_register: bool = True) -> Any:
 @mcp.tool()
 def register_handle(object: str, prefix: str = "manual") -> dict:
     """Register an existing FreeCAD object into the AnkusDrive handle table.
-    Use after run_script (when auto_register=False) or after open_document to
-    bring objects into the handle ecosystem so subsequent tool calls accept
-    them via handle.
+    Use after run_script (when auto_register=False), or for an object that
+    open_document did not list, so later tool calls accept it.
 
     object: the FreeCAD object's .Name (e.g. 'Helix001', 'Cut').
     prefix: handle prefix (default 'manual'). Each call returns a fresh handle;

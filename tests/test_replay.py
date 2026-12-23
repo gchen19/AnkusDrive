@@ -530,6 +530,20 @@ def test_step_open_lists_the_sidecars_step_file():
     assert "/Users" not in out["script"], out["script"]
 
 
+def test_a_handle_from_open_documents_list_is_linked():
+    """A handle open_document gave is read from the replay's own reply, never copied as the
+    recorded text: handle counters drift. An object nothing used adds no line."""
+    objs = [{"name": n, "type": "Part::Feature", "handle": h}
+            for n, h in (("Plate", "obj_7"), ("Peg", "obj_8"))]
+    out = R.export([
+        E(1, "open_document", {"path": "/w/rack.step"},
+          {"doc": "rack", "objects": objs, "imported": {"roots": [objs[1]]}}),
+        E(2, "copy_shape", {"handle": "obj_8"}, {"handle": "copy_1", "volume": 1000.0})])
+    body = _body(out)
+    assert "obj_7" not in body, body
+    assert "['objects'][1]['handle']" in body and "'obj_8'" not in body, body
+
+
 def _tests():
     g = globals()
     out = [(n, g[n]) for n in sorted(g) if n.startswith("test_") and callable(g[n])]
