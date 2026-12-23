@@ -38,10 +38,11 @@ A new sidecar format, `ankusdrive.sidecar/1`, carries what STEP leaves out (mate
 per body, named face regions, loads, constraints, requirements) and is locked to its
 STEP file by hash. `step_open` and `step_check` open a STEP file with its sidecar and
 bind every body and region, or refuse with the reason rather than guess, and FEM
-constraints can name faces by region. Alongside it: a FreeCAD workbench for the Addon
-Manager, a worked multi-agent assembly example, three modeling fixes (a second
+constraints can name faces by region. Alongside it: `mirrored` makes the opposite-hand
+version of any solid, imported STEP parts included; a FreeCAD workbench for the Addon
+Manager; a worked multi-agent assembly example; three modeling fixes (a second
 `through="wall"` pocket, a second `merge_assembly`, `check_shape` on a Body that is
-one solid), and a solver image that takes Ubuntu's security updates.
+one solid); and a solver image that takes Ubuntu's security updates.
 
 ### Added
 
