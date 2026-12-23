@@ -133,6 +133,10 @@ separately, so this file is the source and the release page is the copy.
 
 ### Fixed
 
+- `step_open`, given a STEP file that has no sidecar, now says to use `open_document`,
+  in its description and in a `hint` on every sidecar refusal. It used to answer with
+  JSON and schema errors only, and in the A/B panel's pilot agents took those as
+  instructions and wrote sidecars by hand. (#602)
 - **The heavy image's real setuptools is patched, and the `optics_gpl` extra no
   longer holds setuptools back.** The driver venv, FreeCAD's Python and Blender's
   Python shipped setuptools 80.x, with CVE-2026-59890 and GHSA-xmj3-9gf7-h52w; all
