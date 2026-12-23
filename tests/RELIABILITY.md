@@ -322,7 +322,9 @@ negative-control. Multi-trial (pass *rate*, not pass/fail) × multi-model
 
 ### Scenario panel — harder parts on the real tool surface (`tests/test_reliability_scenarios.py`)
 
-**Built December 2026 (review item 9); no paid run yet, so no baseline.** Layer D
+**Built December 2026 (review item 9).** The first paid run, on 2026-12-07, passed
+29 of 30 on Haiku 5.5 (96.7%), and that is its baseline in
+`tests/paid_eval_baseline.json`. Layer D
 sits at 100% because it is too easy: four simple parts and a hand-written list of
 nine tools dispatched straight to the worker, so a change to the server's own tool
 descriptions, schemas or errors never reaches it. The scenario panel asks for six
@@ -367,8 +369,15 @@ are unchanged: a paid run takes it only when `SCENARIOS=step_in_bracket_fem` nam
   so a run the spend cap stops keeps what it paid for.
 - **In the scheduled workflow** it is the `scenarios` suite, run in the reliability
   job after Layer D. It is **opt-in**: `all` leaves it out, so the weekly bill is
-  unchanged until it is named in `suites` on a dispatch. Once a calibration run has
-  set its baseline, add it to `all` to run it weekly.
+  unchanged until it is named in `suites` on a dispatch. Its baseline is set, so it
+  can be added to `all` to run weekly.
+
+### A/B panel — does AnkusDrive help at all? (`tests/ab_panel/`)
+
+Everything above gives the agent AnkusDrive, so it shows Claude can use the tools, not
+that they help. The A/B panel gives the same tasks to the same agent with and without
+AnkusDrive and grades the exported files without calling it. See
+[`tests/ab_panel/README.md`](ab_panel/README.md).
 
 ---
 

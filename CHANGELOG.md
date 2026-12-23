@@ -45,6 +45,11 @@ one solid), and a solver image that takes Ubuntu's security updates.
 
 ### Added
 
+- An A/B panel, `tests/ab_panel/`: 26 CAD and analysis tasks for the same agent with
+  and without AnkusDrive, graded from the exported files by CadQuery rather than by
+  AnkusDrive's own tools. The runner gives each trial a container that can reach only
+  the Claude API, and a spend cap is required. The grader's self-test runs in CI.
+  (#601)
 - The release workflows publish `ankusdrive-analysis` before `ankusdrive`. It gets
   its own `analysis-vA.B.C` tags and its own MCP Registry listing,
   `io.github.gchen19/ankusdrive-analysis`, from `packages/ankusdrive-analysis/server.json`.
@@ -114,6 +119,11 @@ one solid), and a solver image that takes Ubuntu's security updates.
 
 ### Changed
 
+- `mirrored` makes the opposite-hand version of any solid, imported STEP parts and
+  whole Bodies included, as a new solid that leaves the source as it is. It used to
+  take only a PartDesign feature inside a Body, and no other tool could reflect a
+  part. `offset` moves a named plane, so `plane="YZ", offset=40` mirrors about X = 40.
+  Mirroring a feature inside a Body is unchanged. (#603)
 - The 43 hand calculations and manufacturing checks that need no geometry are now
   written once, in `ankusdrive-analysis` (`ankusdrive_analysis/mcp_tools.py`).
   `ankusdrive mcp` registers them from there and still runs each through its FreeCAD
@@ -148,6 +158,10 @@ one solid), and a solver image that takes Ubuntu's security updates.
 
 ### Fixed
 
+- `step_open`, given a STEP file that has no sidecar, now says to use `open_document`,
+  in its description and in a `hint` on every sidecar refusal. It used to answer with
+  JSON and schema errors only, and in the A/B panel's pilot agents took those as
+  instructions and wrote sidecars by hand. (#602)
 - **The heavy image's real setuptools is patched, and the `optics_gpl` extra no
   longer holds setuptools back.** The driver venv, FreeCAD's Python and Blender's
   Python shipped setuptools 80.x, with CVE-2026-59890 and GHSA-xmj3-9gf7-h52w; all

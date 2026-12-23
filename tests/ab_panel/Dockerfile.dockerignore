@@ -1,0 +1,14 @@
+# Allow-list: only what the images COPY or mount. The panel's answers must stay out.
+*
+!pyproject.toml
+!README.md
+!LICENSE
+!NOTICE
+!TRADEMARKS.md
+!MANIFEST.in
+!MIGRATION.md
+!ankusdrive/**
+!scripts/**
+!packages/ankusdrive-analysis/**
+**/__pycache__
+**/*.pyc

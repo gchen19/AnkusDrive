@@ -1767,7 +1767,8 @@ def _h_scale_shape(p):
                 f"factor must be a number or [sx, sy, sz], got {factor!r}")
         sx, sy, sz = (float(factor[0]), float(factor[1]), float(factor[2]))
     if sx <= 0 or sy <= 0 or sz <= 0:
-        raise ValueError(f"scale factors must be > 0, got [{sx}, {sy}, {sz}]")
+        raise ValueError(f"scale factors must be > 0, got [{sx}, {sy}, {sz}]; "
+                         "to reflect a part, use mirrored")
 
     center = p.get("center")
     m = App.Matrix()
@@ -3643,6 +3644,12 @@ def _h_open_document(p):
 # binding and a rolled-back call restores it (_state_snapshot).
 _sidecar_bindings = {}
 
+# Sent with every sidecar refusal. Without it, an agent holding a plain STEP file reads
+# the schema errors as instructions and writes a sidecar by hand, one error at a time.
+_NO_SIDECAR_HINT = (
+    "step_open needs a sidecar that came with the STEP file. If you only have a "
+    "STEP/IGES/BREP file, call open_document with its path; do not write a sidecar for it.")
+
 
 def _sidecar_doc_name(path):
     stem = os.path.basename(path)
@@ -3671,11 +3678,14 @@ def _h_step_open(p):
     from ankusdrive.analysis import sidecar as _sc
 
     path = os.path.abspath(os.path.expanduser(p["sidecar"]))
+    refused = {"ok": False, "stage": "sidecar", "sidecar": path, "hint": _NO_SIDECAR_HINT}
+    if os.path.splitext(path)[1].lower() in _IMPORT_EXT:
+        return {**refused, "problems": [{"path": "", "message":
+                f"{os.path.basename(path)} is a CAD file, not a sidecar"}]}
     try:
         doc_json = _sc.load(path)
     except _sc.SidecarError as e:
-        return {"ok": False, "stage": "sidecar", "sidecar": path,
-                "problems": e.problems}
+        return {**refused, "problems": e.problems}
     step = _sc.step_path(doc_json, path)
     check_step = bool(p.get("check_step", True))
     out = {"sidecar": path, "step_file": str(step), "step_checked": check_step}
@@ -5128,12 +5138,60 @@ def _h_polar_pattern(p):
     return {"handle": h, "name": pp.Name, "volume": pp.Shape.Volume}
 
 
+def _mirror_solid(doc, p, offset):
+    """The `mirrored` tool for a shape that is not a feature in a Body."""
+    _obj, shape = _shape_of(p["feature"])
+    if not shape.Solids:
+        raise ValueError(f"mirrored needs a solid; {p['feature']!r} has none")
+    base, normal = _mirror_plane_geometry(p.get("plane", "YZ"), offset)
+    out = doc.addObject("Part::Feature", p.get("name", "Mirrored"))
+    out.Shape = shape.mirror(base, normal)
+    doc.recompute()
+    return {"handle": _register("mirrored", out), "name": out.Name,
+            "volume": out.Shape.Volume}
+
+
+def _mirror_plane_geometry(ref, offset):
+    """(point, normal) of a `mirrored` plane reference, for a shape outside any Body."""
+    if isinstance(ref, str) and ref.upper() in ("XY", "XZ", "YZ"):
+        normal = App.Vector(*{"YZ": (1, 0, 0), "XZ": (0, 1, 0), "XY": (0, 0, 1)}[ref.upper()])
+        return normal * offset, normal
+    if offset:
+        raise ValueError("offset goes with 'XY', 'XZ' or 'YZ', not with a plane handle or face")
+    if isinstance(ref, str):
+        plane = _resolve(ref)
+        if not (plane.isDerivedFrom("PartDesign::Plane") or plane.isDerivedFrom("App::Plane")):
+            raise ValueError(f"{ref!r} is not a datum plane; for a face pass {{handle, face}}")
+        pl = plane.getGlobalPlacement()
+        return pl.Base, pl.Rotation.multVec(App.Vector(0, 0, 1))
+    if isinstance(ref, dict):
+        obj, (index,) = _resolve_mirror_plane_ref(None, ref)
+        surface = obj.Shape.getElement(index).Surface
+        if not isinstance(surface, Part.Plane):
+            raise ValueError(f"mirror face {index} is not planar")
+        return surface.Position, surface.Axis
+    raise ValueError(f"unrecognized mirror plane ref: {ref!r}")
+
+
 @handler("mirrored")
 def _h_mirrored(p):
     """Mirror a feature across a plane. feature: handle. plane: 'XY'|'XZ'|'YZ',
-    a datum-plane handle, or {handle, face: tag|'FaceN'}."""
+    a datum-plane handle, or {handle, face: tag|'FaceN'}.
+
+    A feature inside a Body gets a PartDesign::Mirrored, which adds the reflection to
+    the Body. Anything else with a solid (an imported part, a primitive, a boolean, a
+    whole Body) is reflected into a new Part::Feature that holds the reflection alone,
+    the opposite-hand part; the source is untouched. offset (mm, solids only) moves a
+    named plane along its axis: 'YZ' with offset 40 is the plane X = 40."""
     doc = _active_doc()
     feature = _resolve(p["feature"])
+    offset = float(p.get("offset") or 0.0)
+    if not any(o.isDerivedFrom("PartDesign::Body") and feature in o.Group
+               for o in doc.Objects):
+        return _mirror_solid(doc, p, offset)
+    if offset:
+        raise ValueError("offset applies to mirroring a whole solid; for a feature in a "
+                         "Body, pass a make_datum_plane handle as the plane")
     body = _body_of(feature)
     mr = doc.addObject("PartDesign::Mirrored", p.get("name", "Mirrored"))
     body.addObject(mr)

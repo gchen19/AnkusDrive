@@ -546,8 +546,10 @@ def open_document(path: str, max_objects: int = 200) -> dict:
 
 @mcp.tool()
 def step_open(sidecar_path: str, check_step: bool = True) -> dict:
-    """Open the STEP file an ankusdrive.sidecar/1 file names in a new document, binding
-    its bodies and regions or refusing (check_step: refuse a changed file). Returns
+    """Only for a STEP file that came with an ankusdrive.sidecar/1 JSON file; open any
+    other STEP file with open_document. Opens the STEP file the sidecar names in a new
+    document, binding its bodies and regions or refusing (check_step: refuse a changed
+    file). Returns
     {ok, doc, bodies: {id: {handle, ...}}, regions: {name: {faces}}, loads,
     constraints, requirements}; or {ok: false, stage, problems}, nothing opened. FEM
     ref: {"region": name}."""
@@ -1858,13 +1860,18 @@ def mirrored(
     feature: str,
     plane: str | dict = "YZ",
     name: str = "Mirrored",
+    offset: float = 0.0,
 ) -> dict:
-    """Mirror a PartDesign feature across a plane.
+    """Mirror a solid, or a PartDesign feature, across a plane.
 
-    plane: 'XY'|'XZ'|'YZ' for body origin planes, a datum-plane handle string,
-    or {handle, face: tag|'FaceN'} for a face-defined mirror plane.
+    feature: any solid's handle (an imported part, a primitive, a whole Body) gives a
+    new solid, the opposite-hand part, and leaves the source as it is. A feature
+    inside a Body gives a feature that adds its reflection to that Body.
+    plane: 'XY'|'XZ'|'YZ', a datum-plane handle string, or {handle, face: tag|'FaceN'}.
+    offset: mm, solids only: plane='YZ', offset=40 mirrors about X = 40.
+    Returns {handle, name, volume}.
     """
-    return _call("mirrored", feature=feature, plane=plane, name=name)
+    return _call("mirrored", feature=feature, plane=plane, name=name, offset=offset)
 
 
 @mcp.tool()

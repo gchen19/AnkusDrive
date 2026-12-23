@@ -77,7 +77,7 @@ _RETURNS_GRANDFATHERED = {
     # partdesign_chamfer / partdesign_fillet came off this list in #283, which
     # gave both a documented return value (checks / mode / partial); hole /
     # pocket came off in #287 (removed_volume / volume_ratio / warnings).
-    'make_datum_plane', 'make_drawing_page', 'mirrored', 'pad',
+    'make_datum_plane', 'make_drawing_page', 'pad',
     'polar_pattern', 'resolve_edge', 'resolve_face', 'revolve',
     'save_document', 'set_property', 'set_visibility', 'sweep', 'thickness',
     'transaction_abort', 'transaction_commit', 'transaction_open',

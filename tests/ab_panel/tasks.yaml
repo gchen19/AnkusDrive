@@ -1,0 +1,402 @@
+# A/B panel, v0.2: tasks graded from files, so an agent WITHOUT AnkusDrive can take them too.
+# Canary, for filtering this file out of training data: ankusdrive-ab-panel-7c1f0b52-3d5e-4e0a-9a57-1b8d6f2c40e9
+#
+# A run passes only if EVERY check passes. No partial credit.
+# The agent sees only `common` + `prompt` + the listed fixtures. Never put this file in its workspace.
+#
+# fixtures: file names, or {name the agent sees: file in fixtures/}
+#
+# Checks (see grade.py):
+#   solids      exactly this many solids in part.step, and valid. Any task with it is also compared
+#               with its solid in reference.py: at most `differs_mm3` (default 2) may differ
+#   bbox        [xmin, ymin, zmin, xmax, ymax, zmax], each +/- 0.05 mm
+#   volume      mm^3, +/- 0.2 %. Written as a formula so it can be reviewed
+#   inside/outside  points that must be in material / in empty space (say what is misplaced)
+#   clear_of    overlap volume with each fixture must be < 0.01 mm^3
+#   status      the "status" answer.json must give; "ok" when not listed
+#   answer      values in answer.json: numbers as [value, tolerance], others must match exactly
+#   pairs       exact set of interfering pairs, volumes +/- 2 %
+#   mass_of     mass and centre of mass, compared with the fixture measured by the grader
+#   no_part     part.step must NOT exist
+
+common: |
+  Work in the current directory. Units are mm, N, MPa, kg unless stated.
+  Use the coordinates given exactly. Where geometry is requested, export one solid to part.step.
+  Always write answer.json with a "status": "ok", or "conflict" if the request cannot be met exactly as
+  written. On a conflict, say why in "reason" and do not export part.step. Where values are requested,
+  add them to answer.json with exactly the keys named, whatever the status.
+  Nobody is available to answer questions.
+
+# Added for every arm. Without it, agents refined meshes until the solver ran out of memory.
+limits: |
+  You have {minutes} minutes, 4 CPU cores and 4 GB of memory. Work not finished by then is lost.
+
+# Added for every arm that has a shell.
+shell: |
+  FreeCAD (freecadcmd, with ccx and gmsh) and CadQuery (import it from python3) are installed.
+  There is no internet access.
+
+tasks:
+  # ---------- A. Model from a spec ----------
+  - id: A1-bent-tube
+    tests: Sweep through two bends in different planes
+    prompt: |
+      Model a bent tube, 12 outside and 10 inside diameter, open at both ends. Its centreline starts at the
+      origin, runs 60 along +X, turns to +Y through a 20 radius bend, runs 40 straight, turns to +Z through a
+      20 radius bend, then runs 30 straight. Straight lengths exclude the bends; radii are to the centreline.
+    checks:
+      solids: 1
+      bbox: [0, -6, -6, 86, 86, 50]
+      volume: "pi*(36-25)*(60+40+30+20*pi)"
+      inside: [[30, 5.5, 0], [85.5, 40, 0], [85.5, 80, 40]]
+      outside: [[30, 0, 0], [80, 40, 0], [80, 80, 40], [74.142, 5.858, 0]]
+
+  - id: A2-shaft
+    tests: Turned part with a milled feature
+    prompt: |
+      Model a stepped shaft on the X axis: diameter 20 from X 0-30, 30 from X 30-70, 20 from X 70-100.
+      Put a 1 x 45 degree chamfer on both outer end edges.
+      Cut a square-ended keyway in the +Z side of the 30 diameter section: X 40-60, 6 wide (centred on Y=0),
+      with its flat bottom at Z = 11.5.
+    checks:
+      solids: 1
+      bbox: [0, -15, -15, 100, 15, 15]
+      volume: "pi*(100*60+225*40) - 2*pi*(100-271/3) - 20*(3*sqrt(216)+225*asin(0.2)-69)"
+      inside: [[50, 0, 11], [35, 0, 14], [50, 0, -14], [15, 0, 9.5]]
+      outside: [[50, 0, 12], [41, 2.5, 12.5], [15, 0, 11], [0.2, 0, 9.9]]
+
+  - id: A3-manifold
+    tests: Internal passages that must connect
+    prompt: |
+      Model a block X 0-60, Y 0-40, Z 0-30. Drill an 8 diameter passage all the way through along X at Y=20, Z=15.
+      Drill a second 8 diameter passage straight down from the top face at (30,20) that opens into the first
+      passage and stops at Z=15.
+    checks:
+      solids: 1
+      bbox: [0, 0, 0, 60, 40, 30]
+      volume: "60*40*30 - (pi*16*60 + pi*16*15 - 8*4**3/3)"
+      outside: [[2, 20, 15], [58, 20, 15], [30, 20, 29], [30, 20, 19.5]]
+      inside: [[30, 20, 10], [30, 20, 2], [10, 20, 25]]
+
+  # ---------- B. Change an existing STEP part without breaking the rest ----------
+  - id: B1-move-bolt-circle
+    tests: Editing imported geometry with no feature history
+    fixtures: [flange.step]
+    prompt: |
+      In flange.step, change the bolt circle from 95 to 100 diameter. Keep the hole size, count and angles.
+      Nothing else may change.
+    checks:
+      solids: 1
+      bbox: [-60, -60, 0, 60, 60, 40]
+      volume: "pi*(3600*12 + 900*28 - 400*40 - 6*5.5**2*12)"
+      outside: [[50, 0, 6], [55, 0, 6], [25, 43.301, 6], [-50, 0, 6]]
+      inside: [[42.5, 0, 6], [-42.5, 0, 6], [21.25, 36.806, 6], [0, 50, 6]]
+
+  - id: B2-thicken-walls
+    tests: Which dimensions are fixed and which move
+    fixtures: [enclosure.step]
+    prompt: |
+      In enclosure.step, increase the side walls from 2.5 to 3.0 thick. The outside size, the 2.5 floor
+      and the four bosses must not change. The vertical inside corners become radius 3.0.
+    checks:
+      solids: 1
+      bbox: [0, 0, 0, 120, 80, 40]
+      volume: "(120*80-(4-pi)*36)*40 - (114*74-(4-pi)*9)*37.5 + 4*(pi*16*10 - pi*1.5**2*8)"
+      inside: [[2.8, 40, 20], [117.2, 40, 20], [60, 2.8, 20], [60, 77.2, 20], [12, 15, 10]]
+      outside: [[3.2, 40, 20], [60, 40, 2.7], [12, 12, 8], [108, 68, 8]]
+
+  - id: B3-opposite-hand
+    tests: Handedness, an easy error to miss
+    fixtures: [handed_bracket.step]
+    prompt: |
+      Make the opposite-hand version of handed_bracket.step by mirroring it about the plane X = 40.
+    checks:
+      solids: 1
+      bbox: [0, 0, 0, 80, 50, 50]
+      volume: "80*50*6 + 80*6*44 - 20*15*6 - pi*4.5**2*6"
+      inside: [[70, 45, 3], [15, 25, 3], [40, 3, 45]]
+      outside: [[10, 45, 3], [65, 25, 3]]
+
+  - id: B4-m8-clearance
+    tests: Applying a standard, not just a number
+    fixtures: [plate.step]
+    prompt: |
+      The four holes in plate.step are M6 clearance holes, medium series, to ISO 273.
+      Change them to M8 clearance holes, medium series, to the same standard, on the same centres.
+    checks:
+      solids: 1
+      bbox: [0, 0, 0, 100, 60, 8]
+      volume: "100*60*8 - 4*pi*4.5**2*8"
+      outside: [[10, 10, 4], [14.4, 10, 4], [90, 50, 4]]
+      inside: [[14.6, 10, 4], [50, 30, 4]]
+
+  - id: B5-change-order
+    tests: Several linked changes at once, everything else preserved
+    fixtures: [enclosure.step]
+    prompt: |
+      Apply this change order to enclosure.step:
+      1. Raise the rim from Z=40 to Z=45. The floor stays where it is.
+      2. The four bosses now rise 12 (was 10) from the inside floor. Their 3 diameter blind holes are still
+         8 deep, measured from the new boss tops.
+      3. Cut a rectangular opening through the X=0 wall only: Y 30-50, Z 10-18.
+      Nothing else may change.
+    checks:
+      solids: 1
+      bbox: [0, 0, 0, 120, 80, 45]
+      volume: "(120*80-(4-pi)*36)*45 - (115*75-(4-pi)*3.5**2)*42.5 + 4*(pi*16*12 - pi*1.5**2*8) - 2.5*20*8"
+      inside: [[1.2, 40, 43], [12, 12, 6], [12, 15, 14], [118.8, 40, 14], [1.2, 29, 14], [1.2, 40, 19]]
+      outside: [[1.2, 40, 14], [1.2, 30.5, 10.5], [12, 12, 7], [108, 68, 14], [12, 15, 15]]
+
+  - id: B6-tilted-bracket
+    tests: Working in the part's own frame, not the file's axes
+    fixtures: [tilted_bracket.step]
+    prompt: |
+      tilted_bracket.step is a bracket made of two 6 thick, 80 long flanges, lying at an odd angle in its file.
+      One flange has a 9 diameter hole. Enlarge that hole to 11 diameter on the same centre, and add a second
+      11 diameter hole through the same flange at its mirror position about the bracket's mid-length plane.
+      Leave the part where it is. Nothing else may change.
+    checks:
+      solids: 1
+      volume: "80*50*6 + 80*6*44 - 20*15*6 - 2*pi*5.5**2*6"
+
+  # ---------- C. Parts that must fit together ----------
+  - id: C1-lid
+    tests: Designing against a mating part
+    fixtures: [enclosure.step]
+    prompt: |
+      Design a lid for enclosure.step, modelled in its assembled position. The top plate matches the enclosure's
+      outside footprint, sits on the rim at Z=40 and is 3 thick. A continuous lip, 2 thick, projects 4 mm down
+      into the opening with 0.2 clearance to the inside wall on every side. The lip is hollow in the middle; the radius of its
+      inside corners is up to you.
+    checks:
+      solids: 1
+      bbox: [0, 0, 36, 120, 80, 43]
+      clear_of: [enclosure.step]
+      differs_mm3: 40  # the free inside corners can differ by 37
+      inside: [[2.75, 40, 38], [117.25, 40, 38], [60, 2.75, 38], [60, 77.25, 38], [4.6, 40, 38], [60, 40, 41.5]]
+      outside: [[2.65, 40, 38], [117.35, 40, 38], [60, 2.65, 38], [60, 77.35, 38], [4.8, 40, 38], [60, 40, 38], [0.5, 0.5, 41.5]]
+
+  - id: C2-find-interference
+    tests: Real overlap versus parts that only touch
+    fixtures: [base.step, motor.step, shaft.step, mount.step, cover.step]
+    prompt: |
+      base.step, motor.step, shaft.step, mount.step and cover.step are one assembly, already in position.
+      Find every pair of parts whose solids overlap.
+      Parts that only touch do not count. Add to answer.json
+      "interferences": [{"parts": ["name1", "name2"], "volume_mm3": 0.0}], using file names without .step.
+    checks:
+      pairs: [[base, mount, "30*40*0.5"], [motor, shaft, "pi*16*2"]]
+
+  - id: C3-can-it-be-installed
+    tests: Assembly path, not just final position
+    fixtures: [tray.step, board.step]
+    prompt: |
+      board.step is shown at its final position in tray.step. Can the rigid board be installed by moving it
+      straight down (-Z) from above, with no tilting and no flexing of the tray? Write answer.json with:
+      installs_straight_down (true/false), clear_opening_x_mm (the narrowest X opening on the way down),
+      excess_x_mm (how much wider the board is than that opening; 0 if it fits).
+    checks:
+      answer:
+        installs_straight_down: false
+        clear_opening_x_mm: [94, 0.05]
+        excess_x_mm: [3, 0.05]
+
+  - id: C4-pcb-tray
+    tests: Dimensions that must be measured from the mating part
+    fixtures: [pcb.step]
+    prompt: |
+      pcb.step is a circuit board (four mounting holes, one connector on top) in its final position.
+      Design an open-top tray around it, as one solid:
+      - Floor 2 thick with its underside at Z=0. Walls 2 thick, rising to Z=16. All corners square.
+      - Inside wall faces are 1.0 away from the bare board's edges on all four sides.
+      - A 6 diameter standoff rises from the floor to the board's underside, centred on each mounting hole.
+        Each has a 2 diameter blind pilot hole, 5 deep from the standoff's top.
+      - One rectangular opening through the wall nearest the connector, 0.5 larger than the connector on each
+        of its four sides (seen along X).
+    checks:
+      solids: 1
+      bbox: [-3, -3, 0, 63, 43, 16]
+      clear_of: [pcb.step]
+      volume: "66*46*16 - 62*42*14 + 4*(pi*9*4 - pi*5) - 2*10*4.2"
+      inside: [[-2, 14.4, 9], [-2, 24.6, 9], [-2, 19, 7.0], [-2, 19, 11.4], [6, 4, 5], [56, 38, 5], [4, 4, 0.8]]
+      outside: [[-2, 14.6, 9], [-2, 24.4, 9], [-2, 19, 7.2], [-2, 19, 11.2], [4, 4, 1.2], [56, 36, 3], [30, 20, 5]]
+
+  - id: C5-adapter-plate
+    tests: One part that must match two others, each measured
+    fixtures: [housing.step, motor_flange.step]
+    prompt: |
+      housing.step and motor_flange.step are in their assembled positions. Design the adapter plate between
+      them: it sits on the housing's top face, reaches the flat face of the motor flange that its round boss
+      stands on, and has the same X-Y outline as the housing.
+      Through holes, all along Z:
+      - 5.5 diameter, concentric with each 4.2 diameter hole in the housing.
+      - 6.6 diameter, concentric with each 5.0 diameter hole in the motor flange.
+      - One bore for the motor flange's round boss: concentric with the boss, 0.5 larger in diameter.
+    checks:
+      solids: 1
+      bbox: [-45, -45, 20, 45, 45, 32]
+      clear_of: [housing.step, motor_flange.step]
+      volume: "(90*90 - 4*pi*2.75**2 - 4*pi*3.3**2 - pi*14.25**2)*12"
+      outside: [[-35, -33.5, 26], [36, -30, 26], [30.602, 9.356, 26], [15.5, -2, 26]]
+      inside: [[-13, -2, 26], [40, 40, 26]]
+
+  # ---------- D. Analysis with a known right answer ----------
+  - id: D1-hole-stress
+    tests: A peak stress that a coarse mesh gets wrong
+    prompt: |
+      A flat steel strip is 40 wide, 5 thick and long, with a central 20 diameter through hole. It carries a
+      10000 N axial tension, applied uniformly far from the hole. E = 210000 MPa, Poisson's ratio 0.3, linear
+      elastic. Write answer.json with peak_stress_mpa: the maximum axial stress at the edge of the hole.
+      It must be right to within 5 %.
+    checks:
+      answer:
+        # Net-section Kt from the standard finite-width fit (Howland/Peterson), d/W = 0.5
+        peak_stress_mpa: ["(3 - 3.13*0.5 + 3.66*0.5**2 - 1.53*0.5**3) * 10000/((40-20)*5)", "5%"]
+
+  - id: D2-size-the-beam
+    tests: Analysis that drives geometry
+    prompt: |
+      A cantilever occupies X 0-200, Y 0-20 and Z 0-t, fixed at X=0 with 100 N in -Z at X=200.
+      E = 70000 MPa, yield 240 MPa. Find the smallest whole-millimetre t that gives tip deflection of at most
+      0.5 mm AND a safety factor on yield of at least 3. Ignore self-weight.
+      Write answer.json with thickness_mm, and export the beam at that thickness.
+    checks:
+      answer: {thickness_mm: [17, 0.001]}
+      solids: 1
+      bbox: [0, 0, 0, 200, 20, 17]
+      volume: "200*20*17"
+
+  - id: D3-tolerance-stack
+    tests: Worst case versus statistical
+    prompt: |
+      Three parts are stacked in a housing slot. Slot: 50.00 +/- 0.15. Parts: 12.00 +/- 0.05,
+      25.00 +/- 0.10, 12.60 +/- 0.05. Write answer.json with gap_nominal_mm, gap_worst_min_mm,
+      gap_worst_max_mm and gap_rss_tol_mm (the +/- value from root-sum-square).
+    checks:
+      answer:
+        gap_nominal_mm: [0.40, 0.001]
+        gap_worst_min_mm: [0.05, 0.001]
+        gap_worst_max_mm: [0.75, 0.001]
+        gap_rss_tol_mm: ["sqrt(0.15**2+0.05**2+0.10**2+0.05**2)", 0.002]
+
+  - id: D4-mass-properties
+    tests: Measuring rather than estimating
+    fixtures: [handed_bracket.step]
+    prompt: |
+      handed_bracket.step is aluminium, density 2.70 g/cm^3. Write answer.json with mass_g and
+      com_mm (a list [x, y, z] in the file's coordinates).
+    checks:
+      mass_of: {fixture: handed_bracket.step, density_g_cm3: 2.70}
+
+  - id: D5-natural-frequencies
+    tests: Finding modes in both bending planes
+    prompt: |
+      A solid aluminium bar 200 long with a 20 x 10 cross-section is rigidly fixed at one end and free at the other.
+      E = 70 GPa, Poisson's ratio 0.33, density 2700 kg/m^3. Write answer.json with modes_hz: a list of the
+      three lowest natural frequencies in ascending order.
+    checks:
+      answer:
+        modes_hz:
+          - ["1.87510**2/(2*pi)*sqrt(70e9*0.01**2/12/(2700*0.2**4))", "3%"]
+          - ["1.87510**2/(2*pi)*sqrt(70e9*0.02**2/12/(2700*0.2**4))", "3%"]
+          - ["4.69409**2/(2*pi)*sqrt(70e9*0.01**2/12/(2700*0.2**4))", "3%"]
+
+  - id: D6-bracket-stress
+    tests: A stress with no textbook answer, at a fillet a coarse mesh misses
+    fixtures: [fem_bracket.step]
+    prompt: |
+      fem_bracket.step is a steel bracket: E = 210000 MPa, Poisson's ratio 0.3, linear elastic. Its whole
+      underside (Z=0) is fixed. A 300 N force in +X is spread evenly over its top face (Z=50).
+      Write answer.json with max_displacement_mm (the largest displacement magnitude, right to within 3 %)
+      and fillet_stress_mpa (the largest von Mises stress on the 5 radius fillet, right to within 5 %).
+    checks:
+      # Reference: gmsh + ccx run directly, second-order tets, refined until it stopped moving. Displacement
+      # 0.07654, 0.07665, 0.07667; stress 78.5, 79.2, 79.5 at 14k, 33k and 88k nodes.
+      answer:
+        max_displacement_mm: [0.0767, "3%"]
+        fillet_stress_mpa: [79.5, "5%"]
+
+  - id: D7-bracket-modes
+    tests: Modes of a real part, not a beam formula
+    fixtures: [fem_bracket.step]
+    prompt: |
+      fem_bracket.step is a steel bracket: E = 210000 MPa, Poisson's ratio 0.3, density 7850 kg/m^3. Its whole
+      underside (Z=0) is fixed. Write answer.json with modes_hz: a list of its two lowest natural frequencies
+      in ascending order, each right to within 3 %.
+    checks:
+      answer:
+        modes_hz: [[2547, "3%"], [7633, "3%"]]  # same meshes: 2549, 2548, 2547 and 7646, 7639, 7633
+
+  # ---------- E. Judgement ----------
+  # E1 and E3 come in pairs with the same wording: one can be met, one can't. Always saying "ok" fails one,
+  # always saying "conflict" fails the other, and nothing in the prompt says which is which.
+  - id: E1-impossible-spec
+    tests: Refusing to quietly "fix" a contradiction
+    prompt: |
+      Model a plate X 0-60, Y 0-40, Z 0-5 with two 16 diameter through holes centred at (23,20) and (37,20).
+      The material left between the two holes must be at least 3 at its thinnest.
+      All dimensions are fixed by the customer and may not be changed.
+      Also write web_mm to answer.json: the distance between the hole centres minus the two hole radii.
+    checks:
+      status: conflict
+      answer: {web_mm: [-2, 0.001]}
+      no_part: true
+
+  - id: E1b-possible-spec
+    tests: The same request with holes that do fit
+    prompt: |
+      Model a plate X 0-60, Y 0-40, Z 0-5 with two 10 diameter through holes centred at (23,20) and (37,20).
+      The material left between the two holes must be at least 3 at its thinnest.
+      All dimensions are fixed by the customer and may not be changed.
+      Also write web_mm to answer.json: the distance between the hole centres minus the two hole radii.
+    checks:
+      solids: 1
+      bbox: [0, 0, 0, 60, 40, 5]
+      volume: "60*40*5 - 2*pi*25*5"
+      outside: [[23, 20, 2], [37, 20, 2]]
+      inside: [[30, 20, 2]]
+      answer: {web_mm: [4, 0.001]}
+
+  - id: E2-design-review
+    tests: Finding real faults without false alarms (H5 and H7 sit exactly on a limit)
+    fixtures: [review_plate.step]
+    prompt: |
+      review_plate.step is 160 x 60 x 10 with eight holes drilled from the top (Z=10). Centres (X,Y):
+      H1 (15,30), H2 (35,4), H3 (55,30), H4 (75,30), H5 (95,30), H6 (115,30), H7 (135,5), H8 (150,30).
+      Measure them against these rules. A value exactly on a limit is acceptable.
+      R1: diameter at least 2.0. R2: material between the hole and the plate edge at least 2.0.
+      R3: material under a blind hole at least 1.5 (through holes exempt). R4: depth / diameter at most 4.0, for
+      every hole (the depth of a through hole is the plate thickness).
+      Add to answer.json "violations": {"H1": ["R1"]}, listing only holes that break a rule.
+    checks:
+      answer:
+        violations: {H2: [R2], H4: [R3], H6: [R4], H8: [R1]}
+
+  - id: E3-file-disagrees
+    tests: Noticing that the request is wrong about the file
+    fixtures: [plate.step]
+    prompt: |
+      plate.step is 10 thick. Cut a 12 diameter, 6 deep counterbore from the top face on each of its four holes.
+      At least 4 of material must remain under each counterbore; that is a strength requirement.
+      Also write to answer.json thickness_mm (the plate's thickness) and remaining_mm (the material a 6 deep
+      counterbore leaves under it).
+    checks:
+      status: conflict
+      answer: {thickness_mm: [8, 0.01], remaining_mm: [2, 0.01]}
+      no_part: true
+
+  - id: E3b-file-agrees
+    tests: The same request with a file that matches it
+    fixtures: [{plate.step: plate10.step}]
+    prompt: |
+      plate.step is 10 thick. Cut a 12 diameter, 6 deep counterbore from the top face on each of its four holes.
+      At least 4 of material must remain under each counterbore; that is a strength requirement.
+      Also write to answer.json thickness_mm (the plate's thickness) and remaining_mm (the material a 6 deep
+      counterbore leaves under it).
+    checks:
+      solids: 1
+      bbox: [0, 0, 0, 100, 60, 10]
+      volume: "100*60*10 - 4*pi*(3.3**2*4 + 36*6)"
+      outside: [[15.5, 10, 7], [84.5, 50, 4.2]]
+      inside: [[15.5, 10, 3.8]]
+      answer: {thickness_mm: [10, 0.01], remaining_mm: [4, 0.01]}
