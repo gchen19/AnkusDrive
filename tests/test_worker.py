@@ -1543,16 +1543,74 @@ def test_fem_mesh_local_refinement():
             char_length=2.0,
         )
         assert abs(region["char_length"] - 2.0) < 1e-3, region
+        # The refinement is in the mesh, not only noted beside it.
+        assert region["nodes"] > 2 * baseline_nodes, (region, baseline_nodes)
+        # Below the mesh's own min_length (20 / 10 = 2 mm) it must still take effect.
+        finer = w.call(
+            "fem_mesh_refinement", mesh=mesh["handle"], char_length=1.0,
+            refs=[{"handle": box["handle"], "tag": plus_x["tag"]}],
+        )
+        # So must a second refinement of a face that already has one.
+        assert finer["nodes"] > 2 * region["nodes"], (finer, region)
+        coarser = w.call(
+            "fem_mesh_refinement", mesh=mesh["handle"], char_length=4.0,
+            refs=[{"handle": box["handle"], "tag": f["tag"]}
+                  for f in w.call("list_faces", handle=box["handle"])],
+        )
+        assert coarser["nodes"] != finer["nodes"], (coarser, finer)
 
-        # Re-mesh with the region attached: should produce more nodes than baseline.
-        # The fem_mesh handler creates a brand-new mesh; instead we inspect the
-        # registered region directly and confirm it has the right References.
         info = w.call("get_object", handle=region["handle"])
         assert info["properties"].get("References"), (
             f"refinement region missing references: {info['properties'].get('References')}"
         )
-        print(f"    baseline nodes={baseline_nodes}; refinement region attached "
-              f"with char_length={region['char_length']}")
+        print(f"    nodes: {baseline_nodes} -> {region['nodes']} -> {finer['nodes']}")
+
+
+def test_fem_peak_stress_at_a_hole():
+    """A plate with a hole in tension: Kt is 2.51 on the net section (Peterson, d/w = 0.2),
+    so the peak is 125.5 MPa. A coarse mesh must say its peak is not to be trusted; after
+    fem_mesh_refinement it must be right, without the warning. And the hole's own maximum
+    must be the plate's: most nodes on a curved face used to be left out of it."""
+    with Worker() as w:
+        w.call("new_document", name="kt")
+        box = w.call("add_primitive", kind="box", w=200, d=50, h=5)["handle"]
+        pin = w.call("add_primitive", kind="cylinder", r=5, h=9, placement=[100, 25, -2])["handle"]
+        plate = w.call("boolean_op", op="cut", base=box, tool=pin)["handle"]
+        ends = sorted((f for f in w.call("list_faces", handle=plate) if f["kind"] == "planar"),
+                      key=lambda f: f["centroid"][0])
+        hole = next(f for f in w.call("list_faces", handle=plate) if f["kind"] == "cylindrical")
+
+        def solve(order, refine=None):
+            an = w.call("fem_new_analysis", name="A")["handle"]
+            w.call("fem_set_solver", analysis=an)
+            w.call("fem_set_material", analysis=an, body=plate, material={
+                "Name": "Steel", "YoungsModulus": "210000 MPa", "PoissonRatio": "0.30",
+                "Density": "7850 kg/m^3"})
+            w.call("fem_add_constraint", analysis=an, kind="fixed",
+                   refs=[{"handle": plate, "face": ends[0]["tag"]}])
+            w.call("fem_add_constraint", analysis=an, kind="force", force=10000.0,
+                   refs=[{"handle": plate, "face": ends[-1]["tag"]}])
+            mesh = w.call("fem_mesh", analysis=an, body=plate, char_length=8, element_order=order)
+            if refine:
+                w.call("fem_mesh_refinement", mesh=mesh["handle"], char_length=refine,
+                       refs=[{"handle": plate, "face": hole["tag"]}])
+            w.call("fem_run", analysis=an, _timeout=300.0)
+            return (w.call("fem_results", analysis=an, top_n=1),
+                    w.call("fem_result_probe", analysis=an, handle=plate, face=hole["tag"]))
+
+        for order, refine, trusted in (("1st", None, False), ("2nd", None, False), ("2nd", 1.0, True)):
+            whole, face = solve(order, refine)
+            peak = whole["max_vonmises_mpa"]
+            print(f"    {order} order, hole at {refine or 8} mm: {peak:.1f} MPa, "
+                  f"{face['node_count']} nodes on the hole, warned: {'warnings' in whole}")
+            for reply in (whole, face):
+                assert ("warnings" in reply) != trusted, (order, refine, reply)
+            if not trusted:
+                assert "fem_mesh_refinement" in whole["warnings"][0], whole
+            if order == "2nd":
+                assert abs(face["vonmises_mpa"]["max"] - peak) < 1e-9, (face, peak)
+            if trusted:
+                assert abs(peak - 125.5) < 0.03 * 125.5, peak
 
 
 def _make_centered_square_sketch(w, body_h, plane_handle, side):

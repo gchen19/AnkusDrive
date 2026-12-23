@@ -72,7 +72,7 @@ _INTERNAL_HANDLERS = {"recompute_stress",
 _RETURNS_GRANDFATHERED = {
     'add_part', 'add_projection_group', 'add_sketch_constraint', 'add_sketch_external', 'draft',
     'export_shape', 'fem_add_constraint', 'fem_buckling',
-    'fem_mesh_refinement', 'fem_modal', 'fem_set_material', 'fem_set_solver', 'get_object',
+    'fem_modal', 'fem_set_material', 'fem_set_solver', 'get_object',
     'linear_pattern', 'list_assembly_parts', 'list_documents', 'loft',
     # partdesign_chamfer / partdesign_fillet came off this list in #283, which
     # gave both a documented return value (checks / mode / partial); hole /

@@ -14571,6 +14571,50 @@ def _resolve_fem_result_analysis(p):
     return _resolve_analysis(jobs.result(jid)["result"]["analysis"])
 
 
+# How far von Mises may bend inside one element at the peak, as a share of the peak,
+# before the peak is called mesh-dependent. Measured against converged answers on a
+# bracket fillet, a plate with a hole and a sharp corner: every mesh that read more than
+# 3 % low was above this, and every local refinement that had converged was below it.
+_PEAK_BEND_LIMIT = 0.08
+_TET10_EDGES = ((0, 1), (1, 2), (0, 2), (0, 3), (1, 3), (2, 3))
+
+
+def _peak_stress_warning(femmesh, vonmises, node):
+    """Why the stress at `node`, a peak, should not be trusted on this mesh; None when
+    nothing says so. `vonmises` is {node: MPa}.
+
+    A quadratic tet carries stress about linearly along an edge, so where the averaged
+    stress at a mid-edge node is far from the mean of its two corners, the elements are
+    too big for the gradient and the peak reads low. This is an indicator and not an
+    error bound: silence does not prove convergence."""
+    peak = vonmises.get(node, 0.0)
+    if peak <= 0:
+        return None
+    bend, linear = 0.0, False
+    for e in femmesh.Volumes:
+        n = femmesh.getElementNodes(e)
+        if node not in n:
+            continue
+        if len(n) == 4:
+            linear = True
+        elif len(n) == 10:
+            for mid, (i, j) in zip(n[4:], _TET10_EDGES):
+                s, a, b = (vonmises.get(k) for k in (mid, n[i], n[j]))
+                if None not in (s, a, b):
+                    bend = max(bend, abs(s - (a + b) / 2.0) / peak)
+    if linear:
+        why = "the elements there are linear tets, which can read far too low"
+    elif bend > _PEAK_BEND_LIMIT:
+        why = f"stress bends by {bend:.0%} of the peak inside one element there"
+    else:
+        return None
+    at = femmesh.Nodes[node]
+    return (f"The peak of {peak:.4g} MPa at ({at.x:.4g}, {at.y:.4g}, {at.z:.4g}) depends on the "
+            f"mesh: {why}. Refine that face with fem_mesh_refinement (element_order '2nd'), "
+            "solve again, and use the peak once it stops moving. At a sharp inner corner it "
+            "never will: model the fillet, or read the stress away from the corner.")
+
+
 @handler("fem_results")
 def _h_fem_results(p):
     """Extract summary results: max von Mises (+location), max displacement
@@ -14603,12 +14647,18 @@ def _h_fem_results(p):
     else:
         max_disp_vec = None
 
-    return {
+    out = {
         "max_vonmises_mpa": max(stress) if stress else 0.0,
         "max_displacement_mm": max(disp_lengths) if disp_lengths else 0.0,
         "max_displacement_vector": max_disp_vec,
         "top_stress_nodes": top_stress,
     }
+    if stress and len(nodes) == len(stress):
+        vm = dict(zip(nodes, stress))
+        warning = _peak_stress_warning(_result_femmesh(analysis, result), vm, max(vm, key=vm.get))
+        if warning:
+            out["warnings"] = [warning]
+    return out
 
 
 def _solver_of(analysis):
@@ -15067,6 +15117,20 @@ def _tet_bary_weights(p, a, b, c, d):
     )
 
 
+def _result_nodes_on_face(femmesh, face):
+    """The result mesh's nodes that lie on a CAD face.
+
+    ccx writes the .frd's coordinates to six significant digits, so a node on a curved
+    face reads back up to about 5e-6 of its coordinate off the surface. getNodesByFace
+    accepts what is within the face's own tolerance, 1e-7 mm: it dropped 239 of a
+    fillet's 303 nodes, the most stressed one among them. So look with a copy of the
+    face whose tolerance matches the file."""
+    reach = max((abs(c) for v in femmesh.Nodes.values() for c in (v.x, v.y, v.z)), default=0.0)
+    face = face.copy()
+    face.fixTolerance(max(1e-5 * reach, 1e-6))
+    return list(femmesh.getNodesByFace(face))
+
+
 @handler("fem_result_probe")
 def _h_fem_result_probe(p):
     """Probe FEM results at a specific location instead of returning only the
@@ -15102,7 +15166,7 @@ def _h_fem_result_probe(p):
         _obj, face_n = _resolve_face_ref(p["handle"], ref)
         idx = int(re.sub(r"\D", "", face_n))
         face_shape = _obj.Shape.Faces[idx - 1]
-        node_ids = list(femmesh.getNodesByFace(face_shape))
+        node_ids = _result_nodes_on_face(femmesh, face_shape)
         if not node_ids:
             raise RuntimeError(
                 f"no mesh nodes on {ref!r} — the mesh may not be tied to this body's faces"
@@ -15116,6 +15180,11 @@ def _h_fem_result_probe(p):
                     "max": max(vals),
                     "mean": sum(vals) / len(vals),
                 }
+        vm = maps.get(_FIELD_KEYS["vonmises"]) or {}
+        on_face = [n for n in node_ids if n in vm]
+        warning = on_face and _peak_stress_warning(femmesh, vm, max(on_face, key=vm.get))
+        if warning:
+            out["warnings"] = [warning]
         return out
 
     # --- POINT mode: interpolate within the containing tet --------------------
@@ -15258,22 +15327,42 @@ def _h_fem_field_surface(p):
 
 @handler("fem_mesh_refinement")
 def _h_fem_mesh_refinement(p):
-    """Add a local mesh refinement to an existing FEM mesh. mesh: handle of
-    the FEM mesh object. refs: list of {handle, face|edge|tag} to refine on.
-    char_length: characteristic element length on those faces (mm); should be
-    smaller than the global setting on the mesh."""
+    """Refine an existing FEM mesh locally, and mesh it again so the refinement is in
+    it. mesh: handle of the FEM mesh object. refs: list of {handle, face|edge|tag} to
+    refine on. char_length: characteristic element length on those faces (mm); should
+    be smaller than the global setting on the mesh. The mesh's min_length is lowered to
+    it where needed: Gmsh would otherwise stop at that floor and say nothing."""
+    from femmesh.gmshtools import GmshTools
     doc = _active_doc()
     mesh_obj = _resolve(p["mesh"])
     char_length = float(p["char_length"])
+    if mesh_obj.CharacteristicLengthMin.Value > char_length > 0:
+        mesh_obj.CharacteristicLengthMin = char_length
     region = ObjectsFem.makeMeshRegion(
         doc, mesh_obj, char_length, p.get("name", "MeshRegion"),
     )
     region.References = _build_references(p.get("refs") or [])
+    # FreeCAD keeps the first size it meets for a face, so refining one again would do
+    # nothing: take the face out of the earlier regions, or resize one that has no other.
+    new = {(o.Name, s) for o, subs in region.References for s in subs}
+    for old in doc.Objects:
+        if old is region or old not in mesh_obj.MeshRegionList:
+            continue
+        kept = [(o, [s for s in subs if (o.Name, s) not in new]) for o, subs in old.References]
+        kept = [(o, subs) for o, subs in kept if subs]
+        if kept:
+            old.References = kept
+        else:
+            old.CharacteristicLength = char_length
     doc.recompute()
+    with _gmsh_serial_meshing():
+        GmshTools(mesh_obj).create_mesh()
     h = _register("mesh_region", region)
     return {
         "handle": h,
         "name": region.Name,
+        "nodes": mesh_obj.FemMesh.NodeCount,
+        "tets": mesh_obj.FemMesh.TetraCount,
         "char_length": float(region.CharacteristicLength.Value)
         if hasattr(region.CharacteristicLength, "Value")
         else float(region.CharacteristicLength),

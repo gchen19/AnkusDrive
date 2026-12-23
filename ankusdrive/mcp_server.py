@@ -3744,13 +3744,14 @@ def fem_mesh_refinement(
     char_length: float,
     name: str = "MeshRegion",
 ) -> dict:
-    """Add a local mesh-refinement region to an existing FEM mesh.
+    """Refine an existing FEM mesh on some faces or edges, and mesh it again.
 
     mesh: handle of the FEM mesh.
     refs: list of {handle, face|edge|tag} dicts identifying the elements
     (faces/edges) to refine on.
     char_length: characteristic element length (mm) on those elements;
     should be smaller than the global mesh setting to actually refine.
+    Solve again afterwards. Returns {handle, name, nodes, tets, char_length}.
     """
     return _call(
         "fem_mesh_refinement",
@@ -3854,7 +3855,8 @@ def fem_results(analysis: str | None = None, top_n: int = 5, job_id: str | None 
     failed job is an error that says so).
 
     Returns {max_vonmises_mpa, max_displacement_mm, max_displacement_vector,
-    top_stress_nodes: [{node, vonmises_mpa, displacement_mm}, ...]}.
+    top_stress_nodes: [{node, vonmises_mpa, displacement_mm}, ...]}, and `warnings`
+    when the mesh is too coarse at the peak to trust the stress.
     """
     return _call("fem_results", top_n=top_n, **_fem_source(analysis, job_id))
 
@@ -3888,7 +3890,8 @@ def fem_result_probe(
     Returns (point mode) {mode:'point', query_point, method, element_id?, node?,
     distance_mm, vonmises_mpa?, displacement_mm?, displacement_vector?,
     temperature_c?}; (face mode) {mode:'face', face, node_count,
-    vonmises_mpa?:{min,max,mean}, displacement_mm?:{...}, temperature_c?:{...}}.
+    vonmises_mpa?:{min,max,mean}, displacement_mm?:{...}, temperature_c?:{...},
+    warnings?: the mesh is too coarse at the face's peak stress}.
     """
     params: dict = {"field": field, **_fem_source(analysis, job_id)}
     if point is not None:
