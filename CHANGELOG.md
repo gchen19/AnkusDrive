@@ -43,6 +43,9 @@ version of any solid, imported STEP parts included; a FreeCAD workbench for the 
 Manager; a worked multi-agent assembly example; three modeling fixes (a second
 `through="wall"` pocket, a second `merge_assembly`, `check_shape` on a Body that is
 one solid); and a solver image that takes Ubuntu's security updates.
+It also fixes three faults that made FEM peak stress read low without saying so: a
+probe on a curved face missed most of its nodes, mesh refinement now actually
+remeshes, and results warn when the mesh is too coarse at the peak.
 
 ### Added
 
