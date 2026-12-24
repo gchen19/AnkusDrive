@@ -278,6 +278,8 @@ def test_em_waveguide_fill_is_in_the_model():
     py = _live_python()
     if py is None:
         return
+    missed = _run(dict(WR90, eps_r=4.0, f_start_ghz=8.0, nrts=2000), py)      # cutoff 3.28 GHz
+    assert "straddle" in missed["warnings"][0], missed
     r = _run(dict(WR90, eps_r=2.2, f_start_ghz=2.5, f_stop_ghz=7.0), py)
     fc = C0 / (2 * 22.86e-3 * 2.2 ** 0.5) / 1e9
     alpha = 3.141592653589793 / 22.86e-3 * (1 - 0.7 ** 2) ** 0.5

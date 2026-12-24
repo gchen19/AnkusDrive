@@ -96,6 +96,11 @@ def composite_wall(
 
     r_layers = []
     for layer in layers:
+        extra = set(layer) - {"name"} - ({"r_m2k_w"} if layer.get("r_m2k_w") is not None
+                              else {"thickness_mm", "k", "material"})
+        if any(layer[x] is not None for x in extra):
+            raise ValueError(f"layer {layer}: cannot use {sorted(extra)}; a layer is {{thickness_mm, "
+                             "k | material} or {r_m2k_w} alone")
         if layer.get("r_m2k_w") is not None:           # a contact or TIM known by resistance
             if not float(layer["r_m2k_w"]) > 0:
                 raise ValueError("r_m2k_w must be > 0")

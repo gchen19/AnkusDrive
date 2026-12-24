@@ -75,7 +75,7 @@ _PHYSICS = {
     "electrostatic": {"solver": ("Electrostatics", "StatElecSolve", "StatElecSolver"),
                       "variable": "Potential", "drives": ("voltage_v",)},
 }
-_CONDITION_KEYS = {"faces", "solids", "area_m2", "volume_m3", "tags", "t_ambient_c", "schedule"}
+_CONDITION_KEYS = {"faces", "solids", "t_ambient_c", "schedule"}
 
 
 def check_conditions(physics: str, conditions: list, *, steady: bool = True) -> None:
@@ -91,6 +91,9 @@ def check_conditions(physics: str, conditions: list, *, steady: bool = True) -> 
         if unknown:
             raise ValueError(f"condition {n}: unknown {sorted(unknown)}; a {physics} condition "
                              f"takes faces and {list(drives)}")
+        for k in ("t_ambient_c", *drives):
+            if c.get(k) is not None and (isinstance(c[k], bool) or not isinstance(c[k], (int, float))):
+                raise ValueError(f"condition {n}: {k} must be a number, got {c[k]!r}")
         given = [k for k in drives if c.get(k) is not None]
         if not given:
             raise ValueError(f"condition {n} drives nothing; give one of {list(drives)}")
@@ -105,6 +108,10 @@ def check_conditions(physics: str, conditions: list, *, steady: bool = True) -> 
             raise ValueError(f"condition {n}: give flux_w or flux_w_m2, not both")
         if ({"h", "emissivity"} & set(given)) and c.get("t_ambient_c") is None:
             raise ValueError(f"condition {n}: h and emissivity need t_ambient_c")
+        if c.get("t_ambient_c") is not None and not {"h", "emissivity"} & set(given):
+            raise ValueError(f"condition {n}: t_ambient_c does nothing without h or emissivity")
+        if c.get("solids") is not None and "power_w" not in given:
+            raise ValueError(f"condition {n}: solids goes with power_w only")
         if c.get("h") is not None and not c["h"] > 0:
             raise ValueError(f"condition {n}: h must be > 0")
         if c.get("emissivity") is not None and not 0 < c["emissivity"] <= 1:
@@ -239,6 +246,7 @@ Simulation
     extra = {"thermal": nonlinear, "current": "  Calculate Joule Heating = True",
              "electrostatic": "  Calculate Electric Energy = True"}[physics]
     faces = [c for c in conditions if c.get("power_w") is None]
+    means = f"\n  Variable 5 = {var}\n  Operator 5 = boundary int mean" if faces else ""
     maxima = "".join(f"""
   Variable {n + 5} = {var}
   Operator {n + 5} = boundary max
@@ -251,7 +259,7 @@ Simulation
   Linear System Iterative Method = BiCGStab
   Linear System Preconditioning = ILU0
   Linear System Max Iterations = 5000
-  Linear System Convergence Tolerance = 1.0e-10
+  Linear System Convergence Tolerance = {1.0e-8 if thermal else 1.0e-10:.1e}
 {extra}
   Steady State Convergence Tolerance = 1.0e-8
 End
@@ -265,9 +273,7 @@ Solver 2
   Operator 2 = min
   Variable 3 = {var}
   Operator 3 = int mean
-  Variable 4 = {var}
-  Operator 4 = boundary int mean
-  Variable 5 = Time{maxima}
+  Variable 4 = Time{means}{maxima}
 End
 Equation 1
   Active Solvers(2) = 1 2

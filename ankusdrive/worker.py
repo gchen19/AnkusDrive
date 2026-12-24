@@ -3320,6 +3320,9 @@ def _h_boolean_op(p):
         "removed_volume": base_volume - volume,
         "volume_ratio": (volume / base_volume) if base_volume > 0 else None,
     }
+    if op == "fragments":                  # their order is not the order they were given in
+        out["solids"] = [{"solid": i, "centroid": [round(v, 4) for v in s.CenterOfMass],
+                          "volume": s.Volume} for i, s in enumerate(obj.Shape.Solids, 1)]
     # Only `cut` can annihilate or miss: a fuse never shrinks the base, and an
     # empty `common` is the expected answer for the clearance checks that use it.
     warnings = _degenerate_cut_warnings(base_volume, volume) if op == "cut" else []
@@ -14252,11 +14255,10 @@ def _h_fem_add_constraint(p):
             emissivity = float(p.get("emissivity", 1.0))
             if not 0.0 < emissivity <= 1.0:
                 raise ValueError("emissivity must be in (0, 1]")
-            body = refs[0][0].Shape if refs else None
-            if body is not None and all(o.Shape.isSame(body) for o, _f in refs):
-                emissivity, note = _outward_emissivity(
-                    body, [body.getElement(f) for _o, f in refs], emissivity)
-            c.Emissivity = emissivity
+            c.addProperty("App::PropertyFloat", "SurfaceEmissivity", "Ankus")
+            c.SurfaceEmissivity = c.Emissivity = emissivity
+            if refs and all(o == refs[0][0] for o, _f in refs):
+                note = _spread_radiation(analysis, refs[0][0], c)
     elif kind == "initial_temperature":
         c = ObjectsFem.makeConstraintInitialTemperature(
             doc, p.get("name", "InitialTemperature"),
@@ -14273,6 +14275,19 @@ def _h_fem_add_constraint(p):
     if note:
         out["warnings"] = [note]
     return out
+
+
+def _spread_radiation(analysis, body, new):
+    """Set the emissivity every radiating constraint on ``body`` may use, now ``new`` has joined
+    them (see _outward_emissivities); the note, if any differs from its surface's."""
+    cons = [o for o in analysis.Group if getattr(o, "ConstraintType", "") == "Radiation"
+            and hasattr(o, "SurfaceEmissivity") and all(b == body for b, _s in o.References)] + [new]
+    used, note = _outward_emissivities(body.Shape, [
+        ([body.Shape.getElement(n) for _b, subs in o.References for n in subs], o.SurfaceEmissivity)
+        for o in cons])
+    for o, e in zip(cons, used):
+        o.Emissivity = e
+    return note
 
 
 def _create_fem_mesh(mesh_obj):
@@ -17476,17 +17491,21 @@ def _h_em_fullwave_submit(p):
     from ankusdrive import jobs
     kind = p.get("problem", "waveguide_sweep")
     if kind == "waveguide_sweep":
+        a_mm, eps_r = float(p.get("a_mm", 22.86)), float(p.get("eps_r", 1.0))
+        if a_mm <= 0 or eps_r < 1.0:
+            raise ValueError("need a_mm > 0 and eps_r >= 1")
+        scale = 22.86 / (a_mm * eps_r ** 0.5)      # the default window follows the cutoff
         problem = {
             "problem": "waveguide_sweep",
-            "a_mm": float(p.get("a_mm", 22.86)),
-            "b_mm": float(p.get("b_mm", p.get("a_mm", 22.86) / 2.0)),
+            "a_mm": a_mm,
+            "b_mm": float(p.get("b_mm", a_mm / 2.0)),
             "length_mm": float(p.get("length_mm", 120.0)),
-            "f_start_ghz": float(p.get("f_start_ghz", 4.0)),
-            "f_stop_ghz": float(p.get("f_stop_ghz", 10.0)),
+            "f_start_ghz": float(p.get("f_start_ghz", 4.0 * scale)),
+            "f_stop_ghz": float(p.get("f_stop_ghz", 10.0 * scale)),
             "n_freq": int(p.get("n_freq", 121)),
             "nrts": int(p.get("nrts", 30000)),
             "cells_per_wl": float(p.get("cells_per_wl", 20)),
-            "eps_r": float(p.get("eps_r", 1.0)),
+            "eps_r": eps_r,
             "decay_f_ratio": float(p.get("decay_f_ratio", 0.7)),
             "end_criteria": float(p.get("end_criteria", 1e-12)),
         }
@@ -18564,36 +18583,69 @@ def _ensure_unv_groups(unv_path, femmesh):
     return True
 
 
-def _outward_emissivity(shape, faces, emissivity):
-    """(emissivity to use, why it differs or None) for ``faces`` radiating to the room.
-
-    The solvers give each face a view factor of 1 to the room, but fins and pockets mostly
-    see themselves: only their envelope Ae radiates outward, with the apparent emissivity of
-    a gray cavity, 1/(1 + (Ae/A)(1/e - 1)). Spread over the real area A that is what each
-    face may use. Ae is the convex hull less what is not open (the covered base of a sink)."""
-    import Part
+def _open_area(shape, faces):
+    """The part of ``faces``' convex envelope through which they see the room, mm2. Not open:
+    the envelope inside or against the solid (the covered base of a sink) and that along a
+    face radiating the other way (the wall of a pocket or bore)."""
+    area = sum(f.Area for f in faces)
     try:
         from scipy.spatial import ConvexHull, QhullError
     except ImportError:
-        return emissivity, None
-    area = sum(f.Area for f in faces)
-    pts = [tuple(v) for f in faces for v in f.tessellate(max(f.Area ** 0.5 / 20.0, 0.01))[0]]
+        return area
+    pts = []
+    for f in faces:
+        flat = f.Surface.TypeId == "Part::GeomPlane"
+        pts += [tuple(v) for v in f.tessellate(max(f.Area ** 0.5 / (20.0 if flat else 200.0), 0.01))[0]]
     try:
         hull = ConvexHull(pts)
     except (QhullError, ValueError):       # one flat face: nothing to see of itself
-        return emissivity, None
-    skin, envelope = Part.makeCompound(faces), 0.0
-    for tri in hull.simplices:
+        return area
+    skin, sides, open_area = Part.makeCompound(faces), {}, 0.0
+    for tri, plane in zip(hull.simplices, hull.equations):
         a, b, c = (App.Vector(*pts[i]) for i in tri)
-        mid = (a + b + c) * (1.0 / 3.0)
-        covered = shape.isInside(mid, 1e-4, True) and skin.distToShape(Part.Vertex(mid))[0] > 1e-3
-        envelope += 0.0 if covered else (b - a).cross(c - a).Length / 2.0
-    share = envelope / area
-    if share > 0.95:
-        return emissivity, None
-    used = share / (1.0 + share * (1.0 / emissivity - 1.0))
-    return used, (f"these faces partly see each other: {area:.4g} mm2 radiate through an envelope of "
-                  f"{envelope:.4g} mm2, so emissivity {used:.3g} was used on them instead of {emissivity:g}")
+        mid = Part.Vertex((a + b + c) * (1.0 / 3.0))
+        gap, _points, info = skin.distToShape(mid)
+        if gap > 0.02 * area ** 0.5:
+            covered = shape.isInside(mid.Point, 1e-4, True)
+        elif info[0][0] == "Face":
+            n = info[0][1]
+            face = sides.setdefault(n, skin.Faces[n])
+            covered = face.normalAt(*info[0][2]).dot(App.Vector(*plane[:3])) < -0.5
+        else:
+            covered = gap > 1e-3 and shape.isInside(mid.Point, 1e-4, True)
+        open_area += 0.0 if covered else (b - a).cross(c - a).Length / 2.0
+    return min(open_area, area)
+
+
+def _outward_emissivities(shape, groups):
+    """([emissivity to use per group], why any differs or None) for ``groups`` of radiating
+    faces, [(faces, emissivity)].
+
+    The solvers give each face a view factor of 1 to the room, but fins and pockets mostly
+    see themselves: only their open area Ae radiates outward, with the apparent emissivity of
+    a gray cavity, 1/(1 + (Ae/A)(1/e - 1)). Spread over the real area A that is what each
+    face may use. Groups that face each other (fins given one by one) share the opening of all."""
+    areas = [sum(f.Area for f in faces) for faces, _e in groups]
+    opens = [_open_area(shape, faces) for faces, _e in groups]
+    if len(groups) > 1:
+        whole = _open_area(shape, [f for faces, _e in groups for f in faces])
+        opens = [o * min(1.0, whole / max(sum(opens), 1e-12)) for o in opens]
+    used = []
+    for area, seen, (_faces, e) in zip(areas, opens, groups):
+        share = seen / area
+        if share < 1e-6:
+            raise ValueError("these radiating faces enclose a cavity and see no room, so nothing "
+                             "leaves them by radiation; leave them out")
+        used.append(e if share > 0.95 else share / (1.0 + share * (1.0 / e - 1.0)))
+    if used == [e for _f, e in groups]:
+        return used, None
+
+    def listed(values):
+        return ", ".join(dict.fromkeys(f"{v:.3g}" for v in values))
+
+    return used, (f"these faces partly see each other: {sum(areas):.4g} mm2 radiate through an opening of "
+                  f"{sum(opens):.4g} mm2, so emissivity {listed(used)} was used on them "
+                  f"instead of {listed([e for _f, e in groups])}")
 
 
 def _bridge_shape(bodies):
@@ -18608,14 +18660,32 @@ def _bridge_shape(bodies):
     if len(objs) == 1:
         shape = objs[0].Shape
         return objs, shape, [list(range(1, len(shape.Solids) + 1))]
-    whole, pieces = objs[0].Shape.generalFuse([o.Shape for o in objs[1:]])
+    whole = objs[0].Shape.generalFuse([o.Shape for o in objs[1:]])[0]
     total = sum(o.Shape.Volume for o in objs)
     if abs(whole.Volume - total) > 1e-6 * total:
         raise ValueError(f"the bodies overlap by about {total - whole.Volume:.4g} mm3, so the "
                          "material there is ambiguous; cut one from the other with boolean_op")
+    # by volume: the fuse's own map leaves out a solid it did not have to change
     groups = [[i for i, s in enumerate(whole.Solids, 1)
-               if any(s.isSame(q) for part in parts for q in part.Solids)] for parts in pieces]
+               if s.common(o.Shape).Volume > 0.5 * s.Volume] for o in objs]
     return objs, whole, groups
+
+
+def _shared_faces(shape):
+    """({face shared by two solids: those solids}, solids in groups that faces join), 1-based."""
+    owners = {}
+    for n, solid in enumerate(shape.Solids, 1):
+        for f in solid.Faces:
+            owners.setdefault(f.hashCode(), []).append((f, n))
+    inner = {}
+    for i, f in enumerate(shape.Faces, 1):
+        touching = {n for g, n in owners.get(f.hashCode(), ()) if f.isSame(g)}
+        if len(touching) > 1:
+            inner[i] = touching
+    joined = [{n} for n in range(1, len(shape.Solids) + 1)]
+    for pair in inner.values():
+        joined = [g for g in joined if not g & pair] + [set().union(*(g for g in joined if g & pair))]
+    return inner, joined
 
 
 def _bridge_faces(refs, bodies, objs, shape, inner, exposed_only):
@@ -18763,12 +18833,7 @@ def _body_field_submit(p, info, *, kind, physics, bodies, materials, conditions,
                          f"per {'body' if len(bodies) > 1 else 'solid'}")
     mats = [_field_material(m, physics, dt is not None) for m in specs]
 
-    owners = {}
-    for s in shape.Solids:
-        for f in s.Faces:
-            owners.setdefault(f.hashCode(), []).append(f)
-    inner = {i for i, f in enumerate(shape.Faces, 1)
-             if sum(f.isSame(g) for g in owners.get(f.hashCode(), ())) > 1}
+    inner, joined = _shared_faces(shape)
     placed, rest = {}, None
     built = []
     for n, c in enumerate(conditions, 1):
@@ -18805,12 +18870,29 @@ def _body_field_submit(p, info, *, kind, physics, bodies, materials, conditions,
     for c in built:
         if "tags" in c:
             c["area_m2"] = sum(shape.Faces[i - 1].Area for i in c["tags"]) * 1e-6
-            if c.get("emissivity") is not None:
-                c["emissivity"], note = _outward_emissivity(
-                    shape, [shape.Faces[i - 1] for i in c["tags"]], float(c["emissivity"]))
-                warnings += [note] if note else []
+    radiating = [c for c in built if c.get("emissivity") is not None]
+    if radiating:
+        used, note = _outward_emissivities(shape, [
+            ([shape.Faces[i - 1] for i in c["tags"]], float(c["emissivity"])) for c in radiating])
+        for c, e in zip(radiating, used):
+            c["emissivity"] = e
+        warnings += [note] if note else []
+    if len(joined) > 1:
+        if dt is None:
+            holds = {t for c in built if any(c.get(k) is not None for k in (
+                "temperature_c", "h", "emissivity", "voltage_v")) for t in c["tags"]}
+            for g in joined:
+                own = {f.hashCode() for n in g for f in shape.Solids[n - 1].Faces}
+                if not any(shape.Faces[t - 1].hashCode() in own for t in holds):
+                    raise ValueError(f"solids {sorted(g)} share no face with the rest and no condition "
+                                     "holds them, so they have no answer: close the gap (or join the "
+                                     "parts with boolean_op op='fragments')")
+        warnings.append(f"solids {' and '.join(str(sorted(g)) for g in joined)} share no face, so nothing "
+                        "crosses between them")
 
-    if char_length is None:                # about three elements across the thinnest section
+    if char_length is not None and char_length < 0:
+        raise ValueError("char_length_mm must be > 0")
+    if char_length is None:                # about one '2nd' element across the thinnest section
         diag = shape.BoundBox.DiagonalLength
         char_length = min(max(3.0 * shape.Volume / shape.Area, diag / 60.0), diag / 10.0)
     case_dir = _cases.new("elmer_body")
@@ -18857,6 +18939,9 @@ def _body_field_submit(p, info, *, kind, physics, bodies, materials, conditions,
                            capture_output=True, text=True)
         out = {"ok": proc.returncode == 0, "returncode": proc.returncode, "solver": "elmer",
                "mode": "body", "physics": physics}
+        if not out["ok"]:
+            errors = re.findall(r"^ERROR.*", (proc.stdout or "") + (proc.stderr or ""), re.M)
+            out["reason"] = "ElmerSolver stopped: " + ("; ".join(errors[:3]) or "see stdout_tail")
         parsed = _mb.parse_field_scalars(case_dir, physics, built)
         if parsed:
             out.update(parsed)
@@ -18899,8 +18984,8 @@ def _thermal_body_submit(p, info):
                      "t_ambient_c": float(p.get("t_ambient_c", 25.0))}],
         duration_s=float(p["duration_s"]), t_initial_c=float(p.get("t_initial_c", 100.0)),
         n_steps=int(p.get("n_steps", 120)),
-        char_length=float(p.get("char_length_mm") or 0.0),
-        element_order=p.get("element_order"))
+        char_length=float(p["char_length_mm"]) if p.get("char_length_mm") else None,
+        element_order=p.get("element_order") or "2nd")
 
 
 @handler("body_conduction_submit")
@@ -20018,6 +20103,12 @@ def _h_em_field(p):
     (em.solenoid_field). Pure-Python, no solver. Returns {b_t, b_mt, …}."""
     from ankusdrive.analysis import em as _em
     kind = p.get("kind", "wire")
+    foreign = {"wire": ("turns_per_m", "length_mm", "radius_mm"), "solenoid": ("distance_mm",)}
+    given = [k for k in foreign.get(kind, ()) if p.get(k) is not None]
+    if kind == "wire" and p.get("mu_r", 1.0) != 1.0:
+        given.append("mu_r")
+    if given:
+        raise ValueError(f"kind {kind!r} does not use {given}")
     if kind == "wire":
         return _em.wire_field(float(p["current_a"]), float(p["distance_mm"]))
     if kind == "solenoid":

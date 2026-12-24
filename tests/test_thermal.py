@@ -127,6 +127,16 @@ def test_transient_1d_errors():
         raise AssertionError("expected ValueError for zero thickness")
 
 
+def test_lumped_long_after_steady_and_radiation_alone():
+    # a month at tau = 30 s overflowed; 2 W off 100 cm2 of black surface with next to no convection
+    r = th.thermal_lumped(mass_g=0.1, power_w=0.05, h_conv=10, area_mm2=300, c_p=900, duration_s=2.6e6)
+    assert r["t_final_with_radiation_c"] == r["t_steady_with_radiation_c"], r
+    r = th.thermal_lumped(mass_g=20, power_w=2, h_conv=1e-3, area_mm2=1e4, c_p=900, emissivity=1,
+                          duration_s=1e7)
+    want = (2 / (5.670374419e-8 * 0.01) + 298.15 ** 4) ** 0.25 - 273.15
+    assert abs(r["t_final_with_radiation_c"] - want) < 0.05, (r, want)
+
+
 def test_lumped_with_radiation_closes_the_energy_balance():
     # 5 W painted enclosure, 300 cm2, h=8, eps 0.9: Q = A[h dT + eps sigma (T^4 - Ta^4)]
     r = th.thermal_lumped(mass_g=100, power_w=5, h_conv=8, area_mm2=30000, c_p=900,

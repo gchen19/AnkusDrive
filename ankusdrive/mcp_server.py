@@ -2144,14 +2144,13 @@ def boolean_op(op: str, base: str, tool: str, strict: bool = False) -> dict:
     """Boolean operation on two objects by handle.
 
     op: 'cut' (base minus tool), 'fuse' (union), 'common' (intersection), or 'fragments'
-    (touching solids stay separate but mesh conformally: one material each).
+    (touching solids stay separate but mesh conformally: one material each; `solids`
+    [{solid, centroid, volume}] says which number is which part).
     strict: raise instead of warning on a degenerate cut.
 
     Returns {handle, volume, removed_volume (base - result mm3; negative on a
     fuse), volume_ratio (result/base, None if base empty)}, plus `warnings` ONLY
-    on a degenerate cut ("warnings" in result is the test): annihilation (result
-    ~0 — later features operate on nothing) or miss (result == base — nothing
-    removed). Warn-don't-fail by default; strict=True makes both errors.
+    on a degenerate cut: annihilation (result ~0) or miss (result == base).
     """
     return _call("boolean_op", op=op, base=base, tool=tool, strict=strict)
 
@@ -4114,7 +4113,7 @@ def em_fullwave_submit(
 
     `problem`='waveguide_sweep' (default): a rectangular guide `a_mm` x `b_mm` (default a/2),
     `length_mm` long (default 120) and filled with `eps_r`, TE10 ports at the ends, swept
-    `f_start_ghz`..`f_stop_ghz` (default 4..10; must straddle the cutoff) in `n_freq` points.
+    `f_start_ghz`..`f_stop_ghz` (default 0.61..1.53 of the cutoff; must straddle it) in `n_freq` points.
     `alpha_ratio` compares the solved field's decay below cutoff (at `decay_f_ratio`·f_c,
     default 0.7) with the exact value; `fc_ratio` only checks the ports. ok:false when either
     is off by more than 5%; alpha_ratio is null with a `decay_note` when the guide is too
@@ -4289,8 +4288,7 @@ def thermal_transient_submit(
     - `half_thickness_mm`: a plane wall, the case `thermal_transient_1d` solves exactly.
       Returns {t_center_c, t_surface_c}. `n_elements` / `n_steps` set the grid.
     - `body` + `convection_faces` (1-based face indices; other faces are insulated), with
-      `char_length_mm` and `element_order` ('1st'|'2nd'; '2nd' resolves a sharp transient
-      better). Returns {t_max_c, t_min_c, history, nodes, tets}; ok:false when the mesh is
+      `char_length_mm` and `element_order` ('1st'|'2nd', the default). Returns {t_max_c, t_min_c, history, nodes, tets}; ok:false when the mesh is
       too coarse for the time step.
     - `case_dir` with its own `.sif` + mesh, run as it is. Returns {scalars_final}.
 
@@ -4328,7 +4326,7 @@ def body_conduction_submit(
     bodies: a handle, or several touching ones (a chip on a TIM on a spreader): they are
     joined with shared faces. materials: one for all, or a list, one per body (per solid of a
     multi-solid body); each a material name or {material?, k, rho, cp, sigma (S/m), eps_r} (SI).
-    conditions: list of dicts; faces in none are insulated. `faces` is a list of 1-based
+    conditions: list of dicts, heat into the part positive; faces in none are insulated. `faces` is a list of 1-based
     indices or face tags ({handle, face} when there are several bodies), or "rest".
     - physics 'thermal': {faces, flux_w | flux_w_m2}, {faces, h (W/m2K) and/or emissivity,
       t_ambient_c}, {faces, temperature_c}, {power_w, solids?} generated inside. Steady, or

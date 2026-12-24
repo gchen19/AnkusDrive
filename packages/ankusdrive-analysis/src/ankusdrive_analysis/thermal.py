@@ -99,8 +99,11 @@ def thermal_lumped(
     t_rad = None
     if duration_s is not None:
         t_rad, c = ta_k, m * cp
-        steps = max(200, min(20000, int(20 * duration_s * (h_conv + h_rad) * area_m2 / c) + 1))
-        dt = duration_s / steps
+        # past 60 time constants nothing moves, and longer steps would be unstable
+        tau_all = c / ((h_conv + h_rad) * area_m2)
+        span = min(duration_s, 60.0 * tau_all)
+        steps = max(200, int(20 * span / tau_all) + 1)
+        dt = span / steps
         for _ in range(steps):                         # RK4
             k1 = heating(t_rad) / c
             k2 = heating(t_rad + 0.5 * dt * k1) / c

@@ -125,6 +125,10 @@ def test_body_conditions_are_checked():
         ("thermal", [{"faces": [1], "h": 10}]),                                # no ambient
         ("thermal", [{"faces": [1], "hc": 10, "h": 1, "t_ambient_c": 1}]),    # a typo
         ("thermal", [{"faces": [1], "power_w": 5}, ok[1]]),
+        ("thermal", [dict(ok[0], area_m2=1e-4), ok[1]]),                      # keys that did nothing
+        ("thermal", [dict(ok[0], t_ambient_c=90), ok[1]]),
+        ("thermal", [dict(ok[0], solids=[1]), ok[1]]),
+        ("thermal", [ok[0], {"faces": [2], "temperature_c": "300 K"}]),
         ("thermal", [{"faces": [1], "temperature_c": -300}]),
         ("thermal", [ok[1], {"power_w": 1, "schedule": [[0, 1]]}]),           # steady
         ("current", [{"faces": [1], "voltage_v": 1}]),
