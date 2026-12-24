@@ -469,6 +469,10 @@ echo "== Virtual wind tunnel + CFD trust layer (screen always; solves when prese
 python3 tests/test_wind_tunnel.py
 
 echo
+echo "== Internal flow through CAD bodies (live OpenFOAM solves, RUN_HEAVY_SOLVES) =="
+python3 tests/test_cfd_body.py
+
+echo
 echo "== Conjugate heat transfer (composite-wall oracle always; Elmer gate when present) =="
 python3 tests/test_cht.py
 

@@ -192,12 +192,13 @@ def test_rans_wind_tunnel_is_gated_on_a_sharp_edged_bluff_body():
 
     # two-sided on the trust layer, which is a DIFFERENT question from the gate: at
     # Re=1e4 the first cell sits in the log layer and the solve is trusted outright;
-    # at Re=1e5 the same mesh puts y+ past 300, so trust refuses it even though the
+    # at Re=1e5 the same mesh puts y+ past 300, which the block still reports, but wall
+    # friction is under 1 % of this cube's drag, so it does not cost the result its trust: the
     # gated Cd is still right. Verified evidence is not validation, and vice versa.
     lo, hi = runs[0][1]["trust"], runs[1][1]["trust"]
     assert lo["trusted"] is True and lo["y_plus"]["in_band"] is True, lo
-    assert hi["y_plus"]["in_band"] is False and hi["trusted"] is False, hi
-    assert any("y+" in r for r in hi["reasons"]), hi["reasons"]
+    assert hi["y_plus"]["in_band"] is False and hi["trusted"] is True, hi
+    assert any("y+" in r for r in hi["y_plus"]["warnings"]), hi["y_plus"]
 
 
 def test_rans_on_a_smooth_body_sits_at_the_edge_of_its_oracle():

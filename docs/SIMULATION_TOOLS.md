@@ -147,8 +147,8 @@ Each family lists: the agent question it answers · backend · new-dependency we
 - **Signatures (implemented):**
   ```
   h_estimate(geometry, characteristic_mm, t_surface_c, …)  # screening h: Churchill–Chu /
-    # flat-plate / Hilpert correlations + the h_rad screen; fidelity='correlation',
-    # band_pct ±15–20%, escalate_to=cht_channel_submit (SIMULATION_NEXT.md Tier A)
+    # flat-plate / Hilpert / duct / horizontal-plate / fin-channel correlations + the h_rad
+    # screen, fluid by fluid_props name; fidelity='correlation', band_pct ±10–25%, escalate_to=cht_channel_submit (SIMULATION_NEXT.md Tier A)
   thermal_lumped(mass_g, c_p, power_w, h_conv, area_mm2, t_ambient_c, duration_s)
   thermal_transient_1d(half_thickness_mm, h_conv, duration_s, k, rho, cp, …)  # Heisler oracle
   thermal_transient_submit(half_thickness_mm|body+convection_faces|case_dir, …)  # Elmer, async
@@ -161,8 +161,8 @@ Each family lists: the agent question it answers · backend · new-dependency we
        two_plate_flux_w_m2, oracle_ratio (≈1), t1_c, t2_c, emissivity_1, emissivity_2}
   thermal_composite_wall(layers, t_in_c, t_out_c, h_in, h_out)  # exact U/q/interface temps, no solver
   cht_channel_submit(flux_w_m2, velocity_m_s, …)  # P3 M6: ONE Elmer solve over coupled
-    # plug-flow fluid + solid wall regions; gated h-free (energy balance q″L=ṁ·c_p·ΔT
-    # ≈0.5%, solid drop q″t/k ≈0.2%; the builder rejects cell Péclet > 25)
+    # laminar (or plug) flow + solid wall regions; checked h-free against the energy balance
+    # q″L=ṁ·c_p·ΔT and the solid drop q″t/k, ok:false when either is off by more than 3%
   cht_graetz_submit(velocity_m_s, gap_m, …)  # B4: FlowSolve + Convection=Computed between
     # isothermal walls — the TRUE Nusselt validation: solved parabola u_max/u_mean ≡ 3/2,
     # developed mixing-cup decay fits Nu vs the Graetz 7.5407 (slug π² is the discriminator);
@@ -247,8 +247,10 @@ Each family lists: the agent question it answers · backend · new-dependency we
   cfd_internal_flow_submit(diameter_mm,length_mm,…|body+inlet_face+outlet_face|case_dir)  # async
     -> {ok, reynolds, pressure_drop_pa, hagen_poiseuille_pa, hp_ratio (≈1), …}
     # body mode (P3 M4 bridge): tessellate a real FreeCAD solid into per-face STL
-    # regions (inlet/outlet by 1-based face index, the rest no-slip walls) →
-    # blockMesh box → snappyHexMesh → simpleFoam; use the developed pressure_drop_pa
+    # regions (inlet and one or more outlets by 1-based face index, the rest no-slip walls)
+    # → blockMesh box → snappyHexMesh → checkMesh, refused unless the mesh fills the body's
+    # volume → simpleFoam, laminar or kOmegaSST. pressure_drop_pa is the static difference of
+    # the area means over the openings; total_pressure_loss_pa, outlets[].flow_fraction
   cfd_external_flow_submit(velocity_m_s, plate_length_mm, fluid, …|case_dir)  # OpenFOAM flat plate, async
     -> {ok:false, reason, install}                            # when no CFD solver resolves
      | {job_id, status, cache_hit}  # poll job_result for {ok, reynolds_l, cd, cf_solved,
@@ -269,7 +271,9 @@ Each family lists: the agent question it answers · backend · new-dependency we
   over the body patch — Cd/Cl/Cm on the **measured silhouette** (`projected_area`,
   exact for a convex body). Two guards exist because their failure modes are SILENT: a
   background cell as coarse as the body makes snappyHexMesh mesh an **empty tunnel**
-  and report ~1e-14 N with rc=0, so a too-coarse `base_cell_mm` is refused; and a
+  and report ~1e-14 N with rc=0, so a too-coarse `base_cell_mm` is refused, a slender body
+  is refined around before its surface is looked for, and a mesh with no face on the body
+  stops before the solve; and a
   steady laminar request past Re≈1000 is flagged in `warnings` rather than answered
   quietly. Gates: sphere vs the Clift–Gauvin drag curve at
   Re=1 and Re=100 (live 0.8 % / 2.0 %, banded 10 %) and a same-body broadside-vs-edge-on
@@ -286,9 +290,10 @@ Each family lists: the agent question it answers · backend · new-dependency we
   (`tests/test_wind_tunnel.py`), holding at 1.0136 on a finer surface refinement
   (min level 3, 4× the cells). Outside that Reynolds envelope, or for any pair nobody has verified, the
   payload comes back `gated:false` **with the reason in `warnings`** rather than
-  inheriting a neighbour's credibility. Trust evidence is still not validation:
-  the same Re=1e5 cube whose Cd is right is `trusted:false` because measured y+ 583
-  is past the wall-function band.
+  inheriting a neighbour's credibility. The laminar body path is gated over `Re = 0.5–300`,
+  and a lifting or streamlined body (friction above a tenth of the drag, or lift above half
+  of it) is never gated: a NACA 0012 at 8° solved to 0.6 of its lift. y+ out of its band
+  costs a body its `trusted` only when friction is more than a tenth of the drag.
   - **The boundary, measured:** a sharp-edged body is where steady RANS is credible —
     separation is pinned to the edges by geometry. On a **smooth** body it is the
     model's job to predict, and it does it badly: the sphere at Re=1e4 reads **1.091**

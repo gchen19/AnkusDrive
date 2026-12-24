@@ -5132,7 +5132,7 @@ def cfd_mesh_independence_submit(
     levels: int = 3,
     refinement_ratio: float = 1.5,
     metric: str | None = None,
-    fluid: str = "air-20c",
+    fluid: str | None = None,
     mu_pa_s: float | None = None,
     rho_kg_m3: float | None = None,
     flow_direction: list | None = None,
@@ -5158,6 +5158,7 @@ def cfd_mesh_independence_submit(
       a changing STL. Default `metric` 'cd'.
     - **the straight pipe** — pass `diameter_mm`, `length_mm`, `velocity_m_s` (or
       `flow_rate_lpm`). The ladder scales `n_axial`/`n_radial`; metric 'pressure_drop_pa'.
+    `fluid` defaults to air in the tunnel and water in the pipe, as in the single solves.
 
     The COARSEST level is the mesh a plain submit would have built and the study refines
     from there (the tunnel's default cell is already the coarsest that resolves the body
@@ -5173,8 +5174,8 @@ def cfd_mesh_independence_submit(
     gci_pct, monotonic, asymptotic_ratio, order_clamped, warnings, ...}, band_pct,
     extrapolated_value, hagen_poiseuille_pa (pipe family), warnings}."""
     params = {"levels": levels, "refinement_ratio": refinement_ratio,
-              "fluid": fluid, "turbulence": turbulence}
-    for k, v in (("model", model), ("body", body), ("velocity_m_s", velocity_m_s),
+              "turbulence": turbulence}
+    for k, v in (("fluid", fluid), ("model", model), ("body", body), ("velocity_m_s", velocity_m_s),
                  ("diameter_mm", diameter_mm), ("length_mm", length_mm),
                  ("flow_rate_lpm", flow_rate_lpm), ("metric", metric),
                  ("mu_pa_s", mu_pa_s), ("rho_kg_m3", rho_kg_m3),

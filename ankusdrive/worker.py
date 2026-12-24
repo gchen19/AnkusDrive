@@ -19387,7 +19387,7 @@ def _h_cht_channel_submit(p):
         if re_dh > 2300.0:
             raise ValueError(
                 f"Re = {re_dh:.3g} on the hydraulic diameter is turbulent and this channel is "
-                "laminar: get h from h_estimate(geometry='duct') and use cht_composite_wall")
+                "laminar: get h from h_estimate(geometry='duct') and use thermal_composite_wall")
     else:
         warnings.append("laminar flow assumed: pass mu_fluid to have the Reynolds number checked")
     key = _solve_key(p, "cht_channel", {"channel": params})

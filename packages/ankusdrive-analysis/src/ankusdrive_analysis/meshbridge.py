@@ -1025,7 +1025,8 @@ meshQualityControls
 mergeTolerance 1e-6;
 """)
     if near:
-        gap = 0.6 * dom["width_m"]
+        # a cell is refined when its centre is in the box: reach every cell the body touches
+        gap = 0.6 * cell
         files["system/snappyHexMeshDict.near"] = _near_body_dict(
             files["system/snappyHexMeshDict"], near,
             tuple(v - gap for v in bl), tuple(v + gap for v in bh))

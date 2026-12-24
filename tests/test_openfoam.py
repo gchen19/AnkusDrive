@@ -84,6 +84,46 @@ def test_parse_pressure_drop_reads_field():
         assert openfoam.parse_pressure_drop(d, rho_kg_m3=1000.0) is None
 
 
+def _write_rows(case_dir, name, rows, filename="surfaceFieldValue.dat"):
+    d = Path(case_dir) / "postProcessing" / name / "0"
+    d.mkdir(parents=True)
+    (d / filename).write_text("# Time value\n" + "".join(f"{i + 1}\t{v}\n" for i, v in enumerate(rows)),
+                              encoding="utf-8")
+
+
+def test_ports_give_drop_loss_and_split():
+    """The drop is taken at the openings, weighted by the flow through each: an inlet at
+    p = 5 m2/s2 feeding outlets of 1 and 3 l/s at p = 0 and 1 drops 1000 * (5 - 0.75) Pa.
+    Twice the volume mean, the old answer, holds only in a straight duct."""
+    with tempfile.TemporaryDirectory() as d:
+        for name, flow, p, pt in (("inlet", -0.004, 5.0, 7.0), ("a", 0.001, 0.0, 1.0),
+                                  ("b", 0.003, 1.0, 1.0)):
+            _write_rows(d, f"phi_{name}", [flow] * 120)
+            _write_rows(d, f"p_{name}", [p + 1.0 / (i + 1) ** 2 for i in range(119)] + [p])
+            _write_rows(d, f"pt_{name}", [pt] * 120)
+        got = openfoam.parse_ports(d, rho_kg_m3=1000.0, inlet="inlet", outlets=["a", "b"])
+        assert abs(got["static_drop_pa"] - 4250.0) < 1e-9, got
+        assert abs(got["total_loss_pa"] - 6000.0) < 1e-9, got
+        assert abs(got["outlets"]["a"]["flow_fraction"] - 0.25) < 1e-12, got
+        assert abs(got["imbalance_pct"]) < 1e-9 and got["settled_pct"] < 0.01, got
+        assert openfoam.parse_ports(d, rho_kg_m3=1.0, inlet="inlet", outlets=["c"]) is None
+    # still moving, or too short to tell
+    assert openfoam.settled_pct([float(i) for i in range(200)]) > 10.0
+    assert openfoam.settled_pct([1.0] * 50) is None
+
+
+def test_patch_faces_reads_the_mesh_boundary():
+    with tempfile.TemporaryDirectory() as d:
+        assert openfoam.patch_faces(d) == {}
+        mesh = Path(d) / "constant" / "polyMesh"
+        mesh.mkdir(parents=True)
+        (mesh / "boundary").write_text(
+            "2\n(\n    farfield\n    {\n        type patch;\n        nFaces 120;\n        startFace 9;\n    }\n"
+            "    walls\n    {\n        type wall;\n        inGroups 1(wall);\n        nFaces 0;\n    }\n)\n",
+            encoding="utf-8")
+        assert openfoam.patch_faces(d) == {"farfield": 120, "walls": 0}
+
+
 def test_input_validation():
     for bad in (
         lambda: openfoam.pipe_blockmeshdict(
