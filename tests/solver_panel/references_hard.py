@@ -393,7 +393,8 @@ def _freeze_ngsolve(size, dt):
 
 
 def freezing():
-    """Lumped linear tets marched explicitly, and quadratic tets with implicit steps."""
+    """Lumped linear tets marched explicitly, and quadratic tets with implicit steps. Both give the two times;
+    the implicit volume is still rising at 5 mm (52700, 55200 mm^3), so the volume rests on the explicit meshes."""
     c = H3
     for size in (3.5, 2.5, 1.8):
         say("H3", "explicit %.1f mm: %d nodes, link freezes at %.2f s, %.0f mm^3 trapped, boss solid at %.1f s" % (size, *_freeze_explicit(size)))

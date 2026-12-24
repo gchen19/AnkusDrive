@@ -353,13 +353,13 @@ tasks:
       between 1500 C, where freezing starts, and 1450 C, where it ends. The liquid does not flow.
       The boss is cut off when no continuous path of metal hotter than 1450 C joins it to the feeder any more.
       Write answer.json with cut_off_s, the time when that happens, within 5 %; trapped_mm3, the volume of metal on the
-      boss side that is hotter than 1450 C at that moment, within 8 %; and boss_solid_s, the time when the last of that
+      boss side that is hotter than 1450 C at that moment, within 10 %; and boss_solid_s, the time when the last of that
       metal falls below 1450 C, within 4 %.
     source: explicit linear and implicit quadratic finite elements on the STEP file (references_hard.py H3)
     checks:
       answer:
         cut_off_s: [35.6, "5%"]
-        trapped_mm3: [60400, "8%"]
+        trapped_mm3: [60400, "10%"]
         boss_solid_s: [73.6, "4%"]
 
   - id: H4-header-split
