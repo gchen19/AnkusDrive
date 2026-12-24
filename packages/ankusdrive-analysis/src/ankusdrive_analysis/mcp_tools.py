@@ -401,7 +401,7 @@ def h_estimate(
     (diameter) | 'horizontal_plate_up' / 'horizontal_plate_down' (the way the surface
     faces; area/perimeter) | 'fin_channel' (gap; `length_mm` = fin height); forced
     'flat_plate' (length) | 'cylinder_crossflow' (diameter) | 'duct' (hydraulic diameter,
-    `t_ambient_c` = bulk; `length_mm` adds the laminar entry). `fluid` is a fluid_props
+    `t_ambient_c` = bulk; `length_mm` adds the entry's higher h). `fluid` is a fluid_props
     name, or give k_w_mk + nu_m2_s + pr (+ beta_per_k for natural). emissivity > 0 adds
     linearized radiation into h_total_w_m2k.
 

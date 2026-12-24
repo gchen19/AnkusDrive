@@ -435,7 +435,8 @@ def parse_ports(case_dir: str, *, rho_kg_m3: float, inlet: str, outlets) -> dict
     ``static_drop_pa`` is the area-mean static p at the inlet minus the flow-weighted mean
     over the outlets; ``total_loss_pa`` the same in flow-weighted total pressure, the loss a
     pump must supply. ``outlets`` {name: {flow_m3_s, flow_fraction, p_static_pa}}: a negative
-    flow is fluid drawn in. ``imbalance_pct`` compares inflow with outflow."""
+    flow is fluid drawn in. ``imbalance_pct`` compares inflow with outflow, ``peak_speed_m_s``
+    is the fastest cell's (None without a written U)."""
     last, history = {}, _function_object_rows(case_dir, f"p_{inlet}")
     for name in (inlet, *outlets):
         rows = [_function_object_rows(case_dir, f"{tag}_{name}") for tag in ("p", "phi", "pt")]
@@ -447,6 +448,10 @@ def parse_ports(case_dir: str, *, rho_kg_m3: float, inlet: str, outlets) -> dict
     if q_in <= 0 or q_out <= 0:
         return None
 
+    latest = _latest_time_dir(case_dir)
+    field = os.path.join(case_dir, latest or "", "U")
+    cells = _read_internal_vector_field(field) if os.path.isfile(field) else None
+
     def drop(col):
         return rho_kg_m3 * (last[inlet][col]
                             - sum(last[o][1] * last[o][col] for o in outlets) / q_out)
@@ -457,6 +462,7 @@ def parse_ports(case_dir: str, *, rho_kg_m3: float, inlet: str, outlets) -> dict
         "imbalance_pct": (q_out - q_in) / q_in * 100.0,
         "outlets": {o: {"flow_m3_s": last[o][1], "flow_fraction": last[o][1] / q_out,
                         "p_static_pa": rho_kg_m3 * last[o][0]} for o in outlets},
+        "peak_speed_m_s": max(math.hypot(*u) for u in cells) if cells else None,
         "settled_pct": settled_pct([r[1] for r in history]),
         "iterations": len(history),
     }

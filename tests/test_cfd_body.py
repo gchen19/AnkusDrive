@@ -7,7 +7,9 @@ so the file runs behind RUN_HEAVY_SOLVES.
 Run:  RUN_HEAVY_SOLVES=1 python3 tests/test_cfd_body.py
 """
 import math
+import shutil
 import sys
+import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -144,6 +146,43 @@ def test_turbulent_expansion_loses_borda_carnot():
         # left laminar, it must say why it is not to be believed
         r = _solve(w, end_time=20, **ports)
         assert not r["trust"]["trusted"] and "kOmegaSST" in " ".join(r["trust"]["reasons"]), r
+
+
+def test_throat_between_wide_openings_is_judged_by_its_own_reynolds_number():
+    """D20 openings at Re = 1000 and a D5 throat between them, so Re = 4000 in there: the
+    laminar solve used to be trusted on the strength of its openings."""
+    if _skip():
+        return
+    with Worker() as w:
+        body = _body(w, _bore(20, 20), _bore(5, 20, 20), _bore(20, 20, 40))
+        ports = dict(body=body, inlet_face=_face(w, body, 0, 0, 0),
+                     outlet_face=_face(w, body, 0, 0, 60), base_cell_mm=2)
+        r = _solve(w, velocity_m_s=0.05, end_time=60, **ports)
+        why = " ".join(r["trust"]["reasons"])
+        assert r["reynolds"] > 2300 and "kOmegaSST" in why, r
+        assert "cells across" not in why, r
+
+
+def test_prepared_case_is_meshed_first_or_refused():
+    """`application` given and no mesh yet: blockMesh still runs. A snappyHexMesh case without
+    its mesh is refused, since blockMesh alone would solve an empty box."""
+    if _skip():
+        return
+    from ankusdrive.analysis import openfoam as of
+    with tempfile.TemporaryDirectory() as tmp, Worker() as w:
+        of.write_pipe_case(tmp, diameter_m=0.012, length_m=0.15, velocity_m_s=0.07,
+                           nu_m2_s=3e-5, n_axial=60, n_radial=12, end_time=1500)
+        r = _solve(w, case_dir=tmp, application="simpleFoam")
+        drop = of.parse_pressure_drop(tmp, rho_kg_m3=1000.0)["dp_developed_pa"]
+        assert r["ok"] and abs(drop / 70.0 - 1) < 0.01, (r, drop)     # 32 mu L U / D^2
+        shutil.rmtree(Path(tmp) / "constant" / "polyMesh")
+        (Path(tmp) / "system" / "snappyHexMeshDict").write_text("x", encoding="utf-8")
+        try:
+            w.call("cfd_internal_flow_submit", case_dir=tmp)
+        except Exception as e:                       # noqa: BLE001 - the worker's own error
+            assert "snappyHexMeshDict" in str(e), e
+        else:
+            raise AssertionError("a snappyHexMesh case without a mesh should be refused")
 
 
 def main():

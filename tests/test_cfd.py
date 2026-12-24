@@ -284,6 +284,10 @@ def test_screens_refuse_or_flag_what_they_cannot_answer():
     assert mid["regime"] == "transitional" and mid["warnings"], mid
     assert abs(mid["pressure_drop_turbulent_pa"] / mid["pressure_drop_pa"]
                - 0.316 * mid["reynolds"] ** 0.75 / 64) < 1e-3, mid
+    # in a rough pipe the upper bound is rough too: fully rough, eps/D = 0.05, f = 0.0716
+    rough = cfd.pipe_pressure_drop(10, 1000, velocity_m_s=0.3, roughness_mm=0.5)
+    f_up = 64 / rough["reynolds"] * rough["pressure_drop_turbulent_pa"] / rough["pressure_drop_pa"]
+    assert 0.0716 < f_up < 0.0716 * 1.15, (rough, f_up)
     assert cfd.pipe_pressure_drop(10, 1000, velocity_m_s=200, fluid="air-20c")["warnings"]
     for bad in (-2.0, 0.0):
         try:
