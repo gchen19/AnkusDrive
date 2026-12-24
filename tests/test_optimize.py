@@ -567,6 +567,56 @@ def test_a_search_that_starts_in_the_wrong_basin_finds_the_other():
     assert got["optimum"].startswith("local"), got["optimum"]
 
 
+def _mount(w, budget, **variable):
+    """Softest mount for a 90 Hz source: the amplification falls to 1 far above it, and
+    below 1 only on the other side of the resonance."""
+    sub = w.call("optimize_submit", variables=[{"name": "fn", "min": 40, "max": 900, **variable}],
+                 objective={"tool": "harmonic_response", "metric": "amplification", "conditions": {
+                     "natural_frequency_hz": "$fn", "damping_ratio": 0.08, "frequency_hz": 90}},
+                 budget=budget)
+    return _await(w, sub["job_id"])
+
+
+def test_a_budget_that_ends_on_a_spread_point_still_answers():
+    """27 evaluations leave one for the spread points; it won, had no descent of its own,
+    and the job died on an index."""
+    from ankusdrive import Worker
+
+    with Worker() as w:
+        for n in (26, 27, 28):
+            got = _mount(w, {"max_evals": n}, start=700)
+            assert got["ok"] and got["n_evals"] <= n, got
+
+
+def test_the_wall_clock_keeps_what_was_measured():
+    from ankusdrive import Worker
+
+    with Worker() as w:
+        got = _mount(w, {"max_evals": 90000, "max_wall_s": 0.05}, step=0.01)
+    assert got["stop_reason"] == "max_wall_s" and got["n_evals"] < 86000, got["stop_reason"]
+    assert got["best_params"] is not None and not got["optimum"].startswith("global"), (
+        got["best_params"], got["optimum"])
+
+
+def test_a_constraint_key_nothing_reads_is_refused():
+    """`band` for `band_pct` was dropped, and the result then claimed proof."""
+    from ankusdrive import Worker
+    from ankusdrive.client import WorkerError
+
+    c = {"length_mm": 900, "width_mm": "$w", "height_mm": 25, "youngs_gpa": 70, "load_n": 900}
+    with Worker() as w:
+        for extra in ({"band": 5, "limit": {"min": 2}}, {"limit": {"min": 2, "maxx": 3}}):
+            try:
+                w.call("optimize_submit", variables=[{"name": "w", "min": 8, "max": 50}],
+                       objective={"tool": "beam_buckling", "metric": "area_mm2", "conditions": c},
+                       constraints=[{"name": "sf", "tool": "beam_buckling",
+                                     "metric": "safety_factor", "conditions": c, **extra}])
+            except WorkerError as e:
+                assert "has no key" in e.remote_message, e.remote_message
+            else:
+                raise AssertionError(f"{extra} was accepted")
+
+
 def test_a_metric_that_is_absent_or_null_is_not_a_pass():
     from ankusdrive import Worker
 

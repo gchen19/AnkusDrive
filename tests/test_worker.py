@@ -4717,6 +4717,20 @@ def test_topology_optimizes_a_real_part_in_newtons():
                 raise AssertionError(f"{bad} should have been refused")
 
 
+def test_topology_to_solid_refuses_inputs_it_would_not_use():
+    field = [[[1, 1], [1, 0.2]]]
+    with Worker() as w:
+        w.call("new_document", name="topo_args")
+        for bad, word in (({"threshold": 0.5, "keep_fraction": 0.3}, "not both"),
+                          ({"keep_fraction": 30}, "share"), ({"thickness_mm": 3}, "2-D")):
+            try:
+                w.call("topology_to_solid", density=field, **bad)
+            except WorkerError as e:
+                assert word in e.remote_message, e.remote_message
+            else:
+                raise AssertionError(f"{bad} was accepted")
+
+
 def test_topology_to_solid_empty_threshold_is_a_clean_error():
     """A threshold above every cell yields no geometry: a structured error, not a
     crash — and the worker survives it."""

@@ -216,6 +216,13 @@ def _solve_elastic(Evec, KE, edof, ndof, free, F):
     return U, "cg"
 
 
+def _whole(v) -> int:
+    """A grid index; 29.7 is a length in the wrong unit, not cell 29."""
+    if int(v) != v:
+        raise ValueError(f"grid indices must be whole numbers, got {v!r}")
+    return int(v)
+
+
 class _Grid:
     """The structured design grid, in one set of indices for 2-D and 3-D: node (i, j, k)
     and element (i, j, k) count along +x, +y (up) and +z from the lower corner."""
@@ -232,7 +239,7 @@ class _Grid:
         self.ndof = self.d * (nelx + 1) * (nely + 1) * ((nelz + 1) if nelz else 1)
 
     def node(self, idx):
-        i, j, k = (int(v) for v in (*idx, 0)[:3])
+        i, j, k = (_whole(v) for v in (*idx, 0)[:3])
         if not (0 <= i <= self.nelx and 0 <= j <= self.nely and 0 <= k <= self.nelz):
             raise ValueError(f"node {tuple(idx)} is outside the {self.nelx}x{self.nely}"
                              f"{f'x{self.nelz}' if self.nelz else ''} grid")
@@ -264,7 +271,7 @@ class _Grid:
             if len(box) != 6 and not (self.d == 2 and len(box) == 4):
                 raise ValueError("keep_out/keep_in boxes must be [i0, i1, j0, j1, k0, k1]"
                                  " ([i0, i1, j0, j1] in 2-D)")
-            i0, i1, j0, j1, k0, k1 = (max(int(v), 0) for v in (*box, 0, 1)[:6])
+            i0, i1, j0, j1, k0, k1 = (max(_whole(v), 0) for v in (*box, 0, 1)[:6])
             if self.d == 2:
                 j0, j1 = max(self.nely - j1, 0), max(self.nely - j0, 0)
             if not mask[k0:k1, i0:i1, j0:j1].size:
@@ -407,9 +414,10 @@ def _simp(grid, fixed, cases, weights, keep_fraction, penal, rmin, max_iter, tol
         # Optimality-Criteria update: bisection on the volume multiplier, which cannot
         # exceed the largest sensitivity (there every cell loses material)
         dc = np.maximum(-dc, 0.0)
-        l1, l2, move = 0.0, float(dc[free_cells].max(initial=0.0)) + 1e-300, 0.2
-        xnew = x
-        while (l2 - l1) / (l1 + l2) > 1e-4:
+        top, move = max(float(dc[free_cells].max(initial=0.0)), 1e-200), 0.2
+        l1, l2, xnew = 0.0, top, x
+        # the floor ends it when even every free cell full does not exceed the target
+        while l2 > 1e-30 * top and (l2 - l1) / (l1 + l2) > 1e-4:
             lmid = 0.5 * (l1 + l2)
             xnew = np.maximum(0.0, np.maximum(x - move, np.minimum(1.0, np.minimum(
                 x + move, x * np.sqrt(dc / lmid)))))

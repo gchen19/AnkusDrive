@@ -42,6 +42,30 @@ def refuse_keys(what: str, d: dict, allowed) -> None:
                          f"{', '.join(allowed)}")
 
 
+def validate_limit(what: str, limit) -> None:
+    """Refuse a limit that would judge nothing: ``{"mn": 1.5}`` used to pass every point."""
+    if not isinstance(limit, dict) or not limit:
+        raise ValueError(f"{what} must be a dict with 'min' and/or 'max'")
+    refuse_keys(what, limit, ("min", "max"))
+    if not all(_is_number(v) for v in limit.values()):
+        raise ValueError(f"{what} must be numbers, got {limit}")
+
+
+def check_constraint(con: dict) -> None:
+    """Refuse constraint keys the search does not read (a misspelled ``band_pct`` turned
+    an unproven result into a proven one)."""
+    what = f"constraint {con['name']!r}"
+    refuse_keys(what, con, ("name", "tool", "metric", "conditions", "args", "limit", "band_pct",
+                            "screen", "trust", "fidelity_floor"))
+    validate_limit(f"{what}: limit", con["limit"])
+    check_screen(what, con)
+
+
+def check_screen(what: str, block: dict) -> None:
+    refuse_keys(f"the 'screen' of {what}", block.get("screen") or {},
+                ("tool", "metric", "conditions", "args", "band_pct"))
+
+
 def validate_design_vars(variables) -> list:
     """Normalize the search variables, raising ValueError on anything malformed.
 
@@ -197,6 +221,7 @@ def validate_objective(objective) -> dict:
     screen = objective.get("screen")
     if screen is not None and (not isinstance(screen, dict) or not screen.get("tool")):
         raise ValueError("the objective's 'screen' block needs at least a 'tool'")
+    check_screen("the objective", objective)
     out = dict(objective)
     out["sense"] = sense
     out.setdefault("name", objective.get("metric"))

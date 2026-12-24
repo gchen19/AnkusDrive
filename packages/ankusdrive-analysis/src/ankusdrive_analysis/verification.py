@@ -60,7 +60,7 @@ def _observed_order(f1: float, f2: float, f3: float, r21: float, r32: float) -> 
     for _ in range(60):
         try:
             q = math.log((r21 ** p - s) / (r32 ** p - s))
-        except (ValueError, ZeroDivisionError):
+        except (ValueError, ZeroDivisionError, OverflowError):
             break
         p_new = abs(math.log(abs(ratio)) + q) / math.log(r21)
         if abs(p_new - p) < 1e-10:
@@ -162,7 +162,10 @@ def grid_convergence(
         e21, e32 = abs(fit["eps21"]), abs(fit["eps32"])
         diverging = bool(e21 and e32 and e21 * math.log(ratios[1]) >= e32 * math.log(ratios[0]))
         if diverging:
-            observed = -abs(observed)
+            # f ~ h^-q converges in 1/h: fit the same three points from the other end
+            fit = _observed_order(vals[2], vals[1], vals[0], ratios[1], ratios[0])
+            fitted = fit["converged_fit"] or fit["order"] == 0
+            observed = 0.0 - fit["order"] if fitted else None
             warnings.append(
                 "DIVERGING: the change between meshes grows as they are refined, so there is no "
                 "mesh-independent value here. For a peak stress this is a singularity (a sharp "
@@ -183,10 +186,10 @@ def grid_convergence(
 
     order_used = observed if observed is not None else float(assumed_order)
     order_clamped = False
-    if order_used is None or not math.isfinite(order_used):
-        order_used, order_clamped = float(assumed_order), True
-    elif diverging:
+    if diverging:
         order_used, order_clamped = _ORDER_MIN, True
+    elif order_used is None or not math.isfinite(order_used):
+        order_used, order_clamped = float(assumed_order), True
     elif not _ORDER_MIN <= order_used <= _ORDER_MAX:
         warnings.append(
             f"observed order {order_used:.3g} is outside {_ORDER_MIN}-{_ORDER_MAX}: the "

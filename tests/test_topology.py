@@ -157,6 +157,27 @@ def test_solid_voxels_close_edge_contacts_and_hold_the_volume():
         assert abs(int(topo.solid_voxels(field, cells=n)["solid"].sum()) - n) <= 1
 
 
+def test_a_volume_target_with_no_freedom_left_is_solved():
+    """keep_in that uses all the material, or keep_out that leaves only what is needed: the
+    volume multiplier went to zero and the job died on a division."""
+    kept = topo.simp_topology_2d(nelx=20, nely=10, keep_fraction=0.5, keep_in=[[0, 20, 0, 5]],
+                                 max_iter=5)
+    assert kept["mass_fraction"] == 0.5, kept["mass_fraction"]
+    left = topo.simp_topology_2d(nelx=20, nely=10, keep_fraction=0.5, keep_out=[[0, 20, 5, 10]],
+                                 loads=[[20, 2, "y", -1.0]], max_iter=5)
+    beam = 20 ** 3 / 3 / (5 ** 3 / 12) + 1.2 * 20 / (5 / 2.6)      # Timoshenko, 20 x 5, E = 1
+    assert abs(left["compliance"] / beam - 1) < 0.04, (left["compliance"], beam)
+
+
+def test_a_fractional_grid_index_is_refused():
+    try:
+        topo.simp_topology_2d(nelx=20, nely=10, loads=[[19.7, 5, "y", -1.0]])
+    except ValueError as e:
+        assert "whole" in str(e), e
+    else:
+        raise AssertionError("19.7 was taken as node 19")
+
+
 def test_density_to_rects_run_length_merges_rows():
     grid = [
         [0.9, 0.9, 0.1, 0.8],   # cols 0-1 solid (run w2), col 2 void, col 3 solid (w1)

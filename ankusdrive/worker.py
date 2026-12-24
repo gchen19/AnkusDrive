@@ -6870,6 +6870,7 @@ def _h_optimize_submit(p):
     norm_cons = []
     for con in constraints:
         norm_cons.append(_pf.validate_requirement(con))
+        _opt.check_constraint(norm_cons[-1])
 
     # Shape optimization (#260): a `recipe` is rebuilt for every candidate, so the
     # search varies GEOMETRY rather than only numbers. The builds — and any response
@@ -6922,7 +6923,7 @@ def _h_optimize_submit(p):
     start = [v["start"] for v in variables]
     t_start = _time.monotonic()
     memo, history, warnings = {}, [], []
-    counters = {"evals": 0, "cached": 0}
+    counters = {"evals": 0, "cached": 0, "starts": 0}
 
     def _build_candidate(params):
         """Materialize this candidate's geometry and return its handle, or None when
@@ -7049,14 +7050,14 @@ def _h_optimize_submit(p):
         counters["evals"] += 1
         return row
 
-    def _phase(tier_name, x0, evals, restarts):
+    def _phase(tier_name, evals, restarts, best):
         """Search one tier: every combination when there are few enough, else Nelder-Mead
-        from ``x0`` and, with ``restarts``, from its result and from points spread over the
+        from ``best["x"]`` and, with ``restarts``, from its result and from points spread over the
         box while the budget lasts. A single simplex reports whichever basin it started in.
-        Returns (converged, reason, best_row, best_x)."""
+        Leaves the winner in ``best``, also when the wall clock cuts it short, and returns
+        (converged, reason)."""
         use_screen = tier_name == "screen"
-        best = {"row": None, "x": x0, "start": 0}
-        n_start = 0
+        results = []
 
         def f(x):
             if budget["max_wall_s"] is not None and (
@@ -7070,13 +7071,13 @@ def _h_optimize_submit(p):
             if row["score"] is None:
                 return None
             if best["row"] is None or row["score"] < best["row"]["score"]:
-                best.update(row=row, x=list(x), start=n_start)
+                best.update(row=row, x=list(x), start=len(results))
             return row["score"]
 
         if combos:
             for x in combos:
                 f(x)
-            return True, "every combination measured", best["row"], best["x"]
+            return True, "every combination measured"
 
         # the BUDGET is the worker's count of uncached measurements, not the simplex's
         # count of calls: a shrink step revisits coordinates constantly, and charging
@@ -7085,26 +7086,25 @@ def _h_optimize_submit(p):
         # a discrete variable must move by a whole level at least
         steps = [max(0.1 * (u - lo), 1.0 if "levels" in v else 0.0)
                  for v, lo, u in zip(variables, lower, upper)]
+
         def left():
             return evals - (counters["evals"] - baseline)
 
         def descend(x, step):
-            nonlocal n_start
             if results and left() < 1:
                 return
+            counters["starts"] += 1
             results.append(_opt.nelder_mead(
                 f, x, lower, upper, max_evals=evals, steps=step,
                 spent=lambda: counters["evals"] - baseline))
-            n_start += 1
 
-        results = []
-        descend(x0, steps)
+        descend(best["x"], steps)
         if restarts:
             descend(best["x"], [-q for q in steps])    # again from the best, turned round
             # look over the whole box with half of what is left, then descend from the best
             # places seen away from the current answer
             seen = []
-            for x in _opt.seed_points(lower, upper, min(left() // 2, 12 * len(x0))):
+            for x in _opt.seed_points(lower, upper, min(left() // 2, 12 * len(lower))):
                 if left() < 1:
                     break
                 seen.append((f(x) or (math.inf, math.inf), x))
@@ -7112,58 +7112,67 @@ def _h_optimize_submit(p):
                 abs(c - b) > 0.15 * (u - lo) for c, b, lo, u in zip(x, best["x"], lower, upper))]
             for x in (best["x"], *far[:2], None):
                 descend(x or best["x"], steps)
+        if best["start"] == len(results):         # a spread point no budget was left to refine
+            return False, "max_evals"
         won = results[best["start"]]
-        return won["converged"], won["reason"], best["row"], best["x"]
+        return won["converged"], won["reason"]
 
     def _work():
         phases, stop_reason = [], "converged"
         x = list(start)
         best_row = None
-        try:
-            legs = []
-            want_screen = tier in ("auto", "screen") and (
-                objective.get("screen") or tier == "screen")
-            want_solver = tier in ("auto", "solver")
-            # the screen leg only gives up part of the budget when a solver leg is
-            # actually going to follow it; a screen-only run gets the whole thing,
-            # otherwise asking for tier='screen' silently buys 60 % of what you paid for
-            if want_screen:
-                legs.append(("screen", max(2, int(budget["max_evals"] * 0.6))
-                             if want_solver else budget["max_evals"]))
-            if want_solver:
-                legs.append(("solver", budget["max_evals"]))
-            if combos:                            # all of it fits, on the best tool there is
-                legs = legs[-1:]
-            for n_leg, (tier_name, evals) in enumerate(legs):
-                spent = counters["evals"]
-                # max_evals is a TOTAL ceiling, not a per-leg allowance: the solver leg
-                # gets what the screen leg left, so an 'auto' run costs what was asked
-                # for rather than 1.6x it
-                remaining = budget["max_evals"] - spent
-                if remaining < 2:
-                    stop_reason = "max_evals"
-                    break
-                converged, reason, row, x = _phase(tier_name, x, min(evals, remaining),
-                                                   restarts=n_leg == 0)
-                phases.append({"tier": tier_name, "n_evals": counters["evals"] - spent,
-                               "best_params": row["params"] if row else None,
-                               "best_value": row["value"] if row else None,
-                               "converged": converged, "reason": reason})
-                if row is not None:
-                    best_row = row                             # the next leg polishes from x
-                if counters["evals"] >= budget["max_evals"]:
-                    stop_reason = "converged" if converged else "max_evals"
-                    break
-        except _BudgetExhausted as e:
-            stop_reason = str(e)
+        legs = []
+        want_screen = tier in ("auto", "screen") and (
+            objective.get("screen") or tier == "screen")
+        want_solver = tier in ("auto", "solver")
+        # the screen leg only gives up part of the budget when a solver leg is
+        # actually going to follow it; a screen-only run gets the whole thing,
+        # otherwise asking for tier='screen' silently buys 60 % of what you paid for
+        if want_screen:
+            legs.append(("screen", max(2, int(budget["max_evals"] * 0.6))
+                         if want_solver else budget["max_evals"]))
+        if want_solver:
+            legs.append(("solver", budget["max_evals"]))
+        if combos:                            # all of it fits, on the best tool there is
+            legs = legs[-1:]
+        for n_leg, (tier_name, evals) in enumerate(legs):
+            spent = counters["evals"]
+            # max_evals is a TOTAL ceiling, not a per-leg allowance: the solver leg
+            # gets what the screen leg left, so an 'auto' run costs what was asked
+            # for rather than 1.6x it
+            remaining = budget["max_evals"] - spent
+            if remaining < 2:
+                stop_reason = "max_evals"
+                break
+            best = {"row": None, "x": x, "start": 0}
+            try:
+                converged, reason = _phase(tier_name, min(evals, remaining), n_leg == 0, best)
+            except _BudgetExhausted as e:
+                converged, reason = False, str(e)
+            row, x = best["row"], best["x"]
+            phases.append({"tier": tier_name, "n_evals": counters["evals"] - spent,
+                           "best_params": row["params"] if row else None,
+                           "best_value": row["value"] if row else None,
+                           "converged": converged, "reason": reason})
+            if row is not None:
+                best_row = row                             # the next leg polishes from x
+            if reason == "max_wall_s":
+                stop_reason = reason
+                break
+            if counters["evals"] >= budget["max_evals"]:
+                stop_reason = "converged" if converged else "max_evals"
+                break
 
         out = {"ok": best_row is not None, "stop_reason": stop_reason,
                "phases": phases, "history": history,
                "n_evals": counters["evals"], "n_cached": counters["cached"],
                "budget": budget, "variables": p["variables"], "warnings": warnings,
-               "optimum": ("global: every combination was measured" if combos else
+               "optimum": ("global: every combination was measured"
+                           if phases and phases[-1]["reason"] == "every combination measured" else
+                           "best of the points measured before the wall clock ran out"
+                           if stop_reason == "max_wall_s" else
                            "local: the best basin found from "
-                           f"{'several starts' if len(history) > 1 else 'one start'}")}
+                           f"{'several starts' if counters['starts'] > 1 else 'one start'}")}
         if best_row is None:
             out.update({"proven": False, "best_params": None, "best_value": None,
                         "constraints": []})
@@ -18385,9 +18394,10 @@ def _voxel_part(p):
         raise ValueError(f"{body!r} is not a solid")
     bb = shape.BoundBox
     size = (bb.XLength, bb.YLength, bb.ZLength)
+    for k in ("cell_mm", "youngs_gpa"):
+        if p.get(k) is not None and not float(p[k]) > 0:
+            raise ValueError(f"{k} must be > 0")
     cell = float(p.get("cell_mm") or (size[0] * size[1] * size[2] / 3000.0) ** (1 / 3))
-    if cell <= 0:
-        raise ValueError("cell_mm must be > 0")
     n = [max(1, round(L / cell)) for L in size]
     ndof = 3 * (n[0] + 1) * (n[1] + 1) * (n[2] + 1)
     if ndof > _TOPO_DOF_CAP_3D:
@@ -18450,7 +18460,7 @@ def _voxel_part(p):
         if not total:
             share, total = dict.fromkeys(share, 1), len(share)
         return [[*q, a, float(f) * s / total] for q, s in share.items() if s
-                for a, f in enumerate(entry["force_n"]) if f]
+                for a, f in enumerate(entry["force_n"])]
 
     if not p.get("fixed_faces"):
         raise ValueError("`body` needs fixed_faces: the tags of the faces that are held")
@@ -18503,7 +18513,7 @@ def _h_topology_optimize_submit(p):
     is_3d = nelz >= 1 or p.get("body") is not None
     common = {"keep_fraction": float(p.get("keep_fraction", 0.4)),
               "penal": float(p.get("penal", 3.0)), "rmin": float(p.get("rmin", 1.5)),
-              "max_iter": int(p.get("max_iter", 40 if is_3d else 60)),
+              "max_iter": int(p.get("max_iter", 60)),
               "tol": float(p.get("tol", 0.01))}
     if p.get("body") is not None:
         kw, facts = _voxel_part(p)
@@ -18588,6 +18598,8 @@ def _h_topology_to_solid(p):
         cz = float(cell[2]) if len(cell) == 3 else min(cx, cy)
     else:
         cx = cy = cz = float(cell)
+    if is_3d and p.get("thickness_mm") is not None:
+        raise ValueError("thickness_mm extrudes a 2-D grid; a 3-D field's depth is cell_mm")
     if not is_3d:
         cz = float(p.get("thickness_mm", p.get("thickness", min(cx, cy))))
         field = field[None, ::-1]                      # one layer, row 0 at the top
@@ -18595,7 +18607,11 @@ def _h_topology_to_solid(p):
         raise ValueError("cell_mm and thickness_mm must be > 0")
 
     total = run.get("domain_cells", field.size)
+    if p.get("threshold") is not None and p.get("keep_fraction") is not None:
+        raise ValueError("give threshold or keep_fraction, not both: each sets the other")
     threshold, keep = p.get("threshold"), p.get("keep_fraction", run.get("keep_fraction"))
+    if keep is not None and not 0 < float(keep) <= 1:
+        raise ValueError(f"keep_fraction is a share of the cells, 0 to 1, got {keep}")
     if threshold is None and keep is None:
         threshold = 0.5
     vox = topo.solid_voxels(

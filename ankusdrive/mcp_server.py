@@ -4990,7 +4990,7 @@ def _check_conditions(*blocks) -> None:
     from .analysis import _unknown_args
     for block in blocks:
         if isinstance(block, dict):
-            _unknown_args.refuse(mcp._tool_manager._tools.get(block.get("tool")),
+            _unknown_args.refuse(_ALL_TOOLS.get(block.get("tool")),
                                  block.get("tool"), block.get("conditions", block.get("args")))
             _check_conditions(block.get("screen"))
 
@@ -7278,6 +7278,7 @@ _tool_annotations.apply(mcp)
 # Then drop the tool families this install did not enable (#377). Annotations run
 # first so every tool is classified regardless of which families are on.
 
+_ALL_TOOLS = dict(mcp._tool_manager._tools)      # a study may measure with any of them
 TOOLSETS = _toolsets.apply(mcp)
 
 # And run_script only when this install allows agent-written code (#378).

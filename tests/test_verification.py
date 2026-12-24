@@ -139,6 +139,14 @@ def test_growing_differences_are_called_a_divergence():
     assert ver.grid_convergence(grows, cell_sizes=sizes)["diverging"] is True
 
 
+def test_a_divergence_is_fitted_on_unequal_refinement():
+    """5 h^-0.45 on ratios 1.3 and 2: the fixed point ran away and raised OverflowError."""
+    sizes = [1.0, 1.3, 2.6]
+    got = ver.grid_convergence([5 * h ** -0.45 for h in sizes], cell_sizes=sizes)
+    assert got["diverging"] is True and got["extrapolated_value"] is None, got
+    assert abs(got["observed_order"] + 0.45) < 1e-6, got
+
+
 def test_input_validation():
     sizes = [1.0, 2.0, 4.0]
     vals = [1003.0, 1012.0, 1048.0]

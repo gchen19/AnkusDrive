@@ -36,7 +36,7 @@ import math
 import operator
 import random
 
-from .optimize import refuse_keys, relative_violation
+from .optimize import refuse_keys, relative_violation, validate_limit
 
 _METHODS = ("grid", "lhs")
 _SENSES = ("min", "max")
@@ -330,9 +330,12 @@ def best_point(rows, objective) -> dict | None:
     sense = objective.get("sense", "min")
     if sense not in _SENSES:
         raise ValueError(f"objective sense must be one of {_SENSES}, got {sense!r}")
+    limits = objective.get("limits") or {}
+    for k, lim in limits.items():
+        validate_limit(f"the objective's limit on {k!r}", lim)
     rows = [row for row in rows
             if all(relative_violation(_value_of(row, k), lim) == 0
-                   for k, lim in (objective.get("limits") or {}).items())]
+                   for k, lim in limits.items())]
     good = [(row, _value_of(row, name)) for row in rows]
     good = [(r, v) for r, v in good if v is not None]
     if not good:

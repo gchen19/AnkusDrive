@@ -371,6 +371,16 @@ def test_the_best_point_respects_the_other_responses():
     assert st.best_point(rows, {"response": "vol", "limits": {"sf": {"min": 9}}}) is None
 
 
+def test_a_limit_that_would_judge_nothing_is_refused():
+    for limit in ({"mn": 1.0}, {}, 1.5, {"min": "1"}):
+        try:
+            st.best_point([], {"response": "a", "limits": {"sf": limit}})
+        except ValueError as e:
+            assert "sf" in str(e), e
+        else:
+            raise AssertionError(f"limit {limit!r} was accepted")
+
+
 def test_an_oversized_sweep_is_refused_rather_than_run():
     """Every point is a real evaluation and a solver point is a real solve, so the
     default guard refuses a grid bigger than you probably meant."""
