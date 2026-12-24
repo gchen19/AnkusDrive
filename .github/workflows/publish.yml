@@ -283,10 +283,10 @@ jobs:
 
   release-mcpb:
     # Builds the MCPB bundle (#201) and attaches it to the GitHub release — the
-    # one-click Claude Desktop install and the file Smithery distributes. Runs after
-    # PyPI because mcpb/pyproject.toml pins ankusdrive==<version>, which only
-    # resolves once the upload exists. tests/test_mcpb_bundle.py holds the pin and
-    # manifest version to __version__ in the fast lane.
+    # one-click Claude Desktop install. Runs after PyPI because mcpb/pyproject.toml
+    # pins ankusdrive==<version>, which only resolves once the upload exists.
+    # tests/test_mcpb_bundle.py holds the pin and manifest version to __version__
+    # in the fast lane.
     #
     # Creates the release from this version's CHANGELOG section when it does not
     # exist yet (the changelog is the source, the release page a copy), and only

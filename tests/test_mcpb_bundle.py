@@ -1,7 +1,7 @@
 """MCPB bundle contract (issue #201) — mcpb/ must launch the release it ships with.
 
 ``scripts/build-mcpb.sh`` packs ``mcpb/`` into ``ankusdrive-<version>.mcpb``, the
-one-click install for Claude Desktop and the artifact Smithery distributes. The
+one-click install for Claude Desktop. The
 bundle carries no AnkusDrive code: ``mcpb/pyproject.toml`` pins the PyPI release
 and the host's ``uv run`` resolves it. So everything that can go wrong is a
 disagreement between files, and none of it fails before a user installs:
@@ -16,8 +16,8 @@ disagreement between files, and none of it fails before a user installs:
     arriving as a present one). The shim's scrub is the second line of defence
     and is exercised here directly.
   * **one name, one meaning** — the FreeCAD-path key is ``freecadcmd`` in the
-    manifest, in ``config.toml`` and in ``smithery.yaml``; the env var it feeds is
-    one ``client.py`` actually reads.
+    manifest and in ``config.toml``; the env var it feeds is one ``client.py``
+    actually reads.
   * **identity** — ``uv`` server type, the entry point exists and is what the args
     run, the listed tools exist, the icon is a 512px PNG, and the description is
     the registry's description rather than a second draft.
@@ -148,10 +148,6 @@ def test_one_name_for_the_freecad_path():
         # config.toml's key for a top-level ANKUSDRIVE_* var is the name, lowercased, minus the prefix.
         assert key == var.removeprefix("ANKUSDRIVE_").lower(), \
             f"user_config.{key} feeds {var}, whose config.toml key is {var.removeprefix('ANKUSDRIVE_').lower()!r}"
-    smithery = (REPO / "smithery.yaml").read_text(encoding="utf-8")
-    assert re.search(r"^\s{6}freecadcmd:\s*$", smithery, re.M), "smithery.yaml does not name the key `freecadcmd`"
-    assert "config.freecadcmd" in smithery and "freecadCmd" not in smithery, \
-        "smithery.yaml still spells the FreeCAD-path key differently"
 
 
 def test_listed_tools_exist():
