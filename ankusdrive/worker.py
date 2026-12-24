@@ -17,6 +17,7 @@ emitted before entering the dispatch loop so the host can confirm the worker boo
 """
 import contextlib
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -70,6 +71,7 @@ from ankusdrive.analysis import fluids as _fluids  # noqa: E402
 # without accumulating forever (issue #437).
 from ankusdrive import cases as _cases  # noqa: E402
 from ankusdrive import ccx_deck as _ccx_deck  # noqa: E402
+from ankusdrive import ccx_joint as _ccx_joint  # noqa: E402
 
 
 def _host_fluid_props(name, T_K, P_Pa):
@@ -14325,7 +14327,13 @@ _FEM_CONSTRAINT_ARGS = {
     "gravity": ("", "direction"),
     "centrifugal": ("rpm", "point direction"),
     "remote": ("point", "force direction moment"),
+    "bolt_preload": ("force", ""),
+    "bearing": ("force direction", ""),
+    "spring": ("stiffness", "direction"),
+    "tie": ("", ""),
 }
+# the kinds FreeCAD's writer has no right deck for: ccx_joint.py writes them
+_FEM_JOINT_KINDS = ("bolt_preload", "bearing", "spring", "tie")
 
 
 def _check_fem_constraint(c):
@@ -14349,6 +14357,89 @@ def _check_fem_constraint(c):
             + f"; it takes {', '.join(sorted(needs | takes)) or 'only refs (in fem_solve, or faces)'}")
     if kind == "displacement" and not {"x", "y", "z"} & set(c):
         raise ValueError("this displacement holds nothing: give x, y or z (0 to hold it still)")
+
+
+def _fem_vector(v, what):
+    d = App.Vector(*map(float, v)) if isinstance(v, (list, tuple)) and len(v) == 3 else App.Vector()
+    if d.Length == 0:
+        raise ValueError(f"{what} is a vector [x, y, z] with a length above zero, not {v!r}")
+    return d.normalize()
+
+
+def _fem_cylinder(refs, what):
+    """(axis, a point on it, radius, whether it is a hole) of the round faces in refs."""
+    faces = [obj.Shape.getElement(sub) for obj, sub in refs]
+    if not faces or not all(isinstance(getattr(f, "Surface", None), Part.Cylinder) for f in faces):
+        raise ValueError(f"a {what} needs cylindrical faces in refs")
+    first = faces[0].Surface
+    axis = App.Vector(first.Axis).normalize()
+    for f in faces:
+        s = f.Surface
+        if abs(s.Radius - first.Radius) > 1e-3 * first.Radius or \
+                s.Axis.cross(axis).Length > 1e-3 or (s.Center - first.Center).cross(axis).Length > 1e-3 * first.Radius:
+            raise ValueError(f"the faces of one {what} are on one cylinder: these have different axes or radii")
+    u0, u1, v0, v1 = faces[0].ParameterRange
+    at = faces[0].valueAt((u0 + u1) / 2, (v0 + v1) / 2) - first.Center
+    out = at - axis * at.dot(axis)
+    return axis, first.Center, first.Radius, faces[0].normalAt((u0 + u1) / 2, (v0 + v1) / 2).dot(out) < 0
+
+
+def _fem_joint_check(p, refs):
+    """What a bolt_preload, bearing, spring or tie is made of, checked: {property: value}, and what
+    fem_add_constraint adds to its reply."""
+    from ankusdrive import units
+    kind = p["kind"]
+    if not refs or any(not sub.startswith("Face") for _obj, sub in refs):
+        raise ValueError(f"a {kind} needs faces in refs")
+    if kind == "tie":
+        if len(refs) != 2 or refs[0] == refs[1]:
+            raise ValueError("a tie takes two faces, one of each part")
+        a, b = (obj.Shape.getElement(sub) for obj, sub in refs)
+        gap, size = a.distToShape(b)[0], min(a.Area, b.Area) ** 0.5
+        if gap > min(0.1 * size, 1.0):
+            raise ValueError(f"these faces are {gap:.4g} mm apart: a tie joins faces that touch")
+        extra = {} if gap < 1e-3 else {"gap_mm": round(gap, 4), "warnings": [
+            f"The faces are {gap:.3g} mm apart and are joined across that gap as if it were rigid"]}
+        return {"Reach": 1.05 * gap + 0.02 * size}, extra
+    if kind == "spring":
+        k = float(p["stiffness"])
+        if not k > 0:
+            raise ValueError("stiffness is the whole support's, in N/mm, above zero")
+        return {"Stiffness": k, "Way": _fem_vector(p["direction"], "direction") if p.get("direction") is not None
+                else App.Vector()}, {}
+    force = units.quantity(p["force"], "force").magnitude("N")
+    if not force > 0:
+        raise ValueError(f"the force of a {kind} is in N and above zero")
+    axis, _at, radius, hole = _fem_cylinder(refs, kind)
+    if kind == "bolt_preload":
+        if hole:
+            raise ValueError("this face is a hole: give the bolt's own shank face")
+        area = math.pi * radius ** 2
+        return {"ForceN": force}, {"force_n": force, "shank_stress_mpa": round(force / area, 2)}
+    way = _fem_vector(p["direction"], "direction")
+    if abs(way.dot(axis)) > 1e-3:
+        raise ValueError("a pin pushes across its axis, and this direction has a part along it. Put that "
+                         "part on as a 'force' on the face it presses")
+    # the pressed half: where the wall is on the side the pin moves to
+    seen, length = set(), 0.0
+    for obj, sub in refs:
+        f = obj.Shape.getElement(sub)
+        u0, u1, v0, v1 = f.ParameterRange
+        length = max(length, v1 - v0)
+        for i in range(90):
+            n = f.normalAt(u0 + (i + 0.5) * (u1 - u0) / 90, (v0 + v1) / 2) * -1.0
+            seen.add(round(math.degrees(math.atan2(n.dot(axis.cross(way)), n.dot(way))) / 10.0))
+    missing = [a * 10 for a in range(-8, 9) if a not in seen]
+    if missing:
+        raise ValueError("these faces cover only a part of the half that the pin presses (nothing at "
+                         f"{missing[0]} to {missing[-1]} degrees from the direction): give every face of the hole")
+    return {"ForceN": force, "Way": way}, {"force_n": list(way * force), "peak_pressure_mpa": round(
+        2.0 * force / (math.pi * radius * length), 3)}
+
+
+def _fem_joints(analysis, kind=None):
+    """The analysis's constraints of the kinds ccx_joint.py writes, or of one of them."""
+    return [o for o in analysis.Group if _prop_has(o, "AnkusKind") and kind in (None, o.AnkusKind)]
 
 
 @handler("fem_add_constraint")
@@ -14471,6 +14562,16 @@ def _h_fem_add_constraint(p):
             setattr(c, f"Force{axis}", f"{f} N")
             setattr(c, f"Moment{axis}", f"{m} N*mm")
         extra = {"force_n": list(push), "moment_nmm": turn}
+    elif kind in _FEM_JOINT_KINDS:
+        props, extra = _fem_joint_check(p, refs)
+        c = doc.addObject("Fem::ConstraintPython", p.get("name") or {
+            "bolt_preload": "Bolt", "bearing": "Bearing", "spring": "Spring", "tie": "Tie"}[kind])
+        c.References = refs
+        c.addProperty("App::PropertyString", "AnkusKind", "Ankus", "The kind fem_add_constraint made")
+        c.AnkusKind = kind
+        for k, v in props.items():
+            c.addProperty("App::PropertyVector" if k == "Way" else "App::PropertyFloat", k, "Ankus")
+            setattr(c, k, v)
     else:
         raise ValueError(f"unknown constraint kind: {kind!r}")
 
@@ -14589,7 +14690,8 @@ def _h_fem_mesh(p):
     old = [o for o in analysis.Group if o.isDerivedFrom("Fem::FemMeshObject")]
     bonded = p.get("bonded")
     if bonded is None:
-        bonded = not any("ConstraintContact" in o.TypeId for o in analysis.Group)
+        bonded = not _fem_joints(analysis, "tie") and not any(
+            "ConstraintContact" in o.TypeId for o in analysis.Group)
     parts = p["body"] if isinstance(p["body"], list) else [p["body"]]
     body_obj = _shape_handle_to_obj(parts[0])
     if len(parts) > 1:
@@ -14827,6 +14929,8 @@ def _fem_conditions(analysis):
             loads.append(o.Name)
         elif kind in ("Temperature", "Heatflux"):
             thermal.append(o.Name)
+        elif o in _fem_joints(analysis) and o.AnkusKind in ("bolt_preload", "bearing"):
+            loads.append(o.Name)
     return supports, loads, thermal
 
 
@@ -14841,17 +14945,24 @@ def _fem_free_motions(analysis):
                 e = body.Shape.getElement(sub) if sub else body.Shape
                 at = [v.Point for v in e.Vertexes] + [q for w in e.Edges for q in w.discretize(5)]
                 points += at
-                rows += [(q, i) for q in at for i in held[o.Name]]
+                axes = [App.Vector(*(float(i == k) for k in range(3))) for i in held[o.Name]]
+                rows += [(q, axis) for q in at for axis in axes]
+    for o in _fem_joints(analysis, "spring"):
+        for body, subs in o.References:
+            for f in map(body.Shape.getElement, subs):
+                u0, u1, v0, v1 = f.ParameterRange
+                for u, v in itertools.product((0.1, 0.4, 0.7), (0.1, 0.5, 0.9)):
+                    uv = u0 + u * (u1 - u0), v0 + v * (v1 - v0)
+                    points.append(f.valueAt(*uv))
+                    rows.append((points[-1], o.Way if o.Way.Length else f.normalAt(*uv)))
     if not rows:
         return 6
     mid = sum(points, App.Vector()) * (1.0 / len(points))
     size = max((o.Shape.Shape.BoundBox.DiagonalLength for o in analysis.Group
                 if o.isDerivedFrom("Fem::FemMeshObject") and getattr(o, "Shape", None)), default=1.0)
     m = []
-    for q, i in rows:
-        r = (q - mid) * (1.0 / size)
-        axis = [float(i == k) for k in range(3)]
-        m.append(axis + list(App.Vector(*axis).cross(r) * -1.0))
+    for q, axis in rows:
+        m.append([*axis, *(axis.cross((q - mid) * (1.0 / size)) * -1.0)])
     return 6 - int(np.linalg.matrix_rank(np.array(m), tol=1e-6 * len(m) ** 0.5))
 
 
@@ -14865,32 +14976,124 @@ def _fem_ccx_path():
     return pref
 
 
-def _contact_faces_by_part(text, analysis, femmesh, elems):
+def _fem_part_nodes(analysis, femmesh, elems):
+    """A function (body, face or edge name) -> the mesh nodes of the solid it belongs to, None when
+    it cannot tell. Where two parts touch, a face finds the elements of both."""
+    mesh = next(o for o in analysis.Group if o.isDerivedFrom("Fem::FemMeshObject"))
+    parts = mesh.Shape.Shape.Solids if getattr(mesh, "Shape", None) else []
+    tets = []
+
+    def nodes(obj, sub):
+        kind = {"F": "Faces", "E": "Edges", "V": "Vertexes"}.get(sub[:1])
+        shape = obj.Shape.getElement(sub) if kind else None
+        solid = next((s for s in obj.Shape.Solids if kind and any(
+            f.isSame(shape) for f in getattr(s, kind))), None)
+        if solid is None:
+            return None
+        if not tets:
+            tets.append(_fem_elements_by_solid(mesh.Shape.Shape, elems, femmesh, parts) if parts else [])
+        same = [k for k, s in enumerate(parts) if tets[0] and s.CenterOfMass.distanceToPoint(
+            solid.CenterOfMass) < 1e-6 * s.BoundBox.DiagonalLength]
+        return {n for i in tets[0][same[0]] for n in elems[i]} if len(same) == 1 else set(
+            femmesh.getNodesBySolid(solid))
+    return nodes
+
+
+def _contact_faces_by_part(text, analysis, part_nodes, elems):
     """Where two parts touch, FreeCAD lists both parts' elements in both contact surfaces.
     Keep in each the elements of the part its face was picked on."""
     from femtools.femutils import type_of_obj
-    mesh = next(o for o in analysis.Group if o.isDerivedFrom("Fem::FemMeshObject"))
-    parts, tets = mesh.Shape.Shape.Solids if getattr(mesh, "Shape", None) else [], None
     for c in analysis.Group:
         if type_of_obj(c) != "Fem::ConstraintContact":
             continue
-        if tets is None:
-            tets = _fem_elements_by_solid(mesh.Shape.Shape, elems, femmesh, parts) if parts else []
         picked = [(o, f) for o, subs in c.References for f in subs]
         for side, (obj, face) in zip(("DEP", "IND"), picked):
-            shape = obj.Shape.getElement(face)
-            solid = next((s for s in obj.Shape.Solids if any(f.isSame(shape) for f in s.Faces)), None)
-            if solid is None:
+            on = part_nodes(obj, face)
+            if on is None:
                 continue
-            same = [k for k, s in enumerate(parts) if tets and s.CenterOfMass.distanceToPoint(
-                solid.CenterOfMass) < 1e-6 * s.BoundBox.DiagonalLength]
-            on = {n for i in tets[same[0]] for n in elems[i]} if len(same) == 1 else set(
-                femmesh.getNodesBySolid(solid))
             head, mark, rest = text.partition(f"*SURFACE, NAME={side}{c.Name}\n")
             block = re.match(r"(?:\d+,S\d\n)*", rest)[0]
             keep = [ln for ln in block.splitlines(True) if on.issuperset(elems[int(ln.split(",")[0])])]
             text = head + mark + "".join(keep) + rest[len(block):]
     return text
+
+
+def _fem_keep_parts(text, analysis, part_nodes, elems):
+    """Hold and load only the parts the supports and loads were put on (see ccx_deck.keep_parts)."""
+    sets, refs = {}, {}
+    for o in analysis.Group:
+        if not o.TypeId.startswith("Fem::Constraint") or not getattr(o, "References", None):
+            continue
+        found = {(b.Name, sub): part_nodes(b, sub) for b, subs in o.References for sub in subs}
+        if None not in found.values():
+            refs.update(found)
+            sets[o.Name] = set().union(*found.values())
+    return _ccx_deck.keep_parts(text, elems, sets, refs)
+
+
+def _fem_joint_items(analysis, femmesh, elems, part_nodes, kinds):
+    """The analysis's bolts, bearings, springs and ties as ccx_joint.edit takes them."""
+    def on_mesh(obj, sub):
+        found, part = femmesh.getccxVolumesByFace(obj.Shape.getElement(sub)), part_nodes(obj, sub)
+        found = [(int(e), int(f)) for e, f in found if part is None or part.issuperset(elems[e])]
+        if not found:
+            raise ValueError(f"{sub} of {obj.Label!r} is not on the mesh: mesh every body together, "
+                             "fem_mesh(body=[...])")
+        return found
+    items = []
+    for o in _fem_joints(analysis):
+        if o.AnkusKind not in kinds:
+            continue
+        refs = [(obj, sub) for obj, subs in o.References for sub in subs]
+        faces = [on_mesh(*ref) for ref in refs]
+        item = {"kind": o.AnkusKind, "name": o.Name}
+        if o.AnkusKind == "bolt_preload":
+            axis, at, radius, _hole = _fem_cylinder(refs, "bolt_preload")
+            ends = [(f.valueAt(f.ParameterRange[0], v) - at).dot(axis)
+                    for f in (obj.Shape.getElement(sub) for obj, sub in refs) for v in f.ParameterRange[2:]]
+            item.update(force=o.ForceN, axis=list(axis), point=list(at), radius=radius, span=(min(ends), max(ends)))
+        elif o.AnkusKind == "bearing":
+            item.update(force=list(o.Way * o.ForceN), faces=sum(faces, []))
+        elif o.AnkusKind == "spring":
+            item.update(stiffness=o.Stiffness, direction=list(o.Way) if o.Way.Length else None, faces=faces)
+        else:
+            # the nodes of the smaller face go onto the larger one
+            small, large = sorted((0, 1), key=lambda i: refs[i][0].Shape.getElement(refs[i][1]).Area)
+            item.update(slave=faces[small], master=faces[large], reach=o.Reach)
+        items.append(item)
+    return items
+
+
+def _fem_untold_touching(analysis):
+    """Faces of separately meshed parts that touch, with no contact or tie to say what happens there:
+    the solve lets such parts pass through each other."""
+    from femtools.femutils import type_of_obj
+    told = []
+    for o in analysis.Group:
+        if type_of_obj(o) == "Fem::ConstraintContact" or _prop_has(o, "AnkusKind") and o.AnkusKind == "tie":
+            told.append([(b, sub) for b, subs in o.References for sub in subs])
+    mesh = next(o for o in analysis.Group if o.isDerivedFrom("Fem::FemMeshObject"))
+    names = getattr(mesh.Shape, "MeshedParts", None)
+    parts = [mesh.Shape.Document.getObject(n) for n in names] if names else [mesh.Shape]
+    faces = [(b, f"Face{i}", f, (k, j)) for k, b in enumerate(parts) for i, f in enumerate(b.Shape.Faces, 1)
+             for j in [next((j for j, s in enumerate(b.Shape.Solids) if any(f.isSame(g) for g in s.Faces)), 0)]]
+    out = []
+    for (b1, n1, f1, s1), (b2, n2, f2, s2) in itertools.combinations(faces, 2):
+        p, q = f1.Surface, f2.Surface
+        if s1 == s2 or type(p) is not type(q) or not f1.BoundBox.intersect(f2.BoundBox):
+            continue
+        if isinstance(p, Part.Plane):
+            flush = p.Axis.cross(q.Axis).Length < 1e-6 and abs((p.Position - q.Position).dot(p.Axis)) < 1e-5
+        elif isinstance(p, Part.Cylinder):
+            flush = abs(p.Radius - q.Radius) < 1e-5 and p.Axis.cross(q.Axis).Length < 1e-6 and (
+                p.Center - q.Center).cross(p.Axis).Length < 1e-5
+        else:
+            continue
+        if flush and not any((b1, n1) in t and (b2, n2) in t for t in told) and f1.common(f2).Area > 1e-3 * min(
+                f1.Area, f2.Area):
+            out.append(f"{n1} of {b1.Label!r} and {n2} of {b2.Label!r}")
+    return [f"These faces touch, with neither contact nor tie between them, so the parts can pass through each "
+            f"other there: {'; '.join(out[:6])}{' and more' * (len(out) > 6)}"] if out else []
 
 
 def _fem_prepare(p):
@@ -14917,17 +15120,22 @@ def _fem_prepare(p):
             f"{analysis.Name!r} or in workdir {workdir!r}; poll job_status until it "
             "finishes, or pass a different workdir for a different analysis")
     supports, loads, thermal = _fem_conditions(analysis)
+    springs, bolts = (_fem_joints(analysis, k) for k in ("spring", "bolt_preload"))
+    contact = any(type_of_obj(o) == "Fem::ConstraintContact" for o in analysis.Group)
     kind = solver.AnalysisType
     if thermal and kind == "static":
         kind = solver.AnalysisType = "thermomech"
-    elif kind in ("frequency", "buckling") and any(
-            type_of_obj(o) == "Fem::ConstraintContact" for o in analysis.Group):
+    elif kind in ("frequency", "buckling") and contact:
         # ccx's eigen steps drop the friction: pressed blocks slid apart at 0 Hz
         raise RuntimeError(f"a {kind} analysis cannot carry contact: use a separate analysis with "
                            "the parts bonded, fem_mesh(body=[...], bonded=true)")
     elif thermal and kind in ("frequency", "buckling"):
         raise RuntimeError(f"a {kind} analysis cannot carry the thermal constraints {thermal}: "
                            "use a separate analysis without them")
+    elif kind == "buckling" and bolts:
+        # the factor multiplies every load, and a preload does not grow with the others
+        raise RuntimeError(f"a buckling analysis cannot carry bolt_preload ({', '.join(o.Name for o in bolts)}): "
+                           "use a separate analysis without it, with the parts bonded")
     thermo = solver.ThermoMechType
     if solver.MaterialNonlinearity in ("linear", False) and any(
             type_of_obj(o) == "Fem::MaterialMechanicalNonlinear" for o in analysis.Group):
@@ -14941,11 +15149,13 @@ def _fem_prepare(p):
     try:
         if prestress:
             solver.AnalysisType = "static"
-        if kind == "thermomech" and not supports and not loads:
+        if kind == "thermomech" and not supports and not springs and not loads:
             solver.ThermoMechType = "pure heat transfer"   # nothing holds the part: heat only
         fea.update_objects()
         fea.setup_working_dir(workdir)
         prereq = fea.check_prerequisites()
+        if springs:                       # FreeCAD does not know them for supports
+            prereq = "\n".join(ln for ln in prereq.splitlines() if "No mechanical boundary conditions" not in ln)
         if prereq:
             raise RuntimeError(f"FEM prereq check failed: {prereq}")
         fea.setup_ccx(_fem_ccx_path())
@@ -14966,7 +15176,7 @@ def _fem_prepare(p):
         solver.ThermoMechType = thermo      # a later run may have supports
     if not fea.inp_file_name:
         raise RuntimeError("CalculiX input file was not written")
-    _fem_edit_deck(fea, analysis, kind, loads_deck, supports)
+    joints = _fem_edit_deck(fea, analysis, kind, loads_deck, supports)
     return {
         "fea": fea,
         "handle": p["analysis"],
@@ -14977,10 +15187,13 @@ def _fem_prepare(p):
         "analysis_type": kind,
         "prestressed": prestress,
         "supports": supports,
-        "follower": solver.GeometricalNonlinearity in ("nonlinear", True),
-        "contact": any(type_of_obj(o) == "Fem::ConstraintContact" for o in analysis.Group),
-        "loose": 0 if kind == "frequency" or not supports or any(
-            type_of_obj(o) == "Fem::ConstraintContact" for o in analysis.Group)
+        "joints": joints,
+        "springs": [o.Name for o in springs],
+        # loads that turn or grow with the part as it moves
+        "follower": solver.GeometricalNonlinearity in ("nonlinear", True) and any(
+            type_of_obj(o) in ("Fem::ConstraintPressure", "Fem::ConstraintCentrif") for o in analysis.Group),
+        "contact": contact,
+        "loose": 0 if kind == "frequency" or contact or not (supports or springs)
         else _fem_free_motions(analysis),
         "omp_threads": _fem_omp_threads(),
     }
@@ -15023,22 +15236,66 @@ def _check_solid_materials(analysis):
 
 
 def _fem_edit_deck(fea, analysis, kind, loads_deck, supports):
-    """What FreeCAD's writer cannot write, put into the deck it wrote."""
+    """What FreeCAD's writer cannot write, put into the deck it wrote. Returns what
+    ccx_joint.read_back needs, or None."""
     with open(fea.inp_file_name, encoding="utf-8") as f:
         text = f.read()
-    if loads_deck:
-        text = _ccx_deck.prestressed_modal(text, loads_deck)
-    if "*CONTACT PAIR" in text:
-        text = _contact_faces_by_part(text, analysis, fea.mesh.FemMesh, _ccx_deck.read(text)["elems"])
-        shared = _ccx_deck.shared_contact_nodes(_ccx_deck.read(text))
-        if shared:
-            raise RuntimeError(
-                f"the faces of {sorted(shared)} share mesh nodes, so they are bonded and contact "
-                "cannot act. Mesh again with fem_mesh(bonded=false)")
+    # a modal run takes its joints and loads from the static deck that goes before it
+    base, info = loads_deck or text, None
+    contact, joints = "*CONTACT PAIR" in base, _fem_joints(analysis)
+    if contact or joints:
+        femmesh, deck = fea.mesh.FemMesh, _ccx_deck.read(base)
+        part_nodes = _fem_part_nodes(analysis, femmesh, deck["elems"])
+        if not deck["solid"]:
+            if joints:
+                raise RuntimeError(f"{joints[0].AnkusKind} needs a mesh of solid tets")
+        else:
+            if not getattr(fea.mesh, "CoherenceMesh", True) and len(fea.mesh.Shape.Shape.Solids) > 1:
+                base = _fem_keep_parts(base, analysis, part_nodes, deck["elems"])
+            if contact:
+                base = _contact_faces_by_part(base, analysis, part_nodes, deck["elems"])
+            deck = _ccx_deck.read(base)
+            if contact:
+                shared = _ccx_deck.shared_contact_nodes(deck)
+                if shared:
+                    raise RuntimeError(
+                        f"the faces of {sorted(shared)} share mesh nodes, so they are bonded and contact "
+                        "cannot act. Mesh again with fem_mesh(bonded=false)")
+            loaded = loads_deck or kind != "frequency"
+            items = _fem_joint_items(analysis, femmesh, deck["elems"], part_nodes,
+                                     _FEM_JOINT_KINDS if loaded else ("spring", "tie"))
+            _sup, loads, thermal = _fem_conditions(analysis)
+            bolts = {i["name"] for i in items if i["kind"] == "bolt_preload"}
+            base, info = _ccx_joint.edit(
+                base, deck, items, supports, thermal=kind == "thermomech",
+                # a bolt has to be locked before a modal step, whatever else there is
+                loads=bool(set(loads) - bolts or thermal or loads_deck),
+                grounded=kind != "frequency" and bool(supports or _fem_joints(analysis, "spring")))
+            if "adrift" in info:
+                raise RuntimeError(f"{_fem_solid_of(fea.mesh, femmesh, deck['elems'], info['adrift'])} is held by "
+                                   "nothing: no support, tie or contact joins it to the rest. fem_add_constraint has "
+                                   "'tie' for faces that move together, contact_setup is for faces that press")
+            solids = len(fea.mesh.Shape.Shape.Solids) if getattr(fea.mesh, "Shape", None) else 1
+            if solids > 1 and not getattr(fea.mesh, "CoherenceMesh", True):
+                info["warnings"] += _fem_untold_touching(analysis)
+    text = _ccx_deck.prestressed_modal(text, base) if loads_deck else base
     if kind in ("static", "thermomech"):
         text = _ccx_deck.print_forces(text, list(supports))
     with open(fea.inp_file_name, "w", encoding="utf-8") as f:
         f.write(text)
+    return info
+
+
+def _fem_solid_of(mesh_obj, femmesh, elems, ids):
+    """The name of the part that holds the elements `ids`."""
+    names = getattr(mesh_obj.Shape, "MeshedParts", None)
+    parts = [mesh_obj.Document.getObject(n) for n in names] if names else [mesh_obj.Shape]
+    q = sum((femmesh.Nodes[n] for n in elems[ids[0]][:4]), App.Vector()) * 0.25
+    for b in parts:
+        for i, s in enumerate(b.Shape.Solids, 1):
+            if s.isInside(q, 1e-6, False):
+                return f"{b.Label!r}" + (f" (solid {i})" if len(b.Shape.Solids) > 1 else "")
+    return "a part of the mesh"
 
 
 _FEM_RECORD_PROP = "AD_FemRun"
@@ -15091,8 +15348,15 @@ def _fem_ccx_exec(state):
         elif not buckling:
             with open(inp, encoding="utf-8") as f:
                 deck = _ccx_deck.read(f.read())
+            info, seen = state["joints"], None
+            if info:
+                seen = run["joints"] = _ccx_joint.read_back(info, dat)
             if deck["solid"]:
-                run["balance"] = _ccx_deck.balance(deck, dat, state["supports"])
+                b = run["balance"] = _ccx_deck.balance(
+                    deck, dat, state["supports"], springs=seen and seen["springs"],
+                    others=seen and (lambda own, load: _ccx_joint.other_forces(info, seen, own, load)))
+                if b and seen:             # ccx stops within a share of the largest forces in the model
+                    b["noise_n"] += 1e-3 * sum(x["preload_n"] for x in seen["bolts"])
     return run
 
 
@@ -15111,6 +15375,22 @@ def _fem_check_balance(state, b):
         raise RuntimeError(
             f"the supports push back with {b['reaction_force_n']} N against {b['applied_force_n']} N "
             f"applied, so part of the load was lost.{advice}")
+
+
+def _fem_check_bolts(state, joints):
+    """Refuse a run whose bolts did not get the force they were tightened with; say where a
+    bolted joint has opened."""
+    asked = [b["force"] for b in state["joints"]["bolts"]]
+    if len(joints["bolts"]) != len(asked):
+        raise RuntimeError("the bolt force is missing from CalculiX's output, so nothing says that the preload "
+                           "is in the model. No results were kept")
+    for b, want in zip(joints["bolts"], asked):
+        if abs(b["preload_n"] - want) > 0.01 * want:
+            raise RuntimeError(f"{b['name']} was tightened to {want:.5g} N and carries {b['preload_n']:.5g} N. "
+                               "No results were kept")
+    total = sum(asked)
+    return [f"{name} carries no force any more: the joint has opened there"
+            for name, n in joints["contacts_n"].items() if total and n < 1e-3 * total]
 
 
 def _fem_finish(state, run):
@@ -15143,11 +15423,26 @@ def _fem_finish(state, run):
         out.update({k: balance[k] for k in ("applied_force_n", "reaction_force_n", "reactions_n")})
     if state["analysis_type"] == "frequency":
         out["prestressed"] = state["prestressed"]
+    said = list((state["joints"] or {}).get("warnings", ()))
+    joints = run.get("joints")
+    if joints:
+        said += _fem_check_bolts(state, joints)
+        if joints["bolts"]:
+            out["bolts"] = [{k: b[k] for k in ("name", "preload_n", "force_n", "shear_n")} for b in joints["bolts"]]
+        if joints["contacts_n"]:
+            out["contacts_n"] = joints["contacts_n"]
     if state["loose"]:
-        out["warnings"] = [
+        said.append(
             f"The supports leave {state['loose']} of the part's 6 rigid motions free. The stress holds if the "
-            "loads balance, but the displacements include a drift that means nothing: hold the part fully"]
-    record = dict(out, supports=sorted(state["supports"]),
+            "loads balance, but the displacements include a drift that means nothing: hold the part fully")
+    if (state["joints"] or {}).get("loose"):
+        said.append(
+            f"Contact without friction leaves {state['joints']['loose']} sliding or turning motions of the parts "
+            "free. The forces hold, but the displacements can include a drift that means nothing: give "
+            "contact_setup a friction, or join parts that do not slide with a 'tie'")
+    if said:
+        out["warnings"] = said
+    record = dict(out, supports=sorted([*state["supports"], *state["springs"]]),
                   **{k: run[k] for k in ("modes", "factors", "mass_t") if k in run})
     with _unique_result_steps():
         state["fea"].load_results()
@@ -15422,7 +15717,8 @@ def _h_fem_results(p):
         if list(getattr(result, prop, None) or []):
             out[key] = pick(getattr(result, prop))
     run = _fem_record(analysis).get("run") or {}
-    out.update({k: run[k] for k in ("applied_force_n", "reaction_force_n", "reactions_n") if k in run})
+    out.update({k: run[k] for k in ("applied_force_n", "reaction_force_n", "reactions_n", "bolts", "contacts_n")
+                if k in run})
     if stress and len(nodes) == len(stress):
         vm = dict(zip(nodes, stress))
         warning = _peak_stress_warning(_result_femmesh(analysis, result), vm, max(vm, key=vm.get))
@@ -15612,12 +15908,12 @@ def _h_contact_setup(p):
     pairs = p.get("face_pairs") or []
     if not pairs:
         raise ValueError("face_pairs must be a non-empty list of {a, b} face refs")
-    friction = float(p.get("friction", 0.0))
     solver = _solver_of(analysis)
     handles = []
     for i, pair in enumerate(pairs):
         if "a" not in pair or "b" not in pair:
             raise ValueError(f"face_pair {i} needs both 'a' and 'b' face refs: {pair!r}")
+        friction = float(pair.get("friction", p.get("friction", 0.0)))
         refs = _build_references([pair["a"]]) + _build_references([pair["b"]])
         c = ObjectsFem.makeConstraintContact(doc, p.get("name", "Contact") + f"_{i + 1}")
         c.References = refs
@@ -15647,7 +15943,7 @@ def _h_contact_setup(p):
         if "OutputFrequency" in solver.PropertiesList:
             solver.OutputFrequency = 1000000
     doc.recompute()
-    return {"contacts": handles, "n_pairs": len(pairs), "friction": friction,
+    return {"contacts": handles, "n_pairs": len(pairs), "friction": float(p.get("friction", 0.0)),
             "nonlinear": nonlinear}
 
 
@@ -15812,10 +16108,10 @@ _FEM_CONVERGED_PCT = 5.0
 _FEM_FINER = 1.4        # a mesh with fewer than this many times the nodes shows nothing new
 
 
-def _fem_solve_sizes(shape, study):
+def _fem_solve_sizes(shape, study, contact=False):
     """Two element sizes, coarse to fine: about one and then two elements through the mean
-    wall (2 V/A), within what solves in a minute or so."""
-    n = 40000 if study == "static" else 20000
+    wall (2 V/A), within what solves in a minute or so; contact solves ten times over."""
+    n = 12000 if contact else 40000 if study == "static" else 20000
     wall = 2.0 * shape.Volume / shape.Area
     # tets of size h: 12 V/h^3 in a block, and 4 A/h^2 where the wall is thinner than h
     fine = max(0.62 * wall, (12.0 * shape.Volume / n) ** (1 / 3), (4.0 * shape.Area / n) ** 0.5)
@@ -15891,6 +16187,13 @@ def _h_fem_solve(p):
         except ValueError as e:
             raise ValueError(f"condition {i}: {e}") from None
         todo.append(c)
+    pairs = []
+    for i, c in enumerate(p.get("contacts") or [], 1):
+        if not isinstance(c, dict) or not {"a", "b"} <= set(c) or set(c) - {"a", "b", "friction"}:
+            raise ValueError(f"contact {i} is {{a: {{handle, face}}, b: {{handle, face}}, friction?}}, not {c!r}")
+        pairs.append({**c, **{k: _fem_ref(bodies, c[k], f"contact {i}") for k in "ab"}})
+    if pairs and study != "static":
+        raise ValueError(f"a {study} study cannot carry contact: join the parts, without contacts")
     probes = [_fem_solve_probe(bodies, q, i) for i, q in enumerate(p.get("probes") or [], 1)]
     if probes and study != "static":
         raise ValueError(f"probes read stress and displacement, which a {study} study does not have")
@@ -15902,13 +16205,13 @@ def _h_fem_solve(p):
     shape = Part.makeCompound([_shape_handle_to_obj(b).Shape for b in bodies])
     own = p.get("char_length")
     if own is None:
-        sizes = _fem_solve_sizes(shape, study)
+        sizes = _fem_solve_sizes(shape, study, bool(pairs))
     else:
         sizes = sorted((float(h) for h in (own if isinstance(own, (list, tuple)) else [own])), reverse=True)
         if not sizes or sizes[-1] <= 0:
             raise ValueError("char_length must be above 0")
     n_modes = int(p.get("n_modes", 3))
-    if study == "modal" and not any(c["kind"] in ("fixed", "displacement") for c in todo):
+    if study == "modal" and not any(c["kind"] in ("fixed", "displacement", "spring") for c in todo):
         n_modes += 6                              # a free part's rigid motions come first
 
     a = _h_fem_new_analysis({"name": p.get("name", "Analysis")})["handle"]
@@ -15918,6 +16221,8 @@ def _h_fem_solve(p):
         _h_fem_set_material({"analysis": a, "body": body, "material": card})
     for c in todo:
         _h_fem_add_constraint({"analysis": a, **c})
+    if pairs:
+        _h_contact_setup({"analysis": a, "face_pairs": pairs})
     meshes, tracked, result, probed, said = [], [], {}, [], []
     for step, h in enumerate(sizes):
         for _ in range(5):
@@ -15932,6 +16237,8 @@ def _h_fem_solve(p):
             run = _h_fem_run({"analysis": a})
             result = _h_fem_results({"analysis": a, "top_n": 1})
             values = {k: result[k] for k in ("max_displacement_mm", "max_vonmises_mpa")}
+            values.update({f"{b['name']} force_n": b["force_n"] for b in result.get("bolts", ())})
+            values.update({f"{k} contact_n": v for k, v in result.get("contacts_n", {}).items()})
             if run["analysis_type"] == "thermomech":
                 result.update(_h_fem_thermal_results({"analysis": a, "top_n": 1}))
                 values["max_temperature_c"] = result["temperatures_c"]["max"]
@@ -15971,6 +16278,8 @@ def _h_fem_solve(p):
             if name.endswith("_c"):
                 t = result["temperatures_c"]
                 return max(t["max"] - t["min"], 1.0)
+            if name.endswith("_n"):
+                return max(0.05 * max(abs(v) for k, v in last.items() if k.endswith("_n")), 1e-6)
             if name.endswith("_mpa"):
                 return max(0.05 * last["max_vonmises_mpa"], 1e-6)
             return max(0.05 * last["max_displacement_mm"], 1e-9 * shape.BoundBox.DiagonalLength)

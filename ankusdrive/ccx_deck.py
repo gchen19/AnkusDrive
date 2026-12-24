@@ -46,6 +46,8 @@ def read(text):
         if key == "NODE" and "NSET" in par:
             for w in data:
                 nodes[int(w[0])] = [float(x) for x in w[1:4]]
+        elif key == "ELEMENT" and par.get("TYPE", "").upper() == "SPRING1":
+            continue                                # a spring to ground, see ccx_joint
         elif key == "ELEMENT":
             solid = solid and par.get("TYPE", "").upper() in ("C3D4", "C3D10")
             flat = [int(x) for w in data for x in w]
@@ -72,6 +74,31 @@ def read(text):
             loads[key] += data
     return {"nodes": nodes, "elems": elems, "elsets": elsets, "nsets": nsets, "surfaces": surfaces,
             "density": density, "sections": sections, "loads": loads, "solid": solid and bool(elems)}
+
+
+def keep_parts(text, elems, sets, refs):
+    """Take the other part's nodes and faces out of the supports and loads of a deck whose parts
+    touch but share no nodes. FreeCAD finds them by where they are, so fixing the rim of one
+    plate also fixed the plate it lies on, and a load on a joint face went on both sides.
+
+    `sets` is {node set: nodes of the parts it belongs on}; `refs` the same by (object, 'FaceN'),
+    as in the comments FreeCAD writes above each face's loads."""
+    out, card, on = [], None, None
+    for line in text.split("\n"):
+        if line.startswith("**"):
+            m = re.search(r"([^\s:.]+)[:.]((?:Face|Edge|Vertex)\d+)\s*$", line)
+            on = refs.get((m[1], m[2])) if m else None
+        elif line.startswith("*"):
+            card = line[1:].split(",")[0].strip().upper()
+            if card == "NSET":
+                on = sets.get(line.partition("NSET=")[2].strip())
+        elif on is not None and line.split(",")[0].strip().isdigit():
+            i = int(line.split(",")[0])
+            if card in ("NSET", "CLOAD") and i not in on or card in (
+                    "DLOAD", "DFLUX", "FILM", "RADIATE") and not on.issuperset(elems.get(i, ())):
+                continue
+        out.append(line)
+    return "\n".join(out)
 
 
 def shared_contact_nodes(deck):
@@ -121,8 +148,9 @@ def applied_loads(deck):
         for i, f in zip(ids, forces):
             out[i] = out.get(i, 0.0) + f
 
-    # a rigid body's rotation node takes its moment on axes 1 to 3
-    turning = {n for name, ns in deck["nsets"].items() if name.endswith("_ROTNODE") for n in ns}
+    # a rigid body's rotation node takes its moment on axes 1 to 3; a bolt's node takes its preload
+    turning = {n for name, ns in deck["nsets"].items()
+               if name.endswith("_ROTNODE") or name.startswith("ADPULL_") for n in ns}
     for w in deck["loads"]["CLOAD"]:
         dof = int(w[1])
         if dof <= 3 and int(w[0]) not in turning:
@@ -200,13 +228,14 @@ def print_forces(text, supports):
     return head + add + end + tail
 
 
-def balance(deck, dat, supports):
+def balance(deck, dat, supports, springs=None, others=None):
     """What the supports push back with, against what was applied.
 
-    `supports` is {constraint name: [held axes]}. Returns {applied_force_n, reaction_force_n,
-    reactions_n: {support: [x, y, z]}, unbalanced_n, scale_n, noise_n}. unbalanced_n is the sum of ccx's internal forces over the whole
-    mesh, which is zero in any solve that is in equilibrium: a contact spring that pushes
-    one side only shows up there."""
+    `supports` is {constraint name: [held axes]}, `springs` {constraint name: force on the part}, and
+    others(nodal forces, loads) gives {node: force} of what else acts on a supported node. Returns
+    {applied_force_n, reaction_force_n, reactions_n: {support: [x, y, z]}, unbalanced_n, scale_n,
+    noise_n}. unbalanced_n is the sum of ccx's internal forces over the whole mesh, which is zero in
+    any solve that is in equilibrium: a contact spring that pushes one side only shows up there."""
     every, own = _force_tables(dat)
     if every is None:
         return None
@@ -214,9 +243,13 @@ def balance(deck, dat, supports):
     # ccx prints internal force: the reaction, plus the load on that same node
     true = {n: f - load.get(n, 0.0) for n, f in own.items()}
     zero = np.zeros(3)
+    for n, f in (others(own, load) if others else {}).items():
+        true[n] = true[n] - f
     per = {s: np.array([sum(true[n][i] for n in deck["nsets"].get(s.upper(), ()) if n in true)
                         if i in axes else 0.0 for i in range(3)]) for s, axes in supports.items()}
-    total, applied = sum(true.values(), zero), sum(load.values(), zero)
+    per.update({s: np.array(f) for s, f in (springs or {}).items()})
+    total = sum((np.array(f) for f in (springs or {}).values()), sum(true.values(), zero))
+    applied = sum(load.values(), zero)
     scale = max(np.linalg.norm(applied), max((np.linalg.norm(f) for f in per.values()), default=0.0))
     return {"applied_force_n": applied.tolist(), "reaction_force_n": total.tolist(),
             "reactions_n": {s: f.tolist() for s, f in per.items()},
