@@ -370,8 +370,11 @@ def _unconverged_windows(solid_dir: str) -> int:
 def force_balance(case_dir: str) -> dict | None:
     """The streamwise force three ways: on the flap in the fluid solver, as it arrived on the
     solid, and at the clamp. The first two must agree at every instant. The clamp also sees the
-    flap's inertia, so there it is Newton's law over the run: the impulse of the load less that
-    of the clamp is the flap's momentum. None when a log is missing."""
+    flap's inertia, so there it is Newton's law over the run: load less clamp, summed twice over
+    time, is how far the flap has moved. (Summed once it is the flap's momentum, but the solve
+    has no damping, and a velocity taken from two positions rings for the first steps.) The flow
+    starts with a blow, so after a few steps that law may not have settled: `momentum_settled`
+    is then false, and only an error larger than its own scatter fails. None when a log is missing."""
     solid = os.path.join(case_dir, "solid-calculix")
     try:
         fluid = {round(r[0], 9): r[1] for r in _table(
@@ -391,16 +394,24 @@ def force_balance(case_dir: str) -> dict | None:
         return None
     load = [r[-2] for r in rows]
     off = max(abs(f - fluid[t]) for t, f in zip(times[1:], load[1:], strict=True)) / max(map(abs, load))
-    # impulses to the last window but one, where the mean velocity can be centred
-    steps = range(1, len(rows) - 1)
-    pushed = sum(load[i] * (times[i] - times[i - 1]) for i in steps)
-    held = sum(clamp[times[i]] * (times[i] - times[i - 1]) for i in steps)
-    momentum = mass * (rows[-1][1] - rows[-3][1]) / nodes / (times[-1] - times[-3])
-    missing = abs(pushed - held - momentum) / max(abs(pushed), 1e-30)
+    held = [0.0] + [clamp[t] for t in times[1:]]
+    # impulse and displacement x mass, of the load and of the clamp, by the trapezoid rule
+    push_v = push_x = hold_v = hold_x = 0.0
+    errors = []
+    for i in range(1, len(rows)):
+        dt = times[i] - times[i - 1]
+        f, c = (load[i - 1] + load[i]) / 2, (held[i - 1] + held[i]) / 2
+        push_x, hold_x = push_x + push_v * dt + f * dt * dt / 2, hold_x + hold_v * dt + c * dt * dt / 2
+        push_v, hold_v = push_v + f * dt, hold_v + c * dt
+        errors.append((push_x - hold_x - mass * rows[i][1] / nodes) / max(abs(push_x), 1e-30))
+    late = errors[-max(3, len(errors) // 3):]
+    scatter, missing = max(late) - min(late), abs(errors[-1])
     return {"fluid_force_n": round(fluid[times[-1]], 6), "solid_load_n": round(load[-1], 6),
-            "interface_error_pct": round(100 * off, 4), "load_impulse_ns": round(pushed, 4),
-            "clamp_impulse_ns": round(held, 4), "flap_momentum_ns": round(momentum, 4),
-            "momentum_error_pct": round(100 * missing, 3), "balanced": off < 0.01 and missing < 0.05}
+            "interface_error_pct": round(100 * off, 4), "load_impulse_ns": round(push_v, 4),
+            "clamp_impulse_ns": round(hold_v, 4), "flap_moved_mm": round(1e3 * rows[-1][1] / nodes, 5),
+            "flap_expected_mm": round(1e3 * (push_x - hold_x) / mass, 5),
+            "momentum_error_pct": round(100 * missing, 3), "momentum_settled": scatter < 0.05,
+            "balanced": off < 0.01 and missing < max(0.05, scatter)}
 
 
 def _count_time_windows(log_path: str) -> int:

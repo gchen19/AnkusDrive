@@ -4176,7 +4176,8 @@ def fsi_pressure_plate_submit(
     Returns a job_id; job_result has {ok, time_windows, tip_disp_m (at the end), tip_peak_m,
     tip_history: [[t, dx, dy]], coupling_converged, unconverged_windows, force_balance:
     {fluid_force_n, solid_load_n, interface_error_pct, load_impulse_ns, clamp_impulse_ns,
-    flap_momentum_ns, momentum_error_pct, balanced}, case_dir}."""
+    flap_moved_mm, flap_expected_mm, momentum_error_pct, momentum_settled (false: the run is too
+    short to judge it), balanced}, case_dir}."""
     return _call("fsi_pressure_plate_submit",
                  inlet_velocity_m_s=inlet_velocity_m_s, nu_m2_s=nu_m2_s,
                  rho_kg_m3=rho_kg_m3, youngs_pa=youngs_pa, poisson=poisson,
