@@ -252,8 +252,8 @@ def test_openinjmoldsim_case_files_structure():
 
 def test_openinjmoldsim_corpus_drives_cross_wlf_and_tait():
     """The Cross-WLF + 2-domain Tait coefficients come from the #106 corpus: PS and
-    HDPE produce DIFFERENT viscosity/PVT cards, and an unknown resin falls back to
-    the tutorial-proven PS coefficients (never empty/broken)."""
+    HDPE produce DIFFERENT viscosity/PVT cards, and a resin without
+    a viscosity on file is refused, not filled with PS's."""
     ps = mf.openinjmoldsim_case_files(resin="PS")["constant/thermophysicalProperties.poly"]
     hd = mf.openinjmoldsim_case_files(resin="HDPE")["constant/thermophysicalProperties.poly"]
     assert ps != hd                                   # corpus actually consulted
@@ -261,9 +261,12 @@ def test_openinjmoldsim_corpus_drives_cross_wlf_and_tait():
     # PS corpus n=0.250, HDPE n=0.330 — the cards reflect the corpus
     assert "n          0.25" in ps
     assert "n          0.33" in hd
-    unknown = mf.openinjmoldsim_case_files(resin="not-a-resin-xyz")
-    poly = unknown["constant/thermophysicalProperties.poly"]
-    assert "D1" in poly and "b1m" in poly             # fell back, still complete
+    for resin in ("not-a-resin-xyz", "PC"):           # another resin's flow curve is not an answer
+        try:
+            mf.openinjmoldsim_case_files(resin=resin)
+        except (ValueError, materials.MaterialNotFound):
+            continue
+        raise AssertionError(f"{resin} was filled with another resin's viscosity")
 
 
 def test_openinjmoldsim_blockmesh_patches_and_2d():

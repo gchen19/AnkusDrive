@@ -5,19 +5,19 @@ The higher-fidelity twin of the `molding_screen` correlation: a real two-phase
 **short-shot / fill ability** (the strongest, most reliable gate), fill time, and a
 peak injection-pressure proxy.
 
-## Two backends, one tool — `molding_fill_submit`
+## Three backends, one tool — `molding_fill_submit`
 
 | | headline solver | runnable today | physics | validation |
 |---|---|---|---|---|
+| **lubrication front** (default) | — | **yes**, no install, milliseconds | Hele-Shaw front equation, Cross-WLF, isothermal; fill only | closed form and separate integration in the tests |
 | **openInjMoldSim** | yes (issue target) | **YES — built, case-gen + worker wired, validated** (2026-06-22; see below) | compressibleInterFoam + Cross-WLF + Tait; fill (pack/cool scaffolded) | peer-reviewed (MDPI Fluids 5(2):84, 2020) |
-| **interFoam VOF** (fallback) | — | **yes**, on the existing OpenFOAM (.com/ESI) | incompressible VOF, Newtonian or BirdCarreau melt; fill only | we own the case + gate |
+| **interFoam VOF** (velocity-driven) | — | **yes**, on the existing OpenFOAM (.com/ESI) | incompressible VOF, Newtonian or BirdCarreau melt; fill only | we own the case + gate |
 
-`molding_fill_submit` now **generates and runs openInjMoldSim** whenever its binary
-resolves (`solvers.openinjmoldsim_bin()`) — building the OF7-org case from the
-cavity + process params (or running a prepared `case_dir` if one is supplied). It
-falls back to building and running the **interFoam** 2-D plaque-cavity fill case on
-the existing OpenFOAM only when the OF7 build is absent (or an explicit `application`
-forces it). The GPL solver is held at the subprocess boundary — never imported into
+`molding_fill_submit` answers from the front equation unless asked for more. With
+`application='openInjMoldSim'`, a wall heat transfer or `stages='fill_pack'` it
+**generates and runs openInjMoldSim** (20 min or more) when its binary resolves (`solvers.openinjmoldsim_bin()`) — building the OF7-org case from the
+cavity + process params (or running a prepared `case_dir` if one is supplied). A velocity-driven
+fill (`inject_velocity_m_s` or `flow_rate_cm3_s`, no resin) runs in **interFoam**. The GPL solver is held at the subprocess boundary — never imported into
 Python — the same arm's-length posture as the Elmer/OpenFOAM/YADE/openEMS/preCICE
 binaries.
 

@@ -21693,7 +21693,7 @@ def _h_molding_fill_submit(p):
             and p.get("wall_h_w_m2k") is None):
         return _molding_lubrication_submit(p)
     oims = solvers.openinjmoldsim_bin()
-    if app == "openInjMoldSim" and not oims:
+    if not oims and (app == "openInjMoldSim" or (app is None and not p.get("case_dir"))):
         return {"ok": False, "solver": "openInjMoldSim", "reason": "solver not installed",
                 "install": "tools/build_openinjmoldsim.sh"}
     if oims and app in (None, "openInjMoldSim"):
