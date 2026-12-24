@@ -28,6 +28,10 @@
 # Licences of the bundled components: docker/heavy-solvers/LICENSES.md.
 
 ARG UBUNTU=ubuntu:24.04
+# The day of the last security refresh. A cached layer keeps the packages of the day it was
+# built, so when the scan names a fixed Ubuntu package, set today's date: both `apt-get
+# upgrade` layers (`final`, `runtime`) re-run. The monthly build re-runs them by itself.
+ARG SECURITY_UPDATES=2026-12-24
 # The slim solver image (#422) reads these; declared here because a global ARG must
 # precede the first FROM. HEAVY_IMAGE is only pulled with SOLVER_SRC=published.
 ARG SOLVER_SRC=stages
@@ -240,7 +244,9 @@ FROM system AS final
 # no-cache-filters), so the upgrade re-runs there. Ubuntu's own sources only: `system`
 # has already added the ESI repo and the Elmer PPA, and an upgrade from those would swap
 # in a solver build other than the one the stages compiled against.
-RUN ubuntu="-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-" \
+ARG SECURITY_UPDATES
+RUN echo "security updates as of $SECURITY_UPDATES" \
+ && ubuntu="-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-" \
  && test -f /etc/apt/sources.list.d/ubuntu.sources \
  && apt-get $ubuntu update \
  && apt-get $ubuntu upgrade -y --no-install-recommends \
@@ -505,7 +511,9 @@ COPY scripts/add-openfoam-repo.sh /tmp/add-openfoam-repo.sh
 # Dec 2026 scan found libc6 2.39-0ubuntu8.12 with the fix (8.13) already in
 # noble-security. The monthly scheduled build skips the cache for
 # this stage (heavy-image.yml, no-cache-filters), so the upgrade re-runs there.
+ARG SECURITY_UPDATES
 RUN set -eu \
+ ; echo "security updates as of $SECURITY_UPDATES" \
  ; sel="" \
  ; [ "$WITH_OPENFOAM" = on ] && sel="$sel openfoam" || true \
  ; [ "$WITH_ELMER"    = on ] && sel="$sel elmer"    || true \
