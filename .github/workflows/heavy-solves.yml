@@ -173,7 +173,7 @@ jobs:
       # what an engineer would, through MCP, against independent references.
       - name: Solver answers (tests/solver_bench)
         if: ${{ !cancelled() }}
-        run: bash scripts/ci-heavy-docker.sh python3 tests/solver_bench/run.py --jobs 2
+        run: bash scripts/ci-heavy-docker.sh python3 tests/solver_bench/run.py --jobs 2 --no-skips
 
   heavy-solves-container:
     name: Container-substrate regressions (hosted Linux, solvers in a sidecar)

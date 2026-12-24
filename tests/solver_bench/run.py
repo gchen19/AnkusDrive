@@ -181,6 +181,7 @@ def main():
     ap.add_argument("--case")
     ap.add_argument("--json")
     ap.add_argument("--jobs", type=int, default=1, help="families at a time")
+    ap.add_argument("--no-skips", action="store_true", help="a missing solver fails the run: for a machine meant to have them all")
     ap.add_argument("--compare", nargs=2, metavar=("BEFORE", "AFTER"))
     o = ap.parse_args()
     if o.compare:
@@ -199,7 +200,7 @@ def main():
     if o.json:
         Path(o.json).write_text(json.dumps(rows, indent=1), encoding="utf-8")
     print(tally(rows))
-    return int(any(r["verdict"] in ("WRONG", "no answer") for r in rows))
+    return int(any(r["verdict"] in ("WRONG", "no answer", *(["skipped"] if o.no_skips else [])) for r in rows))
 
 
 if __name__ == "__main__":
