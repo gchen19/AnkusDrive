@@ -139,7 +139,7 @@ def test_bulk_fraction_measures_volume_not_centres():
            for u, v, w in ((0, 0, 0), (.5, .5, 0), (.5, 0, .5), (0, .5, .5))]
     got = g.bulk_fraction(fcc, [10 * a, 10 * a], inset_radii=a / r)
     assert abs(got - math.pi / math.sqrt(18)) < 0.012, got
-    assert g.bulk_fraction(sc[:50], [2 * r * n] * 2) is None     # no middle to measure
+    assert g.bulk_fraction([p for p in sc if p[2] < 6 * r], [2 * r * n] * 2) is None     # no middle to measure
 
 
 def test_poured_band_follows_friction():
