@@ -274,6 +274,16 @@ def elastica_deflection(
 
 # --- Hertz contact ------------------------------------------------------------
 
+def _card_yield(material):
+    if not material:
+        return None
+    from . import materials
+    try:
+        return materials.numeric(materials.get(material), "yield_mpa")
+    except KeyError:
+        return None
+
+
 def hertz_contact(
     load_n: float,
     radius_mm: float,
@@ -284,17 +294,20 @@ def hertz_contact(
     youngs2_gpa: float | None = None,
     poisson2: float | None = None,
     material2: str | None = None,
+    length_mm: float | None = None,
 ) -> dict:
-    """Exact Hertzian point-contact peak pressure (no solver) — the screening twin
+    """Exact Hertzian contact peak pressure (no solver) — the screening twin
     of a frictional ``*CONTACT PAIR`` solve. Sphere of ``radius_mm`` on a flat
     (default) or on a second sphere ``radius2_mm`` (use a negative radius for an
-    internal/conforming socket). Each body's elastic constants from
+    internal/conforming socket). With ``length_mm`` both are parallel cylinders in line
+    contact over that length (no approach: it depends on the bodies' depth). Each body's elastic constants from
     ``youngs#_gpa``+``poisson#`` or a Materials-DB ``material#``; body 2 defaults
     to the same material as body 1.
 
     Reduced modulus 1/E* = (1−ν₁²)/E₁ + (1−ν₂²)/E₂; effective radius
     1/R = 1/R₁ + 1/R₂ (R₂ → ∞ for a flat). Contact radius a = (3FR/4E*)^(1/3),
-    peak pressure p₀ = 3F/(2πa²) = (1.5×) the mean, mutual approach δ = a²/R.
+    peak pressure p₀ = 3F/(2πa²) = (1.5×) the mean, mutual approach δ = a²/R. Line
+    contact: half-width a = √(4FR/(πLE*)), p₀ = 2F/(πaL).
 
     Half-space theory: valid while a ≪ R (small contact patch) and the peak
     stays below ~1.6·σ_y (first sub-surface yield) — past that the patch goes
@@ -332,9 +345,16 @@ def hertz_contact(
                          "conforming for point-contact Hertz theory")
     r_eff = 1.0 / inv_r
 
-    a = (3.0 * load_n * r_eff / (4.0 * e_star)) ** (1.0 / 3.0)
-    p0 = 3.0 * load_n / (2.0 * math.pi * a ** 2)
-    approach = a ** 2 / r_eff
+    if length_mm is None:
+        a = (3.0 * load_n * r_eff / (4.0 * e_star)) ** (1.0 / 3.0)
+        p0 = 3.0 * load_n / (2.0 * math.pi * a ** 2)
+        mean, approach = p0 * 2.0 / 3.0, a ** 2 / r_eff
+    else:
+        if length_mm <= 0:
+            raise ValueError("length_mm must be > 0")
+        a = math.sqrt(4.0 * load_n * r_eff / (math.pi * length_mm * e_star))
+        p0 = 2.0 * load_n / (math.pi * a * length_mm)
+        mean, approach = p0 * math.pi / 4.0, None
     a_over_r = a / r_eff
 
     warnings: list[str] = []
@@ -342,14 +362,20 @@ def hertz_contact(
         warnings.append(
             f"a/R = {a_over_r:.2f} > 0.1 — contact patch is not small vs the "
             "radius; half-space Hertz theory loses accuracy")
+    yields = [_card_yield(m) for m in (material1, material2 or material1)]
+    sy = min((y for y in yields if y), default=None)
+    if sy and p0 > 1.6 * sy:
+        warnings.append(
+            f"peak pressure {p0:.0f} MPa is over 1.6 x yield ({sy:.0f} MPa): the softer body "
+            "yields under the surface, so the real pressure is lower and a dent stays")
 
     return {
         "e_star_mpa": round(e_star, 4),
         "effective_radius_mm": round(r_eff, 6),
         "contact_radius_mm": round(a, 6),
         "peak_pressure_mpa": round(p0, 4),
-        "mean_pressure_mpa": round(p0 * 2.0 / 3.0, 4),
-        "approach_mm": round(approach, 8),
+        "mean_pressure_mpa": round(mean, 4),
+        "approach_mm": None if approach is None else round(approach, 8),
         "a_over_R": round(a_over_r, 6),
         "fidelity": "exact",
         "band_pct": None,

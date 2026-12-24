@@ -69,6 +69,7 @@ from ankusdrive.analysis import fluids as _fluids  # noqa: E402
 # decks outlive their job (a result names them, and a second tool is handed them)
 # without accumulating forever (issue #437).
 from ankusdrive import cases as _cases  # noqa: E402
+from ankusdrive import ccx_deck as _ccx_deck  # noqa: E402
 
 
 def _host_fluid_props(name, T_K, P_Pa):
@@ -14098,26 +14099,27 @@ def _set_solver_prop(solver, prop, value):
 
 @handler("fem_set_solver")
 def _h_fem_set_solver(p):
-    """Add a solver to an analysis. kind='ccx' (CalculiX) | 'elmer'.
-    Tunables are passed through to the solver object's properties."""
+    """Give an analysis its CalculiX solver, or set the one it has back to defaults plus
+    `tunables`, which are passed through to the solver object's properties."""
     doc = _active_doc()
     analysis = _resolve_analysis(p["analysis"])
     kind = p.get("kind", "ccx")
     name = p.get("name", "Solver")
-    if kind == "ccx":
+    if kind != "ccx":
+        raise ValueError(f"unknown solver kind {kind!r}: fem_run drives CalculiX only ('ccx'). "
+                         "Elmer has its own tools, such as thermal_solve_submit")
+    try:
+        solver = _solver_of(analysis)   # fem_run takes the first one: a second would be ignored
+    except RuntimeError:
         solver = ObjectsFem.makeSolverCalculiXCcxTools(doc, name)
-    elif kind == "elmer":
-        solver = ObjectsFem.makeSolverElmer(doc, name)
-    else:
-        raise ValueError(f"unknown solver kind: {kind!r}")
 
-    tunables = p.get("tunables") or {}
+    tunables = dict(p.get("tunables") or {})
     # Sensible defaults for CCX so an agent doesn't have to set them.
-    if kind == "ccx":
-        tunables.setdefault("GeometricalNonlinearity", "linear")
-        tunables.setdefault("ThermoMechSteadyState", True)
-        tunables.setdefault("MatrixSolverType", "default")
-        tunables.setdefault("IterationsControlParameterTimeUse", False)
+    tunables.setdefault("AnalysisType", "static")
+    tunables.setdefault("GeometricalNonlinearity", "linear")
+    tunables.setdefault("ThermoMechSteadyState", True)
+    tunables.setdefault("MatrixSolverType", "default")
+    tunables.setdefault("IterationsControlParameterTimeUse", False)
 
     for prop, value in tunables.items():
         if prop not in solver.PropertiesList:
@@ -14133,6 +14135,11 @@ def _h_fem_set_solver(p):
     return {"handle": h, "name": solver.Name, "kind": kind}
 
 
+# material_get's names for what FreeCAD's solid card calls something else
+_CARD_KEYS = {"name": "Name", "thermal_conductivity": "ThermalConductivity",
+              "cte": "ThermalExpansionCoefficient", "specific_heat": "SpecificHeat"}
+
+
 @handler("fem_set_material")
 def _h_fem_set_material(p):
     """Add a material to an analysis, bound to a body handle.
@@ -14144,21 +14151,20 @@ def _h_fem_set_material(p):
     body_obj = _shape_handle_to_obj(body_h)
     spec = p["material"]
 
-    mat_obj = ObjectsFem.makeMaterialSolid(doc, p.get("name", "Material"))
-    mat = mat_obj.Material
-    mat["Name"] = spec.get("Name", "Generic")
-    if "YoungsModulus" in spec:
-        mat["YoungsModulus"] = spec["YoungsModulus"]
-    if "PoissonRatio" in spec:
-        mat["PoissonRatio"] = spec["PoissonRatio"]
-    if "Density" in spec:
-        mat["Density"] = spec["Density"]
+    mat = {"Name": "Generic"}
     for k, v in spec.items():
-        if k in ("Name", "YoungsModulus", "PoissonRatio", "Density"):
-            continue
-        mat[k] = v
-    mat_obj.Material = mat
-    mat_obj.References = [(body_obj, "Solid1")]
+        k = _CARD_KEYS.get(k, k)
+        try:
+            bare = k not in ("PoissonRatio", "Name") and float(v) is not None
+        except (TypeError, ValueError):
+            bare = False
+        if bare:
+            raise ValueError(f"material {k} needs a unit, for example '210000 MPa' (got {v!r})")
+        mat[k] = str(v)
+    mat_obj = ObjectsFem.makeMaterialSolid(doc, p.get("name", "Material"))
+    mat_obj.Material = {**mat_obj.Material, **mat}
+    solids = tuple(f"Solid{i + 1}" for i in range(len(body_obj.Shape.Solids))) or ("Solid1",)
+    mat_obj.References = [(body_obj, solids)]
     analysis.addObject(mat_obj)
     doc.recompute()
     h = _register("material", mat_obj)
@@ -14167,15 +14173,15 @@ def _h_fem_set_material(p):
 
 @handler("fem_add_constraint")
 def _h_fem_add_constraint(p):
-    """Add a constraint to an analysis. Kinds: fixed, force, pressure, displacement.
+    """Add a constraint to an analysis; the tool's docstring lists the kinds and arguments.
     refs is a list of {handle, tag} dicts (or {handle, face: 'FaceN'} as escape).
-    Force constraints accept `force` (N), `direction` (face|edge ref), `reversed`.
-    Pressure accepts `pressure` (MPa), `reversed`.
-    Displacement accepts `x`, `y`, `z` (mm) or `xFree`/`yFree`/`zFree` bools."""
+    Temperatures come in as Celsius and are stored as kelvin, which is what FreeCAD's
+    writer hands ccx (with absolute zero at 0, so radiation needs it)."""
     doc = _active_doc()
     analysis = _resolve_analysis(p["analysis"])
     kind = p["kind"]
     refs = _build_references(p.get("refs") or [])
+    extra = {}
 
     if kind == "fixed":
         c = ObjectsFem.makeConstraintFixed(doc, p.get("name", "Fixed"))
@@ -14189,18 +14195,20 @@ def _h_fem_add_constraint(p):
         # layer, which converts to the property's base mN in one place and rejects
         # a wrong-dimension input (e.g. a pressure unit) rather than mis-scaling.
         c.Force = units.freecad_force(p["force"])
-        if "direction" in p:
-            d = p["direction"]
-            obj = _shape_handle_to_obj(d["handle"])
-            ref = d.get("edge") or d.get("face") or d.get("tag")
-            if ref.startswith("e_"):
-                idx = _h_resolve_edge({"handle": d["handle"], "tag": ref})["index"]
-            elif ref.startswith("f_"):
-                idx = _h_resolve_face({"handle": d["handle"], "tag": ref})["index"]
-            else:
-                idx = ref
-            c.Direction = (obj, [idx])
-        c.Reversed = bool(p.get("reversed", False))
+        if isinstance(p.get("direction"), (list, tuple)):
+            c.Direction, c.Reversed = _fem_line(doc, (0, 0, 0), p["direction"]), False
+            doc.recompute()
+            # FreeCAD picks which way along an edge is positive
+            c.Reversed = c.DirectionVector.dot(App.Vector(*map(float, p["direction"]))) < 0
+            if p.get("reversed"):
+                c.Reversed = not c.Reversed
+        else:
+            if "direction" in p:
+                c.Direction = _fem_edge_or_face(p["direction"])
+            c.Reversed = bool(p.get("reversed", False))
+        doc.recompute()
+        extra = {"direction_vector": list(c.DirectionVector),
+                 "total_force_n": units.quantity(p["force"], "force").magnitude("N")}
     elif kind == "pressure":
         from ankusdrive import units
         c = ObjectsFem.makeConstraintPressure(doc, p.get("name", "Pressure"))
@@ -14223,7 +14231,7 @@ def _h_fem_add_constraint(p):
         c = ObjectsFem.makeConstraintTemperature(doc, p.get("name", "Temperature"))
         c.References = refs
         c.ConstraintType = "Temperature"
-        c.Temperature = float(p["temperature"])
+        c.Temperature = _kelvin(p["temperature"])
     elif kind == "heatflux":
         c = ObjectsFem.makeConstraintHeatflux(doc, p.get("name", "HeatFlux"))
         c.References = refs
@@ -14236,24 +14244,80 @@ def _h_fem_add_constraint(p):
         if sub == "DFlux":
             c.DFlux = float(p["flux"])
         elif sub == "Convection":
-            c.AmbientTemp = float(p["ambient_temp"])
+            c.AmbientTemp = _kelvin(p["ambient_temp"])
             c.FilmCoef = float(p["film_coef"])
         elif sub == "Radiation":
-            c.AmbientTemp = float(p["ambient_temp"])
+            c.AmbientTemp = _kelvin(p["ambient_temp"])
             c.Emissivity = float(p.get("emissivity", 1.0))
     elif kind == "initial_temperature":
         c = ObjectsFem.makeConstraintInitialTemperature(
             doc, p.get("name", "InitialTemperature"),
         )
         c.References = refs
-        c.initialTemperature = float(p["temperature"])
+        c.initialTemperature = _kelvin(p["temperature"])
+    elif kind == "gravity":
+        g = App.Vector(*map(float, p.get("direction") or (0, 0, -1)))
+        if refs or g.Length == 0:
+            raise ValueError("gravity acts on the whole model: pass refs=[], and a direction "
+                             "[x, y, z] whose length is the load in g")
+        c = ObjectsFem.makeConstraintSelfWeight(doc, p.get("name", "Gravity"))
+        c.GravityAcceleration = f"{g.Length * 9806.65} mm/s^2"
+        c.GravityDirection = g.normalize()
+    elif kind == "centrifugal":
+        if refs:
+            raise ValueError("centrifugal load acts on the whole model: pass refs=[]")
+        c = ObjectsFem.makeConstraintCentrif(doc, p.get("name", "Centrifugal"))
+        c.RotationFrequency = f"{float(p['rpm']) / 60.0} 1/s"
+        d = p.get("direction")
+        c.RotationAxis = [_fem_edge_or_face(d) if isinstance(d, dict) else
+                          _fem_line(doc, p.get("point") or (0, 0, 0), d or (0, 0, 1))]
+    elif kind == "remote":
+        c = ObjectsFem.makeConstraintRigidBody(doc, p.get("name", "Remote"))
+        c.References = refs
+        c.ReferenceNode = App.Vector(*map(float, p["point"]))
+        d = App.Vector(*map(float, p.get("direction") or (0, 0, 0)))
+        if float(p.get("force") or 0.0) and d.Length == 0:
+            raise ValueError("a remote force needs direction [x, y, z]")
+        if d.Length:
+            d.normalize()
+        push = d * float(p.get("force") or 0.0)
+        turn = [float(v) for v in p.get("moment") or (0, 0, 0)]
+        for axis, f, m in zip("XYZ", push, turn):
+            setattr(c, f"TranslationalMode{axis}", "Load")
+            setattr(c, f"RotationalMode{axis}", "Load")
+            setattr(c, f"Force{axis}", f"{f} N")
+            setattr(c, f"Moment{axis}", f"{m} N*mm")
+        extra = {"force_n": list(push), "moment_nmm": turn}
     else:
         raise ValueError(f"unknown constraint kind: {kind!r}")
 
     analysis.addObject(c)
     doc.recompute()
     h = _register(f"con_{kind}", c)
-    return {"handle": h, "name": c.Name, "kind": kind}
+    return {"handle": h, "name": c.Name, "kind": kind, **extra}
+
+
+def _kelvin(celsius):
+    t = float(celsius) + 273.15
+    if t < 0:
+        raise ValueError(f"{celsius} °C is below absolute zero")
+    return f"{t} K"
+
+
+def _fem_edge_or_face(d):
+    ref = d.get("edge") or d.get("face") or d.get("tag")
+    obj, sub = (_resolve_edge_ref if ref.lower().startswith("e") else _resolve_face_ref)(d["handle"], ref)
+    return (obj, [sub])
+
+
+def _fem_line(doc, point, vector):
+    """FreeCAD takes a direction or an axis from an edge only, so draw one for it."""
+    p, v = (App.Vector(*map(float, x)) for x in (point, vector))
+    if v.Length == 0:
+        raise ValueError("a direction needs a length above zero")
+    line = doc.addObject("Part::Feature", "FemDirection")
+    line.Shape = Part.makeLine(p, p + v.normalize() * 10.0)
+    return (line, ["Edge1"])
 
 
 def _create_fem_mesh(mesh_obj):
@@ -14288,19 +14352,43 @@ def _create_fem_mesh(mesh_obj):
         raise
 
 
+def _fem_parts(doc, shapes, bonded):
+    """Several bodies as the one shape a mesh takes."""
+    solids = [s for shape in shapes for s in shape.Solids]
+    if bonded:
+        # split where parts touch, so that both sides mesh the same faces
+        shape, _ = solids[0].generalFuse(solids[1:])
+        if len(shape.Solids) != len(solids):
+            raise ValueError(f"the {len(solids)} parts overlap (their union splits into "
+                             f"{len(shape.Solids)} solids): bonded parts may touch, not intersect")
+    else:
+        shape = Part.makeCompound(solids)     # an overlap is an interference fit
+    obj = doc.addObject("Part::Feature", "FemParts")
+    obj.Shape = shape
+    return obj
+
+
 @handler("fem_mesh")
 def _h_fem_mesh(p):
     """Create a Gmsh mesh on a body handle and add it to an analysis.
+    `body` may be a list of handles: one mesh of several parts, bonded where they touch,
+    or with bonded=False (implied by an earlier contact_setup) apart, each with its own
+    nodes, for contact. Give each part its material through its own handle.
     `char_length` caps the element size (mm). `element_order` is '1st' or '2nd'
-    (quadratic): use '2nd' for bending/modal accuracy — linear tets (C3D4) shear-lock
-    and badly overstiffen thin sections (a cantilever's first mode comes out ~50% high
-    with 1-2 elements through the thickness). `min_length` floors the element size
+    (quadratic, the default): linear tets (C3D4) shear-lock and badly overstiffen
+    slender parts. `min_length` floors the element size
     (mm); it defaults to char_length/10 so sliver edges in imported CAD cannot drive
     Gmsh to a runaway mesh (FreeCAD's own default floor is 0). Returns handle +
     node/element counts and the applied min_length."""
     doc = _active_doc()
     analysis = _resolve_analysis(p["analysis"])
-    body_obj = _shape_handle_to_obj(p["body"])
+    bonded = p.get("bonded")
+    if bonded is None:
+        bonded = not any("ConstraintContact" in o.TypeId for o in analysis.Group)
+    parts = p["body"] if isinstance(p["body"], list) else [p["body"]]
+    body_obj = _shape_handle_to_obj(parts[0])
+    if len(parts) > 1:
+        body_obj = _fem_parts(doc, [_shape_handle_to_obj(h).Shape for h in parts], bonded)
     char_length = float(p.get("char_length", 0.0))
     min_length = p.get("min_length")
     min_length = float(min_length) if min_length is not None else char_length / 10.0
@@ -14313,15 +14401,17 @@ def _h_fem_mesh(p):
         mesh.CharacteristicLengthMax = char_length
     if min_length > 0:
         mesh.CharacteristicLengthMin = min_length
-    order = p.get("element_order")
-    if order is not None:
-        if order not in ("1st", "2nd"):
-            raise ValueError("element_order must be '1st' or '2nd'")
-        mesh.ElementOrder = order
+    # FreeCAD's own default, linear tets, bends 2 to 3 times too stiff
+    order = p.get("element_order") or "2nd"
+    if order not in ("1st", "2nd"):
+        raise ValueError("element_order must be '1st' or '2nd'")
+    mesh.ElementOrder = order
+    # Gmsh's Coherence merges the nodes of touching parts, which bonds them
+    mesh.CoherenceMesh = bool(bonded)
     doc.recompute()
-    analysis.addObject(mesh)
 
     _create_fem_mesh(mesh)
+    analysis.addObject(mesh)
     h = _register("mesh", mesh)
     return {
         "handle": h,
@@ -14329,6 +14419,7 @@ def _h_fem_mesh(p):
         "nodes": mesh.FemMesh.NodeCount,
         "tets": mesh.FemMesh.TetraCount,
         "min_length": min_length,
+        **({"bonded": bool(bonded)} if len(body_obj.Shape.Solids) > 1 else {}),
     }
 
 
@@ -14481,20 +14572,72 @@ def _fem_inflight_job(analysis, workdir):
     return None
 
 
+def _fem_conditions(analysis):
+    """({support: [constrained axes]}, mechanical loads, thermal loads) of an analysis."""
+    from femtools.femutils import type_of_obj
+    supports, loads, thermal = {}, [], []
+    for o in analysis.Group:
+        kind = type_of_obj(o).replace("Fem::Constraint", "").replace("Fem::Fem", "")
+        if kind == "Fixed":
+            supports[o.Name] = [0, 1, 2]
+        elif kind == "Displacement":
+            held = [i for i, a in enumerate("xyz") if not getattr(o, a + "Free")]
+            if held:
+                supports[o.Name] = held
+            if any(getattr(o, "xyz"[i] + "Displacement").Value for i in held):
+                loads.append(o.Name)
+        elif kind in ("Force", "Pressure", "SelfWeight", "Centrif", "RigidBody"):
+            loads.append(o.Name)
+        elif kind in ("Temperature", "Heatflux"):
+            thermal.append(o.Name)
+    return supports, loads, thermal
+
+
+def _fem_ccx_path():
+    """The ccx fem_run launches: the one the environment names, else FreeCAD's preference,
+    else what setup_status finds."""
+    from ankusdrive import solvers
+    pref = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Fem/Ccx").GetString("ccxBinaryPath", "")
+    if os.environ.get("ANKUSDRIVE_CALCULIX_PATH") or not pref:
+        return solvers.ccx_bin()
+    return pref
+
+
+def _contact_faces_by_part(text, analysis, femmesh, elems):
+    """Where two parts touch, FreeCAD lists both parts' elements in both contact surfaces.
+    Keep in each the elements of the part its face was picked on."""
+    from femtools.femutils import type_of_obj
+    for c in analysis.Group:
+        if type_of_obj(c) != "Fem::ConstraintContact":
+            continue
+        picked = [(o, f) for o, subs in c.References for f in subs]
+        for side, (obj, face) in zip(("DEP", "IND"), picked):
+            shape = obj.Shape.getElement(face)
+            solid = next((s for s in obj.Shape.Solids if any(f.isSame(shape) for f in s.Faces)), None)
+            if solid is None:
+                continue
+            on = set(femmesh.getNodesBySolid(solid))
+            head, mark, rest = text.partition(f"*SURFACE, NAME={side}{c.Name}\n")
+            block = re.match(r"(?:\d+,S\d\n)*", rest)[0]
+            keep = [ln for ln in block.splitlines(True) if on.issuperset(elems[int(ln.split(",")[0])])]
+            text = head + mark + "".join(keep) + rest[len(block):]
+    return text
+
+
 def _fem_prepare(p):
     """Main-thread setup for a ccx solve. Returns the state _fem_ccx_exec and
     _fem_finish need. Raises before anything is purged if the analysis cannot run, or
     if a background solve already owns this analysis or workdir — a second solve
-    would purge the first one's results mid-flight or overwrite its .inp."""
+    would purge the first one's results mid-flight or overwrite its .inp.
+
+    FreeCAD's writer leaves out, without a word, every constraint its analysis type has no
+    card for. So a static run with a temperature or heat flux is solved as thermomech, a
+    modal run with loads gets them as a first step (prestress), and what cannot be done
+    is refused."""
     from femtools import ccxtools
+    from femtools.femutils import type_of_obj
     analysis = _resolve_analysis(p["analysis"])
-    solver = None
-    for o in analysis.Group:
-        if o.isDerivedFrom("Fem::FemSolverObjectPython") or "Solver" in o.TypeId:
-            solver = o
-            break
-    if solver is None:
-        raise RuntimeError("no solver attached to analysis; call fem_set_solver first")
+    solver = _solver_of(analysis)
 
     workdir = p.get("workdir") or _default_fem_workdir()
     busy = _fem_inflight_job(analysis, workdir)
@@ -14503,22 +14646,49 @@ def _fem_prepare(p):
             f"a background solve ({busy}) is still running on analysis "
             f"{analysis.Name!r} or in workdir {workdir!r}; poll job_status until it "
             "finishes, or pass a different workdir for a different analysis")
+    supports, loads, thermal = _fem_conditions(analysis)
+    kind = solver.AnalysisType
+    if thermal and kind == "static":
+        kind = solver.AnalysisType = "thermomech"
+    elif thermal and kind in ("frequency", "buckling"):
+        raise RuntimeError(f"a {kind} analysis cannot carry the thermal constraints {thermal}: "
+                           "use a separate analysis without them")
+    if kind == "thermomech" and not supports and not loads:
+        solver.ThermoMechType = "pure heat transfer"   # nothing holds the part: heat only
+    if solver.MaterialNonlinearity in ("linear", False) and any(
+            type_of_obj(o) == "Fem::MaterialMechanicalNonlinear" for o in analysis.Group):
+        raise RuntimeError("the analysis has a yield curve but its solver is linear: call "
+                           "fem_set_nonlinear_material after fem_set_solver")
+    prestress = kind == "frequency" and bool(loads) and _fem_record(analysis).get("prestress", True)
     os.makedirs(workdir, exist_ok=True)
     fea = ccxtools.FemToolsCcx(analysis, solver)
     fea.purge_results()               # first: a stale result mesh confuses mesh detection
-    fea.update_objects()
-    fea.setup_working_dir(workdir)
-    prereq = fea.check_prerequisites()
-    if prereq:
-        raise RuntimeError(f"FEM prereq check failed: {prereq}")
-    fea.setup_ccx()
-    if not fea.ccx_binary_present:
-        raise RuntimeError(
-            f"CalculiX binary ccx not usable (resolved to {fea.ccx_binary!r}); install "
-            "CalculiX or set its path in the FEM preferences — see setup_status")
-    fea.write_inp_file()
+    _fem_record(analysis, run=None)
+    try:
+        if prestress:
+            solver.AnalysisType = "static"
+        fea.update_objects()
+        fea.setup_working_dir(workdir)
+        prereq = fea.check_prerequisites()
+        if prereq:
+            raise RuntimeError(f"FEM prereq check failed: {prereq}")
+        fea.setup_ccx(_fem_ccx_path())
+        if not fea.ccx_binary_present:
+            raise RuntimeError(
+                f"CalculiX binary ccx not usable (resolved to {fea.ccx_binary!r}); install "
+                "CalculiX or set its path in the FEM preferences — see setup_status")
+        fea.write_inp_file()
+        loads_deck = None
+        if prestress and fea.inp_file_name:
+            with open(fea.inp_file_name, encoding="utf-8") as f:
+                loads_deck = f.read()
+            solver.AnalysisType = kind
+            fea.write_inp_file()
+    finally:
+        solver.AnalysisType = kind
     if not fea.inp_file_name:
         raise RuntimeError("CalculiX input file was not written")
+    _fem_edit_deck(fea, analysis, kind, loads_deck, supports)
     return {
         "fea": fea,
         "handle": p["analysis"],
@@ -14526,35 +14696,102 @@ def _fem_prepare(p):
         "workdir": workdir,
         "ccx": fea.ccx_binary,
         "inp": fea.inp_file_name,
-        "analysis_type": solver.AnalysisType,
+        "analysis_type": kind,
+        "prestressed": prestress,
+        "supports": supports,
+        "follower": solver.GeometricalNonlinearity in ("nonlinear", True),
+        "contact": any(type_of_obj(o) == "Fem::ConstraintContact" for o in analysis.Group),
         "omp_threads": _fem_omp_threads(),
     }
 
 
+def _fem_edit_deck(fea, analysis, kind, loads_deck, supports):
+    """What FreeCAD's writer cannot write, put into the deck it wrote."""
+    with open(fea.inp_file_name, encoding="utf-8") as f:
+        text = f.read()
+    if "*CONTACT PAIR" in text:
+        text = _contact_faces_by_part(text, analysis, fea.mesh.FemMesh, _ccx_deck.read(text)["elems"])
+        shared = _ccx_deck.shared_contact_nodes(_ccx_deck.read(text))
+        if shared:
+            raise RuntimeError(
+                f"the faces of {sorted(shared)} share mesh nodes, so they are bonded and contact "
+                "cannot act. Mesh again with fem_mesh(bonded=false)")
+    if loads_deck:
+        text = _ccx_deck.prestressed_modal(text, loads_deck)
+    elif kind in ("static", "thermomech"):
+        text = _ccx_deck.print_forces(text, list(supports))
+    with open(fea.inp_file_name, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+_FEM_RECORD_PROP = "AD_FemRun"
+
+
+def _fem_record(analysis, **changes):
+    """What the last fem_run on this analysis was and what its .dat said. Kept on the
+    analysis, so results read after reopening the file still know they are mode shapes."""
+    if not _prop_has(analysis, _FEM_RECORD_PROP):
+        if not changes:
+            return {}
+        analysis.addProperty("App::PropertyString", _FEM_RECORD_PROP, "AnkusDrive", "Last FEM run")
+    old = _prop_get(analysis, _FEM_RECORD_PROP, "") or "{}"
+    record = {**json.loads(old), **changes}
+    if changes:
+        _prop_set(analysis, _FEM_RECORD_PROP, json.dumps(record))
+    return record
+
+
 def _fem_omp_threads():
     """The OMP_NUM_THREADS ccx is launched with — the same rule FemToolsCcx.start_ccx
-    uses: the FEM preference when it names more than one CPU, else every core. Read on
+    uses: the FEM preference when it names more than one CPU, else every core we may use. Read on
     the main thread (FreeCAD parameters) and passed to the job as a plain int."""
-    import multiprocessing
     prefs = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Fem/Ccx")
     n = prefs.GetInt("AnalysisNumCPUs", 1)
-    return n if n > 1 else multiprocessing.cpu_count()
+    if n > 1:
+        return n
+    # the cores this process may use: more threads than that only wait for each other
+    return len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
 
 
-def _fem_ccx_exec(ccx, inp, omp_threads):
-    """Run ccx on a written .inp and wait. Background-safe: no FreeCAD, no process-wide
-    cwd or environment change. Returns {returncode, stdout, stderr}."""
-    import subprocess
-    env = dict(os.environ, OMP_NUM_THREADS=str(omp_threads))
+def _fem_ccx_exec(state):
+    """Run ccx on a written .inp and wait, then read its .dat. Background-safe: no FreeCAD,
+    no process-wide cwd or environment change."""
+    inp = state["inp"]
     # ccx's whole input is the .inp; the workdir also holds the last run's .frd/.dat,
     # which are not this run's deck (#437)
     _cases.snapshot(os.path.dirname(inp), only=[os.path.basename(inp)])
-    proc = subprocess.run(
-        [ccx, "-i", os.path.splitext(os.path.basename(inp))[0]],
-        cwd=os.path.dirname(inp), env=env, capture_output=True, text=True,
-    )
-    return {"returncode": proc.returncode, "stdout": proc.stdout or "",
-            "stderr": proc.stderr or ""}
+    buckling = state["analysis_type"] == "buckling"
+    solve = _ccx_deck.run_buckling if buckling else _ccx_deck.run
+    run = solve(state["ccx"], inp, state["omp_threads"])
+    if run["returncode"] == 0:
+        dat = _ccx_deck.read_dat(inp)
+        if state["analysis_type"] == "frequency":
+            run["modes"] = _ccx_deck.modes(dat)
+            with open(inp, encoding="utf-8") as f:
+                run["mass_t"] = _ccx_deck.mass(_ccx_deck.read(f.read()))
+        elif not buckling:
+            with open(inp, encoding="utf-8") as f:
+                deck = _ccx_deck.read(f.read())
+            if deck["solid"]:
+                run["balance"] = _ccx_deck.balance(deck, dat, state["supports"])
+    return run
+
+
+def _fem_check_balance(state, b):
+    """Refuse a solve whose forces do not add up. ccx reports success on those too: the
+    2.23 that FreeCAD 1.1 bundles pushed one contact face with 37 kN and the other with 128."""
+    advice = (" No results were kept. If the model has contact, use another CalculiX build (2.21 "
+              "is right; set ANKUSDRIVE_CALCULIX_PATH)" if state["contact"] else " No results were kept")
+    if b["unbalanced_n"] > 0.01 * b["scale_n"] + b["noise_n"]:
+        raise RuntimeError(
+            f"the solve is not in equilibrium: internal forces are off by {b['unbalanced_n']:.4g} N "
+            f"where the largest support force is {b['scale_n']:.4g} N.{advice}")
+    off = math.dist(b["reaction_force_n"], [-v for v in b["applied_force_n"]])
+    # not where ccx iterates on heat, or a pressure turns with its face at large deflection
+    if state["analysis_type"] == "static" and not state["follower"] and off > 0.02 * b["scale_n"] + b["noise_n"]:
+        raise RuntimeError(
+            f"the supports push back with {b['reaction_force_n']} N against {b['applied_force_n']} N "
+            f"applied, so part of the load was lost.{advice}")
 
 
 def _fem_finish(state, run):
@@ -14569,22 +14806,63 @@ def _fem_finish(state, run):
         raise RuntimeError(
             f"CalculiX exited with code {rc} ({state['analysis_type']} analysis, "
             f"workdir {state['workdir']!r}): {detail}")
+    if state["analysis_type"] == "buckling" and not run["factors"]:
+        raise RuntimeError("CalculiX found no buckling factor for this load in either direction")
     analysis = state["analysis"]
     try:
         analysis.Document                # the document may have closed during the solve
     except Exception as e:  # noqa: BLE001 - a deleted FreeCAD object raises on access
         raise RuntimeError(
             f"the analysis was deleted or its document closed while ccx ran: {e}") from e
-    state["fea"].load_results()
+    out = {"analysis_type": state["analysis_type"]}
+    balance = run.get("balance")
+    if balance:
+        _fem_check_balance(state, balance)
+        out.update({k: balance[k] for k in ("applied_force_n", "reaction_force_n", "reactions_n")})
+    if state["analysis_type"] == "frequency":
+        out["prestressed"] = state["prestressed"]
+    record = dict(out, supports=sorted(state["supports"]),
+                  **{k: run[k] for k in ("modes", "factors", "mass_t") if k in run})
+    with _unique_result_steps():
+        state["fea"].load_results()
+    _fem_record(analysis, run=record)
     n_results = sum(1 for o in analysis.Group if o.isDerivedFrom("Fem::FemResultObject"))
     return {
         "workdir": state["workdir"],
         "status": "ok",
         "returncode": run["returncode"],
-        "analysis_type": state["analysis_type"],
+        **out,
         "result_objects": n_results,
         "analysis": state["handle"],
     }
+
+
+@contextlib.contextmanager
+def _unique_result_steps():
+    """FreeCAD rounds each mode's frequency or factor to 2 decimals and then refuses two
+    equal ones, dropping every result: a square bar's twin modes, the six rigid-body modes
+    of a free part. Tell them apart for its viewer; the numbers we report come from the .dat."""
+    from feminout import importCcxFrdResults as reader
+    real = getattr(reader, "setupPipeline", None)
+    if real is None:
+        yield
+        return
+
+    def setup(doc, analysis, name, data):
+        if len(data) > 1:
+            seen = set()
+            for i, v in enumerate(data[1]):
+                while v in seen:
+                    v += 1e-4
+                seen.add(v)
+                data[1][i] = v
+        return real(doc, analysis, name, data)
+
+    reader.setupPipeline = setup
+    try:
+        yield
+    finally:
+        reader.setupPipeline = real
 
 
 @handler("fem_run")
@@ -14593,8 +14871,7 @@ def _h_fem_run(p):
     Raises when ccx exits non-zero. Returns {workdir, status, returncode,
     analysis_type, result_objects, analysis}."""
     state = _fem_prepare(p)
-    return _fem_finish(state, _fem_ccx_exec(state["ccx"], state["inp"],
-                                            state["omp_threads"]))
+    return _fem_finish(state, _fem_ccx_exec(state))
 
 
 @handler("fem_run_submit")
@@ -14611,10 +14888,9 @@ def _h_fem_run_submit(p):
     from ankusdrive import jobs, mainthread
     state = _fem_prepare(p)
     analysis = state["analysis"]
-    ccx, inp, omp = state["ccx"], state["inp"], state["omp_threads"]
 
     def _work():
-        run = _fem_ccx_exec(ccx, inp, omp)
+        run = _fem_ccx_exec(state)
         return mainthread.call(lambda: _fem_finish(state, run))
 
     sub = jobs.submit("fem_run", _work, meta={
@@ -14702,6 +14978,7 @@ def _h_fem_results(p):
     FINAL increment (highest time = full applied load) is the one summarized."""
     analysis = _resolve_fem_result_analysis(p)
     result = _select_final_mech_result(analysis)
+    _refuse_mode_shape(analysis, [result])
 
     stress = list(result.vonMises)
     disp_lengths = list(result.DisplacementLengths)
@@ -14732,12 +15009,32 @@ def _h_fem_results(p):
         "max_displacement_vector": max_disp_vec,
         "top_stress_nodes": top_stress,
     }
+    for key, prop, pick in (("max_principal_mpa", "PrincipalMax", max),
+                            ("min_principal_mpa", "PrincipalMin", min),
+                            ("max_plastic_strain", "Peeq", max)):
+        if list(getattr(result, prop, None) or []):
+            out[key] = pick(getattr(result, prop))
+    run = _fem_record(analysis).get("run") or {}
+    out.update({k: run[k] for k in ("applied_force_n", "reaction_force_n", "reactions_n") if k in run})
     if stress and len(nodes) == len(stress):
         vm = dict(zip(nodes, stress))
         warning = _peak_stress_warning(_result_femmesh(analysis, result), vm, max(vm, key=vm.get))
         if warning:
             out["warnings"] = [warning]
     return out
+
+
+def _refuse_mode_shape(analysis, results):
+    """After a modal or buckling run the results are mode shapes: a pattern whose size is the
+    eigen solver's own, 470 GPa on a part that carries 600 MPa."""
+    kind = (_fem_record(analysis).get("run") or {}).get("analysis_type")
+    if kind in ("frequency", "buckling") or kind is None and any(
+            getattr(o, "Eigenmode", 0) or "BucklingFactor" in o.Name for o in results):
+        reader = "fem_buckling_results" if kind == "buckling" else "fem_modal_results"
+        raise RuntimeError(
+            f"the last run on this analysis was a {kind or 'modal or buckling'} one: its stress and "
+            f"displacement are mode shapes, not values. Read it with {reader}; for stress, "
+            "call fem_set_solver (static again) and fem_run")
 
 
 def _solver_of(analysis):
@@ -14751,8 +15048,8 @@ def _solver_of(analysis):
 def _h_fem_modal(p):
     """Configure the analysis for modal (frequency) extraction. Sets the
     solver's AnalysisType='frequency' and EigenmodesCount=n_modes. Optional
-    f_low/f_high (Hz) bound the requested mode range. Caller still calls
-    fem_run + fem_modal_results."""
+    f_low/f_high (Hz) bound the requested mode range. Loads on the analysis prestress the
+    part unless `prestress` is false. Caller still calls fem_run + fem_modal_results."""
     analysis = _resolve_analysis(p["analysis"])
     solver = _solver_of(analysis)
     solver.AnalysisType = "frequency"
@@ -14761,71 +15058,116 @@ def _h_fem_modal(p):
         solver.EigenmodeLowLimit = float(p["f_low"])
     if "f_high" in p:
         solver.EigenmodeHighLimit = float(p["f_high"])
+    prestress = bool(p.get("prestress", True))
+    _fem_record(analysis, prestress=prestress)
     return {
         "analysis_type": solver.AnalysisType,
         "n_modes": int(solver.EigenmodesCount),
+        "prestressed_by": _fem_conditions(analysis)[1] if prestress else [],
     }
 
 
 @handler("fem_modal_results")
 def _h_fem_modal_results(p):
-    """Extract natural frequencies (Hz) from a completed modal run. Returns
-    {frequencies_hz: [...], modes: [{mode, frequency_hz, max_displacement_mm}, ...]}.
-    Each eigenmode produces its own ResultMechanical object in the analysis."""
+    """Natural frequencies (Hz) of a completed modal run, from ccx's .dat, with each mode
+    shape's peak displacement (arbitrary scale) from its result object. Returns
+    {frequencies_hz, modes, prestressed, rigid_body_modes?, warnings?}."""
     analysis = _resolve_fem_result_analysis(p)
-    modes = []
+    shapes = {}
     for o in analysis.Group:
-        if not o.isDerivedFrom("Fem::FemResultObject"):
-            continue
-        # Modal result objects expose Eigenmode (int) and EigenmodeFrequency (Hz).
-        mode_n = getattr(o, "Eigenmode", None)
-        freq = getattr(o, "EigenmodeFrequency", None)
-        if mode_n is None or freq is None:
-            continue
-        max_disp = 0.0
-        if hasattr(o, "DisplacementLengths"):
-            dl = list(o.DisplacementLengths)
-            if dl:
-                max_disp = max(dl)
-        modes.append({
-            "mode": int(mode_n),
-            "frequency_hz": float(freq),
-            "max_displacement_mm": max_disp,
-        })
-    modes.sort(key=lambda m: m["mode"])
-    return {
-        "frequencies_hz": [m["frequency_hz"] for m in modes],
-        "modes": modes,
-    }
+        if o.isDerivedFrom("Fem::FemResultObject") and getattr(o, "Eigenmode", 0):
+            shapes[int(o.Eigenmode)] = o
+    run = _fem_record(analysis).get("run") or {}
+    found = run.get("modes") or [{"mode": k, "frequency_hz": float(o.EigenmodeFrequency)}
+                                 for k, o in sorted(shapes.items())]
+    modes = [{"mode": m["mode"], "frequency_hz": m["frequency_hz"],
+              "max_displacement_mm": max(shapes[m["mode"]].DisplacementLengths, default=0.0)
+              if m["mode"] in shapes else None} for m in found]
+    freqs = [m["frequency_hz"] for m in modes]
+    out = {"frequencies_hz": freqs, "modes": modes, "prestressed": run.get("prestressed", False)}
+    if "supports" in run and not run["supports"]:
+        # round-off puts a free part's rigid motions near 0 Hz, not at it
+        out["rigid_body_modes"] = sum(1 for f in freqs if f < 1e-3 * max(freqs))
+    elif 0.0 in freqs:
+        out["warnings"] = ["A mode at 0 Hz on a supported part has a negative eigenvalue: "
+                           "the load is past buckling."]
+    return out
 
 
 @handler("random_vibration")
 def _h_random_vibration(p):
-    """Random-vibration response from a modal run + a base-acceleration PSD
-    (Miles' equation; pure-Python, no external solver — modal already ran). Reads
-    the natural frequencies from the analysis's completed modal results (same
-    extraction as fem_modal_results) when given an `analysis` handle, or uses an
-    explicit `frequencies_hz` list, then computes the SRSS GRMS response off the
-    PSD. See ankusdrive.analysis.vibration. Returns {rms_g, first_mode_hz,
-    dominant_mode_hz, q, psd_band_hz, miles_grms_g, modes, rms_stress_mpa,
-    three_sigma_stress_mpa, pass}."""
+    """Random-vibration response to a base-acceleration PSD: of a list of SDOF frequencies
+    (Miles), or of a part from its finished modal run and a shake `direction`, with every
+    mode weighted by its participation and shape. See ankusdrive.analysis.vibration."""
     from ankusdrive.analysis import vibration
-    freqs = p.get("frequencies_hz")
-    if not freqs:
-        if "analysis" not in p:
-            raise ValueError("provide an `analysis` handle or `frequencies_hz`")
-        freqs = _h_fem_modal_results({"analysis": p["analysis"]})["frequencies_hz"]
-        if not freqs:
-            raise RuntimeError(
-                "no modal frequencies on the analysis — run fem_modal + fem_run first"
-            )
-    return vibration.random_vibration(
-        frequencies_hz=freqs,
-        psd_profile=p["psd_profile"],
-        q=float(p.get("q", 10.0)),
-        modal_stress_mpa_per_g=p.get("modal_stress_mpa_per_g"),
-        allowable_stress_mpa=p.get("allowable_stress_mpa"),
-    )
+    q, allowable = float(p.get("q", 10.0)), p.get("allowable_stress_mpa")
+    if (p.get("frequencies_hz") is None) == (p.get("analysis") is None):
+        raise ValueError("provide an `analysis` handle or `frequencies_hz`, not both")
+    if p.get("frequencies_hz") is not None:
+        return vibration.random_vibration(
+            frequencies_hz=p["frequencies_hz"], psd_profile=p["psd_profile"], q=q,
+            modal_stress_mpa_per_g=p.get("modal_stress_mpa_per_g"), allowable_stress_mpa=allowable)
+
+    if p.get("direction") not in ("x", "y", "z"):
+        raise ValueError("give the shake direction, 'x', 'y' or 'z': it decides which modes respond")
+    if p.get("modal_stress_mpa_per_g") is not None:
+        raise ValueError("modal_stress_mpa_per_g goes with frequencies_hz; with an analysis the "
+                         "stress comes from the mode shapes")
+    axis = "xyz".index(p["direction"])
+    analysis = _resolve_analysis(p["analysis"])
+    run = _fem_record(analysis).get("run") or {}
+    if not run.get("modes"):
+        raise RuntimeError("no modal results on the analysis: run fem_modal + fem_run first")
+    if not run["supports"]:
+        raise RuntimeError("the part has no supports, so there is nothing to shake it by")
+    if any(m["frequency_hz"] == 0.0 for m in run["modes"]):
+        raise RuntimeError("a mode has a negative eigenvalue: the loads on the part buckle it")
+    import numpy as np
+    shapes = {o.Eigenmode: o for o in analysis.Group
+              if o.isDerivedFrom("Fem::FemResultObject") and getattr(o, "Eigenmode", 0)}
+    modes = [m for m in run["modes"] if m["mode"] in shapes]
+    freqs = [m["frequency_hz"] for m in modes]
+    gamma = np.array([m["participation"][axis] for m in modes])
+    sums = vibration.base_shake(freqs, p["psd_profile"], q)
+
+    move = np.array([[v[axis] for v in shapes[m["mode"]].DisplacementVectors] for m in modes])
+    w = gamma[:, None] * move
+    g = np.sqrt(np.maximum(sums["input"] + 2.0 * sums["lin"] @ w
+                           + np.einsum("in,ij,jn->n", w, sums["acc"], w), 0.0))
+    s = gamma[:, None, None] * np.array([
+        [list(getattr(shapes[m["mode"]], "NodeStress" + c)) for c in ("XX", "YY", "ZZ", "XY", "XZ", "YZ")]
+        for m in modes])
+    # von Mises squared is a quadratic form, so its mean square needs no assumption on phase
+    form = np.diag([1.5] * 3 + [3.0] * 3)
+    form[:3, :3] -= 0.5
+    vm = np.sqrt(np.maximum(np.einsum("ian,ab,jbn,ij->n", s, form, s, sums["disp"], optimize=True), 0.0))
+
+    femmesh = _result_femmesh(analysis, shapes[modes[0]["mode"]])
+    ids = list(shapes[modes[0]["mode"]].NodeNumbers)
+    top, hot = int(g.argmax()), int(vm.argmax())
+    out = vibration.random_vibration(frequencies_hz=freqs, psd_profile=p["psd_profile"], q=q)
+    for m, mode in enumerate(out["modes"]):
+        mode["participation"] = round(float(w[m, top]), 4)
+        mode["contribution_g"] = round(mode["contribution_g"] * abs(float(w[m, top])), 4)
+    rms, share = float(vm[hot]), float((gamma ** 2).sum()) / run["mass_t"]
+    warnings = []
+    if share < 0.8:
+        warnings.append(f"these modes carry {share:.0%} of the mass along {p['direction']}: ask "
+                        "fem_modal for more modes if the PSD reaches past the last one")
+    out.update({
+        "direction": p["direction"],
+        "rms_g": round(float(g[top]), 4),
+        "rms_g_at_mm": [round(c, 3) for c in femmesh.Nodes[ids[top]]],
+        "input_rms_g": round(math.sqrt(sums["input"]), 4),
+        "dominant_mode_hz": max(out["modes"], key=lambda m: m["contribution_g"])["frequency_hz"],
+        "effective_mass_fraction": round(share, 4),
+        "rms_stress_mpa": round(rms, 4),
+        "rms_stress_at_mm": [round(c, 3) for c in femmesh.Nodes[ids[hot]]],
+        "three_sigma_stress_mpa": round(3.0 * rms, 4),
+        "pass": None if allowable is None else bool(3.0 * rms <= float(allowable)),
+        "warnings": warnings,
+    })
+    return out
 
 
 @handler("beam_modal")
@@ -14847,7 +15189,7 @@ def _h_contact_setup(p):
     """Set up surface-to-surface contact between face pairs for a CalculiX solve and
     flip the solver to nonlinear — promoting the CCX contact/nonlinear flags the FEM
     path already exposes (no new solver). Each entry of `face_pairs` is
-    {a:{handle, tag|face}, b:{handle, tag|face}} (master, slave). `friction` is the
+    {a:{handle, tag|face}, b:{handle, tag|face}} (slave, master). `friction` is the
     Coulomb coefficient (0 = frictionless); `slope` optionally sets the penalty
     contact stiffness. The two faces become one FemConstraintContact each.
 
@@ -14861,6 +15203,7 @@ def _h_contact_setup(p):
     if not pairs:
         raise ValueError("face_pairs must be a non-empty list of {a, b} face refs")
     friction = float(p.get("friction", 0.0))
+    solver = _solver_of(analysis)
     handles = []
     for i, pair in enumerate(pairs):
         if "a" not in pair or "b" not in pair:
@@ -14878,24 +15221,21 @@ def _h_contact_setup(p):
             else:
                 c.Friction = friction
         if p.get("slope") is not None and "Slope" in c.PropertiesList:
-            c.Slope = p["slope"]
+            # the property's own unit is kPa/mm
+            c.Slope = p["slope"] if isinstance(p["slope"], str) else f"{float(p['slope'])} MPa/mm"
         analysis.addObject(c)
         handles.append(_register("contact", c))
 
     # Contact is a nonlinear analysis in CCX — flip the solver flag unless told not to.
     nonlinear = False
     if p.get("nonlinear", True):
-        try:
-            solver = _solver_of(analysis)
-            if "GeometricalNonlinearity" in solver.PropertiesList:
-                _set_solver_prop(solver, "GeometricalNonlinearity", "nonlinear")
-                nonlinear = True
-            # Store only the final converged increment (see fem_set_nonlinear_material):
-            # a contact run is nonlinear and would otherwise write a many-frame .frd.
-            if "OutputFrequency" in solver.PropertiesList:
-                solver.OutputFrequency = 1000000
-        except RuntimeError:
-            pass                                     # no solver yet; set one with fem_set_solver
+        if "GeometricalNonlinearity" in solver.PropertiesList:
+            _set_solver_prop(solver, "GeometricalNonlinearity", "nonlinear")
+            nonlinear = True
+        # Store only the final converged increment (see fem_set_nonlinear_material):
+        # a contact run is nonlinear and would otherwise write a many-frame .frd.
+        if "OutputFrequency" in solver.PropertiesList:
+            solver.OutputFrequency = 1000000
     doc.recompute()
     return {"contacts": handles, "n_pairs": len(pairs), "friction": friction,
             "nonlinear": nonlinear}
@@ -14930,6 +15270,7 @@ def _h_fem_set_nonlinear_material(p):
     solver_material_nonlinear, solver_geometric_nonlinear, ramp_increments}."""
     doc = _active_doc()
     analysis = _resolve_analysis(p["analysis"])
+    solver = _solver_of(analysis)
     base = _resolve(p["base_material"])
     if not hasattr(base, "Material"):
         raise TypeError(f"base_material handle {p['base_material']!r} is not a "
@@ -14984,31 +15325,27 @@ def _h_fem_set_nonlinear_material(p):
 
     mat_nl = geo_nl = False
     ramp = int(p.get("ramp_increments", 10))
-    try:
-        solver = _solver_of(analysis)
-        if "MaterialNonlinearity" in solver.PropertiesList:
-            _set_solver_prop(solver, "MaterialNonlinearity", "nonlinear")
-            mat_nl = True
-        if p.get("geometric_nonlinearity", False) and \
-                "GeometricalNonlinearity" in solver.PropertiesList:
-            _set_solver_prop(solver, "GeometricalNonlinearity", "nonlinear")
-            geo_nl = True
-        # Ramp the load over several increments so ccx's plastic return-mapping
-        # converges (one-shot loading past first yield routinely diverges).
-        if ramp > 1 and "TimeInitialIncrement" in solver.PropertiesList:
-            period = solver.TimePeriod.getValueAs("s").Value
-            solver.TimeInitialIncrement = period / ramp
-            if "TimeMaximumIncrement" in solver.PropertiesList:
-                solver.TimeMaximumIncrement = period / max(ramp // 2, 1)
-        # Emit only the final converged increment. ccx always stores the last
-        # increment, so a large FREQUENCY avoids the many-frame .frd whose
-        # cutback-clustered time stamps collide on import ("Values need to be
-        # unique"); it also makes fem_results unambiguous (full-load state).
-        if p.get("keep_all_increments", False) is False \
-                and "OutputFrequency" in solver.PropertiesList:
-            solver.OutputFrequency = 1000000
-    except RuntimeError:
-        pass  # no solver yet; set one with fem_set_solver, then re-run this
+    if "MaterialNonlinearity" in solver.PropertiesList:
+        _set_solver_prop(solver, "MaterialNonlinearity", "nonlinear")
+        mat_nl = True
+    if p.get("geometric_nonlinearity", False) and \
+            "GeometricalNonlinearity" in solver.PropertiesList:
+        _set_solver_prop(solver, "GeometricalNonlinearity", "nonlinear")
+        geo_nl = True
+    # Ramp the load over several increments so ccx's plastic return-mapping
+    # converges (one-shot loading past first yield routinely diverges).
+    if ramp > 1 and "TimeInitialIncrement" in solver.PropertiesList:
+        period = solver.TimePeriod.getValueAs("s").Value
+        solver.TimeInitialIncrement = period / ramp
+        if "TimeMaximumIncrement" in solver.PropertiesList:
+            solver.TimeMaximumIncrement = period / max(ramp // 2, 1)
+    # Emit only the final converged increment. ccx always stores the last
+    # increment, so a large FREQUENCY avoids the many-frame .frd whose
+    # cutback-clustered time stamps collide on import ("Values need to be
+    # unique"); it also makes fem_results unambiguous (full-load state).
+    if p.get("keep_all_increments", False) is False \
+            and "OutputFrequency" in solver.PropertiesList:
+        solver.OutputFrequency = 1000000
 
     doc.recompute()
     h = _register("nonlinear_material", nlmat)
@@ -15027,8 +15364,8 @@ def _h_fem_set_nonlinear_material(p):
 @handler("fem_buckling")
 def _h_fem_buckling(p):
     """Configure the analysis for linear buckling. Sets AnalysisType='buckling'
-    and BucklingFactors=n_factors. Apply a unit force constraint at the load
-    location; the result factors are the multipliers at which buckling occurs."""
+    and BucklingFactors=n_factors. The result factors multiply the loads as
+    applied, whatever their size."""
     analysis = _resolve_analysis(p["analysis"])
     solver = _solver_of(analysis)
     solver.AnalysisType = "buckling"
@@ -15039,46 +15376,28 @@ def _h_fem_buckling(p):
     }
 
 
-def _parse_buckling_factor_from_name(name):
-    """CCX buckling result objects are named like CCX_BucklingFactor_<int>_<frac>_Results.
-    The factor value is `<int>.<frac>`. Returns float or None."""
-    import re
-    m = re.match(r"CCX_BucklingFactor_(\d+)_(\d+)_Results", name)
-    if not m:
-        m = re.match(r"CCX_BucklingFactor_(\d+)_Results", name)
-        if m:
-            return float(m.group(1))
-        return None
-    return float(f"{m.group(1)}.{m.group(2)}")
-
-
 @handler("fem_buckling_results")
 def _h_fem_buckling_results(p):
-    """Extract buckling load multipliers from a completed buckling run.
-    CCX writes one Fem::FemResultObject per buckling mode and encodes the load
-    multiplier in the object's name (e.g. 'CCX_BucklingFactor_1234_56_Results'
-    means a factor of 1234.56). Returns {buckling_factors: [...], modes: [...]}.
-    The factor of zero placeholder result is filtered out."""
+    """Buckling load multipliers of the last run, lowest first, from ccx's .dat. All
+    negative: this load only stiffens the part, and it buckles when reversed."""
     analysis = _resolve_fem_result_analysis(p)
-    factors = []
-    for o in analysis.Group:
-        if not o.isDerivedFrom("Fem::FemResultObject"):
-            continue
-        f = _parse_buckling_factor_from_name(o.Name)
-        if f is None or f == 0.0:
-            continue
-        factors.append({"name": o.Name, "factor": f})
-    factors.sort(key=lambda x: x["factor"])
-    return {
-        "buckling_factors": [f["factor"] for f in factors],
-        "modes": factors,
-    }
+    run = _fem_record(analysis).get("run") or {}
+    if "factors" not in run:
+        raise RuntimeError("no buckling results on this analysis: call fem_buckling, then fem_run")
+    factors = run["factors"]
+    out = {"buckling_factors": factors,
+           "modes": [{"mode": i + 1, "factor": f} for i, f in enumerate(factors)]}
+    if factors[0] < 0:
+        out["note"] = "Negative: buckles only if the load is reversed."
+    elif factors[0] < 1:
+        out["note"] = f"Below 1: the part buckles at {factors[0]:.3g} of the applied load."
+    return out
 
 
 @handler("fem_thermal_results")
 def _h_fem_thermal_results(p):
-    """Extract temperature-field results from a completed steady-state thermal
-    run. Returns {temperatures_c: {min, max, mean}, top_n_hot_nodes: [...]}."""
+    """Temperature field of a completed steady-state thermal run, in Celsius (ccx works in
+    kelvin). Returns {temperatures_c: {min, max, mean}, top_n_hot_nodes: [...]}."""
     analysis = _resolve_fem_result_analysis(p)
     result = None
     for o in analysis.Group:
@@ -15087,7 +15406,7 @@ def _h_fem_thermal_results(p):
             break
     if result is None:
         raise RuntimeError("no result object on analysis (run fem_run first)")
-    temps = list(getattr(result, "Temperature", []) or [])
+    temps = [t - 273.15 for t in getattr(result, "Temperature", None) or []]
     nodes = list(getattr(result, "NodeNumbers", []) or [])
     if not temps:
         return {"temperatures_c": None, "top_n_hot_nodes": []}
@@ -15141,7 +15460,8 @@ def _result_femmesh(analysis, result):
 
 def _result_field_maps(result, field):
     """Build {node_id: value} maps for the requested field(s). `field` is
-    'auto' (all available) or one of 'vonmises'|'displacement'|'temperature'.
+    'auto' (all but the stress components) or one of 'vonmises'|'principal'|'stress'|
+    'displacement'|'plastic_strain'|'temperature'.
     Returns (maps, vec_map) where maps holds scalar fields and vec_map holds the
     displacement vectors keyed by node id."""
     nodes = list(getattr(result, "NodeNumbers", []) or [])
@@ -15154,7 +15474,7 @@ def _result_field_maps(result, field):
     vm = _col("vonMises")
     dl = _col("DisplacementLengths")
     dv = _col("DisplacementVectors")
-    temp = _col("Temperature")
+    temp = [t - 273.15 for t in _col("Temperature")]
 
     want = {
         "vonmises": field in ("auto", "vonmises"),
@@ -15169,12 +15489,22 @@ def _result_field_maps(result, field):
         for i in range(min(len(nodes), len(dv))):
             v = dv[i]
             vec_map[nodes[i]] = [v.x, v.y, v.z] if hasattr(v, "x") else list(v)
+    more = {"principal": (("principal_max_mpa", "PrincipalMax"), ("principal_med_mpa", "PrincipalMed"),
+                          ("principal_min_mpa", "PrincipalMin"), ("max_shear_mpa", "MaxShear")),
+            "stress": tuple((f"s{a}_mpa", "NodeStress" + a.upper()) for a in ("xx", "yy", "zz", "xy", "xz", "yz")),
+            "plastic_strain": (("plastic_strain", "Peeq"),)}
+    for name, columns in more.items():
+        if field == name or field == "auto" and name != "stress":
+            for key, prop in columns:
+                if _col(prop):
+                    maps[key] = dict(zip(nodes, _col(prop)))
     if want["temperature"] and temp:
         maps["temperature_c"] = {nodes[i]: temp[i] for i in range(min(len(nodes), len(temp)))}
     if not maps:
         raise ValueError(
             f"no data for field {field!r} on this result "
-            f"(available: vonMises={bool(vm)}, displacement={bool(dl)}, temperature={bool(temp)})"
+            f"(fields: vonmises, principal, stress, displacement, plastic_strain, temperature; "
+            f"plastic_strain needs fem_set_nonlinear_material, temperature a thermal run)"
         )
     return maps, vec_map
 
@@ -15229,6 +15559,7 @@ def _h_fem_result_probe(p):
     analysis = _resolve_fem_result_analysis(p)
     field = p.get("field", "auto")
     result = _select_final_mech_result(analysis)
+    _refuse_mode_shape(analysis, [result])
     femmesh = _result_femmesh(analysis, result)
     maps, vec_map = _result_field_maps(result, field)
 
@@ -15587,7 +15918,6 @@ def _h_recompute_stress(p):
 @handler("fem_cantilever_demo")
 def _h_fem_cantilever(p):
     """Full FEM pipeline in one call. Proves the FEM stack is reachable through IPC."""
-    from femtools import ccxtools
 
     doc = App.newDocument(p.get("doc_name", "Cantilever"))
     box = doc.addObject("Part::Box", "Beam")
@@ -15635,18 +15965,9 @@ def _h_fem_cantilever(p):
     analysis.addObject(mesh)
     _create_fem_mesh(mesh)
 
+    h_analysis = _register("analysis", analysis)
     workdir = p.get("workdir") or _default_fem_workdir()
-    os.makedirs(workdir, exist_ok=True)
-    fea = ccxtools.FemToolsCcx(analysis, solver)
-    fea.purge_results()
-    fea.update_objects()
-    fea.setup_working_dir(workdir)
-    prereq = fea.check_prerequisites()
-    if prereq:
-        raise RuntimeError(f"FEM prereq check failed: {prereq}")
-    fea.write_inp_file()
-    fea.ccx_run()
-    fea.load_results()
+    _h_fem_run({"analysis": h_analysis, "workdir": workdir})
 
     result = None
     for m in analysis.Group:
@@ -15661,7 +15982,7 @@ def _h_fem_cantilever(p):
     return {
         # Register the analysis so callers can feed it to result-reading tools
         # (fem_results, fem_field_surface, …) after this one-shot solve.
-        "analysis": _register("analysis", analysis),
+        "analysis": h_analysis,
         "nodes": mesh.FemMesh.NodeCount,
         "tets": mesh.FemMesh.TetraCount,
         "max_displacement_mm": max(disp),
@@ -19642,7 +19963,7 @@ def _h_harmonic_response_submit(p):
     """Harmonic forced response via Elmer StressSolve (Harmonic Analysis), OFF the
     MCP channel (SIMULATION_NEXT Tier B2). A plane-stress cantilever driven by a
     harmonic tip traction is swept through its first resonance; gates from the
-    in-phase response: f1_ratio (Re(H)=0 exactly at f_n, vs the Euler-Bernoulli
+    in-phase response, each enforced: f1_ratio (Re(H)=0 exactly at f_n, vs the Euler-Bernoulli
     beam_modal closed form), static_ratio (quasi-static point vs F·L³/3EI), and
     q_ratio (max|Re|/static vs Q/2 = 1/(4ζ), the SDOF light-damping identity).
     Degrades to {ok:false, reason, install} when ElmerSolver is absent. Also
@@ -19716,6 +20037,10 @@ def _h_harmonic_response_submit(p):
             out["peak_over_static"] = round(peak / static, 4)
             out["q_ratio"] = round((peak / static) / (built["q_factor"] / 2.0), 5)
             out["frf"] = [[round(f, 3), t] for f, t in zip(built["freqs"], tips)]
+        bad = _vib.judge_harmonic_beam(out, built["slenderness"], built["span_pct"])
+        if out["ok"] and bad:
+            out.update({"ok": False, "reason": "; ".join(bad) + ". Widen span_pct (under 100) if the "
+                        "resonance lies outside it, or refine nx and ny"})
         return out
 
     return jobs.submit("harmonic_response", _work, key=key,

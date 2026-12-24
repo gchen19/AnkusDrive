@@ -66,9 +66,9 @@ def bolted_joint_check(
     property_class ("8.8") when given. Preload from torque via T=K*F*d (pass
     torque_nm OR preload_n). Returns {preload_n, tensile_stress_area_mm2,
     bolt_stress_mpa, preload_pct_proof, bolt_stress_with_load_mpa,
-    separation_load_n, separation_margin, pass, governing}. `preload_target_pct` is
-    the fraction of proof strength the preload is judged against (0.75 default;
-    0.65 for a reused bolt, 0.90 for a critical permanent joint)."""
+    tightening_stress_mpa, separation_load_n, separation_margin, pass, governing}.
+    `preload_target_pct` is the preload aimed for, as a fraction of proof (0.75 default;
+    0.65 for a reused bolt, 0.90 for a permanent joint): under 0.7 of it fails."""
     params = {"k_factor": k_factor, "external_load_n": external_load_n,
               "joint_stiffness_ratio": joint_stiffness_ratio, "material": material,
               "preload_target_pct": preload_target_pct}
@@ -272,14 +272,14 @@ def weld_group(
     weld_type: str = "fillet",
 ) -> dict:
     """Rate a planar fillet-weld group by Blodgett's treat-weld-as-a-line method.
-    segments=[((x1,y1),(x2,y2)),...] (mm); an in-plane force_n=[Fx,Fy] at
-    load_point_mm=[px,py] gives direct shear f=F/L plus torsional f=T*r/J from the
-    eccentric moment about the weld centroid, added vectorially at the worst end.
+    segments=[((x1,y1),(x2,y2)),...] (mm); force_n=[Fx,Fy(,Fz)] at
+    load_point_mm=[px,py(,pz)] gives direct shear F/L, torsion T*r/J and out-of-plane
+    bending M*c/I about the weld centroid, added vectorially at the worst end.
     required_leg = f_r/(0.707*allowable); given leg_mm, throat stress f_r/(0.707*leg)
     is checked vs allowable. Returns {weld_length_mm, centroid_mm, Ix_mm3, Iy_mm3,
     J_mm3, direct_shear_n_per_mm, max_shear_n_per_mm, worst_point_mm,
-    required_leg_mm, throat_stress_mpa?, shear_sf?, pass}. `weld_type` ('fillet'
-    default) labels the group and selects the throat convention."""
+    required_leg_mm, throat_stress_mpa?, shear_sf?, pass (null without leg_mm)}.
+    `weld_type` only labels the group."""
     params = {"segments": segments, "force_n": force_n, "load_point_mm": load_point_mm,
               "allowable_shear_mpa": allowable_shear_mpa, "weld_type": weld_type}
     if leg_mm is not None:
@@ -570,25 +570,24 @@ def hertz_contact(
     youngs2_gpa: float | None = None,
     poisson2: float | None = None,
     material2: str | None = None,
+    length_mm: float | None = None,
 ) -> dict:
-    """Exact Hertzian point-contact peak pressure (NO solver) — the screening twin
-    of a frictional *CONTACT PAIR solve. Sphere of `radius_mm` on a flat (default)
-    or on a second sphere `radius2_mm` (negative for a conforming socket). Each
-    body's elastics from youngs#_gpa+poisson# or a Materials-DB `material#`; body 2
-    defaults to body 1. Reduced modulus 1/E* = (1−ν₁²)/E₁ + (1−ν₂²)/E₂, effective
-    radius 1/R = 1/R₁ + 1/R₂; contact radius a = (3FR/4E*)^(1/3), peak pressure
-    p₀ = 3F/(2πa²) = 1.5× mean, approach δ = a²/R. Half-space theory: valid while
-    a ≪ R and p₀ below first sub-surface yield (~1.6·σ_y) — past that escalate to
-    the nonlinear `fem_set_nonlinear_material` contact path.
+    """Exact Hertzian contact pressure (NO solver): a sphere of `radius_mm` on a flat
+    (default) or on a second sphere `radius2_mm` (negative for a conforming socket), or
+    with `length_mm` parallel cylinders in line contact. Each body's elastics from
+    youngs#_gpa+poisson# or a Materials-DB `material#`; body 2 defaults to body 1.
+    Warns, with valid_range_ok false, where the theory ends: a patch over a tenth of the
+    radius, or a peak over 1.6 x the yield of a `material#` (then use
+    fem_set_nonlinear_material).
 
-    Returns {e_star_mpa, effective_radius_mm, contact_radius_mm, peak_pressure_mpa,
-    mean_pressure_mpa, approach_mm, a_over_R, fidelity, band_pct, valid_range_ok,
-    warnings, escalate_to}."""
+    Returns {e_star_mpa, effective_radius_mm, contact_radius_mm (line: half-width),
+    peak_pressure_mpa, mean_pressure_mpa, approach_mm (null for line), a_over_R, fidelity,
+    band_pct, valid_range_ok, warnings, escalate_to}."""
     params = {"load_n": load_n, "radius_mm": radius_mm}
     for k, v in (("youngs1_gpa", youngs1_gpa), ("poisson1", poisson1),
                  ("material1", material1), ("radius2_mm", radius2_mm),
                  ("youngs2_gpa", youngs2_gpa), ("poisson2", poisson2),
-                 ("material2", material2)):
+                 ("material2", material2), ("length_mm", length_mm)):
         if v is not None:
             params[k] = v
     return _run("hertz_contact", **params)
@@ -601,30 +600,21 @@ def laminate_properties(
     force_n: float | None = None,
     moment_nmm: float | None = None,
 ) -> dict:
-    """Effective stiffness, thermal warp, and first-ply failure of a bonded
-    multi-layer composite stack (NO solver) — the closed-form screening twin a
-    layered multi-material CalculiX `fem_run` static solve is gated against (e.g.
-    1 metal layer + 1 plastic layer, or any `[(material, thickness), …]`).
+    """Effective stiffness, thermal warp, and first-ply failure of a bonded stack of
+    isotropic layers (NO solver), e.g. 1 metal + 1 plastic layer.
 
     `layers` is the stack bottom→top; each entry is a mapping with a `thickness`
     (mm) and either a corpus `material` name or explicit `E`/`youngs_mpa`/
     `youngs_gpa` (+ optional `nu`/`poisson`, `yield_mpa`, `cte`/`cte_per_k`,
     `density_kg_m3`, `thermal_conductivity_w_mk`); explicit values override the
-    card. `width_mm` scales EI / first-ply. Optional `delta_T` (K) gives the
-    bimetal thermal curvature; `force_n` (in-plane, total across width) and/or
-    `moment_nmm` (about the neutral axis) give the first-ply margin.
+    card. Ply keys (E2, G12, angle) are refused. `width_mm` scales EI / first-ply.
+    `delta_T` (K) gives the thermal curvature; with it, `force_n` (in-plane, total
+    across width) or `moment_nmm` (about the neutral axis) come the layer stresses,
+    thermal ones included, and the first-ply margin. load_factor_to_yield multiplies
+    force and moment at that delta_T.
 
-    Computes the in-plane modulus (Voigt rule-of-mixtures parallel, Reuss series
-    through-thickness); the transformed-section neutral axis, EI_eff, and flexural
-    modulus E_flex = 12·EI/(b·h³); the CLT A/B/D matrices per unit width (B ≠ 0 ⇒
-    bending–extension coupling / warp warning); mass-averaged ρ, stiffness-weighted
-    in-plane CTE, series/parallel thermal conductivity; the transformed-section
-    bimetal curvature (= Timoshenko's two-layer formula exactly, also reported);
-    and per-layer extreme-fibre stress → margin to yield → governing layer + load
-    to first yield. A single-material stack reduces to that material's E / EI; a
-    symmetric stack gives B = 0; ΔT = 0 or zero CTE-mismatch gives zero curl.
-    Escalate to a layered `fem_run` solve for thick stacks, anticlastic curvature,
-    free-edge interlaminar stress, or non-isotropic plies.
+    Escalate to a layered `fem_run` solve (fem_mesh with a list of bodies) for thick
+    stacks, anticlastic curvature or free-edge interlaminar stress.
 
     Returns {n_layers, width_mm, total_thickness_mm, layers, E_inplane_mpa,
     E_through_mpa, neutral_axis_mm, EI_eff_nmm2, E_flex_mpa, A_matrix, B_matrix,
@@ -747,8 +737,8 @@ def harmonic_response(
     Q = 1/(2ζ√(1−ζ²)) at f_peak = f_n·√(1−2ζ²), half-power bandwidth ≈ 2ζ·f_n.
     With `frequency_hz` the response at that drive is returned;
     `static_deflection_mm` scales it to an absolute amplitude_mm. fidelity='exact';
-    ζ ≥ 1/√2 has no peak (flagged). Escalate to `harmonic_response_submit` for a
-    real meshed FRF (multi-mode, geometry-true).
+    ζ ≥ 1/√2 has no peak (flagged). `harmonic_response_submit` solves a
+    rectangular cantilever; no tool sweeps a CAD body.
 
     Returns {natural_frequency_hz, damping_ratio, q_factor, f_peak_hz,
     half_power_bandwidth_hz, frequency_ratio, amplification, phase_deg,

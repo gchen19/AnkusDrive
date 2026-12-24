@@ -255,6 +255,7 @@ Test-Module 'Release package: vendor/RFQ bundle (worker)' 'test_release_package_
 Test-Module 'Orderable parts: designations + catalog'    'test_orderable.py'
 Test-Module 'Orderable parts: catalog (worker)'          'test_orderable_worker.py'
 Test-Module 'Nonlinear structural FEM (oracles; ccx.exe bundled)' 'test_fem_nonlinear.py'
+Test-Module 'FEM answers against hand calculations (ccx.exe bundled)' 'test_fem_answers.py'
 # Oracle/deck/parser/gate always; the live ccx.exe solve only under RUN_HEAVY_SOLVES=1.
 Test-Module 'Injection-molding warpage (#113; live ccx gated)' 'test_warpage.py'
 Test-Module 'fem_run_submit (#308; wrapper legs POSIX-only)' 'test_fem_run_submit.py'

@@ -8,6 +8,7 @@ tests/TOYS.md and docs/SIMULATION_EXAMPLES.md (family 10).
 Run:  python3 tests/test_machine_elements.py
 """
 import ast
+import math
 import sys
 import time
 import traceback
@@ -341,6 +342,37 @@ def test_chain_drive_speed_crossover_and_strands():
             pass
         else:
             raise AssertionError("expected ValueError on bad chain input")
+
+
+def test_bolt_loose_or_twisted_fails():
+    """M10 8.8 (At 58 mm2, proof 580 MPa). 3.4 Nm gives 1700 N, 5% of proof: loose. And the
+    torsion of tightening counts: 16 T_thread / (pi d_s^3) beside the tension."""
+    loose = me.bolted_joint_check(bolt_size="M10", property_class="8.8", torque_nm=3.4)
+    assert not loose["pass"] and abs(loose["preload_n"] - 1700) < 1, loose
+    right = me.bolted_joint_check(bolt_size="M10", property_class="8.8", torque_nm=50)
+    assert right["pass"] and right["tightening_stress_mpa"] > 1.1 * right["bolt_stress_mpa"], right
+    for bad in ({"joint_stiffness_ratio": 1.0}, {"joint_stiffness_ratio": -0.1}, {"preload_target_pct": 75},
+                {"torque_nm": -5}):
+        try:
+            me.bolted_joint_check(**{"bolt_size": "M10", "torque_nm": 50, **bad})
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {bad}")
+
+
+def test_weld_group_out_of_plane_load():
+    """A C weld 80/150/80 with 30 kN over its centroid, 100 mm in front of the plate: direct
+    P/L and bending M c / Ix at right angles, Ix = 150^3/12 + 2 x 80 x 75^2 = 1181250 mm3."""
+    c = [[[0, 0], [80, 0]], [[0, 0], [0, 150]], [[0, 150], [80, 150]]]
+    r = me.weld_group(c, [0, -30000, 0], [80 * 80 / 310, 75, 100], leg_mm=6)
+    want = math.hypot(30000 / 310, 30000 * 100 * 75 / 1181250) / (0.7071 * 6)
+    assert abs(r["throat_stress_mpa"] - want) < 0.002 * want, (r, want)
+    # one straight weld cannot carry a moment about its own line
+    try:
+        me.weld_group([[[0, 0], [100, 0]]], [0, -1000, 0], [50, 0, 50], leg_mm=6)
+    except ValueError:
+        return
+    raise AssertionError("a line weld took a moment about itself")
 
 
 def test_weld_group_line_properties_rectangle():

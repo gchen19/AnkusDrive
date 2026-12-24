@@ -255,6 +255,31 @@ def test_fem_bonded_beam_deflection():
           "(fem_set_material hardcodes Solid1); tracked as a follow-up")
 
 
+def test_heated_strip_stresses_and_refusals():
+    """1+1 mm steel/aluminium, 100 K: solve N = 0 and M = 0 for the strain and curvature, then
+    E (e0 + k y - alpha dT) in each fibre. Thermal stress has to count towards the margin."""
+    ea, eb, aa, ab, dt = 210000.0, 70000.0, 12e-6, 23e-6, 100.0
+    # sums over the layers of E t, E int(y), E int(y^2), with y from the joint
+    a, b, d = ea + eb, (eb - ea) / 2, (ea + eb) / 3
+    n, m = (ea * aa + eb * ab) * dt, (eb * ab - ea * aa) * dt / 2
+    det = a * d - b * b
+    e0, k = (n * d - m * b) / det, (a * m - b * n) / det
+    layers = [{"E": ea, "nu": 0.3, "thickness": 1, "cte": aa, "yield_mpa": 90},
+              {"E": eb, "nu": 0.33, "thickness": 1, "cte": ab, "yield_mpa": 250}]
+    r = lm.laminate_properties(layers, moment_nmm=1e-6, delta_T=dt)
+    steel = r["layer_stresses"][0]
+    joint, free = ea * (e0 - aa * dt), ea * (e0 - k - aa * dt)
+    assert abs(steel["sigma_top_mpa"] - joint) < 0.01 and abs(steel["sigma_bottom_mpa"] - free) < 0.01, (steel, joint, free)
+    assert steel["margin"] < 1 and r["first_ply"]["yields"], r
+    for bad in ({"angle_deg": 45}, {"E2": 1e4}):
+        try:
+            lm.laminate_properties([{**layers[0], **bad}])
+        except ValueError as e:
+            assert next(iter(bad)) in str(e), e
+            continue
+        raise AssertionError(f"accepted {bad}")
+
+
 # --- runner -------------------------------------------------------------------
 
 def _discover():

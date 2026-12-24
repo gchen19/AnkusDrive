@@ -71,7 +71,7 @@ _INTERNAL_HANDLERS = {"recompute_stress",
 # do not add to it. (Seeded 2026-06-01 from the then-current corpus.)
 _RETURNS_GRANDFATHERED = {
     'add_part', 'add_projection_group', 'add_sketch_constraint', 'add_sketch_external', 'draft',
-    'export_shape', 'fem_add_constraint', 'fem_buckling',
+    'export_shape', 'fem_buckling',
     'fem_modal', 'fem_set_material', 'fem_set_solver', 'get_object',
     'linear_pattern', 'list_assembly_parts', 'list_documents', 'loft',
     # partdesign_chamfer / partdesign_fillet came off this list in #283, which

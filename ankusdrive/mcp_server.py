@@ -3506,12 +3506,11 @@ def fem_set_solver(
     name: str = "Solver",
     tunables: dict | None = None,
 ) -> dict:
-    """Add a solver to an analysis. kind: 'ccx' (CalculiX) or 'elmer'.
+    """Give an analysis its CalculiX solver (kind 'ccx'), set for a linear static run.
+    Call again to reset it, for example from modal to static.
 
-    tunables: dict of solver-property values, e.g.
-      {"GeometricalNonlinearity": "linear", "ThermoMechSteadyState": True,
-       "MatrixSolverType": "default"}.
-    Sensible CCX defaults are filled in if omitted.
+    tunables: solver-property values, e.g. {"GeometricalNonlinearity": "nonlinear"}
+    for large deflection.
     """
     params = {"analysis": analysis, "kind": kind, "name": name}
     if tunables is not None:
@@ -3531,7 +3530,8 @@ def fem_set_material(
     material is a dict with at minimum:
       {"YoungsModulus": "210000 MPa", "PoissonRatio": "0.30",
        "Density": "7900 kg/m^3", "Name": "Steel-Generic"}
-    Any extra keys are passed through to the FEM material card.
+    or a whole material_get card, which thermal runs need for its conductivity,
+    expansion and specific heat. Values carry their unit.
     """
     return _call(
         "fem_set_material",
@@ -3547,7 +3547,7 @@ def fem_add_constraint(
     name: str | None = None,
     force: float | None = None,
     pressure: float | None = None,
-    direction: dict | None = None,
+    direction: dict | list | None = None,
     reversed: bool = False,
     x: float | None = None,
     y: float | None = None,
@@ -3561,23 +3561,26 @@ def fem_add_constraint(
     ambient_temp: float | None = None,
     film_coef: float | None = None,
     emissivity: float | None = None,
+    point: list | None = None,
+    moment: list | None = None,
+    rpm: float | None = None,
 ) -> dict:
-    """Add a constraint by face/edge tag (Slice 1).
+    """Add a support or load. refs: list of {handle, tag} dicts, tag a face (f_...) or
+    edge (e_...) tag; after step_open: {"region": name}. Temperatures in °C.
 
-    kind:
-      structural: 'fixed' | 'force' | 'pressure' | 'displacement'
-      thermal:    'temperature' | 'heatflux' | 'initial_temperature'
-    refs: list of {handle, tag} dicts; 'tag' may be a face tag (f_...) or
-          edge tag (e_...). Resolved against the live shape so refs survive
-          unrelated geometry edits. After step_open: {"region": name}.
-
-    For 'force': force (N), optional direction {handle, edge|tag}.
-    For 'pressure': pressure (MPa).
-    For 'displacement': x/y/z (mm) or x_free/y_free/z_free.
-    For 'temperature' / 'initial_temperature': temperature (°C / K).
-    For 'heatflux': flux_type ('DFlux'|'Convection'|'Radiation'), and
-      DFlux: flux (W/m²); Convection: ambient_temp (°C) + film_coef (W/m²K);
-      Radiation: ambient_temp + emissivity.
+    kind, and what it takes:
+      fixed
+      displacement: x/y/z (mm) for the held axes; the others stay free
+      force: total force (N) over the refs, direction [x, y, z] or {handle, edge|tag}
+        (default: the face normal); returns the direction_vector used
+      pressure: pressure (MPa), into the face
+      remote: force (N) + direction [x, y, z] and/or moment [Mx, My, Mz] (N·mm) at
+        point [x, y, z], carried rigidly to the refs (torque, offset load)
+      gravity: refs=[], direction [x, y, z] in g (default [0, 0, -1])
+      centrifugal: refs=[], rpm about the axis through point along direction
+      temperature; initial_temperature (stress-free, required in a thermal run)
+      heatflux: flux_type 'DFlux' + flux (W/m²) | 'Convection' + ambient_temp +
+        film_coef (W/m²K) | 'Radiation' + ambient_temp + emissivity
     """
     params = {"analysis": analysis, "kind": kind, "refs": refs}
     if name is not None:
@@ -3609,6 +3612,9 @@ def fem_add_constraint(
         params["film_coef"] = film_coef
     if emissivity is not None:
         params["emissivity"] = emissivity
+    for k, v in (("point", point), ("moment", moment), ("rpm", rpm)):
+        if v is not None:
+            params[k] = v
     return _call("fem_add_constraint", **params)
 
 
@@ -3618,14 +3624,14 @@ def fem_modal(
     n_modes: int = 5,
     f_low: float | None = None,
     f_high: float | None = None,
+    prestress: bool = True,
 ) -> dict:
-    """Configure analysis for modal (frequency) extraction.
-
-    Sets solver AnalysisType='frequency' and EigenmodesCount=n_modes.
-    f_low / f_high (Hz) optionally bound the requested mode range.
-    Caller still calls fem_run, then fem_modal_results to read frequencies.
+    """Configure analysis for modal (frequency) extraction; then fem_run and
+    fem_modal_results. f_low / f_high (Hz) optionally bound the range. Loads on the
+    analysis stiffen or soften the part (listed in prestressed_by) unless
+    prestress=false. No supports needed: a free part's first six modes are rigid.
     """
-    params = {"analysis": analysis, "n_modes": n_modes}
+    params = {"analysis": analysis, "n_modes": n_modes, "prestress": prestress}
     if f_low is not None:
         params["f_low"] = f_low
     if f_high is not None:
@@ -3637,7 +3643,8 @@ def fem_modal(
 def fem_modal_results(analysis: str | None = None, job_id: str | None = None) -> dict:
     """Extract natural frequencies from a completed modal run.
     Pass `analysis`, or the `job_id` of a finished fem_run_submit solve.
-    Returns {frequencies_hz: [...], modes: [{mode, frequency_hz, max_displacement_mm}, ...]}."""
+    Returns {frequencies_hz, modes: [{mode, frequency_hz, max_displacement_mm}, ...],
+    prestressed, rigid_body_modes?}; max_displacement_mm is the mode shape's arbitrary scale."""
     return _call("fem_modal_results", **_fem_source(analysis, job_id))
 
 
@@ -3650,16 +3657,14 @@ def contact_setup(
     nonlinear: bool = True,
     name: str = "Contact",
 ) -> dict:
-    """Set up surface-to-surface contact between face pairs for a CalculiX solve and
-    flip the solver to nonlinear — no new solver (promotes the CCX contact/nonlinear
-    flags the FEM path already exposes). `face_pairs` is a list of
-    {a:{handle, tag|face}, b:{handle, tag|face}} (master, slave) pairs; `friction` is
-    the Coulomb coefficient (0 = frictionless); `slope` optionally sets the penalty
-    contact stiffness; `nonlinear` (default True) sets the solver's
-    GeometricalNonlinearity.
+    """Set up surface-to-surface contact between parts for a CalculiX solve and make the
+    solver nonlinear. Call it after fem_set_solver and before fem_mesh, and mesh the parts
+    together: fem_mesh(body=[handle_a, handle_b]). `face_pairs` is a list of
+    {a:{handle, tag|face}, b:{handle, tag|face}} (slave, master) pairs; `friction` is
+    the Coulomb coefficient (0 = frictionless); `slope` the penalty contact stiffness
+    in MPa/mm (default: CalculiX's own, stiff; try 1e5 if the solve does not converge).
 
-    Run fem_run + fem_results after. Gate RELATIVE to a bonded reference on the same
-    mesh: a bonded model is stiffer (less peak displacement) than frictional contact.
+    Run fem_run + fem_results after.
     Returns {contacts:[handles], n_pairs, friction, nonlinear}."""
     params = {"analysis": analysis, "face_pairs": face_pairs, "friction": friction,
               "nonlinear": nonlinear, "name": name}
@@ -3681,22 +3686,15 @@ def fem_set_nonlinear_material(
     ramp_increments: int = 10,
     name: str = "NonlinearMaterial",
 ) -> dict:
-    """Attach an elastoplastic (`*PLASTIC`) hardening curve to a linear FEM material
-    and switch the CalculiX solve to nonlinear (`contact_setup` is the contact half),
-    through CCX's `MaterialNonlinearity` / `GeometricalNonlinearity` flags.
-    `base_material` is the handle from `fem_set_material` (its YoungsModulus /
-    PoissonRatio stay the elastic branch).
+    """Give a FEM material a yield curve (elastoplastic, CalculiX `*PLASTIC`).
+    `base_material` is the handle from `fem_set_material`, whose modulus stays the elastic
+    branch; call fem_set_solver first.
 
-    Give the post-yield curve either as `yield_points` ([[stress_MPa,
-    plastic_strain], ...], first point at plastic_strain 0 = initial yield) or from
-    `yield_mpa` (+ optional `tangent_modulus_mpa` linear-hardening slope and
-    `max_plastic_strain`). With no tangent modulus the curve is
-    elastic–perfectly-plastic and caps the stress at σ_y exactly. `hardening`:
-    'isotropic' (monotonic) or 'kinematic' (cyclic/Bauschinger). Set
-    `geometric_nonlinearity=true` to combine plasticity with large deflection
-    (*NLGEOM). `ramp_increments` sub-divides the load step so ccx's plastic
-    return-mapping converges. Run `fem_run` + `fem_results` after; gate against
-    `plastic_collapse` (perfectly-plastic stress saturates at σ_y, collapse at M_p).
+    The curve is `yield_points` ([[stress_MPa, plastic_strain], ...], the first at strain 0)
+    or `yield_mpa` with an optional `tangent_modulus_mpa` hardening slope up to
+    `max_plastic_strain`; without a slope the stress is capped at yield. `hardening`:
+    'isotropic' or 'kinematic' (cyclic load). `geometric_nonlinearity` adds large deflection;
+    more `ramp_increments` help convergence. Then fem_run; compare `plastic_collapse`.
 
     Returns {handle, name, hardening, yield_points, n_points,
     solver_material_nonlinear, solver_geometric_nonlinear, ramp_increments}."""
@@ -3713,9 +3711,8 @@ def fem_set_nonlinear_material(
 
 @mcp.tool()
 def fem_buckling(analysis: str, n_factors: int = 1) -> dict:
-    """Configure analysis for linear buckling. Apply a unit-magnitude force
-    constraint at the load location; the result factors are the multipliers
-    at which buckling occurs.
+    """Configure analysis for linear buckling; then fem_run and fem_buckling_results.
+    The result factors multiply the loads as applied: below 1 the part has buckled.
     """
     return _call("fem_buckling", analysis=analysis, n_factors=n_factors)
 
@@ -3724,7 +3721,8 @@ def fem_buckling(analysis: str, n_factors: int = 1) -> dict:
 def fem_buckling_results(analysis: str | None = None, job_id: str | None = None) -> dict:
     """Extract buckling load multipliers from a completed buckling run.
     Pass `analysis`, or the `job_id` of a finished fem_run_submit solve.
-    Returns {buckling_factors: [...], modes: [{mode, factor}, ...]}."""
+    Returns {buckling_factors: lowest first, modes: [{mode, factor}, ...], note?};
+    negative: buckles only if the load is reversed."""
     return _call("fem_buckling_results", **_fem_source(analysis, job_id))
 
 
@@ -3732,7 +3730,7 @@ def fem_buckling_results(analysis: str | None = None, job_id: str | None = None)
 def fem_thermal_results(
     analysis: str | None = None, top_n: int = 5, job_id: str | None = None,
 ) -> dict:
-    """Extract temperature field summary from a completed thermal run.
+    """Extract temperature field summary (°C) from a completed thermal run.
     Pass `analysis`, or the `job_id` of a finished fem_run_submit solve.
     Returns {temperatures_c: {min, max, mean}, top_n_hot_nodes: [...]}."""
     return _call("fem_thermal_results", top_n=top_n, **_fem_source(analysis, job_id))
@@ -3764,21 +3762,23 @@ def fem_mesh_refinement(
 @mcp.tool()
 def fem_mesh(
     analysis: str,
-    body: str,
+    body: str | list,
     char_length: float = 0.0,
     name: str = "Mesh",
     element_order: str | None = None,
     min_length: float | None = None,
+    bonded: bool | None = None,
 ) -> dict:
     """Create a Gmsh mesh of `body`, attached to `analysis`.
 
-    char_length: max characteristic element length in mm. 0 = let Gmsh pick.
-    min_length: min element length in mm. Default char_length/10, which keeps
-    sliver edges in imported CAD from exploding the mesh; 0 removes the floor.
-    element_order: '1st' or '2nd' (quadratic). Use '2nd' for bending/modal accuracy —
-    linear tets (C3D4) shear-lock and overstiffen thin sections (a cantilever's first
-    natural frequency lands ~50% high with only 1-2 elements through the thickness;
-    2nd-order tets bring it within ~1% of beam theory). Default lets Gmsh choose.
+    body: a handle, or a list of handles to solve several parts together, each with its
+    own fem_set_material. bonded: parts that touch are joined (default), or with false
+    kept apart for contact (the default once contact_setup was called), where an overlap
+    is a press fit.
+    char_length: max element size in mm; 0 = let Gmsh pick. min_length: default
+    char_length/10, so that sliver edges do not explode the mesh; 0 removes the floor.
+    element_order: '1st' or '2nd' (quadratic, the default). Linear tets shear-lock:
+    a slender part bends 2 to 3 times too stiff.
     Returns {handle, name, nodes, tets, min_length}.
     """
     params = {"analysis": analysis, "body": body, "char_length": char_length,
@@ -3787,6 +3787,8 @@ def fem_mesh(
         params["element_order"] = element_order
     if min_length is not None:
         params["min_length"] = min_length
+    if bonded is not None:
+        params["bonded"] = bonded
     return _call("fem_mesh", **params)
 
 
@@ -3803,21 +3805,15 @@ def _fem_source(analysis: str | None, job_id: str | None) -> dict:
 
 @mcp.tool()
 def fem_run(analysis: str, workdir: str | None = None) -> dict:
-    """Run the CalculiX solver on an analysis. BLOCKS the MCP channel until the solve
-    finishes (up to 600 s).
+    """Run CalculiX on an analysis, BLOCKING the MCP channel until it finishes (up to
+    600 s). Use it for solves of seconds; fem_run_submit for any that may take a minute or
+    more (fine or 2nd-order meshes, many modes, nonlinear).
 
-    Which to reach for: fem_run for small solves — a coarse mesh, linear static, a few
-    thousand nodes — that finish in seconds, where a poll round-trip only adds latency.
-    fem_run_submit for anything that may take a minute or more (fine or 2nd-order
-    meshes, modal/buckling with many modes, nonlinear material or geometry), so the
-    channel stays free while ccx runs.
-
-    `workdir` defaults to `<TMPDIR>/ankusdrive_fem_<worker pid>`, which is removed when
-    the worker exits (close_workspace, restart_worker, server shutdown); name your own
-    workdir to keep the .inp/.frd/.dat. Raises if ccx exits non-zero (with its *ERROR
-    lines), or if a fem_run_submit solve is still running on this analysis or workdir.
-    Returns {workdir, status: 'ok', returncode, analysis_type,
-    result_objects, analysis}."""
+    `workdir` defaults to a temporary folder removed when the worker exits; name your own
+    to keep the .inp/.frd/.dat. Raises if ccx fails (with its *ERROR lines), if forces do
+    not balance, or if a fem_run_submit solve is still running on this analysis or workdir.
+    Returns {workdir, status: 'ok', returncode, analysis_type, applied_force_n,
+    reaction_force_n, reactions_n, result_objects, analysis}."""
     params = {"analysis": analysis}
     if workdir is not None:
         params["workdir"] = workdir
@@ -3826,23 +3822,18 @@ def fem_run(analysis: str, workdir: str | None = None) -> dict:
 
 @mcp.tool()
 def fem_run_submit(analysis: str, workdir: str | None = None) -> dict:
-    """Run the CalculiX solver on an analysis OFF the MCP channel — the submit→poll
-    form of fem_run, for solves long enough to stall the channel (see fem_run for which
-    to use).
+    """fem_run OFF the MCP channel, for solves long enough to stall it.
 
     The solver input is written before this returns, so a missing solver, material or
-    mesh fails here, synchronously, exactly as fem_run would. ccx then runs in the
-    background. Poll job_status: once ccx exits, the results are imported into the
-    analysis on your NEXT poll (FreeCAD work runs on the worker's main thread, which a
-    poll gives a turn) — so keep polling until status is 'done'; a job nobody polls
-    never finishes. A ccx error fails the job with its *ERROR lines.
+    mesh fails here, as fem_run would. Poll job_status until 'done': the results are
+    imported on a poll once ccx exits, so a job nobody polls never finishes. A ccx error
+    fails the job with its *ERROR lines.
 
-    When done, read results with fem_results / fem_result_probe / fem_modal_results /
-    fem_buckling_results / fem_thermal_results passing either `analysis` or this
-    `job_id` (don't job_result(discard=True) first if you plan to use the job_id).
-    While the job runs, fem_run or another submit on the same analysis or workdir is
-    refused. Returns {job_id, status, cache_hit}; job_result's `result` is fem_run's
-    return dict."""
+    Then read fem_results / fem_result_probe / fem_modal_results / fem_buckling_results /
+    fem_thermal_results by `analysis` or this `job_id` (not after
+    job_result(discard=True)). While the job runs, fem_run or another submit on the same
+    analysis or workdir is refused. Returns {job_id, status, cache_hit}; job_result's
+    `result` is fem_run's return dict."""
     params = {"analysis": analysis}
     if workdir is not None:
         params["workdir"] = workdir
@@ -3853,12 +3844,13 @@ def fem_run_submit(analysis: str, workdir: str | None = None) -> dict:
 def fem_results(analysis: str | None = None, top_n: int = 5, job_id: str | None = None) -> dict:
     """Extract summary results from an analysis.
 
-    Pass `analysis`, or the `job_id` of a finished fem_run_submit solve (a running or
-    failed job is an error that says so).
+    Pass `analysis`, or the `job_id` of a finished fem_run_submit solve.
 
-    Returns {max_vonmises_mpa, max_displacement_mm, max_displacement_vector,
-    top_stress_nodes: [{node, vonmises_mpa, displacement_mm}, ...]}, and `warnings`
-    when the mesh is too coarse at the peak to trust the stress.
+    Returns {max_vonmises_mpa, max_principal_mpa, min_principal_mpa, max_plastic_strain?,
+    max_displacement_mm, max_displacement_vector, top_stress_nodes: [{node, vonmises_mpa,
+    displacement_mm}, ...], applied_force_n, reaction_force_n, reactions_n: {support:
+    [x, y, z]}}, and `warnings` when the mesh is too coarse at the peak to trust the
+    stress. Refused after a modal or buckling run, whose stress is a mode shape's.
     """
     return _call("fem_results", top_n=top_n, **_fem_source(analysis, job_id))
 
@@ -3872,26 +3864,23 @@ def fem_result_probe(
     field: str = "auto",
     job_id: str | None = None,
 ) -> dict:
-    """Probe FEM results at a specific location, instead of only the global
-    max + top-N that `fem_results` returns. Answers "what is the stress at this
-    point / on this face?" — the agent-friendly form for design iteration.
+    """Stress, displacement or temperature at a point or on a face.
 
     Pick exactly one mode:
-      * POINT: point=[x, y, z] (mm, model coordinates). Interpolates the field
-        barycentrically inside the tet containing the point
-        (method='interpolated'); if the point is outside the mesh it falls back
-        to the nearest node and reports distance_mm (method='nearest_node').
-      * FACE: handle=<body handle> + face=<'f_*' tag or 'FaceN'>. Aggregates the
-        field over the mesh nodes on that CAD face, returning {min, max, mean}.
+      * POINT: point=[x, y, z] (mm, model coordinates), interpolated in the mesh; outside
+        it, the nearest node (method='nearest_node', distance_mm).
+      * FACE: handle=<body handle> + face=<'f_*' tag or 'FaceN'>: {min, max, mean} over
+        its mesh nodes.
 
-    field: 'auto' (default — every field present in the result) | 'vonmises' |
-    'displacement' | 'temperature'.
+    field: 'auto' (default: all but the components) | 'vonmises' | 'principal' (signed:
+    tension positive) | 'stress' (components sxx..syz) | 'displacement' |
+    'plastic_strain' | 'temperature'.
 
     Pass `analysis`, or the `job_id` of a finished fem_run_submit solve.
 
     Returns (point mode) {mode:'point', query_point, method, element_id?, node?,
-    distance_mm, vonmises_mpa?, displacement_mm?, displacement_vector?,
-    temperature_c?}; (face mode) {mode:'face', face, node_count,
+    distance_mm, vonmises_mpa?, principal_max_mpa?, displacement_mm?,
+    displacement_vector?, temperature_c?, ...}; (face mode) {mode:'face', face, node_count,
     vonmises_mpa?:{min,max,mean}, displacement_mm?:{...}, temperature_c?:{...},
     warnings?: the mesh is too coarse at the face's peak stress}.
     """
@@ -3914,11 +3903,9 @@ def fem_cantilever_demo(
     mesh_size: float = 500.0,
     workdir: str | None = None,
 ) -> dict:
-    """Run the built-in cantilever FEM demo end-to-end (geometry → mesh → CalculiX).
-
-    Dimensions in mm, force in N. Returns {nodes, tets, max_displacement_mm,
-    max_vonmises_mpa, workdir}. A fresh document is created; existing state
-    in the session is NOT overwritten but a new document becomes active.
+    """Run a built-in cantilever FEM demo end-to-end, in a new document that becomes
+    active. Dimensions in mm, force in N. Returns {nodes, tets, max_displacement_mm,
+    max_vonmises_mpa, workdir}.
     """
     return _call(
         "fem_cantilever_demo",
@@ -4615,21 +4602,15 @@ def harmonic_response_submit(
     case_dir: str | None = None,
     sif: str = "case.sif",
 ) -> dict:
-    """Harmonic forced response (FRF) via Elmer StressSolve Harmonic Analysis
-    (SIMULATION_NEXT Tier B2), asynchronous — a plane-stress cantilever driven by
-    a harmonic tip traction, swept one quasi-static point + n_sweep points across
-    ±span_pct% of its first resonance, with Rayleigh β tuned to `damping_ratio`
-    at f₁. Requires ElmerSolver; when absent this returns {ok:false, reason,
-    install} rather than raising.
+    """Harmonic forced response (FRF) of a rectangular cantilever (plane stress, no CAD
+    body) driven by a harmonic tip traction, via Elmer, asynchronous: one quasi-static
+    point + n_sweep points across ±span_pct% (under 100) of its first resonance, with
+    Rayleigh β tuned to `damping_ratio` at f₁. Without ElmerSolver returns {ok:false,
+    reason, install}. Also accepts a prepared `case_dir`.
 
-    Three gates from the in-phase (real) response: `f1_ratio` — Re(H) = 0 exactly
-    AT resonance, so the swept tip response's sign-flip locates f₁ vs the
-    Euler-Bernoulli `beam_modal` closed form (within ~2%, plane-stress vs beam
-    theory); `static_ratio` — the quasi-static point vs the exact tip compliance
-    F·L³/(3EI) (within ~5%); `q_ratio` — max|Re|/static vs Q/2 = 1/(4ζ), the
-    exact SDOF light-damping identity (within ~15%, sweep-sampled). Cross-links
-    `harmonic_response` (the SDOF oracle) and `random_vibration` (same Q). Also
-    accepts a prepared `case_dir`.
+    ok is false, with the reason, when the sweep holds no resonance (`f1_ratio` against
+    beam theory, within 2%) or the quasi-static point misses F·L³/(3EI) (`static_ratio`,
+    within 5%); `q_ratio` is max|Re|/static vs Q/2 (within ~15%, sweep-sampled).
 
     Returns the degradation dict or {job_id, status, cache_hit}; poll job_result
     for {ok, f1_solved_hz, f1_eb_hz, f1_ratio, static_solved_m, static_exact_m,
@@ -5570,24 +5551,27 @@ def random_vibration(
     q: float = 10.0,
     modal_stress_mpa_per_g: float | None = None,
     allowable_stress_mpa: float | None = None,
+    direction: str | None = None,
 ) -> dict:
-    """Random-vibration response off a modal run (Miles' equation; closed-form, no
-    external solver). Provide either `analysis` (a handle whose fem_modal + fem_run
-    already produced natural frequencies) or an explicit `frequencies_hz` list, plus
-    a base-acceleration PSD `psd_profile` ([{"hz":20,"g2_hz":0.01}, ...]; log-log
-    interpolated, and zero outside its band so a mode stiffened above the band
-    escapes drive). Each mode is an SDOF resonator with amplification `q` (default
-    10; rule of thumb Q≈√f_n), combined by SRSS: rms_g = sqrt(Σ (π/2)·f·W(f)·Q).
-    With `modal_stress_mpa_per_g` the g response converts to RMS / 3-σ stress; add
-    `allowable_stress_mpa` for a pass/fail.
+    """Random-vibration (1-sigma) response to a base-acceleration PSD `psd_profile`
+    ([{"hz":20,"g2_hz":0.01}, ...]; log-log interpolated, zero outside its band), with
+    amplification `q` at resonance (default 10; rule of thumb Q≈√f_n).
+
+    For a part: `analysis`, after fem_modal + fem_run, and the shake `direction` ('x' |
+    'y' | 'z'). Modes count by their participation and shape: rms_g is the highest
+    acceleration on the part, rms_stress_mpa the highest von Mises stress.
+    For one SDOF resonator: `frequencies_hz` (Miles' equation; several are summed by SRSS
+    as if each were fully driven) and, for stress, `modal_stress_mpa_per_g`.
+    `allowable_stress_mpa` against 3-sigma gives pass.
 
     Returns {rms_g, first_mode_hz, dominant_mode_hz, q, psd_band_hz, miles_grms_g,
-    modes: [{mode, frequency_hz, psd_g2_hz, contribution_g, in_band}], rms_stress_mpa,
-    three_sigma_stress_mpa, pass}."""
+    modes: [{mode, frequency_hz, psd_g2_hz, contribution_g, in_band, participation?}],
+    rms_stress_mpa, three_sigma_stress_mpa, pass, warnings}, and for a part direction,
+    rms_g_at_mm, rms_stress_at_mm, input_rms_g, effective_mass_fraction."""
     params = {"psd_profile": psd_profile, "q": q}
     for k, v in (("analysis", analysis), ("frequencies_hz", frequencies_hz),
                  ("modal_stress_mpa_per_g", modal_stress_mpa_per_g),
-                 ("allowable_stress_mpa", allowable_stress_mpa)):
+                 ("allowable_stress_mpa", allowable_stress_mpa), ("direction", direction)):
         if v is not None:
             params[k] = v
     return _call("random_vibration", **params)
