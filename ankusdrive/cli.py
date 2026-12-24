@@ -321,7 +321,7 @@ def build_parser():
                          "only what --extras names")
     ps.add_argument("--extras", default=None, metavar="A,B",
                     help="comma-separated pip-wheel extras to install "
-                         "(mbd,topology,optics,fluids)")
+                         "(mbd,mbd_flex,topology,optics,fluids)")
     ps.add_argument("--freecadcmd", default=None, metavar="PATH",
                     help="persist this freecadcmd path instead of auto-resolving")
     ps.add_argument("--print-mcp-config", action="store_true",

@@ -123,6 +123,12 @@ mbd = [
     # (ankusdrive/wheel_runner.py), so it need not match FreeCAD's Python.
     "mujoco>=3.2",
 ]
+# Mechanisms whose links bend. BSD-3-Clause terms under its own name (EXUDYN General
+# License); wheels from Python 3.11 up, for Linux, macOS and Windows.
+mbd_flex = [
+    "exudyn>=1.15; python_version >= '3.11'",
+    "scipy",
+]
 topology = [
     "solidspy",             # 'topopt' is the registry's alternative
 ]

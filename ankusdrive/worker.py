@@ -18987,7 +18987,7 @@ _MBD_KEYS = {
     "links": {"name", "box_mm", "handle", "mass_g", "density_g_cm3", "material", "parent", "joint_type",
               "joint_axis", "joint_at_mm", "com_mm", "initial_deg", "initial_mm", "initial_rate_dps",
               "initial_rate_mm_s", "limits_deg", "limits_mm", "damping", "dry_friction", "stiffness",
-              "spring_rest_deg", "spring_rest_mm"},
+              "spring_rest_deg", "spring_rest_mm", "flexible"},
     "drivers": {"link", "rate_dps", "rate_mm_s", "angle_deg", "position_mm", "torque_nm", "force_n", "max_force"},
     "obstacles": {"name", "box_mm", "at_mm", "handle"},
     "loop_closures": {"link_a", "link_b", "at_a_mm", "at_b_mm", "at_mm", "axis", "type"},
@@ -19073,6 +19073,48 @@ def _mbd_density(item, vol_mm3, what):
     if item.get("material"):
         return materials.numeric(materials.get(item["material"]), "density_g_cc") / 1000.0
     raise ValueError(f"{what}: give mass_g, density_g_cm3 or material")
+
+
+def _mbd_beam(lk, what):
+    """A flexible link's (beam for mbd_exudyn, mass in kg, warnings)."""
+    from ankusdrive.analysis import materials, mbd_exudyn
+    given = {} if lk["flexible"] is True else lk["flexible"]
+    known = {"shape", "wall_mm", "youngs_mpa", "poisson", "yield_mpa", "area_mm2", "i_mm4", "j_mm4"}
+    if not isinstance(given, dict) or set(given) - known:
+        raise ValueError(f"{what}: flexible is true, or an object with any of {', '.join(sorted(known))}")
+    if lk.get("handle"):
+        raise ValueError(f"{what}: a CAD part cannot be flexible yet. Give its box_mm and com_mm in place of the handle, and "
+                         "its section in flexible (area_mm2, i_mm4, j_mm4); or keep it rigid")
+    if not lk.get("box_mm"):
+        raise ValueError(f"{what}: give box_mm, the bar's outer size, its long side along the bar")
+    card = materials.get(lk["material"]) if lk.get("material") else None
+
+    def value(key, default=None):
+        v = given.get(key)
+        return float(v) if v is not None else materials.numeric(card, key) if card and materials.numeric(card, key) else default
+    e, own = value("youngs_mpa"), given.get("i_mm4")
+    if not e:
+        raise ValueError(f"{what}: a flexible link needs a material, or flexible={{'youngs_mpa': ...}}")
+    if own is not None and (not isinstance(own, (list, tuple)) or len(own) != 2):
+        raise ValueError(f"{what}: i_mm4 is two numbers, about each short side's direction in x, y, z order")
+    yields, scaled = value("yield_mpa"), {k: None if given.get(k) is None else float(given[k]) for k in ("wall_mm", "area_mm2", "j_mm4")}
+    try:
+        flex = mbd_exudyn.beam(
+            [v / 1000 for v in _mbd_vec(lk["box_mm"], f"{what}: box_mm")], 1.0, e * 1e6, value("poisson", 0.3),
+            given.get("shape", "rect"), None if scaled["wall_mm"] is None else scaled["wall_mm"] / 1000,
+            None if scaled["area_mm2"] is None else scaled["area_mm2"] * 1e-6,
+            None if own is None else [float(v) * 1e-12 for v in own],
+            None if scaled["j_mm4"] is None else scaled["j_mm4"] * 1e-12, yields and yields * 1e6)
+    except ValueError as err:
+        raise ValueError(f"{what}: {err}") from None
+    vol = flex["A"] * flex["length"] * 1e9
+    mass = _mbd_density(lk, vol, what) * vol / 1000
+    flex["rho_a"] = mass / flex["length"]
+    notes, rho = [], card and materials.numeric(card, "density_g_cc")
+    if lk.get("mass_g") is not None and rho and not 0.7 < mass * 1e6 / vol / rho < 1.4:
+        notes.append(f"{lk.get('name') or what}: mass_g is {mass * 1e6 / vol / rho:.2g} times what its section weighs in {lk['material']}, "
+                     "and is spread evenly along it. Give what it carries as a link of its own with joint_type 'fixed'")
+    return flex, mass, notes
 
 
 def _mbd_cad_part(handle, item):
@@ -19167,7 +19209,12 @@ def _mbd_spec(p):
             si["initial_rate"] = f * float(lk.get("initial_rate_dps" if ang else "initial_rate_mm_s") or 0.0)
         if lk.get(f"limits_{unit}") is not None:
             si["limits"] = [f * float(x) for x in lk[f"limits_{unit}"]]
-        if lk.get("handle"):
+        if lk.get("flexible"):
+            si["flex"], si["mass_kg"], notes = _mbd_beam(lk, f"links[{i}]")
+            warnings += notes
+            si.update(com_m=local(i, lk["com_mm"]) if lk.get("com_mm") is not None else [0.0, 0.0, 0.0],
+                      half_extents_m=[x / 2 for x in mm(lk["box_mm"])])
+        elif lk.get("handle"):
             part = _mbd_cad_part(lk["handle"], lk)
             si.update(mass_kg=part["mass_kg"], inertia_kg_m2=part["inertia_kg_m2"], com_m=local(i, part["com_mm"]),
                       hulls_m=[[local(i, q) for q in h] for h in part["hulls_mm"]])
@@ -19273,6 +19320,8 @@ def _h_mechanism_simulate_submit(p):
     from ankusdrive import jobs, solvers
     from ankusdrive.analysis import mbd_mujoco
 
+    if any(lk.get("flexible") for lk in p["links"]):
+        raise ValueError("links are rigid here: mechanism_flex_submit takes the same links with flexible ones among them")
     spec, warnings = _mbd_spec(p)
     mbd_mujoco.validate(spec)
     info = _require_solver("mujoco")
@@ -19292,6 +19341,35 @@ def _h_mechanism_simulate_submit(p):
         return out
 
     return jobs.submit("mechanism_simulate", _work, key=_solve_key(p, "mechanism_simulate", kwargs),
+                       meta={"n_links": len(spec["links"]) + 1, "duration_s": kwargs["duration_s"]})
+
+
+@handler("mechanism_flex_submit")
+def _h_mechanism_flex_submit(p):
+    """Simulate a mechanism with flexible links on Exudyn, off the MCP channel. Same links and
+    joints as mechanism_simulate_submit; the physics and its checks are in
+    ankusdrive_analysis/mbd_exudyn.py. When Exudyn is absent: {ok:false, reason, install, n_links}."""
+    from ankusdrive import jobs, solvers
+    from ankusdrive.analysis import mbd_exudyn, mbd_mujoco
+
+    spec, warnings = _mbd_spec(p)
+    kwargs = {"spec": spec, "duration_s": float(p.get("duration_s", 1.0)),
+              "dt_s": None if p.get("dt_s") is None else float(p["dt_s"]),
+              "gravity": _mbd_vec(p.get("gravity", [0.0, 0.0, -9.81]), "gravity"),
+              "samples": int(p.get("samples", 60)), "damping_ratio": float(p.get("damping_ratio", 0.01)),
+              "settle_s": float(p.get("settle_s", 0.0))}
+    mbd_mujoco.validate(spec)
+    mbd_exudyn.refuse(spec, kwargs["duration_s"] > 0)
+    info = _require_solver("exudyn")
+    if not info["ok"]:                                # graceful degradation
+        return {**info, "n_links": len(spec["links"]) + 1}
+
+    def _work():
+        out = solvers.run_wheel("mbd_exudyn:run", kwargs)
+        out["warnings"] = warnings + out["warnings"]
+        return out
+
+    return jobs.submit("mechanism_flex", _work, key=_solve_key(p, "mechanism_flex", kwargs),
                        meta={"n_links": len(spec["links"]) + 1, "duration_s": kwargs["duration_s"]})
 
 

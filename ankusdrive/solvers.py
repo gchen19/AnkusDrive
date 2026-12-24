@@ -59,6 +59,16 @@ _SOLVERS: dict = {
         "install_hint": "pip install 'ankusdrive[mbd]'  (pulls mujoco), "
                         "or: pip install mujoco",
     },
+    # Flexible links beside it (ankusdrive_analysis/mbd_exudyn.py). BSD-3-Clause terms under
+    # its own name, "EXUDYN General License". scipy does its linearised eigenproblem.
+    "exudyn": {
+        "kind": "wheel",
+        "family": "mbd_flex",
+        "extra": "mbd_flex",
+        "modules": ("exudyn",),
+        "install_hint": "pip install 'ankusdrive[mbd_flex]'  (pulls exudyn and scipy; Python 3.11 or newer), "
+                        "or: pip install exudyn scipy",
+    },
     # --- M3 topology: pip wheels, returns geometry ---------------------------
     "topopt": {
         "kind": "wheel",

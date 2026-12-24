@@ -1,0 +1,376 @@
+"""Mechanisms with flexible links (ankusdrive_analysis/mbd_exudyn.py) against beam theory,
+independent solves (tests/flex_reference.py), and MuJoCo where the links are too stiff to bend.
+
+Needs the ``exudyn`` wheel (the ``mbd_flex`` extra); without it the suite SKIPS (exit 0) and
+the degradation contract is covered by tests/test_solve_degradation.py. The test of the tool's
+arguments needs FreeCAD, and the rigid limit needs ``mujoco``.
+
+Run:  .venv/bin/python3 tests/test_mbd_flex.py
+"""
+import math
+import sys
+import time
+import traceback
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE.parent), str(HERE)]
+
+G = 9.81
+STEEL, ALU = (210e9, 7850.0), (70e9, 2700.0)
+
+
+def _has(name):
+    import importlib.util
+    return importlib.util.find_spec(name) is not None
+
+
+def _fx():
+    from ankusdrive.analysis import mbd_exudyn
+    return mbd_exudyn
+
+
+def bar(name, size, stuff=STEEL, stiffer=1.0, **k):
+    """A flexible bar hinged about -y at the end of its long side that is nearest the origin."""
+    axis = max(range(3), key=lambda q: size[q])
+    mass, com = stuff[1] * math.prod(size), [0.0, 0.0, 0.0]
+    com[axis] = size[axis] / 2
+    return dict({"name": name, "mass_kg": mass, "half_extents_m": [v / 2 for v in size], "com_m": com,
+                 "flex": _fx().beam(size, mass, stuff[0] * stiffer), "joint_axis": [0, -1, 0]}, **k)
+
+
+def near(got, want, tol, what=""):
+    assert abs(got - want) <= tol * abs(want), f"{what}: {got:.6g}, want {want:.6g} within {100 * tol:g} %"
+
+
+def raises(fn, *words):
+    try:
+        fn()
+    except ValueError as e:
+        for w in words:
+            assert w in str(e), f"{w!r} not in {e}"
+        return
+    raise AssertionError(f"accepted what it should refuse ({words})")
+
+
+def held(link, **k):
+    return _fx().run(dict(links=[dict(link, joint_type="fixed")], **k), 0.0)
+
+
+# --- the beam -----------------------------------------------------------------
+
+def test_a_cantilever_sags_and_rings_as_beam_theory_says():
+    """Along each axis, and in both bending planes: sag w L^4 / 8 E I, root stress, first three frequencies."""
+    e, rho = STEEL
+    for axis in range(3):
+        for g_dir in (k for k in range(3) if k != axis):
+            size = [0.0] * 3
+            size[axis], size[(axis + 1) % 3], size[(axis + 2) % 3] = 0.4, 0.01, 0.016
+            other = next(k for k in range(3) if k not in (axis, g_dir))
+            depth, width = size[g_dir], size[other]
+            gravity = [0.0] * 3
+            gravity[g_dir] = -G
+            r = _fx().run(dict(links=[bar("b", size, joint_type="fixed")]), 0.0, gravity=gravity)
+            area, i = depth * width, width * depth ** 3 / 12
+            near(r["static"][0]["deflection_mm"], 1e3 * rho * area * G * 0.4 ** 4 / (8 * e * i), 0.005, f"sag {axis}{g_dir}")
+            near(r["static"][0]["stress_mpa"], 1e-6 * rho * area * G * 0.4 ** 2 / 2 * depth / 2 / i, 0.002, "root stress")
+            want = sorted(k * k / (2 * math.pi) * math.sqrt(e * d * d / 12 / rho) / 0.16
+                          for k in (1.87510407, 4.69409113) for d in (0.01, 0.016))
+            for got, f in zip(r["natural_frequencies"], want):
+                near(got["hz"], f, 0.005, f"frequency along axis {axis}")
+
+
+def test_sections():
+    """Hollow, round and hand-given sections: bending stiffness, and stress in bending and torsion."""
+    beam = _fx().beam
+    tube = beam([0.5, 0.03, 0.03], 1.0, 70e9, shape="round", wall_m=0.002)
+    ro, ri = 0.015, 0.013
+    near(tube["Iy"], math.pi / 4 * (ro ** 4 - ri ** 4), 1e-9)
+    near(tube["J"], math.pi / 2 * (ro ** 4 - ri ** 4), 1e-9)
+    near(tube["t_max"], ro / tube["J"], 1e-9)
+    box = beam([0.5, 0.04, 0.02], 1.0, 70e9, wall_m=0.002)
+    near(box["Iy"], (0.04 * 0.02 ** 3 - 0.036 * 0.016 ** 3) / 12, 1e-9)
+    near(box["J"], 4 * (0.038 * 0.018) ** 2 * 0.002 / (2 * (0.038 + 0.018)), 1e-9, "Bredt")
+    square, flat = beam([1, 0.02, 0.02], 1.0, 70e9), beam([1, 0.02, 0.01], 1.0, 70e9)
+    near(square["J"], 0.1406 * 0.02 ** 4, 0.001, "Roark, square")
+    near(flat["J"], 0.229 * 0.02 * 0.01 ** 3, 0.002, "Timoshenko, 2:1")
+    near(1 / flat["t_max"], 0.246 * 0.02 * 0.01 ** 2, 0.002, "Timoshenko, 2:1")
+    # a hand-given section lands on the right axes, for a bar along each
+    for axis in range(3):
+        size = [0.02] * 3
+        size[axis] = 0.5
+        short = [k for k in range(3) if k != axis]
+        mine = beam(size, 1.0, 200e9, area_m2=1e-4, i_m4=[1e-8, 4e-8], j_m4=1e-9)
+        load = [0.0] * 3
+        load[short[0]] = 5.0                                 # bends about the second short axis
+        end = [0.0] * 3
+        end[axis] = 0.5
+        link = dict(bar("b", size), flex=mine, mass_kg=1.0)
+        r = _fx().run(dict(links=[dict(link, joint_type="fixed")], loads=[dict(link=0, at_m=end, force_n=load)]), 0.0,
+                      gravity=(0, 0, 0))
+        near(r["static"][0]["deflection_mm"], 1e3 * (5 * 0.125 / (3 * 200e9 * 4e-8) + 5 * 0.5 / (0.5 * 200e9 / 2.6 * 1e-4)), 0.002,
+             f"bending and shear of a bar along {axis}")
+    twist = _fx().run(dict(links=[bar("b", [0.5, 0.02, 0.01], joint_type="fixed")],
+                           loads=[dict(link=0, at_m=[0.5, 0, 0], torque_nm=[8.0, 0, 0])]), 0.0, gravity=(0, 0, 0))
+    near(twist["static"][0]["stress_mpa"], math.sqrt(3) * 8 / (0.246 * 0.02 * 0.01 ** 2) / 1e6, 0.003, "von Mises of pure shear")
+
+
+# --- against independent solves -------------------------------------------------
+
+def _eased(angle, t):
+    """A smooth table from rest to rest is one cubic: (rate, acceleration)."""
+    return lambda x: (6 * angle / t * (x / t - (x / t) ** 2), 6 * angle / t ** 2 * (1 - 2 * x / t)) if x < t else (0.0, 0.0)
+
+
+def test_an_arm_rings_after_its_move():
+    from flex_reference import turning_beam
+    e, rho = ALU
+    r = _fx().run(dict(links=[bar("arm", [0.5, 0.008, 0.03], ALU, joint_axis=[0, 0, 1])],
+                       drivers=[dict(link=0, mode="position", law={"table": [[-1, 0], [0, 0], [0.3, math.pi / 2], [1, math.pi / 2]],
+                                                                  "smooth": True})]), 1.0, gravity=(0, 0, 0))
+    i, hz = 0.03 * 0.008 ** 3 / 12, 1.87510407 ** 2 / (2 * math.pi) * math.sqrt(e * 0.008 ** 2 / 12 / rho) / 0.25
+    t, tip, root = turning_beam(0.5, e * i, rho * 0.03 * 0.008, _eased(math.pi / 2, 0.3), 1.0, 2 * 0.01 / (2 * math.pi * hz))
+    arm, left = r["links"][0], r["links"][0]["after_stop"]
+    assert r["gated"], (r["gates"], r["checks"])
+    near(arm["peak_deflection_mm"], 1e3 * abs(tip).max(), 0.01, "tip deflection")
+    near(arm["peak_stress_mpa"], abs(root).max() * 0.004 / i / 1e6, 0.01, "root stress")
+    near(left["amplitude_mm"], 1e3 * abs(tip[t >= 0.3]).max(), 0.02, "ringing after the stop")
+    near(left["hz"], hz, 0.005, "its frequency")
+    near(left["amplitude_at_end_mm"], 1e3 * abs(tip[t >= 0.86]).max(), 0.03, "what is left at the end")
+    near(r["drives"][0]["peak_if_rigid"], rho * 0.03 * 0.008 * 0.125 / 3 * 6 * math.pi / 2 / 0.09, 0.01, "rigid torque m L^2/3 a")
+
+
+def test_spin_up_stiffens_the_beam():
+    """The rotating-beam benchmark of Kane (1987) and Simo and Vu-Quoc (1986): a beam linearised in its own
+    frame runs away here."""
+    from flex_reference import turning_beam
+    length, ws, ts = 10.0, 6.0, 15.0
+    e, side = 7e10, math.sqrt(12 * 1.4e4 / 2.8e7)                     # EA 2.8e7, EI 1.4e4, 1.2 kg/m
+    link = dict(bar("beam", [length, side, 2.8e7 / e / side], joint_axis=[0, 0, 1]), mass_kg=12.0)
+    link["flex"] = _fx().beam([length, side, 2.8e7 / e / side], 12.0, e)
+    k = [ts * n / 60 for n in range(61)]
+    psi = [[t, ws / ts * (t * t / 2 + (ts / 2 / math.pi) ** 2 * (math.cos(2 * math.pi * t / ts) - 1))] for t in k]
+    r = _fx().run(dict(links=[link], drivers=[dict(link=0, mode="position", law={
+        "table": [[-1, 0], *psi, [17, ws * 9.5], [18, ws * 10.5]], "smooth": True})]), 17.0, dt_s=0.01,
+        gravity=(0, 0, 0), damping_ratio=0.0, check=False, samples=850)
+    t, tip, _ = turning_beam(length, 1.4e4, 1.2, lambda x: (
+        ws / ts * (x - ts / 2 / math.pi * math.sin(2 * math.pi * x / ts)), ws / ts * (1 - math.cos(2 * math.pi * x / ts)))
+        if x < ts else (ws, 0.0), 17.0)
+    near(r["links"][0]["peak_deflection_mm"], 1e3 * abs(tip).max(), 0.02, "largest lag")
+    c = r["series"]["columns"].index("beam.end_dx_mm")
+    end = r["series"]["rows"][-1]
+    assert math.hypot(end[c], end[c + 1]) < 3.0, "at full speed it must straighten again"
+
+
+CRANK, ROD = 0.05, 0.3
+
+
+def slider_crank(w, depth=0.004, stiffer=1.0):
+    return dict(
+        links=[dict(name="crank", mass_kg=0.4, half_extents_m=[0.025, 0.005, 0.005], joint_axis=[0, -1, 0], com_m=[0.025, 0, 0]),
+               bar("rod", [ROD, 0.02, depth], stiffer=stiffer, parent=0, joint_pos_m=[CRANK, 0, 0]),
+               dict(name="piston", mass_kg=0.2, half_extents_m=[0.01] * 3, joint_type="prismatic", joint_axis=[1, 0, 0],
+                    joint_pos_m=[CRANK + ROD, 0, 0])],
+        loop_closures=[dict(link_a=1, link_b=2, at_a_m=[ROD, 0, 0], at_b_m=[0, 0, 0])],
+        drivers=[dict(link=0, mode="velocity", law=w)])
+
+
+def test_conrod_stress_at_speed():
+    from flex_reference import conrod
+    w = 150.0
+    t_end = 6 * math.pi / w
+    r = _fx().run(slider_crank(w), t_end, damping_ratio=0.02)
+    beta = 2 * 0.02 / (2 * math.pi * r["natural_frequencies"][0]["hz"])
+    _, bend, stress = conrod(CRANK, ROD, 0.02, 0.004, w, 0.2, t_end=t_end, beta=beta)
+    rod = r["links"][0]
+    assert r["gated"], (r["gates"], r["checks"], r["warnings"])
+    near(rod["peak_deflection_mm"], 1e3 * bend.max(), 0.015, "whip of the rod")
+    near(rod["peak_stress_mpa"], stress.max() / 1e6, 0.015, "stress in the rod")
+
+
+def test_a_flexible_fourbar_strays_from_the_rigid_one():
+    """Every link flexible, gravity on, run up to 600 rpm: against corotational finite elements."""
+    import flex_reference as ref
+    a, b, c, d = 0.1, 0.28, 0.25, 0.3
+    pin, w = ref.joint_of(d, a, b, c, 0.0), 20 * math.pi
+    size = [0.02, 0.004]
+    r = _fx().run(dict(
+        links=[bar("crank", [a, *size], ALU), bar("coupler", [b, *size], ALU, parent=0, joint_pos_m=[a, 0, 0],
+                                                  initial=math.atan2(pin[1], pin[0] - a)),
+               bar("rocker", [c, *size], ALU, joint_pos_m=[d, 0, 0], initial=math.atan2(pin[1], pin[0] - d))],
+        loop_closures=[dict(link_a=1, link_b=2, at_a_m=[b, 0, 0], at_b_m=[c, 0, 0])],
+        drivers=[dict(link=0, mode="velocity", law={"table": [[-1, 0], [0, 0], [0.1, w], [0.3, w]], "smooth": True})]),
+        0.3, damping_ratio=0.02)
+    beta = 2 * 0.02 / (2 * math.pi * r["natural_frequencies"][0]["hz"])
+    _, stray, torque, stress = ref.fourbar(d, a, b, c, *size, w, 0.1, 0.3, beta=beta, n=8, steps=1500)
+    assert r["gated"], (r["gates"], r["checks"], r["warnings"])
+    near(r["links"][1]["end_departure_mm"], 1e3 * stray.max(), 0.015, "how far the joint strays")
+    near(r["drives"][0]["peak"], abs(torque).max(), 0.015, "crank torque")
+    for lk, s in zip(r["links"], stress):
+        near(lk["peak_stress_mpa"], s.max() / 1e6, 0.02, lk["link"])
+
+
+# --- the rigid limit --------------------------------------------------------------
+
+def _against_mujoco(spec, t_end, tol=0.005, **k):
+    from ankusdrive.analysis import mbd_mujoco
+    r = _fx().run(spec, t_end, damping_ratio=0.0, check=False, samples=1, dt_s=k.pop("dt_s", 1e-3))
+    plain = dict(spec, links=[{q: v for q, v in lk.items() if q != "flex"} for lk in spec["links"]])
+    m = mbd_mujoco.run(plain, t_end, samples=1)
+    for a, b in zip(r["drives"], m["drives"]):
+        near(a["peak"], b["peak"], tol, f"drive of {a['link']}")
+        near(a["peak_if_rigid"], b["peak"], tol, f"rigid drive of {a['link']}")
+    for a, b in zip(r["joints"], m["joints"]):
+        near(a["peak_reaction_n"], b["peak_reaction_n"], 2 * tol, f"reaction at {a['link']}")
+        if b["peak_bending_moment_nm"] > 0.05:
+            near(a["peak_bending_moment_nm"], b["peak_bending_moment_nm"], 2 * tol, f"bending moment at {a['link']}")
+        for key in ("max_deg", "min_deg"):
+            if key in a:
+                assert abs(a[key] - b[key]) < 0.15, (a, b)
+    for a, b in zip(r["closures"], m["closures"]):
+        near(a["peak_force_n"], b["peak_force_n"], 2 * tol, "closing pin")
+    return r
+
+
+def test_stiff_links_give_the_mujoco_answer():
+    """100 times stiffer: a slider-crank, a planar loop with every link a beam, and a spatial loop with a ball."""
+    if not _has("mujoco"):
+        print("    (mujoco absent: not compared)")
+        return
+    _against_mujoco(slider_crank(60.0, 0.01, 100), 0.2, dt_s=2e-4)
+    size = [0.02, 0.01]
+    _against_mujoco(dict(
+        links=[bar("crank", [0.1, *size], stiffer=100), bar("coupler", [0.28, *size], stiffer=100, parent=0, joint_pos_m=[0.1, 0, 0], initial=0.8),
+               bar("rocker", [0.22, *size], stiffer=100, joint_pos_m=[0.3, 0, 0], initial=1.9)],
+        loop_closures=[dict(link_a=1, link_b=2, at_a_m=[0.28, 0, 0], at_b_m=[0.22, 0, 0])],
+        drivers=[dict(link=0, mode="velocity", law=12.0)]), 0.6)
+    _against_mujoco(dict(
+        links=[bar("crank", [0.1, 0.01, 0.01], stiffer=100, joint_axis=[0, 0, 1]),
+               bar("coupler", [0.35, 0.01, 0.01], stiffer=100, parent=0, joint_type="ball", joint_pos_m=[0.1, 0, 0]),
+               bar("rocker", [0.012, 0.012, 0.2], stiffer=100, joint_axis=[1, 0, 0], joint_pos_m=[0.2, 0.3, 0])],
+        loop_closures=[dict(link_a=1, link_b=2, at_a_m=[0.35, 0, 0], at_b_m=[0, 0, 0.2])],
+        drivers=[dict(link=0, mode="velocity", law=5.0)]), 0.6)
+
+
+def test_a_two_joint_arm_with_a_payload_and_a_spring():
+    if not _has("mujoco"):
+        print("    (mujoco absent: not compared)")
+        return
+    _against_mujoco(dict(
+        links=[bar("upper", [0.3, 0.02, 0.02], ALU, 100, joint_axis=[0, 0, 1]),
+               bar("fore", [0.25, 0.015, 0.015], ALU, 100, parent=0, joint_axis=[0, 1, 0], joint_pos_m=[0.3, 0, 0], stiffness=2.0, damping=0.02),
+               dict(name="load", mass_kg=0.5, half_extents_m=[0.02] * 3, parent=1, joint_type="fixed", joint_pos_m=[0.25, 0, 0])],
+        drivers=[dict(link=0, mode="position", law={"amplitude": 0.5, "freq_hz": 2, "phase_deg": 0}),
+                 dict(link=1, mode="torque", law=-1.6)]), 0.4, tol=0.01)
+
+
+# --- it says when it cannot be trusted ---------------------------------------------
+
+def test_gates_can_fail():
+    arm = dict(links=[bar("arm", [0.5, 0.008, 0.03], ALU, joint_axis=[0, 0, 1])], drivers=[dict(link=0, mode="position", law={
+        "table": [[-1, 0], [0, 0], [0.3, 1.57], [0.6, 1.57]], "smooth": True})])
+    r = _fx().run(arm, 0.6, dt_s=0.004)
+    assert r["gates"]["time_step"] is False and r["gated"] is False, r["checks"]
+    assert any("Halving the step" in w for w in r["warnings"]), r["warnings"]
+    r = _fx().run(arm, 0.6, check=False)
+    assert r["gated"] is False, "an unchecked run is not a gated one"
+    soft = dict(links=[dict(bar("strip", [0.3, 0.02, 0.004], (2e9, 1200.0)), joint_type="fixed")],
+                loads=[dict(link=0, at_m=[0.3, 0, 0], force_n=[0, 0, -20])])
+    soft["links"][0]["flex"]["yield"] = 40e6
+    r = _fx().run(soft, 0.1)
+    assert r["gates"]["small_strain"] is False and r["gated"] is False, r["links"]
+    assert any("yield" in w for w in r["warnings"]) and r["links"][0]["safety_factor"] < 1, r["warnings"]
+    r = _fx().run(dict(links=[bar("stub", [0.05, 0.012, 0.012], joint_type="fixed")]), 0.01)
+    assert r["gates"]["slender"] is False and r["gated"] is False
+
+
+def test_what_it_does_not_simulate_is_refused():
+    run, arm = _fx().run, bar("arm", [0.4, 0.01, 0.02])
+    raises(lambda: run(dict(links=[{k: v for k, v in arm.items() if k != "flex"}]), 1.0), "no link is flexible")
+    raises(lambda: run(dict(links=[arm], self_collision=True), 1.0), "contact", "mechanism_simulate_submit")
+    raises(lambda: run(dict(links=[dict(arm, limits=[0, 1])]), 1.0), "stops", "arm")
+    raises(lambda: run(dict(links=[dict(arm, dry_friction=0.1)]), 1.0), "dry friction")
+    raises(lambda: run(dict(links=[arm], drivers=[dict(link=0, mode="velocity", law=1.0, max_force=1.0)]), 1.0), "stalls")
+    raises(lambda: run(dict(links=[arm], loads=[dict(link=0, at_m=[0.5, 0, 0], force_n=[0, 0, 1])]), 1.0), "loads[0]", "beyond its end")
+    raises(lambda: run(dict(links=[arm, dict(name="cart", mass_kg=1.0, half_extents_m=[0.01] * 3, parent=0, joint_type="prismatic",
+                                             joint_axis=[1, 0, 0], joint_pos_m=[0.2, 0, 0])]), 1.0), "slides along a flexible link")
+    raises(lambda: _fx().beam([0.02, 0.01, 0.01], 1.0, 2e11), "under 3 times")
+    locked = slider_crank(10.0)
+    locked["links"][2]["joint_pos_m"] = [CRANK + ROD, 0, 0.27]
+    raises(lambda: run(locked, 0.7), "jams at t =")
+
+
+def test_the_tool_takes_the_links_of_the_rigid_one():
+    """Through the worker: units, materials, and the refusals that name the way out."""
+    from ankusdrive.client import Worker, WorkerError
+    links = [{"name": "arm", "box_mm": [400, 10, 20], "com_mm": [200, 0, 0], "joint_axis": [0, 0, 1], "material": "AL6061-T6", "flexible": True}]
+    with Worker() as c:
+        def ask(tool, **a):
+            job = c.call(tool, **a)
+            for _ in range(600):
+                s = c.call("job_result", job_id=job["job_id"])
+                if s["status"] != "running":
+                    return s["result"]
+                time.sleep(0.1)
+            raise AssertionError(f"{tool} did not finish")
+
+        def refused(tool, *words, **a):
+            try:
+                c.call(tool, **a)
+            except WorkerError as e:
+                assert all(w in str(e) for w in words), e
+                return
+            raise AssertionError(f"{tool} accepted {a}")
+        r = ask("mechanism_flex_submit", links=links, duration_s=0, drivers=[{"link": 0, "angle_deg": 0}])
+        near(r["natural_frequencies"][0]["hz"], 1.87510407 ** 2 / (2 * math.pi) * math.sqrt(68.9e9 * 1e-4 / 12 / 2700) / 0.16, 0.01, "from the card")
+        tube = [dict(links[0], box_mm=[400, 20, 20], flexible={"shape": "round", "wall_mm": 2})]
+        r = ask("mechanism_flex_submit", links=tube, duration_s=0, drivers=[{"link": 0, "angle_deg": 0}])
+        i, a = math.pi / 4 * (0.01 ** 4 - 0.008 ** 4), math.pi * (0.01 ** 2 - 0.008 ** 2)
+        near(r["static"][0]["deflection_mm"], 1e3 * 2700 * a * G * 0.4 ** 4 / (8 * 68.9e9 * i), 0.015, "a tube weighs what its wall does")
+        refused("mechanism_simulate_submit", "mechanism_flex_submit", links=links)
+        refused("mechanism_flex_submit", "material", links=[dict(links[0], material=None, mass_g=200)])
+        refused("mechanism_flex_submit", "wall_mm", links=[dict(links[0], flexible={"wall": 2})])
+        refused("mechanism_flex_submit", "cannot be flexible yet", links=[{"handle": "Body", "material": "AL6061-T6", "flexible": True}])
+        r = ask("mechanism_flex_submit", links=[dict(links[0], mass_g=1200)], duration_s=0, drivers=[{"link": 0, "angle_deg": 0}])
+        assert any("joint_type 'fixed'" in w for w in r["warnings"]), r["warnings"]
+
+
+# --- runner -------------------------------------------------------------------
+
+def _discover():
+    return [
+        (name, fn) for name, fn in sorted(globals().items())
+        if name.startswith("test_") and callable(fn)
+    ]
+
+
+def main():
+    if not _has("exudyn"):
+        print("  SKIP test_mbd_flex — exudyn not installed (pip install 'ankusdrive[mbd_flex]')")
+        print("== 0 run, suite skipped ==")
+        return
+    tests = _discover()
+    failures = []
+    t_suite = time.time()
+    for name, fn in tests:
+        t0 = time.time()
+        try:
+            fn()
+        except Exception as e:
+            failures.append((name, e, traceback.format_exc()))
+            print(f"  FAIL {name:48s} ({time.time() - t0:.2f}s)  {type(e).__name__}: {e}")
+        else:
+            print(f"  PASS {name:48s} ({time.time() - t0:.2f}s)")
+
+    print()
+    total = time.time() - t_suite
+    if failures:
+        print(f"== {len(failures)}/{len(tests)} failed  ({total:.1f}s) ==")
+        for name, _, tb in failures:
+            print(f"\n--- {name} ---\n{tb}")
+        sys.exit(1)
+    print(f"== all {len(tests)} passed  ({total:.1f}s) ==")
+
+
+if __name__ == "__main__":
+    main()

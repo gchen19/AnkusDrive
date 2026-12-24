@@ -27,6 +27,7 @@ revision below. The exact build recipe is `docker/heavy-solvers/Dockerfile` in
 | PrusaSlicer (apt `prusa-slicer`) | AGPL-3.0 | https://github.com/prusa3d/PrusaSlicer | Ubuntu 24.04 package |
 | Bempp-cl, Gmsh, meshio (venv) | MIT / GPL-2.0+ / MIT | PyPI | resolved at image build time |
 | KrakenOS (driver venv) | GPL-3.0 | PyPI | resolved at image build time |
+| Exudyn (driver venv) | EXUDYN General License 1.0: the three BSD-3-Clause conditions, copyright Johannes Gerstmayr. Its wheel carries GLFW and sokol (zlib), Eigen (MPL-2.0), pybind11 (BSD-3) and LEST (BSL-1.0) | https://github.com/jgerstmayr/EXUDYN | resolved at image build time |
 | MuJoCo, solidspy, rayoptics, optiland, CoolProp | Apache-2.0 / MIT / BSD-3 / MIT / MIT | PyPI | resolved at image build time |
 
 Ubuntu base packages carry their own licences, recorded under `/usr/share/doc/*/copyright`.

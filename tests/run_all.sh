@@ -486,6 +486,10 @@ echo "== Mechanism dynamics (MuJoCo; skip if the mbd extra is absent) =="
 $VENV_PY tests/test_mbd.py
 
 echo
+echo "== Mechanisms with flexible links (Exudyn; skip if the mbd_flex extra is absent) =="
+$VENV_PY tests/test_mbd_flex.py
+
+echo
 echo "== Wheel solvers through the worker (host interpreter; a missing wheel skips its leg) =="
 $VENV_PY tests/test_worker_wheels.py
 

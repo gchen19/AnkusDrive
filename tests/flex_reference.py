@@ -1,0 +1,224 @@
+"""Independent answers for mechanisms with flexible links: numpy and scipy, none of Exudyn.
+
+* ``turning_beam``: a beam turned at its root. Ritz on the linear beam plus the centrifugal
+  stiffening (Kane, Ryan and Banerjee 1987), integrated by scipy.
+* ``conrod``: a slider-crank's rod at constant crank speed. Sine modes about the moving
+  chord, with the rod's axial force and turning speed in its stiffness.
+* ``Planar``: any planar linkage of beams. Corotational Euler-Bernoulli finite elements in
+  the fixed frame, Newmark in time.
+
+Run it to print the numbers that tests/solver_bench/mbd.py quotes.
+"""
+import math
+
+import numpy as np
+
+G = 9.81
+
+
+def turning_beam(length, ei, rho_a, law, t_end, beta=0.0, modes=4, points=2001):
+    """``law(t)`` = (rate, acceleration) at the root, in the plane of bending. Returns t, how far the tip is
+    ahead of the rigid beam (negative: behind), and the bending moment at the root."""
+    from scipy.integrate import solve_ivp
+    from scipy.linalg import eigh
+    x, w = np.polynomial.legendre.leggauss(40)
+    x, w = (x + 1) / 2, w / 2
+    k = np.arange(2, modes + 5)[:, None]                     # powers of x / length, then the cantilever's modes of them
+    p, dp, ddp = x ** k, k * x ** (k - 1) / length, k * (k - 1) * x ** (k - 2) / length ** 2
+    w = w * length
+    lam, z = eigh(ei * (ddp * w) @ ddp.T, rho_a * (p * w) @ p.T)
+    lam, z = lam[:modes], z[:, :modes]
+    pull = z.T @ ((dp * w * rho_a * length ** 2 * (1 - x ** 2) / 2) @ dp.T) @ z
+    f = z.T @ (rho_a * length * (p * w) @ x)
+
+    def jac(t, y):
+        return np.block([[np.zeros((modes, modes)), np.eye(modes)],
+                         [-np.diag(lam) - law(t)[0] ** 2 * (pull - np.eye(modes)), -beta * np.diag(lam)]])
+
+    def rhs(t, y):
+        return jac(t, y) @ y - np.r_[np.zeros(modes), f * law(t)[1]]
+    s = solve_ivp(rhs, (0, t_end), np.zeros(2 * modes), rtol=1e-7, atol=1e-10, method="Radau", jac=jac, max_step=t_end / 200,
+                  t_eval=np.linspace(0, t_end, points))
+    q = z @ s.y[:modes]
+    return s.t, q.sum(axis=0), ei * 2 / length ** 2 * q[0]
+
+
+def conrod(crank, rod, width, depth, w, piston, e=210e9, rho=7850.0, t_end=0.2, beta=0.0, modes=5):
+    """A horizontal slider-crank at constant crank speed ``w`` with a flexible rectangular rod (``depth`` in the
+    plane), started in its running shape. Returns t, the largest deflection from the line between the pins,
+    and the largest stress along the rod."""
+    from scipy.integrate import solve_ivp
+    area, inertia = width * depth, width * depth ** 3 / 12
+    ra = rho * area
+    x, wt = np.polynomial.legendre.leggauss(24)
+    x, wt = (x + 1) / 2 * rod, wt * rod / 2
+    k = np.arange(1, modes + 1) * math.pi / rod
+    s, c = np.sin(np.outer(k, x)), k[:, None] * np.cos(np.outer(k, x))
+    m, k0 = ra * rod / 2, e * inertia * k ** 4 * rod / 2
+
+    def parts(t):
+        sn, cs = math.sin(w * t), math.cos(w * t)
+        pin = -crank * w * w * np.array([cs, sn]) + [0, G]                        # less gravity
+        sp = -crank * sn / rod
+        cp = math.sqrt(1 - sp * sp)
+        rate = -crank * w * cs / (rod * cp)
+        turn = (crank * w * w * sn / rod + rate * rate * sp) / cp
+        along, across = np.array([cp, sp]), np.array([-sp, cp])
+        slide = pin[0] + rod * (turn * across[0] - rate ** 2 * along[0])
+        a_n, a_e = across @ pin, along @ pin
+        side = ra * (rod / 2 * a_n + rod * rod / 3 * turn)                        # pushed across at the far pin
+        end = (-piston * slide - side * across[0]) / along[0]
+        force = end - ra * (a_e * (rod - x) - rate ** 2 * (rod * rod - x ** 2) / 2)
+        return -ra * (s * wt) @ (a_n + x * turn), np.diag(k0 - m * rate ** 2) + (c * wt * force) @ c.T, force
+
+    def rhs(t, y):
+        f, stiff, _ = parts(t)
+        return np.r_[y[modes:], (f - stiff @ y[:modes] - beta * k0 * y[modes:]) / m]
+    f, stiff, _ = parts(0)
+    t = np.linspace(0, t_end, 2001)
+    q = solve_ivp(rhs, (0, t_end), np.r_[np.linalg.solve(stiff, f), np.zeros(modes)], rtol=1e-8, atol=1e-12, method="DOP853",
+                  max_step=t_end / 1000, t_eval=t).y[:modes]
+    at = np.linspace(0, rod, 61)
+    shape = np.sin(np.outer(at, k))
+    force = np.array([np.interp(at, x, parts(v)[2]) for v in t]).T
+    stress = e * depth / 2 * np.abs((shape * k ** 2) @ q) + np.abs(force) / area
+    return t, np.abs(shape @ q).max(axis=0), stress.max(axis=0)
+
+
+class Planar:
+    """Beams in the x-y plane joined at pins. Build with ``beam``, then ``run``."""
+
+    def __init__(self):
+        self.x, self.els, self.extra, self.given, self.links = [], [], {}, {}, []
+
+    def _dof(self, value):
+        self.x.append(value)
+        return len(self.x) - 1
+
+    def beam(self, a, b, ea, ei, rho_a, n, start=None, end=None):
+        """A beam from point ``a`` to ``b``. ``start`` and ``end`` are the (x, y) coordinates' numbers of an
+        existing point, for a pin. Returns the numbers of its nodes' (x, y, angle)."""
+        a, b = np.array(a, float), np.array(b, float)
+        ang, nodes = math.atan2(*(b - a)[::-1]), []
+        for k in range(n + 1):
+            pin = start if k == 0 else end if k == n else None
+            p = a + (b - a) * k / n
+            xy = pin or (self._dof(p[0]), self._dof(p[1]))
+            nodes.append((*xy, self._dof(ang)))
+        h = float(np.linalg.norm(b - a)) / n
+        self.els += [(*nodes[k], *nodes[k + 1], h, ea, ei, rho_a) for k in range(n)]
+        self.links.append(nodes)
+        return nodes
+
+    def run(self, t_end, steps, beta=0.0, gravity=G):
+        """``given`` maps a coordinate to f(t) = (value, rate, acceleration). Returns t, the coordinates and
+        the force on every coordinate that the given ones need."""
+        e = np.array(self.els)
+        ix, (h, ea, ei, ra) = e[:, :6].astype(int), e[:, 6:].T
+        n, x0 = len(self.x), np.array(self.x)
+        mass, load = np.zeros((n, n)), np.zeros(n)
+        for q, hh, r in zip(ix, h, ra):
+            for d in (0, 1):                               # between lumped and consistent: fourth order in the length
+                mass[np.ix_(q[[d, d + 3]], q[[d, d + 3]])] += r * hh / 12 * np.array([[5, 1], [1, 5]])
+            mass[q[[2, 5]], q[[2, 5]]] += r * hh ** 3 / 1e4             # keeps the turning coordinates regular
+            load[q[[1, 4]]] -= r * hh / 2 * gravity
+        for d, m in self.extra.items():
+            mass[d, d] += m
+        fixed = np.array(sorted(self.given))
+        free = np.setdiff1d(np.arange(n), fixed)
+        c = np.zeros((len(e), 3, 3))
+        c[:, 0, 0], c[:, 1, 1], c[:, 2, 2], c[:, 1, 2], c[:, 2, 1] = ea / h, 4 * ei / h, 4 * ei / h, 2 * ei / h, 2 * ei / h
+        lay = np.zeros(len(e))                             # the elements' angles, followed past half a turn
+        dx = x0[ix]
+        lay0 = np.arctan2(dx[:, 4] - dx[:, 1], dx[:, 3] - dx[:, 0])
+
+        def inner(u, v, gain):
+            nonlocal lay
+            q = u[ix]
+            ex, ey = q[:, 3] - q[:, 0], q[:, 4] - q[:, 1]
+            size = np.hypot(ex, ey)
+            ang = np.arctan2(ey, ex)
+            ang = ang + 2 * np.pi * np.round((lay0 + lay - ang) / (2 * np.pi))
+            lay = ang - lay0
+            cs, sn, o = ex / size, ey / size, np.zeros(len(ex))
+            r = np.stack([-cs, -sn, o, cs, sn, o], 1)
+            z = np.stack([sn, -cs, o, -sn, cs, o], 1)
+            b = np.stack([r, -z / size[:, None] + np.eye(6)[2], -z / size[:, None] + np.eye(6)[5]], 1)
+            strain = np.stack([size - h, q[:, 2] - ang, q[:, 5] - ang], 1)
+            rate = np.einsum("eij,ej->ei", b, v[ix])
+            s = np.einsum("eij,ej->ei", c, strain + beta * rate)
+            f = np.zeros(n)
+            np.add.at(f, ix, np.einsum("eij,ei->ej", b, s))
+            k = np.einsum("eki,ekl,elj->eij", b, c, b) * (1 + beta * gain)
+            k += (s[:, 0] / size)[:, None, None] * np.einsum("ei,ej->eij", z, z)
+            k += ((s[:, 1] + s[:, 2]) / size ** 2)[:, None, None] * (np.einsum("ei,ej->eij", r, z) + np.einsum("ei,ej->eij", z, r))
+            kk = np.zeros((n, n))
+            np.add.at(kk, (ix[:, :, None], ix[:, None, :]), k)
+            return f, kk, np.einsum("eij,ej->ei", c, strain)
+        dt = t_end / steps
+        u, v, a = x0.copy(), np.zeros(n), np.zeros(n)
+        f, _, s = inner(u, v, 0)
+        a[free] = np.linalg.solve(mass[np.ix_(free, free)], (load - f)[free])
+        out, need, inside = [u.copy()], [(mass @ a + f - load)], [s]
+        for k in range(1, steps + 1):
+            up, vp = u + dt * v + dt * dt / 4 * a, v + dt / 2 * a
+            a = a.copy()
+            for d in fixed:
+                g = self.given[d](k * dt)
+                up[d], vp[d], a[d] = g[0] - dt * dt / 4 * g[2], g[1] - dt / 2 * g[2], g[2]
+            for _ in range(30):
+                u, v = up + dt * dt / 4 * a, vp + dt / 2 * a
+                f, kk, s = inner(u, v, 2 / dt)
+                miss = mass @ a + f - load
+                step = np.linalg.solve((mass + dt * dt / 4 * kk)[np.ix_(free, free)], -miss[free])
+                a[free] += step
+                if np.abs(step).max() * dt * dt < 1e-10:
+                    break
+            u, v = up + dt * dt / 4 * a, vp + dt / 2 * a
+            f, _, s = inner(u, v, 0)
+            out.append(u.copy())
+            need.append(mass @ a + f - load)
+            inside.append(s)
+        return np.linspace(0, t_end, steps + 1), np.array(out), np.array(need), np.array(inside)
+
+
+def ramp(w, t0):
+    """Speed eased from 0 to ``w`` over ``t0`` as the tools' smooth table does: 3 s^2 - 2 s^3. (angle, rate, acceleration)."""
+    def f(t):
+        s = min(t / t0, 1.0)
+        return w * t0 * (s ** 3 - s ** 4 / 2) + w * max(t - t0, 0.0), w * (3 * s * s - 2 * s ** 3), w * 6 * (s - s * s) / t0
+    return f
+
+
+def joint_of(ground, crank, coupler, rocker, angle):
+    """The coupler-rocker pin of a rigid four-bar, and nothing else: circles about the two pins, upper branch."""
+    p = crank * np.array([math.cos(angle), math.sin(angle)])
+    d = np.array([ground, 0.0]) - p
+    size = float(np.linalg.norm(d))
+    x = (coupler ** 2 - rocker ** 2 + size ** 2) / (2 * size)
+    return p + d / size * x + np.array([-d[1], d[0]]) / size * math.sqrt(coupler ** 2 - x * x)
+
+
+def fourbar(ground, crank, coupler, rocker, width, depth, w, t0, t_end, e=70e9, rho=2700.0, beta=0.0, n=10, steps=2000):
+    """All three links flexible, the crank driven from rest to ``w`` over ``t0``. Returns t, how far the
+    coupler-rocker pin strays from the rigid one, the crank torque, and the peak stress of each link."""
+    law = ramp(w, t0)
+    m, sec = Planar(), (e * width * depth, e * width * depth ** 3 / 12, rho * width * depth)
+    c = joint_of(ground, crank, coupler, rocker, 0.0)
+    one = m.beam([0, 0], [crank, 0], *sec, n)
+    two = m.beam([crank, 0], c, *sec, 2 * n, start=one[-1][:2])
+    three = m.beam([ground, 0], c, *sec, 2 * n, end=two[-1][:2])
+    m.given = {one[0][0]: lambda t: (0, 0, 0), one[0][1]: lambda t: (0, 0, 0), one[0][2]: law,
+               three[0][0]: lambda t: (ground, 0, 0), three[0][1]: lambda t: (0, 0, 0)}
+    t, u, need, s = m.run(t_end, steps, beta)
+    rigid = np.array([joint_of(ground, crank, coupler, rocker, law(x)[0]) for x in t])
+    stray = np.linalg.norm(u[:, list(two[-1][:2])] - rigid, axis=1)
+    fibre = np.abs(s[:, :, 0]) / (width * depth) + np.abs(s[:, :, 1:]).max(axis=2) * 6 / (width * depth ** 2)
+    cut = np.cumsum([0, n, 2 * n, 2 * n])
+    return t, stray, need[:, one[0][2]], [fibre[:, a:b].max(axis=1) for a, b in zip(cut, cut[1:])]
+
+
+if __name__ == "__main__":
+    for n, steps in ((6, 1000), (10, 2000), (16, 4000)):
+        t, stray, torque, stress = fourbar(0.3, 0.1, 0.28, 0.25, 0.02, 0.004, 20 * math.pi, 0.1, 0.3, n=n, steps=steps)
+        print("four-bar", n, steps, "stray mm", 1e3 * stray.max(), "torque", np.abs(torque).max(), "stress MPa", [s.max() / 1e6 for s in stress])
