@@ -16,7 +16,7 @@ import numpy as np
 G = 9.81
 
 
-def turning_beam(length, ei, rho_a, law, t_end, beta=0.0, modes=4, points=2001):
+def turning_beam(length, ei, rho_a, law, t_end, beta=0.0, modes=4, points=2001, tip_mass=0.0):
     """``law(t)`` = (rate, acceleration) at the root, in the plane of bending. Returns t, how far the tip is
     ahead of the rigid beam (negative: behind), and the bending moment at the root."""
     from scipy.integrate import solve_ivp
@@ -26,10 +26,10 @@ def turning_beam(length, ei, rho_a, law, t_end, beta=0.0, modes=4, points=2001):
     k = np.arange(2, modes + 5)[:, None]                     # powers of x / length, then the cantilever's modes of them
     p, dp, ddp = x ** k, k * x ** (k - 1) / length, k * (k - 1) * x ** (k - 2) / length ** 2
     w = w * length
-    lam, z = eigh(ei * (ddp * w) @ ddp.T, rho_a * (p * w) @ p.T)
+    lam, z = eigh(ei * (ddp * w) @ ddp.T, rho_a * (p * w) @ p.T + tip_mass)
     lam, z = lam[:modes], z[:, :modes]
-    pull = z.T @ ((dp * w * rho_a * length ** 2 * (1 - x ** 2) / 2) @ dp.T) @ z
-    f = z.T @ (rho_a * length * (p * w) @ x)
+    pull = z.T @ ((dp * w * (rho_a * length ** 2 * (1 - x ** 2) / 2 + tip_mass * length)) @ dp.T) @ z
+    f = z.T @ (rho_a * length * (p * w) @ x + tip_mass * length)
 
     def jac(t, y):
         return np.block([[np.zeros((modes, modes)), np.eye(modes)],
@@ -218,7 +218,44 @@ def fourbar(ground, crank, coupler, rocker, width, depth, w, t0, t_end, e=70e9, 
     return t, stray, need[:, one[0][2]], [fibre[:, a:b].max(axis=1) for a, b in zip(cut, cut[1:])]
 
 
+def tip_mass_hz(length, ei, rho_a, mass):
+    """First natural frequency of a cantilever with a point mass on its end: the exact frequency equation."""
+    from scipy.optimize import brentq
+    k = mass / (rho_a * length)
+    x = brentq(lambda b: 1 + math.cos(b) * math.cosh(b) + k * b * (math.cos(b) * math.sinh(b) - math.sin(b) * math.cosh(b)), 0.05, 1.8751041)
+    return x * x / (2 * math.pi) * math.sqrt(ei / rho_a) / length ** 2
+
+
+def eased(angle, t_move):
+    """A smooth table from rest to rest is one cubic: (rate, acceleration)."""
+    def f(t):
+        s = min(t / t_move, 1.0)
+        return 6 * angle / t_move * (s - s * s), 6 * angle / t_move ** 2 * (1 - 2 * s) if t < t_move else 0.0
+    return f
+
+
+def bench():
+    """The numbers tests/solver_bench/mbd.py quotes, for the default 1 % damping of the lowest frequency."""
+    def beta(hz):
+        return 2 * 0.01 / (2 * math.pi * hz)
+    # 800 mm of 30 x 30 x 2 aluminium tube with 1 kg on its end, a quarter turn in 0.425 s: 7 cycles, so that the
+    # ringing of the stop adds to that of the start. (Half a cycle off, they nearly cancel and 0.2 % of frequency is 10 %.)
+    ei, ra = 68.9e9 * (0.03 ** 4 - 0.026 ** 4) / 12, 2700 * (0.03 ** 2 - 0.026 ** 2)
+    ei /= 1 + 3 * ei / (68.9e9 / 2.66 * 2 * 0.002 * 0.03 * 5 / 6 * 0.8 ** 2)            # the tube's two webs in shear
+    hz = tip_mass_hz(0.8, ei, ra, 1.0)
+    t, tip, root = turning_beam(0.8, ei, ra, eased(math.pi / 2, 0.425), 1.2, beta(hz), tip_mass=1.0)
+    sag = G * (ra * 0.8 ** 4 / 8 + 0.8 ** 3 / 3) / ei
+    print(f"arm: {hz:.3f} Hz, tip {1e3 * math.hypot(abs(tip).max(), sag):.4f} mm, left ringing {1e3 * abs(tip[t >= 0.425]).max():.4f} mm, "
+          f"root moment {abs(root).max():.3f} N*m")
+    print(f"flat bar with a tip mass: {tip_mass_hz(0.3, 200e9 * 0.02 * 0.003 ** 3 / 12, 7850 * 6e-5, 0.15):.3f} Hz")
+    e, w, depth = 68.9e9, 100 * math.pi, 0.004
+    hz = math.pi / 2 * math.sqrt(e * depth ** 2 / 12 / 2700) / 0.16 ** 2
+    _, bend, stress = conrod(0.03, 0.16, 0.012, depth, w, 0.1, e, 2700.0, 0.08, beta(hz))
+    print(f"conrod: stress {stress.max() / 1e6:.3f} MPa, bend {1e3 * bend.max():.4f} mm")
+    for n, steps in ((6, 2000), (10, 3000)):
+        _, stray, torque, stress = fourbar(0.32, 0.09, 0.29, 0.25, 0.02, 0.004, 20 * math.pi, 0.1, 0.16, 68.9e9, 2700.0, n=n, steps=steps)
+        print(f"four-bar, {n} elements: stray {1e3 * stray.max():.4f} mm, torque {abs(torque).max():.4f} N*m, undamped, crank {stress[0].max() / 1e6:.3f} MPa")
+
+
 if __name__ == "__main__":
-    for n, steps in ((6, 1000), (10, 2000), (16, 4000)):
-        t, stray, torque, stress = fourbar(0.3, 0.1, 0.28, 0.25, 0.02, 0.004, 20 * math.pi, 0.1, 0.3, n=n, steps=steps)
-        print("four-bar", n, steps, "stray mm", 1e3 * stray.max(), "torque", np.abs(torque).max(), "stress MPa", [s.max() / 1e6 for s in stress])
+    bench()

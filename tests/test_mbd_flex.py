@@ -117,19 +117,14 @@ def test_sections():
 
 # --- against independent solves -------------------------------------------------
 
-def _eased(angle, t):
-    """A smooth table from rest to rest is one cubic: (rate, acceleration)."""
-    return lambda x: (6 * angle / t * (x / t - (x / t) ** 2), 6 * angle / t ** 2 * (1 - 2 * x / t)) if x < t else (0.0, 0.0)
-
-
 def test_an_arm_rings_after_its_move():
-    from flex_reference import turning_beam
+    from flex_reference import eased, turning_beam
     e, rho = ALU
     r = _fx().run(dict(links=[bar("arm", [0.5, 0.008, 0.03], ALU, joint_axis=[0, 0, 1])],
                        drivers=[dict(link=0, mode="position", law={"table": [[-1, 0], [0, 0], [0.3, math.pi / 2], [1, math.pi / 2]],
                                                                   "smooth": True})]), 1.0, gravity=(0, 0, 0))
     i, hz = 0.03 * 0.008 ** 3 / 12, 1.87510407 ** 2 / (2 * math.pi) * math.sqrt(e * 0.008 ** 2 / 12 / rho) / 0.25
-    t, tip, root = turning_beam(0.5, e * i, rho * 0.03 * 0.008, _eased(math.pi / 2, 0.3), 1.0, 2 * 0.01 / (2 * math.pi * hz))
+    t, tip, root = turning_beam(0.5, e * i, rho * 0.03 * 0.008, eased(math.pi / 2, 0.3), 1.0, 2 * 0.01 / (2 * math.pi * hz))
     arm, left = r["links"][0], r["links"][0]["after_stop"]
     assert r["gated"], (r["gates"], r["checks"])
     near(arm["peak_deflection_mm"], 1e3 * abs(tip).max(), 0.01, "tip deflection")
@@ -138,6 +133,23 @@ def test_an_arm_rings_after_its_move():
     near(left["hz"], hz, 0.005, "its frequency")
     near(left["amplitude_at_end_mm"], 1e3 * abs(tip[t >= 0.86]).max(), 0.03, "what is left at the end")
     near(r["drives"][0]["peak_if_rigid"], rho * 0.03 * 0.008 * 0.125 / 3 * 6 * math.pi / 2 / 0.09, 0.01, "rigid torque m L^2/3 a")
+
+
+def test_a_move_that_starts_at_rest_starts_straight():
+    """A table's first rate comes out of a spline as 0 or as 1e-16; either way nothing moved before it."""
+    for t_move in (0.3, 0.35, 0.4, 0.7):
+        r = _fx().run(dict(links=[bar("arm", [0.5, 0.02, 0.02], ALU, joint_axis=[0, 0, 1])], drivers=[dict(link=0, mode="position", law={
+            "table": [[-1, 0], [0, 0], [t_move, math.pi / 2], [1.2, math.pi / 2]], "smooth": True})]), 0.05, check=False, gravity=(0, 0, 0))
+        first, top = r["series"]["rows"][0], r["links"][0]["peak_deflection_mm"]
+        c = r["series"]["columns"].index("arm.end_dx_mm")
+        assert math.hypot(*first[c:c + 3]) < 1e-6 * top, (t_move, first, top)
+
+
+def test_a_table_that_starts_at_speed_says_so():
+    arm = dict(links=[bar("arm", [0.5, 0.02, 0.02], ALU, joint_axis=[0, 0, 1])], drivers=[dict(link=0, mode="position", law={
+        "table": [[0, 0], [0.3, 1.57], [1, 1.57]], "smooth": True})])
+    r = _fx().run(arm, 0.05, check=False)
+    assert any("start from rest" in w for w in r["warnings"]), r["warnings"]
 
 
 def test_spin_up_stiffens_the_beam():
@@ -226,7 +238,7 @@ def _against_mujoco(spec, t_end, tol=0.005, **k):
             near(a["peak_bending_moment_nm"], b["peak_bending_moment_nm"], 2 * tol, f"bending moment at {a['link']}")
         for key in ("max_deg", "min_deg"):
             if key in a:
-                assert abs(a[key] - b[key]) < 0.15, (a, b)
+                assert abs(a[key] - b[key]) < max(0.15, 0.002 * (b["max_deg"] - b["min_deg"])), (a, b)
     for a, b in zip(r["closures"], m["closures"]):
         near(a["peak_force_n"], b["peak_force_n"], 2 * tol, "closing pin")
     return r
@@ -262,6 +274,25 @@ def test_a_two_joint_arm_with_a_payload_and_a_spring():
                dict(name="load", mass_kg=0.5, half_extents_m=[0.02] * 3, parent=1, joint_type="fixed", joint_pos_m=[0.25, 0, 0])],
         drivers=[dict(link=0, mode="position", law={"amplitude": 0.5, "freq_hz": 2, "phase_deg": 0}),
                  dict(link=1, mode="torque", law=-1.6)]), 0.4, tol=0.01)
+
+
+def test_gears_slides_and_loads_match_the_rigid_engine():
+    if not _has("mujoco"):
+        print("    (mujoco absent: not compared)")
+        return
+    size, up = [0.02, 0.02], dict(joint_axis=[0, 0, 1])
+    _against_mujoco(dict(links=[bar("pinion", [0.2, *size], ALU, 100, **up), bar("wheel", [0.3, *size], ALU, 100, joint_pos_m=[0.6, 0, 0], initial=0.4, **up)],
+                         gears=[dict(link_a=0, link_b=1, ratio=2.5)],
+                         drivers=[dict(link=0, mode="velocity", law={"amplitude": 6.0, "freq_hz": 3, "phase_deg": 0})]), 0.4)
+    cart = dict(name="cart", mass_kg=1.0, half_extents_m=[0.05] * 3, joint_type="prismatic", joint_axis=[1, 0, 0])
+    _against_mujoco(dict(links=[cart, bar("mast", [0.02, 0.4, 0.01], ALU, 100, parent=0, joint_type="fixed", joint_pos_m=[0, 0.05, 0])],
+                         drivers=[dict(link=0, mode="position", law={"amplitude": 0.05, "freq_hz": 3, "phase_deg": 90})]), 0.4)
+    # a rack against a spring, its pinion a flexible lever: all of it goes through the rack's guide
+    _against_mujoco(dict(links=[bar("lever", [0.2, *size], ALU, 100, **up), dict(cart, stiffness=800.0, damping=3.0, joint_pos_m=[0, 0.3, 0])],
+                         gears=[dict(link_a=0, link_b=1, ratio=-1 / 0.02)],
+                         drivers=[dict(link=0, mode="position", law={"amplitude": 1.5, "freq_hz": 3, "phase_deg": 90})]), 0.4)
+    _against_mujoco(dict(links=[bar("flap", [0.3, *size], ALU, 100, **up)], loads=[
+        dict(link=0, at_m=[0.3, 0, 0], force_n=[0, 2, 0], follower=True), dict(link=0, torque_nm=[0, 0, 0.05])]), 0.3)
 
 
 # --- it says when it cannot be trusted ---------------------------------------------

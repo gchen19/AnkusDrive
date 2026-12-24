@@ -61,7 +61,7 @@ AnkusDrive now runs the equation solver on one thread.
 
 | Family | Verdict on the solver | Main repairs | Still weak |
 |---|---|---|---|
-| Mechanisms | **Replaced** PyBullet with MuJoCo | Closed loops, CAD inertia, springs, stops, friction, gears, contact, reactions; gates on loop closure, energy and time step | No flexible links. A planet gear on a moving carrier needs a workaround. The force of hitting a stop depends on the time step |
+| Mechanisms | **Replaced** PyBullet with MuJoCo | Closed loops, CAD inertia, springs, stops, friction, gears, contact, reactions; gates on loop closure, energy and time step. Exudyn beside it for links that bend | Flexible links are uniform beams: no CAD parts, contact, stops, dry friction or whirling. A planet gear on a moving carrier needs a workaround. The force of hitting a stop depends on the time step |
 | Impact | Own elastic solver first, CalculiX for plastic | Seconds instead of minutes; follows the part until it leaves the floor | Thin plates landing flat: contact time 23 to 55 % long (it warns). No fracture, no crash |
 | Manufacturability | Own geometry checks | One ray caster for walls, undercuts and tool reach; rules per process; additive screen; flat patterns keep their holes | Works face by face. No feature recognition, tool, fastener or service access, casting depth, or toolpath time |
 | Structural | Keep CalculiX | `fem_solve`, a study in one call with its convergence; buckling, thermal stress, prestress, contact, several bodies, reactions, principal stress | Bolt preload, tie, springs, bearing loads; harmonic sweep of a CAD part; angled composite plies |
@@ -79,7 +79,7 @@ documentation.
 | Need | Candidate | Licence | Verdict |
 |---|---|---|---|
 | Mechanisms, contact | [MuJoCo](https://pypi.org/project/mujoco/) | Apache-2.0 | **Adopted.** Tested. Wheels for Linux, macOS and Windows; PyBullet has none past Python 3.11 |
-| Flexible links, exact joints | [Exudyn](https://pypi.org/project/exudyn/) | BSD-like | **Next to add.** Tested: slider-crank torque within 0.1 % at a 1 ms step, where PyBullet was 4 % off |
+| Flexible links, exact joints | [Exudyn](https://pypi.org/project/exudyn/) | BSD-like | **Adopted** for links that bend. Tested: slider-crank torque within 0.1 % at a 1 ms step, where PyBullet was 4 % off |
 | Joints, contact and flexible bodies in one | [Project Chrono](https://anaconda.org/conda-forge/pychrono) | BSD-3 | Tested, accurate. Conda only, and several of its solver settings fail silently |
 | Motion of FreeCAD assemblies | Ondsel, inside FreeCAD | LGPL | Worth a trial: runs headless and needs no retyped joints. Gives motion, not forces |
 | Crash, fracture | OpenRadioss | AGPL-3 | Wait. Reported closed in October 2026; the OpenCourant fork is months old |
@@ -136,7 +136,7 @@ How far to trust it:
 ## What to do next
 
 1. **Structural:** bolt preload, bearing loads and springs. They come up in most real assemblies.
-2. **Mechanisms:** Exudyn for flexible links, beside MuJoCo.
+2. **Mechanisms:** flexible CAD parts, reduced to their low modes, and stops and contact with flexible links.
 3. **Manufacturability:** tool, fastener and service access. Try quiddity for the features first.
 4. **EM:** NGSolve for resonances and for magnetostatics with saturation and force.
 5. **Panel:** harder tasks, more trials, and a weaker model, which may gain more from checked tools.

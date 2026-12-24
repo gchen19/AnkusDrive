@@ -440,14 +440,14 @@ class _Model:
     """The assembled mechanism in Exudyn. ``bend`` False makes every link rigid: the same
     joints, drives and loads, for the motion the flexible one is compared with."""
 
-    def __init__(self, spec, tree, speeds, gravity, elements, bend=True, loss=0.0, hold=()):
+    def __init__(self, spec, tree, speeds, gravity, elements, bend=True, loss=0.0, hold=(), whole=None):
         import exudyn.itemInterface as eii
         self.exu, self.eii = _exudyn(), eii
         self.spec, self.tree, self.links, self.loss = spec, tree, spec["links"], loss
         self.gravity, self.bend = np.array(gravity, float), bend
         self.sc = self.exu.SystemContainer()
         self.mbs = self.sc.AddSystem()
-        self.resting = False
+        self.resting, self.whole = False, whole           # the length of the run
         self.frozen = True                                # the drives stand at t = 0 for the static start
         self.speeds = speeds
         self.flexible = {i for i, lk in enumerate(self.links) if lk.get("flex")}
@@ -626,7 +626,7 @@ class _Model:
 
     def _forces(self):
         eii, mbs, t = self.eii, self.mbs, self.tree
-        self.drives = []
+        self.drives, self.gears = [], []
         for dr in self.spec.get("drivers") or []:
             i = dr["link"]
             coord = self.joint[i]["coord"]
@@ -643,8 +643,8 @@ class _Model:
         for g in self.spec.get("gears") or []:
             a, b, r = int(g["link_a"]), int(g["link_b"]), float(g["ratio"])
             # factor1 * q_b - q_a = offset
-            mbs.AddObject(eii.ObjectConnectorCoordinate(markerNumbers=[self.joint[a]["coord"], self.joint[b]["coord"]],
-                                                        factor1=-r, offset=-r * t.q[b] - t.q[a]))
+            self.gears.append((a, b, r, mbs.AddObject(eii.ObjectConnectorCoordinate(
+                markerNumbers=[self.joint[a]["coord"], self.joint[b]["coord"]], factor1=-r, offset=-r * t.q[b] - t.q[a]))))
         self.springs = []
         for s in self.spec.get("springs") or []:
             ms = [self.marker(int(s[f"link_{e}"]), t.point(int(s[f"link_{e}"]), s[f"at_{e}_m"])) for e in "ab"]
@@ -676,7 +676,7 @@ class _Model:
             return 0.0 if order else dr["f"](0.0)[0]
         if not self.stepping:                   # differenced around t = 0 for the first accelerations
             y, v, a = dr["steps"][2]
-            if self.resting and v == 0 and isinstance(dr["law"], dict) and "table" in dr["law"]:
+            if self.resting and abs(v) <= 1e-6 * dr["top"] and isinstance(dr["law"], dict) and "table" in dr["law"]:
                 a = 0.0                             # a table that leaves rest at t = 0: nothing moved before it
             return v + a * t if order else y + v * t + a * t * t / 2
         n = int(round(t / self.dt))
@@ -711,6 +711,8 @@ class _Model:
         for k, d in enumerate(self.drives):
             if d["mode"] != "torque":
                 add(("drive", k), eii.SensorObject, V.Force, objectNumber=d["item"])
+        for k, g in enumerate(self.gears):
+            add(("gear", k), eii.SensorObject, V.Force, objectNumber=g[3])
         for k, s in enumerate(self.springs):
             add(("spring", k), eii.SensorObject, V.Force, objectNumber=s)
             add(("stretch", k), eii.SensorObject, V.Distance, objectNumber=s)
@@ -805,6 +807,7 @@ class _Model:
         for dr in self.drives:
             if dr["mode"] != "torque":
                 dr["steps"] = _as_stepped(dr["f"], n, self.dt)
+                dr["top"] = dr.get("top") or max(abs(dr["f"](x)[1]) for x in np.linspace(0, self.whole or duration, 400))
         self.frozen = self.stepping = False
 
         def begun(mbs, t):
@@ -984,6 +987,18 @@ def _drive_load(model, k, t, d):
     return -d[("drive", k)][:, 0]
 
 
+def _along_slide(model, i, t, d):
+    """Force on link i along its slide from its drive, spring, damper and gears: carried by the joint, as in mbd_mujoco."""
+    lk = model.links[i]
+    f = -float(lk.get("stiffness", 0)) * (d[("q", i)][:, 0] - float(lk.get("spring_rest", 0))) - float(lk.get("damping", 0)) * d[("qd", i)][:, 0]
+    for k, dr in enumerate(model.drives):
+        if dr["link"] == i:
+            f = f + _drive_load(model, k, t, d)
+    for k, (a, b, r, _) in enumerate(model.gears):
+        f = f + d[("gear", k)][:, 0] * ((a == i) + r * (b == i))
+    return f
+
+
 def _peaks(model, t, d, twin, settle, since):
     """Everything the convergence check compares, and the raw series the report is made of."""
     keep = t >= settle - 1e-12
@@ -1145,6 +1160,14 @@ def run(spec: dict, duration_s: float = 1.0, dt_s: float | None = None, gravity=
     tree, names, links = at["tree"], at["names"], spec["links"]
     free = max(at["mobility"] - len(at["held"]), 0)
     warnings = list(_drive_stops(spec, names, duration_s))
+    for dr in spec.get("drivers") or []:
+        if dr["mode"] == "position" and isinstance(dr["law"], dict) and "table" in dr["law"] and abs(dr["law"]["table"][0][0]) < 1e-9:
+            f = make_law(dr["law"])
+            v, top = abs(f(0.0)[1]), max(abs(f(t)[1]) for t in np.linspace(0, duration_s, 400))
+            if v > 0.01 * top > 0:
+                warnings.append(f"The table of {names[dr['link']]} is already at {100 * v / top:.0f} % of its top speed at t = 0, and its links "
+                                "start as if they had long been moving. To start from rest, repeat the first row a moment earlier: "
+                                "[[-1, a], [0, a], ...]")
     still = [(np.zeros(3), np.zeros(3))] * len(links)
     first = _Model(spec, tree, still, gravity, 16, hold=at["hold"] if duration_s == 0 else ())
     try:
@@ -1161,7 +1184,7 @@ def run(spec: dict, duration_s: float = 1.0, dt_s: float | None = None, gravity=
     if duration_s == 0:
         return {**out, **_at_rest(first, names), "warnings": warnings}
     loss = 2 * damping_ratio / (2 * math.pi * hz) if hz else 0.0
-    flat = _Model(spec, tree, at["speeds"], gravity, 16, bend=False)
+    flat = _Model(spec, tree, at["speeds"], gravity, 16, bend=False, whole=duration_s)
     acc = flat.first_accelerations()
     twins, runs, stuck = {}, {}, {}
     since = quiet_after(spec, duration_s) if at["mobility"] <= len(at["held"]) else None
@@ -1343,7 +1366,10 @@ def _report(spec, at, r, twin, changes, energy, warnings, zeta, duration, settle
     for i, nm in enumerate(names):
         j = {"link": nm, "type": m.tree.kind[i]}
         if ("force", i) in d:
-            j["peak_reaction_n"] = round(float(np.linalg.norm(d[("force", i)][keep], axis=1).max()), 4)
+            push = np.linalg.norm(d[("force", i)], axis=1)
+            if m.tree.kind[i] == "prismatic":
+                push = np.hypot(push, _along_slide(m, i, t, d))
+            j["peak_reaction_n"] = round(float(push[keep].max()), 4)
             mom = d[("moment", i)][keep]
             j["peak_bending_moment_nm"] = round(float(np.linalg.norm(mom[:, :2] if rev[i] else mom, axis=1).max()), 6)
         if ("q", i) in d:

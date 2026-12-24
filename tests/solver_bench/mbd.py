@@ -197,6 +197,61 @@ def soft_pad(m):
     return {"peak_g": r["g_peak"], "force_n": r["peak_force_n"]}
 
 
+def flex_arm(m):
+    """A quarter turn in 0.425 s between rests, 1 kg on the end of an 800 mm tube."""
+    r = solve(m, "mechanism_flex_submit", duration_s=1.2, links=[
+        {"name": "arm", "box_mm": [800, 30, 30], "com_mm": [400, 0, 0], "joint_axis": [0, 0, 1], "material": "AL6061-T6",
+         "flexible": {"wall_mm": 2}},
+        {"name": "load", "box_mm": [20, 20, 20], "mass_g": 1000, "parent": 0, "joint_type": "fixed", "joint_at_mm": [800, 0, 0]}],
+        drivers=[{"link": 0, "angle_deg": [[-1, 0], [0, 0], [0.425, 90], [1.2, 90]]}])
+    arm = r["links"][0]
+    return {"tip_mm": arm["peak_deflection_mm"], "ringing_mm": arm["after_stop"]["amplitude_mm"], "hz": arm["after_stop"]["hz"]}
+
+
+def flex_modes(m):
+    r = solve(m, "mechanism_flex_submit", duration_s=0, links=[
+        {"name": "blade", "box_mm": [300, 20, 3], "com_mm": [150, 0, 0], "joint_type": "fixed", "density_g_cm3": 7.85,
+         "flexible": {"youngs_mpa": 200000}},
+        {"name": "tip", "box_mm": [2, 2, 2], "mass_g": 150, "parent": 0, "joint_type": "fixed", "joint_at_mm": [300, 0, 0]}])
+    return {"hz": r["natural_frequencies"][0]["hz"]}
+
+
+def flex_conrod(m):
+    r = solve(m, "mechanism_flex_submit", duration_s=0.08, drivers=[{"link": 0, "rate_dps": 18000}], links=[
+        bar("crank", 30, 200, -1, [0, 0, 0]),
+        {"name": "rod", "box_mm": [160, 12, 4], "com_mm": [80, 0, 0], "parent": 0, "joint_axis": [0, -1, 0], "joint_at_mm": [30, 0, 0],
+         "material": "AL6061-T6", "flexible": True},
+        {"name": "piston", "box_mm": [20, 20, 20], "mass_g": 100, "joint_type": "prismatic", "joint_axis": [1, 0, 0],
+         "joint_at_mm": [190, 0, 0]}],
+        loop_closures=[{"link_a": 1, "link_b": 2, "at_a_mm": [160, 0, 0], "at_b_mm": [0, 0, 0]}])
+    return {"stress_mpa": r["links"][0]["peak_stress_mpa"], "bend_mm": r["links"][0]["peak_deflection_mm"]}
+
+
+def flex_fourbar(m):
+    def link(name, length, at, start, parent=-1):
+        return {"name": name, "box_mm": [length, 20, 4], "com_mm": [length / 2, 0, 0], "parent": parent, "joint_axis": [0, -1, 0],
+                "joint_at_mm": at, "initial_deg": start, "material": "AL6061-T6", "flexible": True}
+    # the pose at crank angle 0: the triangle of the coupler, the rocker and 230 mm between their pins
+    a = math.degrees(math.acos((290 ** 2 + 230 ** 2 - 250 ** 2) / (2 * 290 * 230)))
+    b = 180 - math.degrees(math.acos((250 ** 2 + 230 ** 2 - 290 ** 2) / (2 * 250 * 230)))
+    r = solve(m, "mechanism_flex_submit", duration_s=0.16, damping_ratio=0, links=[
+        link("crank", 90, [0, 0, 0], 0), link("coupler", 290, [90, 0, 0], a, 0), link("rocker", 250, [320, 0, 0], b)],
+        loop_closures=[{"link_a": 1, "link_b": 2, "at_a_mm": [290, 0, 0], "at_b_mm": [250, 0, 0]}],
+        drivers=[{"link": 0, "rate_dps": {"table": [[-1, 0], [0, 0], [0.1, 3600], [0.16, 3600]], "smooth": True}}])
+    return {"stray_mm": r["links"][1]["end_departure_mm"], "torque_nm": peak_drive(r), "crank_mpa": r["links"][0]["peak_stress_mpa"]}
+
+
+def flex_stop(m):
+    return m.call("mechanism_flex_submit", links=[
+        {"name": "arm", "box_mm": [400, 10, 20], "com_mm": [200, 0, 0], "joint_axis": [0, 0, 1], "limits_deg": [0, 90],
+         "initial_rate_dps": 200, "material": "AL6061-T6", "flexible": True}])
+
+
+def flex_in_rigid(m):
+    return m.call("mechanism_simulate_submit", links=[
+        {"name": "arm", "box_mm": [400, 10, 20], "com_mm": [200, 0, 0], "material": "AL6061-T6", "flexible": True}])
+
+
 _K = 4 / 3 * 10e6 / (1 - 0.45 ** 2) * math.sqrt(0.02)
 _DEPTH = (1.25 * 4 / 3 * math.pi * 0.02 ** 3 * 1100 * 4 / _K) ** 0.4
 _C = math.sqrt(210e9 / 7850)
@@ -241,5 +296,24 @@ CASES = [
     dict(id="impact-soft-pad", problem="1 kg dropped 50 mm on a pad that gives 25 mm", run=soft_pad,
          want={"peak_g": [6, "1%"], "force_n": [6 * 9.80665, "1%"]}, reference="energy balance of a linear spring"),
 ]
+# from tests/flex_reference.py, which prints them: Ritz, sine modes and corotational beams, none of Exudyn
+FLEX = [
+    dict(id="flex-arm-move", problem="How far a tube arm with 1 kg on it bends in a quick quarter turn, and rings after", run=flex_arm,
+         want={"tip_mm": [7.386, "2%"], "ringing_mm": [6.570, "2%"], "hz": [16.40, "1%"]}, reference="Ritz solution of the turning beam, scipy"),
+    dict(id="flex-tip-mass", problem="Natural frequency of a steel blade with 150 g on its end", run=flex_modes,
+         want={"hz": [11.75, "1%"]}, reference="exact frequency equation of a cantilever with an end mass"),
+    dict(id="flex-conrod", problem="Stress in a 160 x 12 x 4 mm aluminium conrod at 3000 rpm", run=flex_conrod,
+         want={"stress_mpa": [23.37, "3%"], "bend_mm": [0.4298, "3%"]}, reference="sine modes about the moving chord, scipy"),
+    dict(id="flex-fourbar", problem="How far a four-bar of 4 mm aluminium strays from its rigid path when run up to 600 rpm",
+         run=flex_fourbar, want={"stray_mm": [0.979, "3%"], "torque_nm": [2.520, "3%"], "crank_mpa": [47.69, "3%"]},
+         reference="corotational finite elements, Newmark in time"),
+    dict(id="flex-angle-stop", problem="A flexible arm running into an angle stop", run=flex_stop, want="refuse",
+         reference="stops are not simulated with flexible links"),
+    dict(id="flex-asked-of-rigid", problem="A flexible link given to the rigid-body tool", run=flex_in_rigid, want="refuse",
+         reference="its links do not bend"),
+]
 for c in CASES:
     c.update(family="mbd", needs=[])
+for c in FLEX:
+    c.update(family="mbd", needs=["exudyn"])
+CASES += FLEX

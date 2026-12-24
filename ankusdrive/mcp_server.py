@@ -6107,7 +6107,8 @@ def mechanism_flex_submit(
     'fixed'. Other links stay rigid, and may be CAD handles.
 
     `duration_s` 0 returns only natural_frequencies and the static bend in the first pose, drives
-    held. For a move, repeat the last row of the drive table and run on past it: that gives after_stop.
+    held. For a move from rest to rest, angle_deg [[-1, 0], [0, 0], [0.3, 90], [1, 90]]: the first and last rows
+    twice, and running on past the stop gives after_stop.
     For steady running, `settle_s` leaves the first swings out of the peaks. `damping_ratio` is that
     of the lowest frequency (default 1 %; bolted machines 1 to 3 %) and decides how long it rings.
     Links start already bent by gravity, by loads on at t = 0 and by the motion's own inertia:

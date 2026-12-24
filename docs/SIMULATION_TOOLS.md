@@ -446,7 +446,8 @@ Each family lists: the agent question it answers · backend · new-dependency we
 ### 8. Multibody dynamics / kinematics
 
 - **Answers:** "Does the linkage reach? Does it collide *through its motion*, not just at rest?"
-- **Backend:** MuJoCo (Apache-2.0 wheel, the `mbd` extra). **Weight: medium.**
+- **Backend:** MuJoCo (Apache-2.0 wheel, the `mbd` extra) for rigid links; Exudyn (BSD-3 terms
+  under its own licence name, the `mbd_flex` extra) where links bend. **Weight: medium.**
 - **Signatures:**
   ```
   mechanism_kinematics(...)                     # closed-form planar, synchronous
@@ -470,7 +471,16 @@ Each family lists: the agent question it answers · backend · new-dependency we
   `analysis/kinematics.py`, `tests/test_kinematics.py`) and `mechanism_simulate_submit`
   (`analysis/mbd_mujoco.py`). `tests/test_mbd.py` holds the dynamics to exact mechanics:
   slider-crank crank torque within 0.1 % of the Lagrangian, pendulum pin reaction 2.5 mg.
-- **Not in it:** flexible links, lubricated or rolling-element bearing models, and stress
+- **Links that bend: `mechanism_flex_submit`.** The same links, joints, drives, closures, gears,
+  springs and loads; `flexible` on a link makes it a uniform, geometrically exact beam
+  (`analysis/mbd_exudyn.py`). It returns peak stress and deflection, how far the motion strays
+  from a rigid run of the same mechanism, what rings on after a stop, and natural frequencies in
+  the first pose (`duration_s` 0 gives those alone). Each answer is repeated with half the
+  elements and twice the step; energy, loop closure, strain and slenderness are gates too.
+  `tests/test_mbd_flex.py` holds it to beam theory, to three independent solves
+  (`tests/flex_reference.py`) and, with stiff links, to MuJoCo.
+- **Not in it:** flexible CAD parts, contact, stops, dry friction or a floating base with
+  flexible links; whirling; stress at holes, fillets and lugs; lubricated or rolling-element bearing models, and stress
   from an impact (contact there is a rigid-body penalty; use `impact_dynamics_submit`).
 
 ### 9. Design for X (DfX)
