@@ -162,7 +162,8 @@ def run_family(cases):
         out = []
         for c in cases:
             missing = [n for n in c.get("needs", []) if n not in ready]
-            r = ({"id": c["id"], "family": c["family"], "verdict": "skipped", "got": f"no {', '.join(missing)}", "want": c["want"], "wall_s": 0}
+            r = ({"id": c["id"], "family": c["family"], "verdict": "skipped", "got": f"no {', '.join(missing)}", "want": c["want"], "wall_s": 0,
+                  "excluded": set(missing) <= excluded()}
                  if missing else run_case(m, c))
             print(f"{r['verdict']:9s} {r['wall_s']:6.1f}s {r['family']}/{r['id']}" + ("" if r["verdict"] == "right" else f"  got {r['got']}  want {r['want']}"), flush=True)
             out.append(r)
@@ -171,6 +172,14 @@ def run_family(cases):
         return out
     finally:
         m.close()
+
+
+def excluded():
+    """Solvers the heavy image says its platform cannot have: "name<TAB>reason" per line."""
+    path = os.environ.get("ANKUSDRIVE_HEAVY_EXCLUSIONS")
+    if not path or not Path(path).is_file():
+        return set()
+    return {line.split("\t")[0].strip() for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()}
 
 
 def tally(rows):
@@ -203,7 +212,8 @@ def main():
     if o.json:
         Path(o.json).write_text(json.dumps(rows, indent=1), encoding="utf-8")
     print(tally(rows))
-    return int(any(r["verdict"] in ("WRONG", "no answer", *(["skipped"] if o.no_skips else [])) for r in rows))
+    return int(any(r["verdict"] in ("WRONG", "no answer") or (o.no_skips and r["verdict"] == "skipped" and not r["excluded"])
+                   for r in rows))
 
 
 if __name__ == "__main__":

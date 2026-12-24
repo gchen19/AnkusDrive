@@ -403,7 +403,6 @@ def run(spec: dict) -> dict:
     import ngsolve as ng
     ng.SetNumThreads(_geo.threads())
     shape = _geo.load(spec["brep"], spec["solids"])
-    tol = spec["tolerance"]
     base = {}
     coils = {b["name"] for b in spec["bodies"] if b["kind"] == "coil"}
     for s in shape.solids:              # a coil is as smooth as the air round it: larger elements do
@@ -436,22 +435,22 @@ def run(spec: dict) -> dict:
     if first is None:
         raise ValueError(f"the coarsest mesh already needs {info['dof']} unknowns; give a larger mesh_mm or leave out "
                          "thin solids and small features that carry no flux")
-    history, now, changes = [info], first, None
+    history, now, out = [info], first, None
     for _level in range(3):             # each mesh is finer where the one before did badly
         mesher.focus += [q for q in poor if math.dist(q[0], spec["center"]) < r1]
         mesh, f, form = mesher.mesh(order + 1, 1.1 * f, history[-1]["elements"], r1)
         nxt, info = solve(r1, mesh, f, form)
         if nxt is None:
             break
-        changes = _compare(now, nxt)
-        now, last = nxt, now
         history.append(info)
-        if max(changes.values(), default=0.0) <= tol:
+        out = _report(spec, nxt, now, _compare(now, nxt), _compare(wide, nxt), _compare(first, nxt), history, info_w)
+        now = nxt
+        if all(g["pass"] for g in out["gates"].values()):
             break
-    if changes is None:
+    if out is None:
         raise ValueError(f"a second, finer mesh needs {info['dof']} unknowns, more than {_MAX_DOF}: nothing would check "
                          "the answer. Give a larger mesh_mm or leave out thin solids and small features")
-    return _report(spec, now, last, changes, _compare(wide, now), _compare(first, now), history, info_w)
+    return out
 
 
 def _report(spec, now, last, changes, boundary, coarse, history, info_w):
@@ -503,7 +502,7 @@ def _report(spec, now, last, changes, boundary, coarse, history, info_w):
             coils[b["name"]] = {"ampere_turns": b["turns"] * b["current_a"], **c,
                                 "current_density_a_mm2": b["turns"] * b["current_a"] / c["copper_area_mm2"],
                                 "inductance_h": now["inductance_h"][b["name"]]}
-    out = {"forces": forces, "coils": coils, "bodies": now["bodies"], "gates": gates, "meshes": history,
+    out = {"forces": forces, "coils": coils, "bodies": now["bodies"], "gates": gates, "meshes": list(history),
            "change_pct": {k: 100 * v for k, v in changes.items()}}
     out["notes"] = _material_notes(spec, now)
     if "energy_j" in now:

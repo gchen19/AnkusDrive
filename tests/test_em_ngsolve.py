@@ -1,10 +1,11 @@
 """Cavity resonances and nonlinear magnetostatics on CAD solids (NGSolve), through the worker.
 
 References are exact formulas written beside each case, never the tool. The B-H curves and the
-tools' argument checks run everywhere FreeCAD does; the solves SKIP without the ``em`` extra.
+tools' argument checks run everywhere FreeCAD does; the solves need the ``em`` extra and
+RUN_HEAVY_SOLVES=1, else they SKIP.
 More problems, with published values, are in tests/solver_bench/thermal_em.py.
 
-Run:  .venv/bin/python3 tests/test_em_ngsolve.py   (needs FreeCAD)
+Run:  RUN_HEAVY_SOLVES=1 .venv/bin/python3 tests/test_em_ngsolve.py   (needs FreeCAD)
 """
 import math
 import sys
@@ -16,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from ankusdrive import Worker, WorkerError, solvers  # noqa: E402
-from heavy_solve import scaled_timeout  # noqa: E402
+from heavy_solve import RUN_HEAVY_SOLVES, scaled_timeout  # noqa: E402
 
 MU0 = 4e-7 * math.pi
 C0 = 299792458.0
@@ -28,6 +29,8 @@ class Skip(Exception):
 
 
 def _need():
+    if not RUN_HEAVY_SOLVES:
+        raise Skip("live solves are gated off; set RUN_HEAVY_SOLVES=1")
     if not solvers.is_available("ngsolve"):
         raise Skip("ngsolve is not installed here")
 

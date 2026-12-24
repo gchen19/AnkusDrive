@@ -133,7 +133,7 @@ class Mesher:
     def mesh(self, order, factor, before, *args):
         """(mesh, factor used, worst element shape) with at least 1.7 times ``before`` elements."""
         from netgen.meshing import NgException
-        small, why, last = [], "", math.inf
+        small, why, last, stalls = [], "", math.inf, 0
         for _ in range(24):
             try:
                 mesh = self._one(order, factor, small, *args)
@@ -147,8 +147,9 @@ class Mesher:
             if shape >= self.shape_limit:
                 return mesh, factor, shape
             why = "elements at a curved wall come out folded"
-            if len(bad) < 0.7 * last:
-                small, last = small + [(p, 0.5 * h) for p, h in bad], len(bad)
+            stalls = 0 if len(bad) < 0.7 * last else stalls + 1
+            if stalls <= (3 if len(bad) < 1e-3 * mesh.ne else 0):
+                small, last = small + [(p, 0.5 ** (1 + stalls) * h) for p, h in bad], len(bad)
             else:                       # finer there does not help: finer on every curved wall
-                self.safety, small, last = 1.5 * self.safety, [], math.inf
+                self.safety, small, last, stalls = 1.5 * self.safety, [], math.inf, 0
         raise RuntimeError(f"no usable mesh of these solids: {why}. Very thin gaps, walls or slivers may need to go")
