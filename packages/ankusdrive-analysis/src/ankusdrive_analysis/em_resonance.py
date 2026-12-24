@@ -181,6 +181,14 @@ def _solve(mesh, spec, order, deg_tol):
     return modes, info
 
 
+def _q_change(old, new):
+    """How far 1/Q may still be off. The frequency's error is the square of the field's, and wall loss
+    follows the field on the wall: a coax whose Q moved 0.3 % between meshes was 1.4 % off, and the
+    root of its frequency change said 1.1 %."""
+    a, b = (m["inv_q_wall"] + m["inv_q_diel"] for m in (old, new))
+    return max(_geo.change(a, b), math.sqrt(_geo.change(old["f_hz"], new["f_hz"]))) if b > 1e-15 else 0.0
+
+
 def run(spec: dict) -> dict:
     """Solve ``spec``: {brep, solids, faces (ngs_geometry.load), bodies [{name, eps_r, mu_r,
     loss_tangent, volume}], walls [{name, kind conductor|electric|magnetic, sigma, mu_r}],
@@ -191,11 +199,12 @@ def run(spec: dict) -> dict:
     n, tol, order = spec["n_modes"], spec["tolerance"], spec.get("order") or 3
     sizes = {b["name"]: b for b in spec["bodies"]}
     volume = sum(b["volume"] for b in spec["bodies"])
-    h = spec.get("mesh_mm") or 0.45 * volume ** (1 / 3) / max(1.0, (n / 8.0) ** (1 / 3))
+    # coarser than this (37 and 95 elements in a can) two meshes agreed on a TE111 whose Q was 5 % off
+    h = spec.get("mesh_mm") or 0.3 * volume ** (1 / 3) / max(1.0, (n / 8.0) ** (1 / 3))
     for s in shape.solids:              # a denser body holds a shorter wave
         b = sizes[s.name]
         s.maxh = min(h, h / math.sqrt(b["eps_r"] * b["mu_r"]) * 1.5,
-                     1e9 if spec.get("mesh_mm") else 2.0 * _geo.size_of(s, 1.0))
+                     1e9 if spec.get("mesh_mm") else _geo.size_of(s, 1.0))
     base = {s.name: s.maxh for s in shape.solids}
     history, modes, last, shift, q_shift = [], None, None, None, None
 
@@ -204,7 +213,7 @@ def run(spec: dict) -> dict:
             s.maxh = base[s.name] / factor
         return shape, h / factor, 0.5, []
 
-    mesher = _geo.Mesher(sized)
+    mesher = _geo.Mesher(sized, 1.5)    # wall loss is read off the curved wall itself
     f, elements = 1.0, 0
     for _level in range(4):
         mesh, f, form = mesher.mesh(order + 1, f, elements)
@@ -218,8 +227,7 @@ def run(spec: dict) -> dict:
         if last is not None:
             both = list(zip(last, modes))
             shift = max(_geo.change(a["f_hz"], b["f_hz"]) for a, b in both)
-            q_shift = max((_geo.change(a["inv_q_wall"] + a["inv_q_diel"], b["inv_q_wall"] + b["inv_q_diel"])
-                           for a, b in both if b["inv_q_wall"] + b["inv_q_diel"] > 0), default=0.0)
+            q_shift = max(_q_change(a, b) for a, b in both)
             if shift <= tol and q_shift <= max(20 * tol, 0.02):
                 break
         f *= 1.3
@@ -231,12 +239,11 @@ def run(spec: dict) -> dict:
         q = {k: (1.0 / m[f"inv_q_{k}"] if m[f"inv_q_{k}"] > 1e-15 else None) for k in ("wall", "diel")}
         total = m["inv_q_wall"] + m["inv_q_diel"]
         before = last[i] if i < len(last) else None
-        both = before["inv_q_wall"] + before["inv_q_diel"] if before else 0.0
         out.append({
             "mode": i + 1, "f_ghz": m["f_hz"] * 1e-9,
             "f_change_pct": None if before is None else 100 * _geo.change(before["f_hz"], m["f_hz"]),
             "q_unloaded": 1.0 / total if total > 1e-15 else None,
-            "q_change_pct": None if not both or total <= 1e-15 else 100 * _geo.change(both, total),
+            "q_change_pct": None if before is None or total <= 1e-15 else 100 * _q_change(before, m),
             "q_wall": q["wall"], "q_dielectric": q["diel"], "degenerate_with": [
                 j + 1 for j in range(m["set"], m["set"] + m["degeneracy"]) if j != i],
             "e_energy_xyz": m["e_xyz"], "h_energy_xyz": m["h_xyz"],

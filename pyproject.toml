@@ -123,6 +123,13 @@ mbd = [
     # (ankusdrive/wheel_runner.py), so it need not match FreeCAD's Python.
     "mujoco>=3.2",
 ]
+# Cavity resonances and nonlinear magnetostatics on CAD (analysis/em_resonance.py,
+# em_magnetostatic.py) run on NGSolve, LGPL-2.1, always in another process: the wheel brings
+# its own OpenCASCADE, which must not meet FreeCAD's. No wheel for Linux on ARM, where the
+# extra installs nothing and the tools say so.
+em = [
+    "ngsolve>=6.2.2608; platform_system != 'Linux' or platform_machine == 'x86_64'",
+]
 topology = [
     "solidspy",             # 'topopt' is the registry's alternative
 ]

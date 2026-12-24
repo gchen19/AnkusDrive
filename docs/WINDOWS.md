@@ -395,6 +395,7 @@ the `wsl -d Ubuntu -e docker exec` relay:
 |---|---|---|
 | Core FEM / warpage | CalculiX `ccx` | ✅ **bundled** in FreeCAD's `bin\ccx.exe` (v2.22 in FreeCAD 1.1) — **nothing to install**. `ankusdrive/solvers.py` auto-discovers it in FreeCAD's bin, so the `warpage` family and the live-ccx tests resolve it with no PATH entry or env var |
 | MBD | MuJoCo | ✅ `pip install 'ankusdrive[mbd]'` |
+| EM on CAD | NGSolve | `pip install 'ankusdrive[em]'` (x64 wheel, not yet tested) |
 | Topology | topopt / solidspy | ✅ `pip install 'ankusdrive[topology]'` |
 | Optics (sequential) | optiland / rayoptics | ✅ `pip install 'ankusdrive[optics]'` |
 | Optics (non-seq) | KrakenOS (GPL) | ✅ `pip install 'ankusdrive[optics_gpl]'`, run out-of-process |

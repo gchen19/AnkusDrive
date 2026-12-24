@@ -10,8 +10,16 @@ import os
 
 
 def threads() -> int:
-    """Threads for a solve: ANKUSDRIVE_NGSOLVE_THREADS, else up to four."""
-    return max(1, int(os.environ.get("ANKUSDRIVE_NGSOLVE_THREADS") or min(4, os.cpu_count() or 1)))
+    """Threads for a solve: ANKUSDRIVE_NGSOLVE_THREADS, else the idle cores, up to four. NGSolve's
+    threads spin while they wait: with two on a machine whose cores were all taken, a cavity took
+    eight times as long as with one."""
+    if os.environ.get("ANKUSDRIVE_NGSOLVE_THREADS"):
+        return max(1, int(os.environ["ANKUSDRIVE_NGSOLVE_THREADS"]))
+    try:
+        busy = os.getloadavg()[0]
+    except (AttributeError, OSError):       # Windows
+        busy = 0.0
+    return max(1, min(4, int((os.cpu_count() or 1) - busy)))
 
 
 def load(brep: str, solids: list, faces: list = ()):
@@ -60,7 +68,7 @@ def change(old: float, new: float) -> float:
     return abs(new - old) / max(abs(new), abs(old), 1e-300)
 
 
-SHAPE_LIMIT = 0.1
+SHAPE_LIMIT = 0.2
 
 
 def element_shape(mesh):
@@ -91,15 +99,17 @@ class Mesher:
     they are the same answer: the cap shrinks until there are twice as many elements. Where
     curving pressed an element flat the mesh is made finer there, then at every curved wall."""
 
-    def __init__(self, shape_of):
-        self.shape_of, self.safety = shape_of, 1.0      # Netgen's own 2 is meant for flat facets
+    def __init__(self, shape_of, safety=1.0):
+        self.shape_of, self.safety = shape_of, safety   # elements per radius of curvature
 
     def _one(self, order, factor, small, *args):
         import ngsolve as ng
         from netgen.meshing import MeshingParameters
         from netgen.occ import OCCGeometry
         shape, maxh, grading, points = self.shape_of(factor, *args)
-        mp = MeshingParameters(maxh=maxh, grading=grading, curvaturesafety=self.safety)
+        # the size on a curved wall follows the factor too: left alone it is the same on every mesh,
+        # and a coax's rod gave a Q 1.6 % off that two meshes agreed on to 0.02 %
+        mp = MeshingParameters(maxh=maxh, grading=grading, curvaturesafety=self.safety * factor)
         for p, h in [*points, *small]:
             mp.RestrictH(float(p[0]), float(p[1]), float(p[2]), float(h))
         mesh = ng.Mesh(OCCGeometry(shape).GenerateMesh(mp=mp))
@@ -123,8 +133,8 @@ class Mesher:
             if shape >= SHAPE_LIMIT:
                 return mesh, factor, shape
             why, turn = "elements at a curved wall come out folded", turn + 1
-            if turn % 3:
+            if turn % 6:
                 small += [(p, 0.5 * h) for p, h in bad]
             else:
-                self.safety, small = 1.5 * self.safety, []
+                self.safety, factor, small = 1.5 * self.safety, 1.1 * factor, []
         raise RuntimeError(f"no usable mesh of these solids: {why}. Very thin gaps, walls or slivers may need to go")

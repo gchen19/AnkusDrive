@@ -634,6 +634,15 @@ returns life / safety-factor, turning "I drew a gear" into "this gear survives."
     # thermal answer: joule_power_ratio vs exact R_s|H₀|²/2 (live 1.0003) and
     # energy_balance_ratio ΔT=P·t/(m·cₚ) (live 1.005). tests/test_em.py
   ```
+- **On CAD, with NGSolve** (`em` extra, LGPL-2.1, own process; `tests/test_em_ngsolve.py`):
+  ```
+  em_cavity_modes_submit(cavity|housing, bodies, wall, walls, n_modes)   # f, Q wall and dielectric
+  em_magnetostatic_submit(coils, iron, magnets, forces_on, probes_mm, flux_faces, applied_field_t)
+    -> forces + torques, B, flux, inductance matrix, energy; open space, no air box
+  ```
+  Third-order elements curved to the CAD face. Every answer is solved on two or more meshes, each with
+  at least twice the elements of the one before, and reported with its change. Force is virtual
+  work over all the air round a body, taken two ways; the sum over all bodies must be zero.
 - Gates in `tests/test_em.py`; acceptance Example J + `em.png`. RF/wave (full-wave)
   EM shipped separately via openEMS (issue #93, `analysis/em_fullwave.py`).
 

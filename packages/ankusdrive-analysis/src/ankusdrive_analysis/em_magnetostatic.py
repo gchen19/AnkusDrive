@@ -153,7 +153,8 @@ def _world(shape, spec, base, factor, radius):
         raise RuntimeError("the air ball lost its surface")
     skin[0].name = "skin"
     skin[0].Identify(outer.faces[0], "kelvin", IdentificationType.PERIODIC, gp_Trsf.Translation(gp_Vec(3 * radius, 0, 0)))
-    return Compound([inner, outer]), radius / 2.5 / factor, 0.4, [(p, h / factor) for p, h in spec["_gaps"]]
+    # coarser than this Netgen often fails to pair the two spheres ("unused hash-value")
+    return Compound([inner, outer]), radius / 3.0 / factor, 0.4, [(p, h / factor) for p, h in spec["_gaps"]]
 
 
 def _solve(mesh, spec, radius, order):
@@ -359,7 +360,7 @@ def _narrow_gaps(shape, bodies, base):
                 for p in skin.Points():
                     p = tuple(p)
                     gap = Vertex(Pnt(*p)).Distance(rest)
-                    h = max(2.0 * gap, math.sqrt(gap * own) if smooth else own / 3.0)
+                    h = max(2.0 * gap, 2.0 * math.sqrt(gap * own) if smooth else own / 3.0)
                     if gap > 1e-6 and h < 0.9 * own:
                         out.append((p, h))
     return out
@@ -415,37 +416,40 @@ def run(spec: dict) -> dict:
     mesh, f, form = mesher.mesh(order + 1, 1.0, 0, r1)
     if mesh.ne > _FINE:
         order = 2
-        mesh, f, form = mesher.mesh(order + 1, f, 0, r1)
+        mesh.Curve(order + 1)
+        form = _geo.element_shape(mesh)[0]
+        if form < _geo.SHAPE_LIMIT:
+            mesh, f, form = mesher.mesh(order + 1, f, 0, r1)
     first, info = solve(r1, mesh, f, form)
     if first is None:
         raise ValueError(f"the coarsest mesh already needs {info['dof']} unknowns; give a larger mesh_mm or leave out "
                          "thin solids and small features that carry no flux")
     wide, info_w = solve(1.5 * r1, *mesher.mesh(order + 1, f, 0, 1.5 * r1))
-    boundary = _compare(first, wide)
-    history, now, changes, steps = [info], first, None, []
+    history, now, changes = [info], first, None
     for _level in range(3):
         mesh, f, form = mesher.mesh(order + 1, 1.35 * f, history[-1]["elements"], r1)
         nxt, info = solve(r1, mesh, f, form)
         if nxt is None:
             break
         changes = _compare(now, nxt)
-        steps.append(max(changes.values(), default=0.0))
         now, last = nxt, now
         history.append(info)
-        if steps[-1] <= tol:
+        if max(changes.values(), default=0.0) <= tol:
             break
     if changes is None:
         raise ValueError(f"a second, finer mesh needs {info['dof']} unknowns, more than {_MAX_DOF}: nothing would check "
                          "the answer. Give a larger mesh_mm or leave out thin solids and small features")
-    return _report(spec, now, last, changes, steps, boundary, history, info_w)
+    return _report(spec, now, last, changes, _compare(wide, now), _compare(first, now), history, info_w)
 
 
-def _report(spec, now, last, changes, steps, boundary, history, info_w):
+def _report(spec, now, last, changes, boundary, coarse, history, info_w):
+    """``boundary``: how far the wide air ball on the coarsest mesh is from the final answer;
+    ``coarse``: how far the usual ball was on such a mesh."""
     tol = spec["tolerance"]
     worst = max(changes, key=changes.get) if changes else None
-    edge = max(boundary, key=boundary.get) if boundary else None
-    # the wide ball has another coarse mesh, so a difference no larger than refining made is the mesh
-    edge_limit = max(tol, 1.5 * steps[0] if steps else 0.0)
+    # the wide ball was solved on the coarsest mesh: what that alone moves is not the boundary's
+    edge = max(boundary, key=lambda k: boundary[k] / max(tol, 2 * coarse[k])) if boundary else None
+    edge_limit = max(tol, 2 * coarse[edge]) if edge else 0.0
     gates = {
         "nonlinear_residual": {"pass": now["residual"] < 1e-5, "relative": now["residual"], "limit": 1e-5,
                                "newton_steps": history[-1]["newton_steps"]},

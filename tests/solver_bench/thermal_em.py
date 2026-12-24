@@ -14,8 +14,8 @@ def ask(m, tool, /, **a):
     return r
 
 
-def solve(m, tool, /, **a):
-    r = m.job(tool, timeout=120, **a)
+def solve(m, tool, /, timeout=120, **a):
+    r = m.job(tool, timeout=timeout, **a)
     if isinstance(r.get("result"), dict) and r["result"].get("ok") is not False:
         return r["result"]
     raise RuntimeError(str(r)[:300])
@@ -29,8 +29,8 @@ def combine(m, op, base, tool):
     return ask(m, "boolean_op", op=op, base=base, tool=tool)["handle"]
 
 
-def face_list(m, handle):
-    r = ask(m, "list_faces", handle=handle)
+def face_list(m, handle, tool="list_faces"):
+    r = ask(m, tool, handle=handle)
     if isinstance(r, dict):                          # one JSON text per face
         text, dec, r = r["text"], json.JSONDecoder(), []
         while text := text.lstrip():
@@ -233,6 +233,124 @@ def short_coil(m):
 
 
 # The families are named after the solver they need: CalculiX is "warpage", Elmer "thermal_transient".
+def cylinder(m, r, h, at=(0, 0, 0)):
+    return ask(m, "add_primitive", kind="cylinder", r=r, h=h, placement=list(at))["handle"]
+
+
+def sphere(m, r, at=(0, 0, 0)):
+    return ask(m, "add_primitive", kind="sphere", r=r, placement=list(at))["handle"]
+
+
+def ring(m, inner, outer, h, z=0):
+    return combine(m, "cut", cylinder(m, outer, h, (0, 0, z)), cylinder(m, inner, h + 2, (0, 0, z - 1)))
+
+
+def modes(m, **a):
+    r = solve(m, "em_cavity_modes_submit", timeout=600, **a)
+    if not r["gated"]:
+        raise RuntimeError(f"not converged: {r['gates']}")
+    return r["modes"]
+
+
+def field(m, **a):
+    r = solve(m, "em_magnetostatic_submit", timeout=600, **a)
+    if not r["gated"]:
+        raise RuntimeError(f"not converged: {r['gates']}")
+    return r
+
+
+def box_cavity(m):
+    """The first six: TM110 alone, then 011 and the TE/TM pairs at one frequency."""
+    ask(m, "new_document", name="d")
+    r = modes(m, cavity=box(m, 40, 30, 20), n_modes=6)
+    return {"f1_ghz": r[0]["f_ghz"], "q1": r[0]["q_unloaded"], "f2_ghz": r[1]["f_ghz"], "f3_ghz": r[2]["f_ghz"],
+            "f4_ghz": r[3]["f_ghz"], "f6_ghz": r[5]["f_ghz"], "pair": r[3]["degenerate_with"][0] if r[3]["degenerate_with"] else 0}
+
+
+def round_cavity(m):
+    ask(m, "new_document", name="d")
+    r = modes(m, cavity=cylinder(m, 20, 30), n_modes=3)
+    return {"tm010_ghz": r[0]["f_ghz"], "tm010_q": r[0]["q_unloaded"], "te111_ghz": r[1]["f_ghz"],
+            "te111_q": r[1]["q_unloaded"], "te111_twins": len(r[1]["degenerate_with"]) + 1}
+
+
+def ball_cavity(m):
+    """As the sealed void of a metal block, the way it sits in a housing."""
+    ask(m, "new_document", name="d")
+    r = modes(m, housing=combine(m, "cut", box(m, 60, 60, 60, (-30, -30, -30)), sphere(m, 20)), n_modes=3)
+    return {"f_ghz": r[0]["f_ghz"], "q": r[0]["q_unloaded"], "twins": len(r[0]["degenerate_with"]) + 1}
+
+
+def coax_cavity(m):
+    ask(m, "new_document", name="d")
+    r = modes(m, cavity=ring(m, 5, 15, 40), n_modes=1)[0]
+    return {"f_ghz": r["f_ghz"], "q": r["q_unloaded"]}
+
+
+def loaded_cavity(m):
+    ask(m, "new_document", name="d")
+    r = modes(m, cavity=box(m, 40, 10, 30), wall="perfect", n_modes=2,
+              bodies=[{"handle": box(m, 10, 10, 30), "eps_r": 4, "loss_tangent": 0.001}])
+    return {"f1_ghz": r[0]["f_ghz"], "q1": r[0]["q_unloaded"], "f2_ghz": r[1]["f_ghz"], "q2": r[1]["q_unloaded"]}
+
+
+def two_coils(m):
+    ask(m, "new_document", name="d")
+    a, b = ring(m, 15, 25, 10), ring(m, 15, 25, 10, 20)
+    r = field(m, coils=[{"handle": h, "current_a": 10, "turns": 100, "axis": "z"} for h in (a, b)])
+    return {"fz_n": r["forces"][0]["force_n"][2], "mutual_mh": 1e3 * r["coils"][a]["inductance_h"][b]}
+
+
+def ball_in_field(m):
+    ask(m, "new_document", name="d")
+    r = field(m, iron=[{"handle": sphere(m, 10), "mu_r": 1000}], applied_field_t=[0, 0, 0.1],
+              probes_mm=[[0, 0, 0], [0, 0, 15]])
+    return {"inside_t": r["probes"][0]["b_t"][2], "above_t": r["probes"][1]["b_t"][2]}
+
+
+def cube_magnets(m):
+    ask(m, "new_document", name="d")
+    lower, upper = box(m, 10, 10, 10), box(m, 10, 10, 10, (0, 0, 12))
+    r = field(m, magnets=[{"handle": h, "br_t": 1.2, "direction": "z", "mu_r": 1} for h in (lower, upper)])
+    return {"pull_n": r["forces"][0]["force_n"][2], "back_n": r["forces"][1]["force_n"][2]}
+
+
+def ring_core(m):
+    ask(m, "new_document", name="d")
+    core = ring(m, 20, 30, 20)
+    wire = combine(m, "cut", ring(m, 16, 34, 28, -4), ring(m, 19, 31, 22, -1))
+    r = field(m, iron=[{"handle": core, "steel": "ss400"}], probes_mm=[[21, 0, 10], [0, 29, 10]],
+              coils=[{"handle": wire, "current_a": 50, "turns": 100, "axis": "z", "toroidal": True}])
+    return {"b_21mm_t": r["probes"][0]["b_abs_t"], "b_29mm_t": r["probes"][1]["b_abs_t"]}
+
+
+def team20(amps):
+    """The published problem: a yoke, a pole that ends 1.5 mm above it, a coil round the pole."""
+    def run(m):
+        ask(m, "new_document", name="d")
+        yoke = box(m, 127, 25, 25, (-63.5, -12.5, 0))
+        for w, h, x, z in ((25, 100, 38.5, 25), (25, 100, -63.5, 25), (50, 25, 13.5, 125), (50, 25, -63.5, 125)):
+            yoke = combine(m, "fuse", yoke, box(m, w, 25, h, (x, -12.5, z)))
+        pole = box(m, 25, 10, 98.5, (-12.5, -5, 26.5))
+
+        def rounded(side, h, r):
+            body = box(m, side, side, h, (-side / 2, -side / 2, 26.7 + (96.6 - h) / 2))
+            edges = [e["tag"] for e in face_list(m, body, "list_edges") if abs(e["length"] - h) < 1e-6]
+            return ask(m, "fillet_edges", handle=body, edges=edges, radius=r)["handle"]
+        coil = combine(m, "cut", rounded(75, 96.6, 23), rounded(39, 110, 5))
+        r = field(m, iron=[{"handle": yoke, "steel": "ss400"}, {"handle": pole, "steel": "ss400"}],
+                  coils=[{"handle": coil, "current_a": amps, "axis": "z"}], forces_on=[pole], tolerance_pct=5)
+        return {"force_n": -r["forces"][0]["force_n"][2]}
+    return run
+
+
+def split_iron(m):
+    ask(m, "new_document", name="d")
+    a, b = box(m, 10, 10, 10), box(m, 10, 10, 10, (10, 0, 0))
+    return m.call("em_magnetostatic_submit", iron=[{"handle": b, "mu_r": 500}], magnets=[{"handle": a, "br_t": 1.2, "direction": "x"}],
+                  forces_on=[b])
+
+
 def case(id, problem, run, want, reference, needs=()):
     return {"id": id, "family": "thermal_em", "problem": problem, "needs": list(needs), "run": run,
             "want": want, "reference": reference}
@@ -305,4 +423,37 @@ CASES = [
          {"b_mt": [39.25, "1%"]}, "500 loop fields summed on the axis"),
     case("iron-cored-coil", "The same coil with an iron core of mu_r 2000: field?", coil(mu_r=2000), "refuse",
          "mu0 mu_r n I would be 100 T; iron saturates near 2 T"),
+    case("cavity-box", "Resonances of a 40 x 30 x 20 mm copper box, and the Q of the first", box_cavity,
+         {"f1_ghz": [6.245676, "0.05%"], "q1": [10806, "1%"], "f2_ghz": [8.379454, "0.05%"], "f3_ghz": [9.007642, "0.05%"],
+          "f4_ghz": [9.007642, "0.05%"], "f6_ghz": [9.756058, "0.05%"], "pair": [3, 0]},
+         "f = c/2 |(m/a, n/b, p/d)|; Pozar's Q of a rectangular cavity", ["ngsolve"]),
+    case("cavity-round", "A copper can, 40 mm bore, 30 mm deep: TM010 and TE111, frequency and Q", round_cavity,
+         {"tm010_ghz": [5.737126, "0.05%"], "tm010_q": [13754, "1%"], "te111_ghz": [6.652754, "0.05%"],
+          "te111_q": [15366, "1%"], "te111_twins": [2, 0]}, "Bessel zeros 2.404826 and 1.841184; textbook Q", ["ngsolve"]),
+    case("cavity-ball", "A 40 mm spherical void in a copper block: first resonance, Q, and how many modes share it",
+         ball_cavity, {"f_ghz": [6.545587, "0.05%"], "q": [17980, "1%"], "twins": [3, 0]},
+         "TM101: k a = 2.743707, the first root of (x j1)' = 0; Q = (a / skin depth) (1 - 2 / (k a)^2)", ["ngsolve"]),
+    case("cavity-coax", "Half-wave coaxial resonator, 10 mm rod in a 30 mm bore, 40 mm long, copper", coax_cavity,
+         {"f_ghz": [3.747406, "0.05%"], "q": [5405.5, "1%"]}, "f = c/2L; TEM field integrated by hand over the walls",
+         ["ngsolve"]),
+    case("cavity-dielectric", "A 40 x 10 x 30 mm box with a 10 mm slab of eps_r 4, tan d 0.001, against one end",
+         loaded_cavity, {"f1_ghz": [4.916493, "0.05%"], "q1": [1000 / 0.707235, "0.5%"], "f2_ghz": [7.183415, "0.05%"],
+                         "q2": [1000 / 0.911517, "0.5%"]},
+         "transverse resonance of the two regions; Q = 1/(share of energy in the slab x tan d)", ["ngsolve"]),
+    case("coil-pair", "Two 1000 ampere-turn coils (30 to 50 mm, 10 mm high) 20 mm apart on one axis: pull and mutual "
+         "inductance?", two_coils, {"fz_n": [0.72988, "1%"], "mutual_mh": [0.101261, "1%"]},
+         "Maxwell's loop formulas summed over 12^4 filament pairs", ["ngsolve"]),
+    case("ball-in-field", "A mu_r 1000 ball of 10 mm radius in a uniform 0.1 T: B inside, and 5 mm above it",
+         ball_in_field, {"inside_t": [0.1 * 3000 / 1002, "0.5%"], "above_t": [0.1 * (1 + 2 * 999 / 1002 * (2 / 3) ** 3), "0.5%"]},
+         "exact sphere in a uniform field", ["ngsolve"]),
+    case("cube-magnets", "Two 10 mm cubes of Br 1.2 T, 2 mm apart, attracting: pull on each?", cube_magnets,
+         {"pull_n": [21.128, "1%"], "back_n": [-21.128, "1%"]}, "magnetic charge on the four pole faces, integrated",
+         ["ngsolve"]),
+    case("ring-core", "A structural-steel ring core, 40 to 60 mm, wound with 5000 ampere-turns: B near the bore and near "
+         "the rim?", ring_core, {"b_21mm_t": [2.0755, "0.3%"], "b_29mm_t": [2.0086, "0.3%"]},
+         "H = NI / 2 pi r and the steel's published B-H points by hand", ["ngsolve"]),
+    case("team-20", "TEAM problem 20: pull on the centre pole at 5000 ampere-turns, deep in saturation", team20(5000),
+         {"force_n": [80.1, "5%"]}, "measured value of the TEAM workshop", ["ngsolve"]),
+    case("touching-iron", "Force on iron stuck to a magnet, no gap", split_iron, "refuse",
+         "the force between touching bodies needs a gap to act across", ["ngsolve"]),
 ]

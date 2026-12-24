@@ -48,7 +48,12 @@ refusals changed; read the "Changed" list before upgrading.
 - `solve_deck_submit` runs a CalculiX, Elmer or OpenFOAM deck the caller wrote.
 - `body_conduction_submit`: heat, DC current and electrostatics on one or more CAD
   solids, each with its own material, steady or transient.
-- `acoustic_fem_submit kind='body'`: eigenfrequencies of a CAD air volume.
+- `em_cavity_modes_submit`: resonances of a CAD cavity with their Q from wall and dielectric
+  loss, symmetry planes, degenerate modes kept. NGSolve, the new `em` extra.
+- `em_magnetostatic_submit`: coils, saturating iron and permanent magnets on CAD solids:
+  B, force, torque, flux, inductance and energy, in open space without an air box. Named
+  steels carry the source of their B-H curve.
+- `acoustic_fem_submit kind='body': eigenfrequencies of a CAD air volume.
 - `fem_solve`: a static, modal or buckling study of a part in one call, solved on two
   meshes, with how much the answer moved between them.
 - FEM: several bodies and materials in one mesh, bonded or in contact; gravity,

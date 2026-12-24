@@ -158,6 +158,7 @@ scripts/install-solvers.sh --list             # what resolves right now (≈ ank
 |---|---|---|
 | Core FEM / warpage / impact dynamics | CalculiX `ccx` | ✅ **bundled** in FreeCAD.app's `Contents/Resources/bin` — nothing to install. A **conda** FreeCAD does not pull it: `conda install -c conda-forge calculix` (native osx-arm64) |
 | MBD | MuJoCo | ✅ `pip install 'ankusdrive[mbd]'` (arm64 wheels) |
+| EM on CAD | NGSolve | `pip install 'ankusdrive[em]'` (universal wheel, not yet tested) |
 | Topology | topopt / solidspy | ✅ `pip install 'ankusdrive[topology]'` |
 | Optics (sequential) | optiland / rayoptics | ✅ `pip install 'ankusdrive[optics]'` |
 | Optics (non-seq) | KrakenOS (GPL) | ✅ `pip install 'ankusdrive[optics_gpl]'`, run out-of-process |

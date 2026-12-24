@@ -28,6 +28,7 @@ from . import config
 # label -> (extra name, what it unlocks). Mirrors pyproject's optional deps.
 _WHEEL_EXTRAS = (
     ("mbd", "MuJoCo — mechanism dynamics"),
+    ("em", "NGSolve — cavity resonances, magnets, coils and iron on CAD"),
     ("topology", "solidspy — topology optimization"),
     ("optics", "optiland/rayoptics — lens design + sequential tracing"),
     ("fluids", "CoolProp — fluid properties f(T,P)"),
