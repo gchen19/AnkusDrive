@@ -38,6 +38,9 @@ Both reuse the **compose → run → extract** shape the existing FEM family alr
 proves:
 
 ```
+fem_solve(bodies, materials, conditions, study='static'|'modal'|'buckling')   # one call, two meshes, converged or not
+
+# the same study step by step, for contact, plasticity or a long solve:
 fem_new_analysis → fem_set_solver → fem_set_material → fem_add_constraint
                  → fem_mesh → fem_run → fem_results / fem_modal_results / ...
 ```

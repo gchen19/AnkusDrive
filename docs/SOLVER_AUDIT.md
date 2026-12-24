@@ -55,7 +55,7 @@ The same five causes ran through every family.
 One fault is in CalculiX. Its multi-threaded equation solver (SPOOLES, Ubuntu's 2.21) is a race: 9
 of 700 identical runs on a busy machine gave a wrong stress field, with exit code 0. On one
 thread, 0 of 700 did. The new check that supports balance the load is what found it.
-AnkusDrive now solves on one thread.
+AnkusDrive now runs the equation solver on one thread.
 
 ## Family by family
 

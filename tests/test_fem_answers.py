@@ -306,6 +306,56 @@ def test_meshing_again_replaces_the_mesh():
         assert p.do("fem_run")["status"] == "ok"
 
 
+def test_fem_solve_is_the_whole_study():
+    if not _live():
+        return
+    with Worker() as w:
+        p = Part(w, 60, 10, 6)
+        ends = [{"kind": "fixed", "faces": [1]},
+                {"kind": "force", "faces": ["Face2"], "force": 100, "direction": [0, 0, -1]}]
+        inertia = 10 * 6 ** 3 / 12
+
+        def solve(conditions=ends, bodies=p.body, materials=STEEL, **a):
+            return w.call("fem_solve", bodies=bodies, materials=materials, conditions=conditions, **a)
+
+        r = solve(probes=[[30, 5, 6]])
+        _near(r["result"]["max_displacement_mm"], 100 * 60 ** 3 / (3 * E * inertia), 0.03)
+        _near(r["probes"][0]["vonmises_mpa"], 100 * 30 * 3 / inertia, 0.03)
+        assert r["converged"] is not None and r["change_pct"]["max_displacement_mm"] < 1, r
+        assert r["change_pct"]["probe 1 vonmises_mpa"] < 3, r["change_pct"]
+        assert len(r["meshes"]) == 2 and r["meshes"][1]["nodes"] > 2 * r["meshes"][0]["nodes"], r["meshes"]
+        # the analysis is there to be asked more
+        assert w.call("fem_result_probe", analysis=r["analysis"], point=[10, 5, 6])["vonmises_mpa"] > 0
+
+        r = solve(ends[:1], study="modal", n_modes=2, materials="Steel-4140-QT")
+        weak = 1.8751 ** 2 / (2 * math.pi * 60 ** 2) * math.sqrt(205000 * inertia / (7.85e-9 * 60))
+        _near(r["result"]["frequencies_hz"][0], weak, 0.03)
+        assert r["converged"] is True and "warnings" not in r, r
+
+        push = [ends[0], {"kind": "force", "faces": [2], "force": 1000, "direction": [-1, 0, 0]}]
+        r = solve(push, study="buckling", n_modes=1, char_length=4)
+        _near(1000 * r["result"]["buckling_factors"][0], math.pi ** 2 * E * inertia / (4 * 60 ** 2), 0.03)
+        assert r["converged"] is None and "one mesh" in r["warnings"][0], r
+
+        # steel then aluminium in one bar, each with its own card
+        q = Part(w, 30, 10, 10)
+        far = q.box(30, 10, 10, (30, 0, 0))
+        r = solve([{"kind": "fixed", "faces": [{"handle": q.body, "face": 1}]},
+                   {"kind": "force", "faces": [{"handle": far, "face": 2}], "force": 1000, "direction": [1, 0, 0]}],
+                  [q.body, far], [{**STEEL, "PoissonRatio": "0"}, {**STEEL, "YoungsModulus": "70000 MPa",
+                                                                   "PoissonRatio": "0"}])
+        _near(r["result"]["max_displacement_mm"], 10 * (30 / E + 30 / 70000), 0.02)
+
+        for why, bad in (("has no key", dict(conditions=[{"kind": "fixed", "face": [1]}])),
+                         ("study must be", dict(study="modes")),
+                         ("one per body", dict(materials=[STEEL, STEEL], bodies=q.body)),
+                         ("does not have", dict(study="modal", probes=[[0, 0, 0]])),
+                         ("above 0", dict(char_length=0))):
+            n = len(w.call("list_objects"))
+            _raises(why, solve, **{"bodies": q.body, **bad})
+            assert len(w.call("list_objects")) == n, f"{why}: the refusal left something behind"
+
+
 def test_two_bodies_in_contact_and_bonded():
     """Two touching blocks squeezed by 0.02 mm over 20 mm of steel."""
     if not _live():

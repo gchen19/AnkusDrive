@@ -96,8 +96,8 @@ make_assembly add_part merge_assembly
 make_drawing_page add_projection_group add_dimension add_annotation add_feature_note
 add_gdt_callout add_thumbnail add_section_view
 render_photoreal render_photoreal_submit
-fem_new_analysis fem_set_solver fem_set_material fem_add_constraint contact_setup
-fem_set_nonlinear_material fem_mesh_refinement fem_mesh
+fem_solve fem_new_analysis fem_add_constraint contact_setup
+fem_set_nonlinear_material fem_mesh_refinement
 acoustic_radiation_submit em_fullwave_submit fsi_pressure_plate_submit
 body_conduction_submit em_induction_submit cfd_mesh_independence_submit
 dem_pack_submit dem_flow_submit mechanism_simulate_submit topology_optimize_submit
@@ -138,6 +138,9 @@ DESTRUCTIVE = {
     "set_title_block": "overwrites the drawing's title-block fields",
     "fit_page": "moves existing drawing views on the sheet",
     "balloon_drawing": "persists balloon numbers on drawing items; renumber=True discards existing numbering",
+    "fem_set_solver": "resets the solver the analysis already has",
+    "fem_set_material": "replaces the material the same solids already have",
+    "fem_mesh": "replaces the mesh the analysis already has",
     "fem_modal": "reconfigures the analysis's existing solver for a frequency analysis",
     "fem_buckling": "reconfigures the analysis's existing solver for a buckling analysis",
     "fem_run": "purges the analysis's previous results and writes solver files into the workdir",

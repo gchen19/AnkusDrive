@@ -55,11 +55,11 @@ FAMILIES: dict = {
         drawing_legibility balloon_drawing inspection_plan fai_report export_drawing
     """,
     "fem": """
-        fem_new_analysis fem_set_solver fem_set_material fem_set_nonlinear_material
+        fem_solve fem_new_analysis fem_set_solver fem_set_material fem_set_nonlinear_material
         fem_add_constraint contact_setup fem_mesh fem_mesh_refinement fem_run fem_run_submit
         fem_results
         fem_result_probe fem_modal fem_modal_results fem_buckling fem_buckling_results
-        fem_thermal_results fem_cantilever_demo render_fem_results
+        fem_thermal_results render_fem_results
     """,
     "components": """
         add_gear add_rack add_sprocket add_pulley add_spring add_fastener add_bearing
@@ -105,6 +105,7 @@ FAMILIES: dict = {
         molding_warpage_submit impact_dynamics_submit dem_pack_submit dem_flow_submit mechanism_simulate_submit
         topology_optimize_submit topology_to_solid optics_solid_trace study_submit
         optimize_submit slice_gcode_submit async_demo_submit
+        fem_cantilever_demo
     """,
     "plm": """
         items_new items_validate items_resolve items_check_manifest recipe recipe_list

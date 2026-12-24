@@ -49,6 +49,8 @@ evaluations now guard the result ([the audit](docs/SOLVER_AUDIT.md)). Some defau
 - `body_conduction_submit`: heat, DC current and electrostatics on one or more CAD
   solids, each with its own material, steady or transient.
 - `acoustic_fem_submit kind='body'`: eigenfrequencies of a CAD air volume.
+- `fem_solve`: a static, modal or buckling study of a part in one call, solved on two
+  meshes, with how much the answer moved between them.
 - FEM: several bodies and materials in one mesh, bonded or in contact; gravity,
   centrifugal and remote loads; reactions; principal and component stresses;
   prestressed modes.
@@ -64,6 +66,9 @@ evaluations now guard the result ([the audit](docs/SOLVER_AUDIT.md)). Some defau
   dropped, and the answer looked complete.
 - FEM meshes use quadratic tetrahedra by default. Linear ones made a column buckle at
   2.7 times its real load.
+- `fem_mesh` called again replaces the mesh. It used to add a second one, which `fem_run`
+  then refused.
+- `fem_cantilever_demo` moved from the `fem` toolset to `simulation`.
 - FEM temperatures are in Celsius. A bare number used to be read as kelvin.
 - PyBullet is gone; the `mbd` extra installs MuJoCo, which has wheels for every platform.
 - `drop_impact` counts the part's own weight: G = 1 + h/d.

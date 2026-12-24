@@ -1752,8 +1752,8 @@ def hole(
       'ISOMetricProfile', not 'UNC') — discover them with list_thread_options().
     intended_for ('print'|'machine'|'drawing'): sets the ModelThread default when
       threaded. print → modelled thread (a printed pilot won't self-tap);
-      machine/drawing → cosmetic thread (CAM/drawings read the metadata; modelled
-      threads bloat files and fight patterns/fillets). model_thread overrides it.
+      machine/drawing → cosmetic thread (modelled threads bloat files and fight
+      patterns/fillets). model_thread overrides it.
     through ('wall'|'body'): preferred over depth_type. 'wall' ray-casts to the
       first exit and drills exactly one wall — use it on shelled bodies, where
       'body' (ThroughAll) destroys the cavity. Implies direction='into_body';
@@ -3194,11 +3194,8 @@ def render_fem_results(
     height: int = 512,
     edges: bool = True,
 ) -> dict:
-    """Render a completed FEM result's surface, colored by a per-vertex field.
-
-    Colors the result surface with viridis, overlays the deformed shape and draws
-    a colorbar with the field min/max: the "agent eyes" for a stress, displacement
-    or thermal solve.
+    """Picture of a completed FEM result: the surface colored by a field, with the deformed
+    shape and a colorbar.
 
     field: 'vonmises' (default) | 'displacement' | 'temperature'.
     view: a preset ('iso'|'top'|'front'|…) or a custom '(azimuth,elevation)'
@@ -3391,10 +3388,8 @@ def solve_capabilities() -> dict:
     dirs; a wheel by importability. Executes and installs nothing.
 
     `families[*].any_available` is the gate to trust: AnkusDrive can DRIVE that family
-    here. A solver that resolves but that no tool can build a case for is under the
-    family's `prepared_case_only` (reason on the solver entry) and does NOT set
-    `any_available`: today SU2, which only runs a `case_dir` you prepared
-    (*.cfg + *.su2); every built-in CFD case mode is OpenFOAM-only.
+    here. A solver no tool can build a case for is under `prepared_case_only` and does NOT
+    set it: today SU2, which only runs a `case_dir` you prepared (*.cfg + *.su2).
 
     Returns {platform, available (sorted ready names), unwired,
     prepared_case_only, solvers: {name: {available, kind ('binary'|'wheel'), family,
@@ -3403,9 +3398,8 @@ def solve_capabilities() -> dict:
     {solvers, available, unwired, prepared_case_only, any_available}}, extras:
     {extra: [solver names]} for `pip install ankusdrive[<extra>]`, toolsets: {enabled,
     disabled: {family: {label, tools, enable}}}, cases: {root, count, bytes,
-    bytes_exact, keep, max_gb, grace_s, reaping}}. A family listed under
-    `toolsets.disabled` has no tools registered in this session — tell the user its
-    `enable` instruction rather than concluding the capability does not exist.
+    bytes_exact, keep, max_gb, grace_s, reaping}}. A family under `toolsets.disabled` exists
+    but is switched off here: tell the user its `enable` instruction.
 
     `cases.root` is where every solver deck is written: at most `keep` dirs and `max_gb` GB,
     reaped oldest first, none younger than `grace_s` s."""
@@ -3417,24 +3411,20 @@ def solve_capabilities() -> dict:
 
 @mcp.tool()
 def setup_status(verify_freecad_boot: bool = False, verify_image: bool = False) -> dict:
-    """The machine-readable form of `ankusdrive doctor` — resolve FreeCAD and every
-    solver family and report, per item, found/missing with the exact fix. Call this
-    when the user asks to set up, diagnose, or finish installing AnkusDrive, then walk
-    them through the per-item `fix`/`install_hint` commands for their `platform`.
+    """`ankusdrive doctor` as data: FreeCAD and every solver family, each found or missing
+    with the exact fix. Call this when the user asks to set up, diagnose, or finish installing
+    AnkusDrive, then walk them through the `fix`/`install_hint` commands for their `platform`.
 
     Read-only: nothing is executed, installed or mutated (`verify_freecad_boot=True` boots
     FreeCAD once to read its version, for a user who doubts the install runs).
 
-    `verify_image=True` checks, OVER THE NETWORK, that the solver container's image
-    was signed by this repository (when the user asks if their solvers are
-    authentic), adding `container_image.verification` = {status, reason, repo,
-    workflow, allowed_by_config, self_declared}. status: `verified` (provenance names
-    this repository's image workflow); `unsigned` (no attestation: expected for a self-built
-    image, one published before signing, or no network/`gh`;
-    ANKUSDRIVE_ALLOW_UNVERIFIED_IMAGE=1 silences it); `mismatch` (the attestation names a
-    DIFFERENT repository: say plainly that it is an image claiming to be ours); `unavailable`
-    (the check could not run, see `reason`; never report it as authentic). `self_declared` is
-    what the image says about itself and is never evidence.
+    `verify_image=True` checks, OVER THE NETWORK, that this repository signed the solver
+    container's image, adding `container_image.verification` = {status, reason, repo,
+    workflow, allowed_by_config, self_declared}. status: `verified`; `unsigned` (no
+    attestation: expected for a self-built or older image, or no network/`gh`;
+    ANKUSDRIVE_ALLOW_UNVERIFIED_IMAGE=1 silences it); `mismatch` (attested by a DIFFERENT
+    repository: say plainly that it is an image claiming to be ours); `unavailable` (could not
+    run, see `reason`; never report it as authentic). `self_declared` is never evidence.
 
     Returns {platform: {system, machine}, freecad: {available, path, source,
     version?, fix?}, install: {kind, source} (venv | pipx | uv_tool | uvx | mcpb —
@@ -3485,6 +3475,38 @@ def setup_resource() -> str:
 
 
 @mcp.tool()
+def fem_solve(
+    bodies: str | list,
+    materials: str | dict | list,
+    conditions: list,
+    study: str = "static",
+    char_length: float | list | None = None,
+    n_modes: int = 3,
+    probes: list | None = None,
+    large_deflection: bool = False,
+) -> dict:
+    """Stress and deflection, natural frequencies or buckling load of a part in ONE call: it
+    builds the analysis, solves on two meshes and says whether the answer has converged. Use the
+    other fem_* tools for contact, plasticity or a long solve.
+
+    bodies: a handle, or several touching ones, joined. materials: a material_list name or a
+    fem_set_material card; one for all or one per body. conditions: supports and loads, dicts
+    as fem_add_constraint takes them, with `faces` ([1, "Face3", a tag] or {handle, face}) or
+    `refs`: [{"kind": "fixed", "faces": [1]}, {"kind": "force", "faces": [2], "force": 100,
+    "direction": [0, 0, -1]}]. study: 'static', 'modal' (loads prestress it) or 'buckling'.
+    char_length: mm, or a list coarse to fine. probes: [x, y, z] points or {handle, face}.
+
+    Returns {analysis, meshes, result (fem_results, fem_modal_results or fem_buckling_results),
+    probes?, change_pct between the last two meshes, converged, warnings?}."""
+    params = {"bodies": bodies, "materials": materials, "conditions": conditions, "study": study,
+              "n_modes": n_modes, "large_deflection": large_deflection}
+    for key, v in (("char_length", char_length), ("probes", probes)):
+        if v is not None:
+            params[key] = v
+    return _call("fem_solve", _timeout=1200.0, **params)
+
+
+@mcp.tool()
 def fem_new_analysis(name: str = "Analysis") -> dict:
     """Create a Fem::FemAnalysis container. Returns {handle, name}."""
     return _call("fem_new_analysis", name=name)
@@ -3497,14 +3519,13 @@ def fem_set_solver(
     name: str = "Solver",
     tunables: dict | None = None,
 ) -> dict:
-    """Give an analysis its CalculiX solver ('ccx'), set for a linear static run; needed defaults
-    are filled in. Call again to reset it, for example from modal to static.
+    """Give an analysis its CalculiX solver ('ccx'), set for a linear static run. Call again to
+    reset it, for example from modal to static.
 
     tunables: solver properties, e.g. {"GeometricalNonlinearity": "nonlinear"} for large
-    deflection. Heat with thermal stress: {"AnalysisType": "thermomech", "ThermoMechSteadyState":
-    True}, or False with "TimePeriod", "TimeInitialIncrement" and "TimeMaximumIncrement" (s),
-    plus an initial_temperature constraint. For temperatures alone `body_conduction_submit` is
-    one call."""
+    deflection, or for a heat transient with stress {"AnalysisType": "thermomech",
+    "ThermoMechSteadyState": False, "TimePeriod", "TimeInitialIncrement",
+    "TimeMaximumIncrement" (s)}. For temperatures alone use `body_conduction_submit`."""
     params = {"analysis": analysis, "kind": kind, "name": name}
     if tunables is not None:
         params["tunables"] = tunables
@@ -3684,10 +3705,9 @@ def fem_set_nonlinear_material(
     branch; call fem_set_solver first.
 
     The curve is `yield_points` ([[stress_MPa, plastic_strain], ...], the first at strain 0)
-    or `yield_mpa` with an optional `tangent_modulus_mpa` hardening slope up to
-    `max_plastic_strain`; without a slope the stress is capped at yield. `hardening`:
+    or `yield_mpa`, capped there unless `tangent_modulus_mpa` gives a slope. `hardening`:
     'isotropic' or 'kinematic' (cyclic load). `geometric_nonlinearity` adds large deflection;
-    more `ramp_increments` help convergence. Then fem_run; compare `plastic_collapse`.
+    more `ramp_increments` help convergence. Compare `plastic_collapse`.
 
     Returns {handle, name, hardening, yield_points, n_points,
     solver_material_nonlinear, solver_geometric_nonlinear, ramp_increments}."""
@@ -3739,12 +3759,9 @@ def fem_mesh_refinement(
 ) -> dict:
     """Refine an existing FEM mesh on some faces or edges, and mesh it again.
 
-    mesh: handle of the FEM mesh.
-    refs: list of {handle, face|edge|tag} dicts identifying the elements
-    (faces/edges) to refine on.
-    char_length: characteristic element length (mm) on those elements;
-    should be smaller than the global mesh setting to actually refine. Below the
-    mesh's min_length it lowers that floor for the whole part.
+    refs: list of {handle, face|edge|tag} dicts to refine on.
+    char_length: element length (mm) there, smaller than the mesh's own. Below the mesh's
+    min_length it lowers that floor for the whole part.
     Solve again afterwards. An error leaves the mesh as it was. Returns {handle, name, nodes, tets, char_length}.
     """
     return _call(
@@ -3763,8 +3780,8 @@ def fem_mesh(
     min_length: float | None = None,
     bonded: bool | None = None,
 ) -> dict:
-    """Mesh `body` with Gmsh for `analysis`. Call again to replace the mesh: to check that a
-    result has converged, halve char_length and run again.
+    """Mesh `body` with Gmsh for `analysis`. Call again to replace the mesh, with half the
+    char_length to check that a result has converged.
 
     body: a handle, or a list of handles to solve several parts together, each with its
     own fem_set_material. bonded: parts that touch are joined (default), or with false
@@ -3804,9 +3821,8 @@ def fem_run(analysis: str, workdir: str | None = None) -> dict:
     600 s). For solves of seconds; use fem_run_submit for any that may take a minute (over
     30,000 nodes, many modes, nonlinear).
 
-    `workdir` defaults to a temporary folder removed when the worker exits; name your own
-    to keep the .inp/.frd/.dat. Raises if ccx fails (with its *ERROR lines), if forces do
-    not balance, or if a fem_run_submit solve is still running on this analysis or workdir.
+    Name a `workdir` to keep the .inp/.frd/.dat. Raises if ccx fails (with its *ERROR
+    lines), if forces do not balance, or if fem_run_submit is still running on this analysis.
     Returns {workdir, status: 'ok', returncode, analysis_type, applied_force_n,
     reaction_force_n, reactions_n, result_objects, analysis}."""
     params = {"analysis": analysis}
@@ -3823,9 +3839,7 @@ def fem_run_submit(analysis: str, workdir: str | None = None) -> dict:
     'done': the results are imported on a poll once ccx exits, so a job nobody polls never
     finishes. A ccx error fails the job with its *ERROR lines.
 
-    Then read fem_results, fem_result_probe or fem_*_results by `analysis` or this `job_id`
-    (not after job_result(discard=True)). While the job runs, fem_run or another submit on
-    the same analysis or workdir is refused. Returns {job_id, status, cache_hit}; job_result's
+    Then read fem_results, fem_result_probe or fem_*_results by `analysis` or this `job_id`. Returns {job_id, status, cache_hit}; job_result's
     `result` is fem_run's return dict."""
     params = {"analysis": analysis}
     if workdir is not None:
