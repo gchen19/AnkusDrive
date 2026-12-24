@@ -235,6 +235,127 @@ def test_the_host_runner_returns_the_same_numbers():
     assert out["drives"] == here["drives"] and out["engine"] == here["engine"], out["drives"]
 
 
+def test_a_tumbling_body_keeps_its_energy_and_attitude():
+    """Spun near its middle axis a free box flips over: Euler's equations, integrated here."""
+    from scipy.integrate import solve_ivp
+    from scipy.spatial.transform import Rotation
+    half, m = [.05, .03, .01], .9
+    x, y, z = (2 * h for h in half)
+    J = [m / 12 * (y * y + z * z), m / 12 * (x * x + z * z), m / 12 * (x * x + y * y)]
+    w0 = [.4, 20.0, .2]
+    r = _mm().run(dict(links=[dict(name="box", mass_kg=m, half_extents_m=half, parent=-1, joint_type="free",
+                                   com_m=[.01, 0, 0], initial_spin=w0, initial_velocity=[1, 0, 2])]), 0.8, poses=True)
+
+    def rate(_t, s):
+        q, w = s[:4], s[4:]
+        return [*(0.5 * (q[3] * w[i] + q[(i + 1) % 3] * w[(i + 2) % 3] - q[(i + 2) % 3] * w[(i + 1) % 3]) for i in range(3)),
+                -0.5 * sum(q[i] * w[i] for i in range(3)),
+                *((J[(i + 1) % 3] - J[(i + 2) % 3]) * w[(i + 1) % 3] * w[(i + 2) % 3] / J[i] for i in range(3))]
+    end = solve_ivp(rate, (0, .8), [0, 0, 0, 1, *w0], rtol=1e-10, atol=1e-12).y[:4, -1]
+    off = (Rotation.from_quat(end).inv() * Rotation.from_quat(r["orientations"]["box"][-1])).magnitude()
+    assert off < math.radians(1.0), math.degrees(off)
+    want = [.01 + .8, 0, 1.6 - G * .32]
+    assert max(abs(a - b) for a, b in zip(r["trajectories"]["box"][-1], want)) < 2e-3, r["trajectories"]["box"][-1]
+    assert r["gated"] and not r["warnings"], (r["gates"], r["warnings"])
+
+
+def test_drive_table_corners_do_not_kick_the_torque():
+    """Peak torque of a speed ramp and of an eased move is inertia times acceleration, though the
+    corners of the table fall between steps."""
+    J = 1.0 * 0.4 ** 2 / 3
+    arm = [rod("arm", .4, 1.0, -1, [0, 0, 0])]
+    ramp = {"table": [[0, 0], [.1234, 5.0], [.5003, 5.0], [.7, 0]]}
+    d = _mm().run(dict(links=arm, drivers=[dict(link=0, mode="velocity", law=ramp)]), 1.0, gravity=(0, 0, 0))
+    assert abs(d["drives"][0]["peak"] / (J * 5.0 / .1234) - 1) < 5e-3 and d["gated"], (d["drives"], d["warnings"])
+    # between two rests the spline is a smoothstep: 6 A / T^2 at its ends
+    move = {"table": [[0, 0], [.0503, 0], [.3507, 1.0], [.4, 1.0]], "smooth": True}
+    r = _mm().run(dict(links=arm, drivers=[dict(link=0, mode="position", law=move)]), 1.0, gravity=(0, 0, 0))
+    assert abs(r["drives"][0]["peak"] / (J * 6 / .3004 ** 2) - 1) < 0.02 and r["gated"], (r["drives"], r["warnings"])
+    assert r["joints"][0]["max_deg"] < math.degrees(1) + 1e-3 and r["joints"][0]["min_deg"] > -1e-3, r["joints"]
+    dead = {"table": [[0, 0], [.3, 1.0]], "smooth": True}
+    r = _mm().run(dict(links=arm, drivers=[dict(link=0, mode="position", law=dead)]), 1.0, gravity=(0, 0, 0))
+    assert not r["gated"] and any("shock" in w for w in r["warnings"]), r["warnings"]
+
+
+def test_a_gram_on_a_tonne_is_not_locked():
+    big = dict(name="big", mass_kg=1000.0, half_extents_m=[1, .25, .25], joint_axis=[0, 1, 0], com_m=[1, 0, 0])
+    tiny = dict(name="tiny", mass_kg=.001, half_extents_m=[.005, .001, .001], parent=0, joint_axis=[0, 1, 0],
+                joint_pos_m=[2, 0, 0], com_m=[.005, 0, 0])
+    r = _mm().run(dict(links=[big, tiny], drivers=[dict(link=0, mode="velocity", law=.5),
+                                                   dict(link=1, mode="velocity", law=-10.0)]), 0.3)
+    assert r["gated"] and r["gates"]["not_locked"], r["warnings"]
+    assert abs(r["drives"][0]["peak"] - 1000 * G) < 2, r["drives"]
+
+
+def test_a_brake_holds_and_a_slack_cable_pulls_nothing():
+    arm = dict(rod("arm", .2, 1.0, -1, [0, 0, 0]), dry_friction=.5)
+    r = _mm().run(dict(links=[arm], drivers=[dict(link=0, mode="torque", law=.4)]), 1.0, gravity=(0, 0, 0))
+    assert r["joints"][0]["max_deg"] < 0.05, r["joints"]
+    s = dict(name="s", mass_kg=.1, half_extents_m=[.005] * 3, joint_type="prismatic", joint_axis=[1, 0, 0], initial_rate=-.5)
+    cable = dict(link_a=-1, link_b=0, at_a_m=[-.6, 0, 0], at_b_m=[0, 0, 0], stiffness_n_m=1000.0, free_length_m=.65,
+                 damping_n_s_m=1.0, tension_only=True)
+    r = _mm().run(dict(links=[s], springs=[cable]), 0.5, gravity=(0, 0, 0))
+    assert abs(r["joint_velocity"]["s"] + .5) < 1e-9 and r["springs"][0]["peak_force_n"] == 0, r["springs"]
+
+
+def test_max_force_caps_a_torque_drive_and_a_joint_spring_sets_the_step():
+    arm = rod("arm", .2, 1.0, -1, [0, 0, 0])
+    r = _mm().run(dict(links=[arm], drivers=[dict(link=0, mode="torque", law=.5, max_force=.1)]), .5, gravity=(0, 0, 0))
+    assert abs(r["joint_velocity"]["arm"] / (.1 / (.04 / 3) * .5) - 1) < 1e-3, r["joint_velocity"]
+    assert r["drives"][0]["peak"] == .1 and any("max_force" in w for w in r["warnings"]), r["drives"]
+    k, m, x0 = 800.0, .5, .015
+    r = _mm().run(dict(links=[dict(name="s", mass_kg=m, half_extents_m=[.01] * 3, joint_type="prismatic",
+                                   joint_axis=[0, 1, 0], initial=x0, stiffness=k)]), 1.0, gravity=(0, 0, 0))
+    assert r["gated"] and abs(r["joints"][0]["peak_rate_mm_s"] / (1000 * x0 * math.sqrt(k / m)) - 1) < 0.01, r["joints"]
+
+
+def test_gears_across_a_moving_carrier_are_flagged():
+    spec = _shafts([{"link_a": 0, "link_b": 2, "ratio": 2.0}], dict(link=0, mode="velocity", law=6.0))
+    spec["links"].append(dict(spec["links"][1], name="planet", parent=1, joint_pos_m=[.03, 0, 0]))
+    spec["drivers"].append(dict(link=1, mode="velocity", law=1.0))
+    assert any("carrier" in w for w in _mm().run(spec, 0.2)["warnings"])
+    spec["links"][0]["parent"] = 1                      # the sun hung on the carrier: a true mesh
+    assert not any("hang both" in w for w in _mm().run(spec, 0.2)["warnings"])
+
+
+def test_the_tool_refuses_what_it_would_have_ignored():
+    """Through the worker: each of these used to run and pass without the thing asked for."""
+    from ankusdrive import Worker
+    box = dict(box_mm=[60, 40, 10], mass_g=500)
+    bad = ((dict(links=[dict(box, initial_rate_mm_s=500)]), "initial_rate_mm_s"),
+           (dict(links=[dict(box, joint_type="ball", limits_deg=[-5, 5])]), "limits_deg"),
+           (dict(links=[dict(box, joint_type="free", initial_rate_dps=100)]), "three numbers"),
+           (dict(links=[box], drivers=[dict(link=0, angle_deg=dict(amplitude=3, freq_hz=2, phase=90))]), "phase_deg"),
+           (dict(links=[dict(box, initial_deg=45, limits_deg=[0, 10])]), "outside its limits"),
+           (dict(links=[box], gravity=[0, -9.81]), "gravity"), (dict(links=[box], dt_s=-1e-3), "dt_s"),
+           (dict(links=[box], gears=[dict(link_a=0, link_b=0)]), "ratio"),
+           (dict(links=[box], base=dict(mass_kg=3)), "mass_kg"))
+    with Worker() as w:
+        for ask, words in bad:
+            try:
+                w.call("mechanism_simulate_submit", **ask)
+            except Exception as e:
+                assert words in str(e), (words, e)
+            else:
+                raise AssertionError(f"accepted {ask}")
+
+        def solve(**ask):
+            job = w.call("mechanism_simulate_submit", duration_s=.2, gravity=[0, 0, 0], **ask)
+            for _ in range(400):
+                s = w.call("job_result", job_id=job["job_id"])
+                if s["status"] != "running":
+                    return s["result"]
+                time.sleep(0.1)
+        # a 20 mm pinion at 360 deg/s moves its rack at 125.7 mm/s; a box's density gives its mass
+        r = solve(links=[box, dict(box, joint_type="prismatic", joint_axis=[1, 0, 0])],
+                  gears=[dict(link_a=0, link_b=1, ratio=-1 / 20)], drivers=[dict(link=0, rate_dps=360)])
+        assert abs(r["joints"][1]["peak_rate_mm_s"] - 40 * math.pi) < .01, r["joints"][1]
+        r = solve(coordinates="world", links=[dict(box_mm=[100, 10, 10], density_g_cm3=2.7, joint_at_mm=[500, 0, 0])],
+                  base=dict(at_mm=[0, 0, 300]), loads=[dict(link=0, force_n=[0, 2.7, 0])], poses=True)
+        assert r["trajectories"]["link_0"][0] == [.5, 0, 0], r["trajectories"]["link_0"][0]
+        assert abs(r["joints"][0]["peak_reaction_n"] - 2.7) < 1e-3, r["joints"]
+
+
 # --- runner -------------------------------------------------------------------
 
 def _discover():

@@ -87,6 +87,20 @@ def _rotation(np, x, x0, mass):
     return u @ np.diag([1, 1, np.sign(np.linalg.det(u @ vt))]) @ vt
 
 
+def _strikes(ts, fs, gap):
+    """``[(start, end, impulse), ...]`` of each time the part is on the floor. A lift shorter than
+    ``gap``, or than 15 % of the strike so far, is chatter within one strike."""
+    out = []
+    for i in range(1, len(ts)):
+        if fs[i] > 0:
+            push = float(fs[i] * (ts[i] - ts[i - 1]))
+            if out and ts[i - 1] - out[-1][1] <= max(gap, 0.15 * (out[-1][1] - out[-1][0])):
+                out[-1] = (out[-1][0], float(ts[i]), out[-1][2] + push)
+            else:
+                out.append((float(ts[i]), float(ts[i]), push))
+    return out
+
+
 def drop(x, tets, surface, *, youngs_mpa, poisson, density_kg_m3, velocity_m_s, direction,
          duration_s=None, gravity=True, frames=300, rho_inf=0.8, stiff=2.0, max_steps=40000,
          should_stop=None, history=False, grow=500):
@@ -139,8 +153,9 @@ def drop(x, tets, surface, *, youngs_mpa, poisson, density_kg_m3, velocity_m_s, 
             q /= big
         return lu, stiff / big / (1 - af) * w
 
-    # half an element per step: what the mesh can carry, no finer
-    dt = 0.5 * h / c
+    # half an element per step, what the mesh can carry; and a plate landing flat is one wave there
+    # and back, however large its elements
+    dt = min(0.5 * h, ext / 20) / c
     lu, kn = prepare(dt)
     steps_at_dt = 0
 
@@ -260,7 +275,10 @@ def drop(x, tets, surface, *, youngs_mpa, poisson, density_kg_m3, velocity_m_s, 
     ts, fs = np.array(ts), np.array(fs)
     impulse = float(np.sum(np.diff(ts) * fs[1:]))
     vcm = (mass @ vel) / total
-    span = (last - first) if last is not None else 0.0
+    # a tilted part lands twice: the flight between is not contact, and must not widen the filter
+    strikes = _strikes(ts, fs, 4 * ext / c)
+    main = max(strikes, key=lambda q: q[2], default=(0.0, 0.0, 0.0))
+    span = main[1] - main[0]
     # force on the part as a whole: a 5 % window drops the click of the first nodes landing
     even = np.linspace(0, t, max(2, min(200000, int(t / np.diff(ts).min()))))
     win = max(1, int(round(0.05 * span / (even[1] - even[0]))))
@@ -285,7 +303,8 @@ def drop(x, tets, surface, *, youngs_mpa, poisson, density_kg_m3, velocity_m_s, 
                       + np.outer(rel @ axis, axis) * (1 - math.cos(th)))
             com = float((mass @ pos) @ d) / total + float(vcm @ d) * tau
             com += 0.5 * (G0 if gravity else 0.0) * tau * tau
-            if float((turned @ d).max()) + com > floor + 1e-6:
+            # barely turned, it is only falling back after a bounce: the same strike, slower
+            if th > 0.1 and float((turned @ d).max()) + com > floor + 1e-6:
                 again = True
                 break
     stride = max(1, len(ts) // 100)
@@ -298,7 +317,8 @@ def drop(x, tets, surface, *, youngs_mpa, poisson, density_kg_m3, velocity_m_s, 
         "steps": step, "solves": step + solves, "stopped": stopped, "duration_s": t,
         "peak_force_n": float(fs.max()), "peak_force_filtered_n": float(smooth.max()),
         "peak_g": float(smooth.max()) / total / G0, "peak_g_window_s": win * float(even[1]),
-        "impulse_n_s": impulse, "contact_duration_s": span,
+        "impulse_n_s": impulse, "contact_duration_s": span, "strikes": len(strikes),
+        "contact_samples": int(((ts >= main[0]) & (ts <= main[1]) & (fs > 0)).sum()),
         "separated": last is not None and t - last > 2 * dt,
         "arrested": bool(vcm @ d <= 0),
         "rebound_velocity_m_s": -float(vcm @ d) / 1e3,
@@ -324,6 +344,15 @@ def boundary(tets) -> list:
     return [v[0] for v in faces.values() if len(v) == 1]
 
 
+def _pieces(np, nodes, tets) -> int:
+    """How many parts of the mesh share no node."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+    a, b = np.repeat(tets[:, 0], 9), tets[:, 1:].ravel()
+    _, label = connected_components(coo_matrix((np.ones(len(a)), (a, b)), shape=(nodes, nodes)), directed=False)
+    return len(np.unique(label[tets[:, 0]]))
+
+
 def drop_mesh(mesh: dict, **kw) -> dict:
     """:func:`drop` on what ``impact_case.parse_mesh_inp`` returns; nodes come back as mm."""
     import numpy as np
@@ -332,6 +361,10 @@ def drop_mesh(mesh: dict, **kw) -> dict:
     index = {n: i for i, n in enumerate(mesh["nodes"])}
     x = np.array(list(mesh["nodes"].values()), float)
     tets = np.array([[index[n] for n in t] for t in mesh["elements"].values()])
+    n = _pieces(np, len(x), tets)
+    if n > 1:
+        raise ValueError(f"the body is {n} separate pieces, which would fall through each other: fuse them, "
+                         "or drop them one at a time")
     r = drop(x, tets, boundary(tets), **kw)
     for key, out in (("peak_stress_node", "peak_stress_location_mm"),
                      ("off_contact_node", "off_contact_location_mm")):

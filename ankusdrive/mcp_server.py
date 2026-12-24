@@ -4244,7 +4244,7 @@ def impact_dynamics_submit(
     """DROP / IMPACT of a real part on a rigid floor: peak force and g, contact time, rebound,
     and where the stress peaks. Async: poll job_result.
 
-    `body` is meshed and flown at `velocity_m_s`, or the free-fall speed of `drop_height_mm`
+    `body`, one piece, is flown at `velocity_m_s`, or the free-fall speed of `drop_height_mm`
     (exactly one), along `direction`: '-z' (default), '+x', or any 3-vector; [-1,-1,-1] is a
     corner drop. Material from `material` or `youngs_mpa` + `poisson` + `density_kg_m3`.
     `yield_mpa` arms the stress check, `deceleration_limit_g` the fragility check.
@@ -4261,7 +4261,7 @@ def impact_dynamics_submit(
     over 5 % of the contact and `peak_von_mises_off_contact_mpa` is given beside the overall
     peak. No friction, no breaking.
 
-    Returns {job_id, status}; job_result: {ok, method, nodes, peak_force_n, peak_g, impulse_n_s, contact_duration_s, separated,
+    Returns {job_id, status}; job_result: {ok, method, nodes, peak_force_n, peak_g, impulse_n_s, contact_duration_s (of the main strike), strikes, separated,
     arrested, restitution, spin_rad_s, second_hit_expected, energy_end_ratio,
     peak_von_mises_mpa, peak_stress_location_mm, bar_stress_mpa, force_history,
     gate: {pass, score, band_pct, checks, utilisation, warnings}}. A run that ends before the
@@ -6250,50 +6250,52 @@ def mechanism_simulate_submit(
 ) -> dict:
     """Simulate how a mechanism MOVES and what loads that puts on it: motor torque or force,
     bearing and pin reactions, speeds, range, and what touches what when. Rigid bodies in
-    MuJoCo, from boxes or real CAD parts, with closed loops, springs, stops, friction and
-    time-varying drives. Asynchronous. Needs the `mbd` extra. For geometry alone
+    MuJoCo, from boxes or CAD parts. Asynchronous. Needs the `mbd` extra. For geometry alone
     (Grashof, stroke, DOF) mechanism_kinematics is exact and instant.
 
     `links` is a tree; close loops with `loop_closures`. Each link:
-    {name, handle + (material | density_g_cm3 | mass_g)  OR  box_mm + mass_g + com_mm,
+    {name, handle OR box_mm + com_mm (default the joint), mass_g | density_g_cm3 | material,
     parent (link index, -1 = ground), joint_type 'revolute'|'prismatic'|'ball'|'free'|'fixed',
     joint_axis, joint_at_mm; optional initial_deg|initial_mm, limits_deg|limits_mm [lo, hi],
     damping (N*m*s/rad | N*s/m), dry_friction (N*m | N), stiffness (N*m/rad | N/m),
-    spring_rest_deg|_mm, initial_rate_dps|_mm_s}. A handle brings its true mass, centre and
-    inertia tensor; model the parts in their assembled positions.
+    spring_rest_deg|_mm, initial_rate_dps|_mm_s ([x, y, z] for a free part, about and of its
+    centre; dps for a ball)}. A handle brings its true centre and inertia tensor; model the
+    parts in their assembled positions.
 
     `coordinates`: 'world' (default with handles): every point is where it is in the model.
     'parent' (default with boxes): joint_at_mm is in the parent's frame, com_mm and closure
-    points in the link's own, whose origin is its joint. Link angles start at `initial`.
+    points in the link's own, whose origin is its joint. A joint starts at `initial`, or where its
+    position drive does.
 
     `loop_closures`: [{link_a, link_b (-1 = ground), at_mm (world)  OR  at_a_mm + at_b_mm,
-    axis?}] pins two links together; a pair of points that don't yet meet is brought
-    together before the run, from the `initial` pose, which therefore picks the branch.
+    axis?}] pins two links together; points that don't yet meet are brought together first,
+    from the `initial` pose, which picks the branch.
     Add `axis` only for a spatial hinge. Slider-crank: crank -> conrod, a prismatic slider
     on ground, and a closure conrod-slider.
 
     `drivers`: [{link, one of rate_dps|rate_mm_s|angle_deg|position_mm|torque_nm|force_n,
     max_force?}]. The value is a number, a [[t_s, value], ...] table (angles and positions
-    are splined) or {amplitude, freq_hz, phase_deg, offset}. Drives are ideal and start at
-    speed, so the peak is the running load: use a table from 0 to size the start-up, and
-    max_force (N*m | N) for a motor that can stall.
+    are splined; repeat the first or last row to start or stop at rest) or {amplitude, freq_hz,
+    phase_deg, offset}. Drives are ideal and start at speed, so the peak is the running load:
+    use a table from 0 to size the start-up, and max_force (N*m | N) for a motor that can stall.
 
-    `gears` [{link_a, link_b, ratio}]: w_b = -w_a/ratio. `springs` [{link_a, link_b, at_a_mm,
+    `gears` [{link_a, link_b, ratio}]: w_b = -w_a/ratio between joint rates (rack: rad/s to mm/s);
+    hang gears on a turning carrier from the carrier. `springs` [{link_a, link_b, at_a_mm,
     at_b_mm, stiffness_n_mm, free_length_mm, damping_n_s_mm?, tension_only?}]. `loads` [{link,
     at_mm, force_n, torque_nm, t_start_s?, t_end_s?, follower?}] (world axes, or the link's
     with follower). `obstacles` [{box_mm, at_mm | handle, name}] and `self_collision` turn on
-    contact, on each solid's convex hull. `gravity` m/s^2, default [0,0,-9.81]. `dt_s`: chosen
-    for you. An unknown key is an error, never ignored.
+    contact, on each solid's convex hull. `gravity` m/s^2, default [0,0,-9.81]. `base` {box_mm,
+    mass_g, at_mm} replaces the ground by a floating body. `dt_s`: chosen for you.
 
     Returns {job_id, status, cache_hit}, or {ok:false, reason, install} without MuJoCo.
     job_result: {drives [{peak, peak_at_s, rms, unit, saturated_pct}], joints [{link,
     peak_reaction_n, peak_bending_moment_nm, start/min/max_deg|mm, peak_rate}], closures
     [{peak_force_n}], springs, limits_hit, collisions_through_motion [{between, t_s, t_end_s,
-    max_depth_m, peak_force_n}], reachable_envelope, mobility_dof (from the constraint rank),
-    series {columns, rows} (`samples` rows; angles, speeds, drive loads over time), max_torques,
+    max_depth_m, peak_force_n}], reachable_envelope (of link centres), mobility_dof,
+    series {columns, rows} (`samples` rows; angles, speeds, drive loads), max_torques,
     gates {loops_closed, energy_balance, time_step, not_locked}, gated, warnings}. `gated` true
     means the loops stayed shut, energy balanced within 1 % and halving the step moved the
-    answer under 2 %. `poses` adds per-link trajectories and quaternions for animation."""
+    answer under 2 %. `poses` adds trajectories and quaternions."""
     params = {"links": links, "duration_s": duration_s, "self_collision": self_collision,
               "friction": friction, "contact_time_s": contact_time_s, "samples": samples,
               "poses": poses, "check_dt": check_dt}

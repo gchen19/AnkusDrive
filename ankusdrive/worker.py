@@ -18973,6 +18973,13 @@ def _resolve_impact_props(p):
     sy = p.get("yield_mpa")
     if sy is None and card:
         sy = _materials.numeric(card, "yield_mpa")
+    if not E > 0 or not 0 <= nu < 0.5:
+        raise ValueError("youngs_mpa must be > 0 and poisson from 0 to below 0.5 (0.49 for rubber)")
+    if not rho >= 5:
+        raise ValueError(f"density_kg_m3 = {rho:g} is lighter than any solid: steel is 7850, a plastic about 1100")
+    for k, v in (("yield_mpa", sy), *((k, p.get(k)) for k in ("duration_s", "deceleration_limit_g"))):
+        if v is not None and not float(v) > 0:
+            raise ValueError(f"{k} must be > 0")
     return E, nu, rho, (float(sy) if sy is not None else None)
 
 
@@ -19038,6 +19045,8 @@ def _impact_dynamics_submit(p):
     direction = p.get("direction", "-z")
     _imp.drop_direction(direction)                   # fail fast, before meshing
     char_length = float(p.get("char_length_mm", 0.0))
+    if char_length < 0:
+        raise ValueError("char_length_mm must be > 0")
 
     # mesh + export on the MAIN thread; the temp FemMesh never outlives this call
     mesh = ObjectsFem.makeMeshGmsh(doc, "ImpactMesh")
@@ -19175,7 +19184,7 @@ def _impact_elastic_job(p, case_dir, E, nu, rho, sy, v, nodes_n, tets):
         out["bar_stress_mpa"] = bar["elastic_stress_mpa"]
         out["force_history"] = hist
         out["gate"] = _imp.impact_gate(
-            dict(r, contact_samples=r["steps"]),
+            r,
             {"peak_von_mises_mpa": r["peak_von_mises_mpa"],
              "location_mm": r["peak_stress_location_mm"]},
             yield_mpa=sy, deceleration_limit_g=g_limit, extent_mm=r["extent_mm"])

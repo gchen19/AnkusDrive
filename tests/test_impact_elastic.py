@@ -83,6 +83,31 @@ def test_corner_drop_keeps_momentum_and_energy_while_it_turns():
     assert 0.75 < long["energy_end_ratio"] < 1.01, long["energy_end_ratio"]
 
 
+def test_plate_flat_is_one_wave_through_its_thickness():
+    """2 mm of aluminium landing flat: 0.65 us there and back, however coarse the elements."""
+    if np is None:
+        print("    SKIP — needs scipy")
+        return
+    e, nu, rho = 70e9, 0.33, 2700.0
+    cd = math.sqrt(e * (1 - nu) / (1 + nu) / (1 - 2 * nu) / rho)
+    r = _drop(_brick(10, 10, 2, (30, 30, 2)), youngs_mpa=e / 1e6, poisson=nu, density_kg_m3=rho,
+              velocity_m_s=1.0, direction=[0, 0, -1])
+    assert abs(r["contact_duration_s"] / (4e-3 / cd) - 1) < 0.15, r["contact_duration_s"] * cd / 4e-3
+    assert r["contact_samples"] >= 20 and r["energy_end_ratio"] < 1.01, r
+    assert not r["second_hit_expected"], "it bounces, it does not turn onto another corner"
+
+
+def test_two_landings_are_two_strikes():
+    """The flight between them is not contact: counted in, it stretched the peak-g filter over a
+    whole pulse and read a hard slap as a soft one."""
+    from ankusdrive.analysis import impact_elastic as el
+    ts = [k * 1e-6 for k in range(1001)]
+    fs = [100.0 if 10 <= k < 30 or 32 <= k < 40 or 900 <= k < 910 else 0.0 for k in range(1001)]
+    hits = el._strikes(ts, fs, 5e-6)
+    assert len(hits) == 2 and abs(hits[0][1] - hits[0][0] - 29e-6) < 1e-9, hits
+    assert abs(hits[0][2] - 100 * 28e-6) < 1e-9, hits
+
+
 def test_ball_from_cad_is_hertz():
     r_m, e, nu, rho, v = 0.02, 10e6, 0.45, 1100.0, 2.0
     m = 4 / 3 * math.pi * r_m ** 3 * rho
@@ -99,13 +124,18 @@ def test_ball_from_cad_is_hertz():
         assert 1.0 < r["peak_force_n"] / (k * depth ** 1.5) < 1.18, r["peak_force_n"]
         assert abs(r["contact_duration_s"] / (2.9432 * depth / v) - 1) < 0.12, r
         for bad in (dict(tangent_mpa=1.0), dict(method="elastic", plastic=True, yield_mpa=5),
-                    dict(method="fast")):
+                    dict(method="fast"), dict(poisson=0.5), dict(density_kg_m3=1.1), dict(yield_mpa=-1),
+                    dict(duration_s=-1.0), dict(char_length_mm=-2)):
             try:
                 w.call("impact_dynamics_submit", **{**ask, **bad})
             except Exception as err:
                 assert "ValueError" in str(err) or "must be" in str(err) or "only" in str(err), err
             else:
                 raise AssertionError(f"{bad} accepted")
+        far = w.call("add_primitive", kind="sphere", r=20, placement=[100, 0, 50])["handle"]
+        pair = w.call("boolean_op", op="fuse", base=body, tool=far)["handle"]
+        r = _wait(w, w.call("impact_dynamics_submit", **{**ask, "body": pair}))
+        assert r["status"] == "failed" and "2 separate pieces" in str(r), r
 
 
 def _wait(w, job):
