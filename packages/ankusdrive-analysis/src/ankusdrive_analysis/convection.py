@@ -4,10 +4,11 @@ Pure-Python, FreeCAD-free. The first Tier-A screening estimator from
 ``docs/SIMULATION_NEXT.md``: it answers "what h do I feed ``thermal_lumped`` /
 ``thermal_transient_1d`` / a convection BC?" with a literature correlation
 instead of a guess. Natural convection uses Churchill–Chu (vertical plate,
-horizontal cylinder); forced convection uses the averaged flat-plate Nusselt
-laws and the Hilpert cylinder-in-crossflow table. Air properties are evaluated
-at the film temperature via Sutherland-law fits (ideal-gas density at 1 atm);
-any other fluid takes explicit film properties.
+horizontal cylinder), Lloyd–Moran (horizontal plate) and Bar-Cohen–Rohsenow
+(vertical fin channel); forced convection uses the averaged flat-plate Nusselt
+laws, the Hilpert cylinder-in-crossflow table, and Hausen/Gnielinski inside a
+duct. Fluid properties come from ``fluids.fluid_props`` at the film temperature
+(the bulk temperature in a duct); air falls back to Sutherland-law fits.
 
 These are correlations, not exact physics, so every return carries the
 fidelity contract from ``SIMULATION_NEXT.md``: ``fidelity = "correlation"``
@@ -27,8 +28,9 @@ _GRAVITY = 9.80665  # m/s^2
 # geometry -> convection mode. Natural geometries require velocity_m_s == 0,
 # forced ones require velocity_m_s > 0 — the pairing is part of each
 # correlation's identity, so a mismatch raises instead of silently switching.
-_NATURAL = ("vertical_plate", "horizontal_cylinder")
-_FORCED = ("flat_plate", "cylinder_crossflow")
+_NATURAL = ("vertical_plate", "horizontal_cylinder", "horizontal_plate_up",
+            "horizontal_plate_down", "fin_channel")
+_FORCED = ("flat_plate", "cylinder_crossflow", "duct")
 
 # Literature scatter per correlation (the ± band an agent should design
 # against). Churchill–Chu and Hilpert are usually quoted at ±20 %; the laminar
@@ -39,6 +41,11 @@ _BAND_PCT = {
     "flat_plate_laminar": 15.0,
     "flat_plate_mixed": 20.0,
     "hilpert_crossflow": 20.0,
+    "lloyd_moran_hot_side_up": 20.0,
+    "lloyd_moran_hot_side_down": 25.0,
+    "bar_cohen_rohsenow_channel": 20.0,
+    "duct_laminar_hausen": 20.0,
+    "duct_gnielinski": 10.0,
 }
 
 # Hilpert (1933) Nu = C·Re^m·Pr^(1/3) for a cylinder in crossflow, by Re band.
@@ -84,6 +91,20 @@ def _air_film_properties(t_film_k: float) -> dict:
     }
 
 
+def _fluid_film_properties(fluid: str, t_k: float) -> dict:
+    """Liquid or gas properties at 1 atm from CoolProp, {} when it has no single-phase
+    answer there (the caller must then give them)."""
+    from . import fluids
+    try:
+        fp = fluids.fluid_props(fluid, t_k, 101325.0)
+    except ValueError:
+        return {}
+    if not (fp.get("ok") and fp.get("coolprop_available") and fp.get("valid_range_ok")):
+        return {}
+    return {"k_w_mk": fp["conductivity"], "nu_m2_s": fp["kinematic_viscosity"],
+            "pr": fp["prandtl"], "beta_per_k": fp.get("expansion_per_k")}
+
+
 def _churchill_chu(ra: float, pr: float, lead: float, pr_const: float) -> float:
     """The Churchill–Chu all-Ra form Nu = (lead + 0.387·Ra^(1/6)/f(Pr))² with
     f(Pr) = (1+(pr_const/Pr)^(9/16))^(8/27); lead 0.825 (plate) / 0.60 (cylinder)."""
@@ -104,6 +125,7 @@ def h_estimate(
     nu_m2_s: float | None = None,
     pr: float | None = None,
     beta_per_k: float | None = None,
+    length_mm: float | None = None,
 ) -> dict:
     """Screening convection coefficient h from handbook correlations (no solver).
 
@@ -112,14 +134,21 @@ def h_estimate(
     the cylinder diameter:
 
     - natural (``velocity_m_s == 0``): 'vertical_plate' | 'horizontal_cylinder'
-      — Churchill–Chu, Nu = (lead + 0.387·Ra^(1/6)/f(Pr))², Ra = g·β·|ΔT|·L³·Pr/ν²
+      — Churchill–Chu, Nu = (lead + 0.387·Ra^(1/6)/f(Pr))², Ra = g·β·|ΔT|·L³·Pr/ν²;
+      'horizontal_plate_up' | 'horizontal_plate_down' (the side the surface faces; length =
+      area/perimeter) — 0.54·Ra^(1/4), 0.15·Ra^(1/3) past 1e7 where the plume leaves freely,
+      0.27·Ra^(1/4) where the plate blocks it; 'fin_channel' (length = gap between vertical
+      fins, ``length_mm`` = their height) — Bar-Cohen–Rohsenow, isothermal
     - forced (``velocity_m_s > 0``): 'flat_plate' — averaged Nu = 0.664·Re^(1/2)·Pr^(1/3)
       laminar, (0.037·Re^(4/5) − 871)·Pr^(1/3) mixed past Re_c = 5·10⁵;
-      'cylinder_crossflow' — Hilpert Nu = C·Re^m·Pr^(1/3) by Re band
+      'cylinder_crossflow' — Hilpert Nu = C·Re^m·Pr^(1/3) by Re band;
+      'duct' (length = hydraulic diameter, ``t_ambient_c`` = bulk fluid temperature) —
+      Gnielinski, or below Re = 2300 the developed 3.66 plus Hausen's entry term when
+      ``length_mm`` is given
 
-    Properties are film-temperature air (Sutherland fits, 1 atm) unless
-    overridden; a non-air ``fluid`` requires explicit ``k_w_mk`` + ``nu_m2_s`` +
-    ``pr`` (+ ``beta_per_k`` for natural). With ``emissivity`` > 0 the linearized
+    Properties are those of ``fluid`` at the film temperature and 1 atm (CoolProp's name;
+    air also has built-in fits) unless overridden with ``k_w_mk``, ``nu_m2_s``, ``pr`` and,
+    for natural convection, ``beta_per_k``. With ``emissivity`` > 0 the linearized
     radiation screen h_rad = ε·σ·(T_s²+T_a²)(T_s+T_a) is added, mirroring
     ``thermal_lumped``: h_total = h_conv + h_rad is the number to feed an
     effective-h model. Outside a correlation's published Re/Ra/Pr range the
@@ -135,8 +164,8 @@ def h_estimate(
     Returns {geometry, mode, correlation, h_conv_w_m2k, h_rad_w_m2k,
     h_total_w_m2k, nusselt, reynolds, rayleigh, prandtl, film_temp_c,
     fidelity, band_pct, valid_range_ok, warnings, escalate_to}. Raises
-    ValueError on an unknown geometry, a geometry/velocity mismatch, a
-    non-positive length, or a non-air fluid without explicit properties."""
+    ValueError on an unknown geometry, a geometry/velocity mismatch, a non-positive
+    length, a temperature below absolute zero, or a fluid whose properties are unknown."""
     if geometry not in _NATURAL + _FORCED:
         raise ValueError(
             f"unknown geometry {geometry!r}; choose from {sorted(_NATURAL + _FORCED)}")
@@ -144,21 +173,30 @@ def h_estimate(
         raise ValueError("characteristic_mm must be > 0")
     if velocity_m_s < 0:
         raise ValueError("velocity_m_s must be >= 0")
+    if min(t_surface_c, t_ambient_c) <= -273.15:
+        raise ValueError("t_surface_c and t_ambient_c must be above absolute zero (-273.15 C)")
+    if length_mm is not None and length_mm <= 0:
+        raise ValueError("length_mm must be > 0")
+    if geometry == "fin_channel" and length_mm is None:
+        raise ValueError("fin_channel needs length_mm, the height of the fins along gravity")
     if not 0.0 <= emissivity <= 1.0:
         raise ValueError("emissivity must be in [0, 1]")
     natural = geometry in _NATURAL
     if natural and velocity_m_s > 0:
         raise ValueError(
             f"{geometry!r} is a natural-convection correlation — use velocity_m_s=0, "
-            "or geometry 'flat_plate'/'cylinder_crossflow' for forced flow")
+            f"or one of {_FORCED} for forced flow")
     if not natural and velocity_m_s == 0:
         raise ValueError(
             f"{geometry!r} is a forced-convection correlation — give velocity_m_s > 0, "
-            "or geometry 'vertical_plate'/'horizontal_cylinder' for buoyancy-driven")
+            f"or one of {_NATURAL} for buoyancy-driven")
 
     L = characteristic_mm / 1000.0
     t_film_k = 0.5 * (t_surface_c + t_ambient_c) + 273.15
-    props = _air_film_properties(t_film_k) if fluid == "air" else {}
+    t_props_k = t_ambient_c + 273.15 if geometry == "duct" else t_film_k
+    given = (k_w_mk, nu_m2_s, pr) + ((beta_per_k,) if natural else ())
+    props = ({} if None not in given else _air_film_properties(t_props_k)
+             if fluid == "air" else _fluid_film_properties(fluid, t_props_k))
     for key, override in (("k_w_mk", k_w_mk), ("nu_m2_s", nu_m2_s),
                           ("pr", pr), ("beta_per_k", beta_per_k)):
         if override is not None:
@@ -180,6 +218,21 @@ def h_estimate(
         if geometry == "vertical_plate":
             correlation = "churchill_chu_vertical_plate"
             nusselt = _churchill_chu(rayleigh, pr_f, 0.825, 0.492)
+        elif geometry == "fin_channel":
+            correlation = "bar_cohen_rohsenow_channel"
+            x = max(rayleigh * characteristic_mm / length_mm, 1e-12)
+            nusselt = (576.0 / x ** 2 + 2.87 / math.sqrt(x)) ** -0.5
+        elif geometry != "horizontal_cylinder":
+            # a cold plate facing down sheds its plume as a hot one facing up does
+            if (geometry == "horizontal_plate_up") == (t_surface_c >= t_ambient_c):
+                correlation, low, high = "lloyd_moran_hot_side_up", 1e4, 1e11
+                nusselt = (0.54 * rayleigh ** 0.25 if rayleigh <= 1e7
+                           else 0.15 * rayleigh ** (1.0 / 3.0))
+            else:
+                correlation, low, high = "lloyd_moran_hot_side_down", 1e5, 1e10
+                nusselt = 0.27 * rayleigh ** 0.25
+            if not low <= rayleigh <= high:
+                warnings.append(f"Ra = {rayleigh:.3g} outside the {low:g}-{high:g} range")
         else:
             correlation = "churchill_chu_horizontal_cylinder"
             nusselt = _churchill_chu(rayleigh, pr_f, 0.60, 0.559)
@@ -187,7 +240,25 @@ def h_estimate(
             warnings.append(f"Ra = {rayleigh:.3g} above the 1e12 correlation limit")
     else:
         reynolds = velocity_m_s * L / nu_f
-        if geometry == "flat_plate":
+        if geometry == "duct":
+            if reynolds < 2300.0:
+                correlation, nusselt = "duct_laminar_hausen", 3.66
+                if length_mm is not None:
+                    gz = reynolds * pr_f * characteristic_mm / length_mm
+                    nusselt += 0.0668 * gz / (1.0 + 0.04 * gz ** (2.0 / 3.0))
+                else:
+                    warnings.append("developed laminar flow assumed: pass length_mm for the "
+                                    "entry length's higher h")
+            else:
+                correlation = "duct_gnielinski"
+                f = (0.790 * math.log(reynolds) - 1.64) ** -2
+                nusselt = (f / 8.0 * (reynolds - 1000.0) * pr_f
+                           / (1.0 + 12.7 * math.sqrt(f / 8.0) * (pr_f ** (2.0 / 3.0) - 1.0)))
+                if reynolds < 3000.0:
+                    warnings.append(f"Re = {reynolds:.0f} is transitional: h is uncertain")
+                if reynolds > 5e6 or not 0.5 <= pr_f <= 2000.0:
+                    warnings.append("outside Gnielinski's Re < 5e6, 0.5 < Pr < 2000")
+        elif geometry == "flat_plate":
             if reynolds <= 5e5:
                 correlation = "flat_plate_laminar"
                 nusselt = 0.664 * math.sqrt(reynolds) * pr_f ** (1.0 / 3.0)
@@ -209,8 +280,8 @@ def h_estimate(
                     "nearest band used")
             _, _, c_coef, m_exp = row
             nusselt = c_coef * reynolds ** m_exp * pr_f ** (1.0 / 3.0)
-            if pr_f < 0.7:
-                warnings.append(f"Pr = {pr_f:.3g} below the Hilpert Pr ≥ 0.7 range")
+            if pr_f < 0.6:                            # Hilpert measured air: Pr 0.69-0.72
+                warnings.append(f"Pr = {pr_f:.3g} below the Hilpert Pr ≥ 0.6 range")
 
     h_conv = nusselt * kf / L
 

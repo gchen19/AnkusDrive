@@ -19332,24 +19332,14 @@ def _h_thermal_composite_wall(p):
 
 @handler("cht_channel_submit")
 def _h_cht_channel_submit(p):
-    """Conjugate heat transfer via Elmer, OFF the MCP channel — one solve spanning
-    a plug-flow fluid channel AND a conducting solid wall, coupled at their shared
-    interface (the P3 M6 frontier family). Degrades to {ok:false, reason, install}
-    when ElmerSolver is absent.
+    """Conjugate heat transfer via Elmer, OFF the MCP channel — one solve spanning a fluid
+    channel AND a conducting solid wall, coupled at their shared interface. Degrades to
+    {ok:false, reason, install} when ElmerSolver is absent.
 
-    Builds the two-body channel case (constant outer heat flux, inlet Dirichlet,
-    everything else adiabatic) whose gates are exact WITHOUT a Nusselt correlation:
-    the outlet bulk temperature follows the energy balance q″·L = ṁ·c_p·ΔT and the
-    solid-layer drop is q″·t/k. Params: `flux_w_m2`, `velocity_m_s`, `t_in_c`,
-    geometry (`length_m`, `fluid_height_m`, `solid_thickness_m`), fluid `k_fluid`/
-    `rho_fluid`/`cp_fluid`, `k_solid`, mesh (`nx`, `ny_fluid`, `ny_solid`). The
-    writer rejects cell Péclet > 25 (the stabilized-advection envelope). Also
-    accepts a prepared `case_dir`.
-
-    The background job runs ONLY the ElmerSolver subprocess. Returns the
-    degradation dict or {job_id, status, cache_hit}; poll job_result for {ok,
-    t_outlet_mean_c, t_out_exact_c, energy_balance_ratio (≈1), dt_solid_k,
-    dt_solid_exact_k, solid_drop_ratio (≈1), pe_cell, case_dir, stdout_tail}."""
+    Builds the two-body channel case (constant outer heat flux, inlet Dirichlet, everything
+    else adiabatic) whose outlet bulk temperature and solid-layer drop are known exactly,
+    without a Nusselt correlation; an answer more than 3 % off either is returned ok:false.
+    Also accepts a prepared `case_dir`. See mcp_server for the parameters and result."""
     info = _require_solver("elmer")
     if not info["ok"]:                               # graceful degradation (verified)
         return info
@@ -19388,6 +19378,18 @@ def _h_cht_channel_submit(p):
     for k in ("nx", "ny_fluid", "ny_solid"):
         if p.get(k) is not None:
             params[k] = int(p[k])
+    params["profile"] = str(p.get("profile") or "laminar")
+    height = params.get("fluid_height_m", 0.005)
+    warnings = []
+    if p.get("mu_fluid") is not None:
+        re_dh = (2.0 * height * params.get("velocity_m_s", 0.001)
+                 * params.get("rho_fluid", 1000.0) / float(p["mu_fluid"]))
+        if re_dh > 2300.0:
+            raise ValueError(
+                f"Re = {re_dh:.3g} on the hydraulic diameter is turbulent and this channel is "
+                "laminar: get h from h_estimate(geometry='duct') and use cht_composite_wall")
+    else:
+        warnings.append("laminar flow assumed: pass mu_fluid to have the Reynolds number checked")
     key = _solve_key(p, "cht_channel", {"channel": params})
 
     def _work():
@@ -19401,7 +19403,8 @@ def _h_cht_channel_submit(p):
             "returncode": proc.returncode,
             "solver": "elmer",
             "case_dir": cdir,
-            "pe_cell": built["pe_cell"],
+            "profile": params["profile"],
+            "warnings": warnings,
             "t_out_exact_c": orc["t_out_c"],
             "dt_solid_exact_k": orc["dt_solid_k"],
             "stdout_tail": (proc.stdout or "")[-2000:],
@@ -19409,13 +19412,21 @@ def _h_cht_channel_submit(p):
         parsed = _cht.parse_cht_scalars(cdir, built["scalars"])
         if parsed:
             out.update(parsed)
+            bulk = _cht.parse_cht_outlet_bulk(cdir, fluid_height_m=height,
+                                              profile=params["profile"])
+            out["t_outlet_mean_c"] = bulk if bulk is not None else parsed["t_outlet_mean_c"]
             t_in = params.get("t_in_c", 20.0)
             if orc["dt_out_k"] > 0:
                 out["energy_balance_ratio"] = round(
-                    (parsed["t_outlet_mean_c"] - t_in) / orc["dt_out_k"], 5)
+                    (out["t_outlet_mean_c"] - t_in) / orc["dt_out_k"], 5)
             if orc["dt_solid_k"] > 0:
                 out["solid_drop_ratio"] = round(
                     parsed["dt_solid_k"] / orc["dt_solid_k"], 5)
+            if any(abs(out.get(k, 1.0) - 1.0) > 0.03
+                   for k in ("energy_balance_ratio", "solid_drop_ratio")):
+                out["ok"] = False
+                out["reason"] = ("the solution misses the exact energy balance or wall drop by "
+                                 "more than 3 %: raise ny_fluid and nx")
         return out
 
     return jobs.submit("cht_channel", _work, key=key,
@@ -20040,10 +20051,36 @@ def _run_foam(case_dir, argv_list, env_bashrc, unset_sigfpe=False, timeout=None)
     return proc.returncode, tail[-2000:]
 
 
+def _foam_mesh_then_solve(case_dir, cmds, env_bashrc, check):
+    """Run the meshing steps of ``cmds`` and checkMesh, ask ``check()`` what is wrong with the
+    mesh, and run the solver (the last step) only if nothing is. Returns (returncode, tail,
+    problem or None)."""
+    rc, tail = _run_foam(case_dir, [*cmds[:-1], ["checkMesh"]], env_bashrc)
+    problem = check() if rc == 0 else None
+    if rc == 0 and not problem:
+        rc, tail = _run_foam(case_dir, [cmds[-1]], env_bashrc)
+    return rc, tail, problem
+
+
+def _regime_reason(reynolds, turbulence):
+    """Why the turbulence model does not fit an internal flow at this Re, or None."""
+    if turbulence == "laminar" and reynolds > 2300:
+        return (f"Re = {reynolds:.3g} is turbulent but the solve is laminar, which understates "
+                "a pipe's pressure drop several times over: pass turbulence='kOmegaSST'")
+    if turbulence != "laminar" and reynolds < 2300:
+        return f"Re = {reynolds:.3g} is laminar but the solve is kOmegaSST: use 'laminar'"
+    return None
+
+
 def _cfd_audit(case_dir, env_bashrc, *, app="simpleFoam", wall_treatment=None,
-               want_yplus=False):
+               want_yplus=False, settled_pct=None, viscous_share=1.0, reasons=()):
     """The trust block for a finished steady CFD solve (issue #225): did it converge,
     is the mesh sound, and — for a wall-modelled case — is y+ where the model needs it.
+
+    ``settled_pct`` is how far the reported quantity still moved over the last fifth of the
+    run: under 0.5 % it stands in for the residual target, which a bluff body's wake often
+    never meets. ``viscous_share`` is wall friction's part of the reported force: under a
+    tenth, y+ out of its band cannot spoil it. ``reasons`` are the caller's own.
 
     Runs ``checkMesh`` (and optionally the ``yPlus`` post-process) as a SEPARATE pass
     after the solve, deliberately: checkMesh reads the mesh, which still exists, and
@@ -20052,8 +20089,8 @@ def _cfd_audit(case_dir, env_bashrc, *, app="simpleFoam", wall_treatment=None,
     up must never turn a good solve into a failed job — so every step is guarded and a
     missing piece comes back as None rather than an exception.
 
-    Returns {trusted, reasons, converged, iterations, final_residuals, max_residual,
-    mesh, y_plus}. ``trusted`` is the AND of every check that could be evaluated, and
+    Returns {trusted, reasons, converged, settled_pct, iterations, final_residuals,
+    max_residual, mesh, y_plus}. ``trusted`` is the AND of every check that could be evaluated, and
     ``reasons`` names each one that failed, so a caller can quote the number with a
     caveat instead of either trusting it blindly or throwing it away."""
     from ankusdrive.analysis import openfoam as _of
@@ -20075,8 +20112,10 @@ def _cfd_audit(case_dir, env_bashrc, *, app="simpleFoam", wall_treatment=None,
         except Exception:                            # noqa: BLE001
             pass
 
-    reasons = []
-    if res and res["converged"] is False:
+    reasons = [why for why in reasons if why]
+    p_residual = (res or {}).get("final_residuals", {}).get("p", 1.0)
+    settled = settled_pct is not None and settled_pct < 0.5 and p_residual < 1e-2
+    if res and res["converged"] is False and not settled:
         reasons.append(
             f"the solve stopped at its {res['iterations']}-iteration cap without "
             "meeting residualControl — it is NOT a converged steady solution, and the "
@@ -20086,12 +20125,13 @@ def _cfd_audit(case_dir, env_bashrc, *, app="simpleFoam", wall_treatment=None,
             f"checkMesh failed {mesh['failed_checks']} check(s) "
             f"(max non-orthogonality {mesh['max_non_orthogonality_deg']}, max skewness "
             f"{mesh['max_skewness']})")
-    if yp and yp["in_band"] is False:
+    if yp and yp["in_band"] is False and viscous_share > 0.1:
         reasons.extend(yp["warnings"])
     return {
-        "trusted": not reasons and bool(res and res["converged"]),
+        "trusted": not reasons and bool(settled or (res and res["converged"])),
         "reasons": reasons,
         "converged": (res["converged"] if res else None),
+        "settled_pct": settled_pct,
         "iterations": (res["iterations"] if res else None),
         "final_residuals": (res["final_residuals"] if res else None),
         "max_residual": (res["max_residual"] if res else None),
@@ -20125,14 +20165,18 @@ def _openfoam_submit(p, kind):
             f"cfd_{kind}_flow_submit needs a prepared CFD `case_dir` (or, for internal "
             "flow, pipe params to build the straight-pipe validation case).")
     app = p.get("application") or os.path.basename(info["path"])
-    solver_bin = info["path"] if not p.get("application") else (shutil.which(app) or app)
     env_bashrc = solvers.openfoam_bashrc() if is_openfoam else None
+    if is_openfoam:
+        steps = _deck_foam_steps(case_dir, [app] if p.get("application") else None)
+        app = steps[-1][0]
+        if os.path.isdir(os.path.join(case_dir, "constant", "polyMesh")):
+            steps = steps[-1:]                       # never re-mesh a meshed case
     key = _solve_key(p, f"cfd_{kind}_flow",
                            {"case_dir": os.path.abspath(case_dir), "app": app})
 
     def _work():
         if is_openfoam:
-            rc, tail = _run_foam(case_dir, [[solver_bin]], env_bashrc)
+            rc, tail = _run_foam(case_dir, steps, env_bashrc)
         else:
             # SU2: direct subprocess, no bash. SU2_CFD wants its .cfg as an
             # argument; an `application` may carry it inline ("SU2_CFD flow.cfg"),
@@ -20142,7 +20186,7 @@ def _openfoam_submit(p, kind):
                 argv = shlex.split(str(p["application"]), posix=(os.name == "posix"))
                 argv[0] = shutil.which(argv[0]) or argv[0]
             else:
-                argv = [solver_bin]
+                argv = [info["path"]]
                 cfg = solvers.su2_case_config(case_dir)
                 if cfg:
                     argv.append(cfg)
@@ -20295,6 +20339,7 @@ def _cfd_pipe_rans_submit(p):
         return info
     from ankusdrive import jobs, solvers
     from ankusdrive.analysis import cfd as _cfd
+    from ankusdrive.analysis import openfoam as _of0
 
     diameter_mm = float(p.get("diameter_mm", 50.0))
     D = diameter_mm / 1000.0
@@ -20311,7 +20356,8 @@ def _cfd_pipe_rans_submit(p):
         velocity = (float(p["flow_rate_lpm"]) / 1000.0 / 60.0) / area
     velocity = float(velocity)
     n_axial = int(p.get("n_axial", 100))
-    n_radial = int(p.get("n_radial", 24))
+    n_radial = int(p.get("n_radial") or _of0.pipe_rans_radial_cells(
+        diameter_m=D, velocity_m_s=velocity, nu_m2_s=nu))
     end_time = int(p.get("end_time", 2000))
 
     oracle = _cfd.pipe_pressure_drop(
@@ -20413,10 +20459,12 @@ def _cfd_pipe_submit(p):
         rc, tail = _run_foam(cdir, [["blockMesh"], ["simpleFoam"]], env_bashrc)
         out = {
             "ok": rc == 0,
-            "trust": _cfd_audit(cdir, env_bashrc),
+            "trust": _cfd_audit(cdir, env_bashrc, reasons=[
+                _regime_reason(built["reynolds"], "laminar")]),
             "returncode": rc,
             "solver": "openfoam",
             "kind": "internal",
+            "turbulence": "laminar",
             "case_dir": cdir,
             "reynolds": round(built["reynolds"], 3),
             "regime": hp["regime"],
@@ -20438,14 +20486,39 @@ def _cfd_pipe_submit(p):
                              "length_mm": length_mm})
 
 
+def _into_body(shape, face, depth):
+    """(a point ``depth`` mm inside ``shape`` behind ``face``, the unit vector pointing in).
+    Starts from points ON the face, since an annulus has its centre of mass in the hole, and
+    takes the one that ends up farthest from the walls."""
+    u0, u1, v0, v1 = face.ParameterRange
+    eps = max(shape.BoundBox.DiagonalLength * 1e-4, 1e-3)
+    best = None
+    for i in (0.5, 0.31, 0.71, 0.13, 0.87):
+        for j in (0.5, 0.29, 0.73, 0.11, 0.89):
+            u, v = u0 + i * (u1 - u0), v0 + j * (v1 - v0)
+            if not face.isPartOfDomain(u, v):
+                continue
+            on, n = face.valueAt(u, v), face.normalAt(u, v)
+            if not shape.isInside(on + n * eps, 1e-7, False):
+                n = n * -1.0
+            point = on + n * depth
+            if not shape.isInside(point, 1e-7, False):
+                continue
+            room = min(e.distToShape(Part.Vertex(point))[0] for e in face.Edges)
+            if best is None or room > best[0]:
+                best = (room, point, n)
+    if best is None:
+        raise ValueError("no point just behind the inlet face lies inside the body: is `body` "
+                         "the fluid volume, as one closed solid?")
+    return best[1], best[2]
+
+
 def _cfd_body_submit(p):
-    """Geometry-driven internal flow — the P3 M4 bridge. Tessellates a FreeCAD
-    solid's faces into a multi-region STL on the MAIN thread (`inlet_face` /
-    `outlet_face` are 1-based face indices; every other face becomes the no-slip
-    `walls` patch), then blockMesh + snappyHexMesh + simpleFoam in the background.
-    The inlet velocity points along the inlet face's INWARD normal (probed against
-    the solid, so face orientation can't flip it). Degrades cleanly when no CFD
-    solver resolves."""
+    """Internal flow through a FreeCAD solid that IS the fluid volume. Tessellates its faces
+    into a multi-region STL on the MAIN thread (`inlet_face` and `outlet_face`, 1-based, the
+    latter also a list; every other face is a no-slip wall), then blockMesh + snappyHexMesh +
+    simpleFoam in the background. The mesh must fill the body's own volume before the flow is
+    solved: a seed point outside the body meshes the box around it instead."""
     info = _require_solver("openfoam")
     if not info["ok"]:                               # graceful degradation (verified)
         return info
@@ -20454,23 +20527,32 @@ def _cfd_body_submit(p):
     from ankusdrive.analysis import cfd as _cfd
     from ankusdrive.analysis import meshbridge as _mb
 
-    obj = _shape_handle_to_obj(p["body"])
-    faces = obj.Shape.Faces
-    inlet_i = p.get("inlet_face")
-    outlet_i = p.get("outlet_face")
-    if inlet_i is None or outlet_i is None:
+    shape = _shape_handle_to_obj(p["body"]).Shape
+    faces = shape.Faces
+    outlet_ref = p.get("outlet_face")
+    outlets = [int(v) for v in (outlet_ref if isinstance(outlet_ref, (list, tuple))
+                                else [outlet_ref] if outlet_ref is not None else [])]
+    if p.get("inlet_face") is None or not outlets:
         raise ValueError("inlet_face and outlet_face (1-based face indices of "
                          "`body`) are required for the geometry bridge")
-    inlet_i, outlet_i = int(inlet_i), int(outlet_i)
-    if not (1 <= inlet_i <= len(faces) and 1 <= outlet_i <= len(faces)) \
-            or inlet_i == outlet_i:
+    inlet_i = int(p["inlet_face"])
+    if not all(1 <= i <= len(faces) for i in (inlet_i, *outlets)) \
+            or len({inlet_i, *outlets}) != 1 + len(outlets):
         raise ValueError(f"inlet/outlet must be distinct face indices in 1..{len(faces)}")
-    if p.get("velocity_m_s") is None:
-        raise ValueError("velocity_m_s is required")
-    velocity = float(p["velocity_m_s"])
+    outlet_names = {i: "outlet" if len(outlets) == 1 else f"outlet_{i}" for i in outlets}
+    area = faces[inlet_i - 1].Area * 1e-6
+    if p.get("velocity_m_s") is not None:
+        velocity = float(p["velocity_m_s"])
+    elif p.get("flow_rate_lpm") is not None:
+        velocity = float(p["flow_rate_lpm"]) / 6e4 / area
+    else:
+        raise ValueError("velocity_m_s or flow_rate_lpm is required")
+    if velocity <= 0:
+        raise ValueError("the inlet velocity must be > 0 (it points into the body)")
     mu, rho = _cfd._fluid_props(p.get("fluid", "water-20c"),
                                 p.get("mu_pa_s"), p.get("rho_kg_m3"))
     nu = mu / rho
+    turbulence = "kOmegaSST" if _is_rans(p) else "laminar"
     stl_tol = float(p.get("stl_tolerance_mm", 0.2))
     end_time = int(p.get("end_time", 3000))
 
@@ -20479,38 +20561,40 @@ def _cfd_body_submit(p):
         return [tuple((pts[i].x * 1e-3, pts[i].y * 1e-3, pts[i].z * 1e-3)
                       for i in tri) for tri in tris]
 
-    regions = {
-        "inlet": face_tris(faces[inlet_i - 1]),
-        "outlet": face_tris(faces[outlet_i - 1]),
-        "walls": [t for j, f in enumerate(faces, start=1)
-                  if j not in (inlet_i, outlet_i) for t in face_tris(f)],
-    }
-    stl_text = _mb.ascii_stl_regions(regions)
+    regions = {"inlet": face_tris(faces[inlet_i - 1]),
+               **{name: face_tris(faces[i - 1]) for i, name in outlet_names.items()},
+               "walls": [t for j, f in enumerate(faces, start=1)
+                         if j != inlet_i and j not in outlet_names for t in face_tris(f)]}
 
-    # inward inlet direction, orientation-proof: probe a point just off the face
-    # centre along the surface normal — if it lies inside the solid the normal
-    # already points inward, else flip it.
-    fin = faces[inlet_i - 1]
-    u0, u1, v0, v1 = fin.ParameterRange
-    n = fin.normalAt(0.5 * (u0 + u1), 0.5 * (v0 + v1))
-    c = fin.CenterOfMass
-    eps = max(obj.Shape.BoundBox.DiagonalLength * 1e-4, 1e-3)
-    probe = App.Vector(c.x + n.x * eps, c.y + n.y * eps, c.z + n.z * eps)
-    sgn = 1.0 if obj.Shape.isInside(probe, 1e-7, True) else -1.0
-    vel_vec = (sgn * n.x * velocity, sgn * n.y * velocity, sgn * n.z * velocity)
+    # hydraulic diameters 4A/P of the openings; Re is highest where that is smallest
+    port_dh = {i: 4e-3 * faces[i - 1].Area / faces[i - 1].Length for i in (inlet_i, *outlets)}
+    flow = velocity * area
+    reynolds = max([velocity * port_dh[inlet_i] / nu] + (
+        [flow / (faces[outlets[0] - 1].Area * 1e-6) * port_dh[outlets[0]] / nu]
+        if len(outlets) == 1 else []))
 
-    bb = obj.Shape.BoundBox
-    bbox_min = (bb.XMin * 1e-3, bb.YMin * 1e-3, bb.ZMin * 1e-3)
-    bbox_max = (bb.XMax * 1e-3, bb.YMax * 1e-3, bb.ZMax * 1e-3)
-    loc = p.get("location_in_mesh_mm")
+    bb = shape.BoundBox
     base_cell = p.get("base_cell_mm")
+    cell = (float(base_cell) * 1e-3 if base_cell
+            else min(bb.XLength * 1e-3, bb.YLength * 1e-3, bb.ZLength * 1e-3,
+                     *port_dh.values()) / 8.0)
+    loc = p.get("location_in_mesh_mm")
+    # 0.61 cells in, so that the seed cannot sit on a face of the background grid
+    seed, inward = _into_body(shape, faces[inlet_i - 1], 610.0 * cell)
+    if loc:
+        seed = App.Vector(*(float(v) for v in loc))
+        if not shape.isInside(seed, 1e-7, False):
+            raise ValueError(f"location_in_mesh_mm {loc} is outside the body: leave it out and "
+                             "a point behind the inlet is used")
     case_dir = _cases.new("foam_body")
-    _mb.write_snappy_internal_case(
-        case_dir, stl_text=stl_text, bbox_min_m=bbox_min, bbox_max_m=bbox_max,
-        inlet_velocity_m_s=vel_vec, nu_m2_s=nu,
-        location_in_mesh_m=(tuple(float(v) * 1e-3 for v in loc) if loc else None),
-        base_cell_m=(float(base_cell) * 1e-3 if base_cell else None),
-        end_time=end_time)
+    built = _mb.write_snappy_internal_case(
+        case_dir, stl_text=_mb.ascii_stl_regions(regions),
+        bbox_min_m=(bb.XMin * 1e-3, bb.YMin * 1e-3, bb.ZMin * 1e-3),
+        bbox_max_m=(bb.XMax * 1e-3, bb.YMax * 1e-3, bb.ZMax * 1e-3),
+        inlet_velocity_m_s=tuple(v * velocity for v in inward), nu_m2_s=nu,
+        location_in_mesh_m=tuple(v * 1e-3 for v in seed), base_cell_m=cell,
+        end_time=end_time, outlets=tuple(outlet_names.values()), turbulence=turbulence,
+        hydraulic_diameter_m=port_dh[inlet_i])
     env_bashrc = solvers.openfoam_bashrc()
 
     # optional Hagen–Poiseuille reference when the caller names the equivalent pipe
@@ -20519,39 +20603,65 @@ def _cfd_body_submit(p):
         hp = _cfd.pipe_pressure_drop(
             diameter_mm=float(p["diameter_mm"]), length_mm=float(p["length_mm"]),
             velocity_m_s=velocity, mu_pa_s=mu, rho_kg_m3=rho)
-
-    key = _solve_key(p, "cfd_internal_flow", {"body": {
-        "volume": round(obj.Shape.Volume, 6), "area": round(obj.Shape.Area, 6),
-        "inlet": inlet_i, "outlet": outlet_i, "U": velocity, "nu": nu, "rho": rho,
-        "stl_tol": stl_tol, "cell": base_cell or 0, "loc": loc, "et": end_time}})
+    body_volume = shape.Volume * 1e-9
+    key = _solve_key(p, "cfd_internal_flow", {"body": {"nu": nu, "rho": rho, "U": velocity}})
 
     def _work():
         from ankusdrive.analysis import openfoam as _of
-        rc, tail = _run_foam(case_dir, _mb.snappy_mesh_cmds(), env_bashrc)
+
+        def check():
+            volume = (_of.parse_checkmesh(case_dir) or {}).get("volume_m3") or 0.0
+            missing = [name for name in ("inlet", *outlet_names.values())
+                       if not _of.patch_faces(case_dir).get(name)]
+            if missing:
+                return f"the mesh has no faces on {', '.join(missing)}: lower base_cell_mm"
+            if abs(volume / body_volume - 1.0) > 0.1:
+                return (f"the mesh fills {volume * 1e9:.4g} mm3 but the body {body_volume * 1e9:.4g} "
+                        "mm3: lower base_cell_mm so that the narrowest passage has several cells "
+                        "across, and check that `body` is one closed solid")
+            return None
+
+        rc, tail, problem = _foam_mesh_then_solve(case_dir, built["cmds"], env_bashrc, check)
         out = {
-            "ok": rc == 0,
-            "trust": _cfd_audit(case_dir, env_bashrc),
+            "ok": rc == 0 and not problem,
             "returncode": rc,
             "solver": "openfoam",
             "kind": "internal",
             "mode": "body",
+            "turbulence": turbulence,
+            "reynolds": round(reynolds, 3),
             "case_dir": case_dir,
             "stdout_tail": tail,
         }
-        parsed = _of.parse_pressure_drop(case_dir, rho_kg_m3=rho)
-        if parsed:
-            out["pressure_drop_pa"] = round(parsed["dp_developed_pa"], 6)
-            out["pressure_drop_inlet_pa"] = round(parsed["dp_inlet_pa"], 6)
-            out["n_cells"] = parsed["n_cells"]
-            if hp and hp["hagen_poiseuille_pa"] > 0:
-                out["hagen_poiseuille_pa"] = hp["hagen_poiseuille_pa"]
-                out["hp_ratio"] = round(
-                    parsed["dp_developed_pa"] / hp["hagen_poiseuille_pa"], 4)
+        if problem:
+            return {**out, "reason": problem}
+        ports = _of.parse_ports(case_dir, rho_kg_m3=rho, inlet="inlet",
+                                outlets=list(outlet_names.values()))
+        off = ports and abs(ports["imbalance_pct"]) > 1.0
+        out["trust"] = _cfd_audit(
+            case_dir, env_bashrc, want_yplus=turbulence != "laminar",
+            wall_treatment="wall_function", settled_pct=ports and ports["settled_pct"],
+            reasons=[_regime_reason(reynolds, turbulence),
+                     f"outflow differs from inflow by {ports['imbalance_pct']:.2g} %" if off else None])
+        if not ports:
+            out["ok"] = False
+            out["reason"] = "the solve ended without a flow from the inlet to the outlets"
+            return out
+        out["pressure_drop_pa"] = round(ports["static_drop_pa"], 6)
+        out["total_pressure_loss_pa"] = round(ports["total_loss_pa"], 6)
+        out["flow_rate_lpm"] = round(ports["flow_m3_s"] * 6e4, 6)
+        out["outlets"] = [{"face": i,
+                           "flow_rate_lpm": round(ports["outlets"][name]["flow_m3_s"] * 6e4, 6),
+                           "flow_fraction": round(ports["outlets"][name]["flow_fraction"], 5)}
+                          for i, name in outlet_names.items()]
+        out["n_cells"] = (out["trust"]["mesh"] or {}).get("n_cells")
+        if hp and hp["hagen_poiseuille_pa"] > 0:
+            out["hagen_poiseuille_pa"] = hp["hagen_poiseuille_pa"]
+            out["hp_ratio"] = round(ports["static_drop_pa"] / hp["hagen_poiseuille_pa"], 4)
         return out
 
     return jobs.submit("cfd_internal_flow", _work, key=key,
-                       meta={"mode": "body", "inlet_face": inlet_i,
-                             "outlet_face": outlet_i})
+                       meta={"mode": "body", "inlet_face": inlet_i, "outlet_face": outlet_ref})
 
 
 @handler("cfd_internal_flow_submit")
@@ -20574,18 +20684,10 @@ def _h_cfd_internal_flow_submit(p):
         Hagen–Poiseuille reference — the kickoff's exact CFD gate (`hp_ratio` ~ 1).
       * **Solve a real FreeCAD solid (the P3 M4 geometry bridge)** — pass a `body`
         handle, `inlet_face`/`outlet_face` (1-based face indices; the rest become
-        no-slip walls), `velocity_m_s` and the fluid. The solid's faces tessellate
-        into a multi-region STL on the main thread; blockMesh + snappyHexMesh +
-        simpleFoam run in the background. Use `pressure_drop_pa` (the developed-
-        profile 2·mean(p)); pass `diameter_mm`+`length_mm` too for an `hp_ratio`
-        reference. Optional: `base_cell_mm`, `location_in_mesh_mm` (for non-convex
-        solids), `stl_tolerance_mm`.
+        no-slip walls), `velocity_m_s` and the fluid: see `_cfd_body_submit`.
       * **Run a prepared OpenFOAM `case_dir`** containing its own mesh + dictionaries.
 
-    Returns the degradation dict, or {job_id, status, cache_hit}; poll job_result. For
-    the pipe/body cases: {ok, returncode, pressure_drop_pa (developed),
-    pressure_drop_inlet_pa, hagen_poiseuille_pa?, hp_ratio?, n_cells, case_dir}. For a
-    prepared case: {ok, returncode, solver, application, case_dir, kind, stdout_tail}."""
+    Returns the degradation dict, or {job_id, status, cache_hit}; poll job_result."""
     if p.get("body"):                                # --- geometry bridge (M4) ---
         return _cfd_body_submit(p)
     if p.get("case_dir"):
@@ -20942,9 +21044,19 @@ def _tunnel_inputs(p):
     }
 
 
-def _tunnel_write(inp, case_dir, *, base_cell_m=None):
+def _tunnel_mesh_problem(case_dir):
+    """What is wrong with a wind-tunnel mesh before it is solved, or None."""
+    from ankusdrive.analysis import openfoam as _of
+    if _of.patch_faces(case_dir).get("walls"):
+        return None
+    return ("the mesh has no cell on the body's surface, so there is no force to compute: "
+            "lower base_cell_mm to half the body's smallest dimension")
+
+
+def _tunnel_write(inp, case_dir, *, base_cell_m=None, body_refine=None):
     """Write one wind-tunnel case from :func:`_tunnel_inputs`. ``base_cell_m`` overrides
-    the caller's cell size — the one knob a mesh-independence study varies."""
+    the caller's cell size — the one knob a mesh-independence study varies, at a fixed
+    ``body_refine``."""
     from ankusdrive.analysis import meshbridge as _mb
     p = inp["p"]
     cell = base_cell_m
@@ -20960,7 +21072,7 @@ def _tunnel_write(inp, case_dir, *, base_cell_m=None):
         downstream_factor=float(p.get("downstream_factor", 10.0)),
         lateral_factor=float(p.get("lateral_factor", 5.0)),
         surface_refine=tuple(p.get("surface_refine", (2, 3))),
-        wake_refine=int(p.get("wake_refine", 1)),
+        wake_refine=int(p.get("wake_refine", 1)), body_refine=body_refine,
         end_time=inp["end_time"], turbulence=inp["turbulence"])
 
 
@@ -20998,28 +21110,31 @@ def _cfd_external_body_submit(p):
     dom = built["domain"]
     warnings.extend(dom["warnings"])
     env_bashrc = solvers.openfoam_bashrc()
-    obj, bbox_min, bbox_max = inp["obj"], inp["bbox_min"], inp["bbox_max"]
-    stl_tol, end_time = inp["stl_tol"], inp["end_time"]
 
-    key = _solve_key(p, "cfd_external_flow", {"tunnel": {
-        "volume": round(obj.Shape.Volume, 6), "area": round(obj.Shape.Area, 6),
-        "bbox": [round(v, 9) for v in (*bbox_min, *bbox_max)],
-        "U": velocity, "dir": [round(v, 9) for v in dhat], "nu": nu, "rho": rho,
-        "A": round(frontal, 12), "stl_tol": stl_tol, "cell": dom["base_cell_m"],
-        "refine": list(p.get("surface_refine", (2, 3))),
-        "wake": int(p.get("wake_refine", 1)), "turb": turbulence, "et": end_time,
-        "dom": [float(p.get("upstream_factor", 5.0)),
-                float(p.get("downstream_factor", 10.0)),
-                float(p.get("lateral_factor", 5.0))]}})
+    key = _solve_key(p, "cfd_external_flow", {"tunnel": {"nu": nu, "rho": rho}})
 
     def _work():
-        from ankusdrive.analysis import meshbridge as _mb2
         from ankusdrive.analysis import openfoam as _of
-        rc, tail = _run_foam(case_dir, _mb2.snappy_mesh_cmds(), env_bashrc)
+        rc, tail, problem = _foam_mesh_then_solve(
+            case_dir, built["cmds"], env_bashrc, lambda: _tunnel_mesh_problem(case_dir))
+        if problem:
+            return {"ok": False, "reason": problem, "returncode": rc, "solver": "openfoam",
+                    "kind": "external", "mode": "body", "case_dir": case_dir,
+                    "base_cell_m": dom["base_cell_m"], "warnings": warnings}
+        parsed = _of.parse_forces(
+            case_dir, velocity_m_s=velocity, rho_kg_m3=rho,
+            reference_area_m2=frontal, reference_length_m=ref_len,
+            flow_direction=dhat) or {}
+        drag = abs(parsed.get("drag_force_n") or 0.0)
+        viscous_share = abs(parsed["drag_viscous_n"]) / drag if drag else 1.0
+        gated = _cfd_gate.solve_gate(
+            turbulence, "external_body", reynolds=reynolds, viscous_share=viscous_share,
+            lift_to_drag=parsed["lift_force_n"] / drag if drag else None)
         out = {
             "ok": rc == 0,
             "trust": _cfd_audit(
-                case_dir, env_bashrc, want_yplus=True,
+                case_dir, env_bashrc, want_yplus=True, viscous_share=viscous_share,
+                settled_pct=parsed.get("force_settled_pct"), reasons=inp["warnings"],
                 wall_treatment=("wall_function" if turbulence != "laminar"
                                 else "resolved")),
             "returncode": rc,
@@ -21036,14 +21151,10 @@ def _cfd_external_body_submit(p):
             "blockage_ratio": round(dom["blockage_ratio"], 6),
             "base_cell_m": dom["base_cell_m"],
             "converged": _of.solve_converged(tail),
-            "gated": gate["gated"],
-            "warnings": list(warnings),
+            "gated": gated["gated"],
+            "warnings": warnings + ([gated["reason"]] if gate["gated"] and gated["reason"] else []),
             "stdout_tail": tail,
         }
-        parsed = _of.parse_forces(
-            case_dir, velocity_m_s=velocity, rho_kg_m3=rho,
-            reference_area_m2=frontal, reference_length_m=ref_len,
-            flow_direction=dhat)
         if parsed:
             out.update({
                 "cd": round(parsed["cd"], 6) if parsed["cd"] is not None else None,
@@ -21057,14 +21168,9 @@ def _cfd_external_body_submit(p):
                 "moment_total_nm": (list(parsed["moment_total_nm"])
                                     if parsed["moment_total_nm"] else None),
                 "force_drift_pct": parsed["force_drift_pct"],
+                "force_settled_pct": parsed["force_settled_pct"],
                 "n_force_samples": parsed["n_samples"],
             })
-            # a mesh that never saw the body still converges and reports ~0 force
-            if abs(parsed["drag_force_n"]) < 1e-12 * max(1.0, frontal):
-                out["ok"] = False
-                out["warnings"] = out["warnings"] + [
-                    "drag is numerically zero — the body was almost certainly not "
-                    "meshed into the domain (check base_cell_mm against the body size)"]
         else:
             out["ok"] = False
             out["warnings"] = out["warnings"] + [
@@ -21187,22 +21293,27 @@ def _h_cfd_mesh_independence_submit(p):
     if is_body:
         inp = _tunnel_inputs(p)
         metric = p.get("metric", "cd")
+        allowed = ("cd", "cl", "cm", "drag_force_n", "lift_force_n", "drag_pressure_n",
+                   "drag_viscous_n")
+        if metric not in allowed:
+            raise ValueError(f"metric must be one of {allowed}")
         # the coarsest level (multiplier 1.0) resolves the caller's own cell size;
         # every finer level is that size divided down, so all levels share one STL
         coarsest = _tunnel_write(inp, _cases.new("foam_mesh_probe"))
         cell0 = coarsest["domain"]["base_cell_m"]
+        near = coarsest["domain"]["body_refine"]     # the same at every level
         base_end = inp["end_time"]
         for label, mult in ladder:
             cdir = _cases.new(f"foam_mesh_{label}")
             cell = cell0 * mult
             inp = dict(inp, end_time=_level_end_time(base_end, mult))
-            _tunnel_write(inp, cdir, base_cell_m=cell)
+            built = _tunnel_write(inp, cdir, base_cell_m=cell, body_refine=near)
             cases.append({"label": label, "case_dir": cdir, "cell_size_m": cell,
-                          "end_time": inp["end_time"]})
+                          "end_time": inp["end_time"], "cmds": built["cmds"]})
         family, rho = "external_body", inp["rho"]
         velocity, frontal, dhat = inp["velocity"], inp["frontal"], inp["dhat"]
-        key_body = {"vol": round(inp["obj"].Shape.Volume, 6), "U": velocity,
-                    "A": round(frontal, 12), "turb": inp["turbulence"]}
+        rans, reason = inp["turbulence"] != "laminar", (inp["warnings"] or [None])[0]
+        key_body = {"nu": inp["nu"], "rho": rho}
     else:
         import math as _math
         diameter_mm, length_mm = float(p["diameter_mm"]), float(p["length_mm"])
@@ -21217,48 +21328,68 @@ def _h_cfd_mesh_independence_submit(p):
             velocity = (float(p["flow_rate_lpm"]) / 1000.0 / 60.0) / (
                 _math.pi * D * D / 4.0)
         velocity = float(velocity)
-        n_axial0, n_radial0 = int(p.get("n_axial", 120)), int(p.get("n_radial", 15))
         end_time = int(p.get("end_time", 4000))
         metric = p.get("metric", "pressure_drop_pa")
+        if metric != "pressure_drop_pa":
+            raise ValueError("the pipe study's metric is 'pressure_drop_pa'")
         from ankusdrive.analysis import openfoam as _of0
+        rans = _is_rans(p)
+        reynolds = velocity * D / nu
+        reason = _regime_reason(reynolds, "kOmegaSST" if rans else "laminar")
+        n_axial0 = int(p.get("n_axial") or (100 if rans else 120))
+        # with wall functions the FINEST mesh is the one that must keep y+ above 30
+        n_radial0 = int(p.get("n_radial") or (round(_of0.pipe_rans_radial_cells(
+            diameter_m=D, velocity_m_s=velocity, nu_m2_s=nu, most=60) * ladder[0][1])
+            if rans else 15))
         for label, mult in ladder:
             cdir = _cases.new(f"foam_mesh_{label}")
             na = max(8, int(round(n_axial0 / mult)))    # mult <= 1 -> finer
             nr = max(3, int(round(n_radial0 / mult)))
             et = _level_end_time(end_time, mult)
-            _of0.write_pipe_case(cdir, diameter_m=D, length_m=L,
-                                 velocity_m_s=velocity, nu_m2_s=nu, n_axial=na,
-                                 n_radial=nr, end_time=et)
+            write = _of0.write_pipe_rans_case if rans else _of0.write_pipe_case
+            write(cdir, diameter_m=D, length_m=L, velocity_m_s=velocity, nu_m2_s=nu,
+                  n_axial=na, n_radial=nr, end_time=et)
             cases.append({"label": label, "case_dir": cdir, "end_time": et,
-                          "cell_size_m": L / na, "n_axial": na, "n_radial": nr})
+                          "cell_size_m": L / na, "n_axial": na, "n_radial": nr,
+                          "cmds": [["blockMesh"], ["simpleFoam"]]})
         family = "internal_pipe"
         hp = _cfd.pipe_pressure_drop(diameter_mm=diameter_mm, length_mm=length_mm,
                                      velocity_m_s=velocity, mu_pa_s=mu, rho_kg_m3=rho)
-        key_body = {"D": D, "L": L, "U": velocity, "na": n_axial0, "nr": n_radial0}
+        key_body = {"nu": nu, "rho": rho}
 
     key = _solve_key(p, "cfd_mesh_independence", {
         "family": family, "metric": metric, "ladder": [m for _, m in ladder],
         **key_body})
 
     def _work():
-        from ankusdrive.analysis import meshbridge as _mb2
         from ankusdrive.analysis import openfoam as _of
         from ankusdrive.analysis import verification as _ver
         out = {"ok": True, "family": family, "metric": metric, "levels": [],
-               "warnings": []}
+               "turbulence": "kOmegaSST" if rans else "laminar",
+               "warnings": [reason] if reason else []}
         for case in cases:
-            cmds = (_mb2.snappy_mesh_cmds() if family == "external_body"
-                    else [["blockMesh"], ["simpleFoam"]])
-            rc, tail = _run_foam(case["case_dir"], cmds, env_bashrc)
+            rc, tail, problem = _foam_mesh_then_solve(
+                case["case_dir"], case["cmds"], env_bashrc,
+                lambda c=case: (_tunnel_mesh_problem(c["case_dir"])
+                                if family == "external_body" else None))
+            if problem:
+                out["warnings"].append(f"level {case['label']}: {problem}")
             res = _of.parse_residuals(case["case_dir"])
-            value = n_cells = None
-            if rc == 0 and family == "external_body":
+            value = n_cells = settled = None
+            if rc == 0 and not problem and family == "external_body":
                 parsed = _of.parse_forces(
                     case["case_dir"], velocity_m_s=velocity, rho_kg_m3=rho,
-                    reference_area_m2=frontal, flow_direction=dhat)
+                    reference_area_m2=frontal, reference_length_m=inp["ref_len"],
+                    flow_direction=dhat)
                 if parsed:
-                    value = parsed.get(metric, parsed.get("drag_force_n"))
-            elif rc == 0:
+                    value, settled = parsed[metric], parsed["force_settled_pct"]
+            elif rc == 0 and rans:
+                parsed = _of.parse_pipe_rans_dpdx(
+                    case["case_dir"], n_axial=case["n_axial"], n_radial=case["n_radial"],
+                    length_m=L, rho_kg_m3=rho)
+                if parsed:
+                    value, n_cells = parsed["dpdx_pa_m"] * L, parsed["n_cells"]
+            elif rc == 0 and not problem:
                 parsed = _of.parse_pressure_drop(case["case_dir"], rho_kg_m3=rho)
                 if parsed:
                     value = parsed["dp_developed_pa"]
@@ -21278,7 +21409,7 @@ def _h_cfd_mesh_independence_submit(p):
                 out["warnings"].append(
                     f"level {case['label']} produced no {metric} (returncode {rc}) — "
                     "the study cannot be completed without it")
-            elif (res or {}).get("converged") is False:
+            elif (res or {}).get("converged") is False and (settled is None or settled > 0.5):
                 out["warnings"].append(
                     f"level {case['label']} hit its iteration cap without converging; "
                     "an unconverged level makes the extrapolation meaningless")
@@ -21297,6 +21428,7 @@ def _h_cfd_mesh_independence_submit(p):
                 out["warnings"].append(f"grid convergence could not be computed: {e}")
         if family == "internal_pipe":
             out["hagen_poiseuille_pa"] = hp["hagen_poiseuille_pa"]
+            out["correlation_pa"] = hp["pressure_drop_pa"]
         return out
 
     return jobs.submit("cfd_mesh_independence", _work, key=key,

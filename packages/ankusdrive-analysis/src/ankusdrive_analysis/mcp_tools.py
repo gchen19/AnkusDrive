@@ -393,19 +393,19 @@ def h_estimate(
     nu_m2_s: float | None = None,
     pr: float | None = None,
     beta_per_k: float | None = None,
+    length_mm: float | None = None,
 ) -> dict:
-    """Screening convection coefficient h (NO solver) — the honest h_conv to feed
-    thermal_lumped / thermal_transient_1d / a convection BC, instead of a guess.
-    `geometry` picks the correlation: natural (velocity_m_s = 0)
-    'vertical_plate' | 'horizontal_cylinder' (Churchill–Chu); forced (velocity_m_s > 0)
-    'flat_plate' (averaged laminar/mixed Nu) | 'cylinder_crossflow' (Hilpert).
-    `characteristic_mm` is the plate height/length or cylinder diameter. Film-temp
-    air properties built in; another `fluid` needs explicit k_w_mk + nu_m2_s + pr
-    (+ beta_per_k for natural). emissivity > 0 adds the linearized radiation screen
-    into h_total_w_m2k.
+    """Screening convection coefficient h (NO solver) to feed thermal_lumped /
+    thermal_transient_1d / a convection BC. `geometry` and its `characteristic_mm`:
+    natural (velocity_m_s = 0) 'vertical_plate' (height) | 'horizontal_cylinder'
+    (diameter) | 'horizontal_plate_up' / 'horizontal_plate_down' (the way the surface
+    faces; area/perimeter) | 'fin_channel' (gap; `length_mm` = fin height); forced
+    'flat_plate' (length) | 'cylinder_crossflow' (diameter) | 'duct' (hydraulic diameter,
+    `t_ambient_c` = bulk; `length_mm` adds the laminar entry). `fluid` is a fluid_props
+    name, or give k_w_mk + nu_m2_s + pr (+ beta_per_k for natural). emissivity > 0 adds
+    linearized radiation into h_total_w_m2k.
 
-    This is a focusing estimate, not a gate: fidelity='correlation' with band_pct
-    the literature scatter (±15–20 %). Escalate to the conjugate solve
+    fidelity='correlation', band_pct the literature scatter (±10–25 %). Escalate to the conjugate solve
     `cht_channel_submit` (or a meshed convection BC via thermal_transient_submit)
     when the thermal margin is within ~2× band_pct. Returns {geometry, mode,
     correlation, h_conv_w_m2k, h_rad_w_m2k, h_total_w_m2k, nusselt, reynolds,
@@ -416,7 +416,7 @@ def h_estimate(
               "velocity_m_s": velocity_m_s, "emissivity": emissivity,
               "fluid": fluid}
     for k, v in (("k_w_mk", k_w_mk), ("nu_m2_s", nu_m2_s), ("pr", pr),
-                 ("beta_per_k", beta_per_k)):
+                 ("beta_per_k", beta_per_k), ("length_mm", length_mm)):
         if v is not None:
             params[k] = v
     return _run("h_estimate", **params)
@@ -987,17 +987,16 @@ def cfd_pipe_flow(
 ) -> dict:
     """Analytic straight-pipe pressure drop (NO solver) — the fast internal-flow screen
     and the exact gate the OpenFOAM cfd_internal_flow solve is checked against. Laminar
-    (Re<2300) is Hagen–Poiseuille Δp = 128·μ·L·Q/(π·D⁴) with its D⁴ scaling — exact;
-    turbulent uses smooth-pipe Blasius, or Colebrook–White when `roughness_mm` is given
-    (the Colebrook value is always reported for turbulent flow) — a ±10 % Moody-band
-    correlation (fidelity labeled). Give flow as `flow_rate_lpm` or `velocity_m_s`;
+    (Re<2300) is Hagen–Poiseuille Δp = 128·μ·L·Q/(π·D⁴), exact; turbulent uses
+    smooth-pipe Blasius, or Colebrook–White above Re 1e5 or when `roughness_mm` is given,
+    ±10 %; in between, `pressure_drop_turbulent_pa` is the upper bound. Incompressible. Give flow as `flow_rate_lpm` or `velocity_m_s`;
     fluid μ,ρ from a name ('water-20c','air-20c','oil-sae30-20c','glycerin-20c') or
     explicit `mu_pa_s`+`rho_kg_m3`. Escalate turbulent cases to
     cfd_internal_flow_submit(turbulence='kOmegaSST').
 
     Returns {reynolds, regime, velocity_m_s, flow_rate_m3_s, friction_factor,
     colebrook_friction_factor, relative_roughness, pressure_drop_pa, wall_shear_pa,
-    hagen_poiseuille_pa, laminar, fidelity, band_pct, escalate_to}."""
+    hagen_poiseuille_pa, laminar, warnings, fidelity, band_pct, escalate_to}."""
     params = {"diameter_mm": diameter_mm, "length_mm": length_mm, "fluid": fluid,
               "roughness_mm": roughness_mm}
     for k, v in (("flow_rate_lpm", flow_rate_lpm), ("velocity_m_s", velocity_m_s),

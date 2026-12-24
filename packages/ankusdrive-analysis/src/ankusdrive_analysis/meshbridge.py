@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 
 from .openfoam import _header, steady_laminar_common_files
 
@@ -367,6 +368,9 @@ def snappy_internal_case_files(
     margin_frac: float = 0.25,
     wall_refine: int = 2,
     end_time: int = 3000,
+    outlets=("outlet",),
+    turbulence: str = "laminar",
+    hydraulic_diameter_m: float | None = None,
 ) -> dict:
     """Every text file of a snappyHexMesh internal-flow case as ``{relpath: contents}``.
 
@@ -377,12 +381,15 @@ def snappy_internal_case_files(
     ``walls`` (no-slip wall, refined to level ``wall_refine``), ``inlet`` / ``outlet``
     (patches). ``inlet_velocity_m_s`` is the (vx, vy, vz) fixed inlet velocity;
     ``base_cell_m`` the background cell size (default: bbox-min-dimension / 8).
-    ``simpleFoam`` steady laminar, same schemes as the parametric pipe. The caller
-    writes ``constant/triSurface/<stl_filename>`` (e.g. :func:`ascii_stl_regions`).
+    ``simpleFoam`` steady, laminar with the pipe's schemes or ``turbulence='kOmegaSST'``
+    (inlet k/omega from 5 % intensity and ``hydraulic_diameter_m``). ``outlets`` names the
+    outlet regions, all held at zero static pressure. The caller writes
+    ``constant/triSurface/<stl_filename>`` (e.g. :func:`ascii_stl_regions`).
 
-    Gate the parsed drop with ``openfoam.parse_pressure_drop`` — use
-    ``dp_developed_pa`` (2·mean(p)); the inlet max includes the snapped-corner
-    entrance loss. Raises ValueError on degenerate bounds/velocity/viscosity."""
+    Read the result with ``openfoam.parse_ports`` (the case measures every opening). Raises
+    ValueError on degenerate bounds/velocity/viscosity, or a cell so small that the
+    background box alone passes 8 million cells."""
+    from .openfoam import _rans_inlet_k_omega, _rans_overlay, port_function_objects
     lo = tuple(float(v) for v in bbox_min_m)
     hi = tuple(float(v) for v in bbox_max_m)
     if len(lo) != 3 or len(hi) != 3 or any(h <= low for low, h in zip(lo, hi)):
@@ -402,6 +409,11 @@ def snappy_internal_case_files(
     blo = tuple(low - q for low, q in zip(lo, pad))
     bhi = tuple(h + q for h, q in zip(hi, pad))
     ncells = tuple(max(4, int(math.ceil((h - low) / cell))) for low, h in zip(blo, bhi))
+    if ncells[0] * ncells[1] * ncells[2] > 8_000_000:
+        raise ValueError(
+            f"base_cell_m {cell:.3g} fills the body's {dims[0]:.3g} x {dims[1]:.3g} x "
+            f"{dims[2]:.3g} m box with {ncells[0] * ncells[1] * ncells[2]:.2g} cells: pass a "
+            "larger base_cell_mm, or solve the passage in shorter pieces")
     # The default seed is the solid's bbox centre — but nudged off the background grid
     # by an irrational-ish fraction of a cell. A centred solid on a symmetric box puts
     # the exact centre on a cell VERTEX, and snappyHexMesh v2512 rejects that outright
@@ -453,7 +465,7 @@ geometry
         {{
             walls  {{ name walls; }}
             inlet  {{ name inlet; }}
-            outlet {{ name outlet; }}
+            {" ".join(f"{o} {{ name {o}; }}" for o in outlets)}
         }}
     }}
 }}
@@ -473,7 +485,7 @@ castellatedMeshControls
             {{
                 walls  {{ level (1 {int(wall_refine)}); patchInfo {{ type wall; }} }}
                 inlet  {{ level (1 1); patchInfo {{ type patch; }} }}
-                outlet {{ level (1 1); patchInfo {{ type patch; }} }}
+                {" ".join(f"{o} {{ level (1 1); patchInfo {{ type patch; }} }}" for o in outlets)}
             }}
         }}
     }}
@@ -541,7 +553,8 @@ mergeTolerance 1e-6;
         "internalField   uniform (0 0 0);\n"
         "boundaryField\n{\n"
         f"    inlet  {{ type fixedValue; value uniform ({vel[0]:.10g} {vel[1]:.10g} {vel[2]:.10g}); }}\n"
-        "    outlet { type zeroGradient; }\n"
+        + "".join(f"    {o} {{ type inletOutlet; inletValue uniform (0 0 0); "
+                  "value uniform (0 0 0); }\n" for o in outlets) +
         "    walls  { type noSlip; }\n"
         "    background { type noSlip; }\n}\n")
     files["0/p"] = (
@@ -550,10 +563,37 @@ mergeTolerance 1e-6;
         "internalField   uniform 0;\n"
         "boundaryField\n{\n"
         "    inlet  { type zeroGradient; }\n"
-        "    outlet { type fixedValue; value uniform 0; }\n"
+        + "".join(f"    {o} {{ type fixedValue; value uniform 0; }}\n" for o in outlets) +
         "    walls  { type zeroGradient; }\n"
         "    background { type zeroGradient; }\n}\n")
+    if is_rans(turbulence):
+        umag = math.sqrt(sum(v * v for v in vel))
+        k_in, omega_in = _rans_inlet_k_omega(
+            umag, 0.07 * float(hydraulic_diameter_m or min(dims)), 0.05)
+
+        def bcs(value, wall_function):
+            out = {"inlet": f"type fixedValue; value uniform {value:.10g};"}
+            out.update({o: f"type inletOutlet; inletValue uniform {value:.10g}; "
+                           f"value uniform {value:.10g};" for o in outlets})
+            out.update({w: f"type {wall_function}; value uniform {value:.10g};"
+                        for w in ("walls", "background")})
+            return out
+        nut = {name: "type calculated; value uniform 0;" for name in ("inlet", *outlets)}
+        nut.update({w: "type nutkWallFunction; value uniform 0;"
+                    for w in ("walls", "background")})
+        files["system/fvSchemes"] = files["system/fvSchemes"].replace(
+            "div(phi,U) bounded Gauss linear;",
+            "div(phi,U) bounded Gauss linearUpwind grad(U);")
+        files = _rans_overlay(files, k_in=k_in, omega_in=omega_in,
+                              k_bcs=bcs(k_in, "kqRWallFunction"),
+                              omega_bcs=bcs(omega_in, "omegaWallFunction"), nut_bcs=nut)
+    files["system/controlDict"] += port_function_objects(("inlet", *outlets))
     return files
+
+
+def is_rans(turbulence) -> bool:
+    """Whether a tool's ``turbulence`` argument asks for kOmegaSST."""
+    return str(turbulence).lower() in ("komegasst", "k-omega-sst", "rans", "turbulent")
 
 
 def write_snappy_internal_case(case_dir: str, *, stl_text: str,
@@ -604,7 +644,9 @@ def snappy_mesh_cmds() -> list:
 # completes rc=0 having meshed an EMPTY tunnel — reporting ~1e-14 N of drag as a
 # converged answer. Verified live at cell = L (fails) and L/2 (works), L being the
 # body's LARGEST bbox dimension. external_domain_box therefore defaults the cell to
-# L/2 and REJECTS anything coarser, rather than trusting the caller.
+# L/2 and REJECTS anything coarser, rather than trusting the caller. That is still too
+# coarse ACROSS a slender body (a 4:1 ellipsoid was missed), so those get a first
+# snappyHexMesh pass that refines a box around the body before the surface is looked for.
 
 
 def projected_area(triangles, direction) -> float:
@@ -728,6 +770,7 @@ def external_domain_box(
         "base_cell_m": cell,
         "char_length_m": char,
         "smallest_dim_m": smallest,
+        "width_m": sorted(dims)[1],
         "streamwise_extent_m": streamwise,
         "cross_section_m2": cross,
         "blockage_ratio": blockage,
@@ -789,6 +832,7 @@ def snappy_external_case_files(
     turbulence: str = "laminar",
     intensity: float = 0.05,
     centre_of_rotation=None,
+    body_refine: int | None = None,
 ) -> dict:
     """Every text file of the external-flow (wind tunnel) snappyHexMesh case, plus the
     sizing metadata, as ``{"files": {relpath: contents}, "domain": {...}}``.
@@ -799,7 +843,9 @@ def snappy_external_case_files(
     single ``farfield`` patch carries ``freestream``/``freestreamPressure`` (which need
     no inlet/outlet split), and the carved body becomes the no-slip ``walls`` patch.
     A refinement box hugging the body and its wake runs at ``wake_refine``; the surface
-    itself at ``surface_refine`` = (min, max) levels. ``rho_kg_m3`` reaches the case only
+    itself at ``surface_refine`` = (min, max) levels, counted from ``body_refine``: how often
+    the cell is halved around the body before its surface is looked for (default: until it is
+    under 0.7 of the body's middle dimension; 0 for a compact body). ``rho_kg_m3`` reaches the case only
     through the ``forces`` function object, which reports forces in NEWTONS (OpenFOAM's
     incompressible p is kinematic, so the FO needs ρ to dimensionalize). Moments are
     taken about ``centre_of_rotation``, defaulting to the body's BBOX CENTRE rather than
@@ -837,6 +883,11 @@ def snappy_external_case_files(
     lo, hi, n = dom["lo"], dom["hi"], dom["n_cells"]
     cell = dom["base_cell_m"]
     char = dom["char_length_m"]
+    # a grid of spacing 0.7 d always has a node inside a circle of diameter d
+    near = (int(body_refine) if body_refine is not None else
+            max(0, math.ceil(math.log2(cell / (0.7 * dom["width_m"])))))
+    dom["body_refine"] = near
+    lvl = (lvl[0] + near, lvl[1] + near)
     finest = cell / (2 ** lvl[1])
     if dom["smallest_dim_m"] < 2.0 * finest:
         dom["warnings"].append(
@@ -973,6 +1024,11 @@ meshQualityControls
 }}
 mergeTolerance 1e-6;
 """)
+    if near:
+        gap = 0.6 * dom["width_m"]
+        files["system/snappyHexMeshDict.near"] = _near_body_dict(
+            files["system/snappyHexMeshDict"], near,
+            tuple(v - gap for v in bl), tuple(v + gap for v in bh))
     files.update(steady_laminar_common_files(nu_m2_s=nu_m2_s, end_time=end_time))
     files["0/U"] = (
         _header("volVectorField", "U", "0")
@@ -989,7 +1045,7 @@ mergeTolerance 1e-6;
         "boundaryField\n{\n"
         "    farfield { type freestreamPressure; freestreamValue uniform 0; }\n"
         "    walls    { type zeroGradient; }\n}\n")
-    if str(turbulence).lower() in ("komegasst", "k-omega-sst", "rans", "turbulent"):
+    if is_rans(turbulence):
         k_in, omega_in = _rans_inlet_k_omega(umag, 0.07 * char, intensity)
         files["system/fvSchemes"] = files["system/fvSchemes"].replace(
             "div(phi,U) bounded Gauss linear;",
@@ -1013,12 +1069,27 @@ mergeTolerance 1e-6;
             "flow_direction": dhat, "centre_of_rotation_m": cofr}
 
 
+def _near_body_dict(text: str, level: int, lo, hi) -> str:
+    """The first-pass snappyHexMeshDict of a slender body: refine the box ``lo``..``hi`` to
+    ``level`` and nothing else. The second pass then starts from cells small enough to be
+    crossed by the body's surface."""
+    text = re.sub(r"geometry\n\{.*?\n\}\n", lambda _: (
+        "geometry\n{\n    near { type searchableBox; "
+        f"min ({lo[0]:.9g} {lo[1]:.9g} {lo[2]:.9g}); max ({hi[0]:.9g} {hi[1]:.9g} {hi[2]:.9g}); }}\n}}\n"),
+        text, count=1, flags=re.S)
+    text = re.sub(r"refinementSurfaces\n    \{.*?\n    \}\n", "refinementSurfaces {}\n",
+                  text, count=1, flags=re.S)
+    text = re.sub(r"refinementRegions .*", lambda _: (
+        f"refinementRegions {{ near {{ mode inside; levels ((1e15 {level})); }} }}"), text, count=1)
+    return re.sub(r"^snap true;", "snap false;", text, count=1, flags=re.M)
+
+
 def write_snappy_external_case(case_dir: str, *, stl_text: str,
                                stl_filename: str = "body.stl", **kwargs) -> dict:
     """Write a complete, runnable external-flow (wind tunnel) case under ``case_dir``:
     the files from :func:`snappy_external_case_files` (forwarding ``**kwargs``) plus
     ``constant/triSurface/<stl_filename>`` = ``stl_text``. Run it with
-    :func:`snappy_mesh_cmds`. Returns ``{case_dir, stl, cmds, domain,
+    the returned ``cmds``. Returns ``{case_dir, stl, cmds, domain,
     velocity_magnitude_m_s, flow_direction, centre_of_rotation_m}``."""
     built = snappy_external_case_files(stl_filename=stl_filename, **kwargs)
     files = dict(built["files"])
@@ -1028,7 +1099,10 @@ def write_snappy_external_case(case_dir: str, *, stl_text: str,
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as f:
             f.write(text)
-    return {"case_dir": case_dir, "stl": stl_filename, "cmds": snappy_mesh_cmds(),
+    cmds = snappy_mesh_cmds()
+    if built["domain"]["body_refine"]:
+        cmds.insert(1, ["snappyHexMesh", "-dict", "system/snappyHexMeshDict.near", "-overwrite"])
+    return {"case_dir": case_dir, "stl": stl_filename, "cmds": cmds,
             "domain": built["domain"],
             "velocity_magnitude_m_s": built["velocity_magnitude_m_s"],
             "flow_direction": built["flow_direction"],
