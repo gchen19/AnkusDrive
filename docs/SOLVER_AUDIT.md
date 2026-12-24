@@ -113,22 +113,23 @@ What it says:
   Having AnkusDrive's tools listed adds about 30 % to its bill.
 - **Without a shell, every task still gets done.** That is the case for the tools: a chat client has
   no other way to run a solver on a part.
-- **Right answers did not make the tools cheaper.** A run after the solver repairs, before the three
-  changes below, cost $0.49 and 40 turns. Reading its transcripts showed where the turns went.
+- **Right answers did not make the tools cheaper.** A run after the solver repairs cost $0.49 and
+  40 turns. `fem_solve` was already there, but no agent found it until the server's instructions
+  named it. The transcripts showed where the turns went.
 
 | Where the turns went | Change |
 |---|---|
 | Asking "is it done yet": 40 to 60 calls for one solve. The agent rendered pictures to pass the time, and one killed the session | `job_status` and `job_result` wait for the job |
-| Building the same study again to check convergence, ten or more calls each time | `fem_solve`, and `fem_mesh` replaces the mesh |
+| Building the same study again to check convergence, ten or more calls each time | `fem_solve`, named in the server's instructions; `fem_mesh` replaces the mesh |
 | A model with two materials took over 120 s to write, and the session died with the document in it | FreeCAD's search replaced: 105 s became 2.4 s |
 
 How far to trust it:
 
 - One trial per task shows cost and behaviour, not a small difference in pass rate. All arms passing
   means the tasks are too easy to separate them on correctness.
-- Those three changes were made after reading transcripts of these tasks. The saving on tasks nobody has
+- These changes were made after reading transcripts of these tasks. The saving on tasks nobody has
   read may be smaller.
-- The run before the changes had one failure in 36: with a shell, the agent stopped while its own
+- That earlier run had one failure in 36: with a shell, the agent stopped while its own
   solve was still running and wrote no answer. AnkusDrive was not involved.
 - The runs cost about $40 of model use in all.
 
