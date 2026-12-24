@@ -2,8 +2,12 @@
 
     /opt/cad/bin/python3 tests/solver_panel/references.py [CASE ...]      in the control image
 
+S1 to S18 are here; H1 to H12 are in references_hard.py and run the same way.
+
 No AnkusDrive: exact mechanics where there is any, otherwise a solve written here and refined
 until it stops moving. Each function prints its refinement steps; tasks.yaml quotes the result.
+
+Canary: ankusdrive-solver-panel-2f6b8d14-91c7-4a53-b1e0-6d7c3a90f58e
 """
 import math
 import subprocess
@@ -425,6 +429,9 @@ CASES = {"S1": crank_mechanism, "S2": shaft_stress, "S3": heatsink, "S4": quench
          "S14": lifting_strip, "S15": channel_strut, "S16": autofrettage, "S17": shaken_strip, "S18": rod_in_stream}
 
 if __name__ == "__main__":
+    if any(name.startswith("H") for name in sys.argv[1:]):
+        from references_hard import CASES as HARD                   # the hard set, and what it needs, is there
+        CASES.update(HARD)
     for name in sys.argv[1:] or CASES:
         print(name, (CASES[name].__doc__ or "").strip().split("\n")[0])
         CASES[name]()

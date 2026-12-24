@@ -298,3 +298,248 @@ tasks:
       answer:
         natural_frequency_hz: [169.2, "6%"]
         critical_speed_m_s: [8.46, "6%"]
+
+  # --- the hard set ---------------------------------------------------------------------
+  # Every arm passed all of S1 to S18, so these are harder: geometry that has to be read from the file,
+  # several steps that depend on each other, a usual method that is wrong here, or a design that an
+  # independent model re-analyses. Written without reference to what any tool does.
+
+  - id: H1-prying-bolts
+    family: joints
+    tests: Preload, contact that opens, and bolts that bend as well as stretch
+    fixtures: [angle_joint.step]
+    prompt: |
+      angle_joint.step holds an angle bracket and the two bolts that hold it down. All steel: E = 210000 MPa,
+      Poisson's ratio 0.3, linear elastic. The bracket sits on a rigid, frictionless table at Z=0, which has holes the
+      bolts pass through without touching and which can only push. Each bolt head is one with the bracket over the area
+      where it touches it, with no sliding or opening. The shanks touch nothing else. Their end faces at Z=-30 are held
+      rigidly in the foundation. The bolts are tightened until each carries 18000 N. Then a pull of 20000 N straight up
+      (+Z), spread evenly over the bracket's top face at Z=90, is added.
+      Write answer.json with these values under the full load: bolt_tension_n, the axial force in each bolt, within 3 %;
+      bolt_peak_stress_mpa, the largest axial (Z) stress anywhere on a shank's cross-section at Z=-15, within 4 %; and
+      heel_lift_mm, how far the middle of the bracket's bottom edge at X=0 has risen off the table, within 4 %.
+    source: NGSolve with penalty contact at two meshes, and CalculiX with contact elements (references_hard.py H1)
+    checks:
+      answer:
+        bolt_tension_n: [25160, "3%"]
+        bolt_peak_stress_mpa: [381, "4%"]
+        heel_lift_mm: [0.2555, "4%"]
+
+  - id: H2-two-plane-balance
+    family: mechanisms
+    tests: Dynamic balance of a real body, by drilling only where it is allowed
+    fixtures: [rotor.step]
+    prompt: |
+      rotor.step is a steel rotor, density 7850 kg/m^3, that turns about the Z axis. Balance it in two planes by drilling
+      its two rims, which are the 120 diameter rings with their middle planes at Z=56 and Z=136. Resolve its unbalance
+      (mass times distance from the Z axis) into those two planes: after drilling, no more than 5 g mm may be left in each.
+      Every hole is 8 in diameter with a flat bottom, and is drilled from a rim's outer surface straight towards the
+      Z axis in the rim's middle plane, at most 10 deep measured from the 120 diameter. Leave at least 3 between any two
+      holes, and at least 2 between a hole and any of the axial 6 mm holes already in the rims. Change nothing else.
+      Write the balanced rotor to balanced.step as one solid, and answer.json with holes, the number of holes drilled.
+    source: the submitted STEP's own mass properties; the start 330 and 494 g mm by two methods (references_hard.py H2)
+    checks:
+      design: {check: balance, max_g_mm: 5.0, drill: 8.0, max_depth: 10.0, apart: 3.0, to_tapped: 2.0}
+
+  - id: H3-trapped-pool
+    family: thermal
+    tests: Freezing with latent heat in a real casting, and when a feeder stops working
+    fixtures: [casting.step]
+    prompt: |
+      casting.step is a steel casting. The round boss at X=0 is meant to be fed with liquid by the tall feeder at X=170,
+      through the ribbed bar between them. The mould fills at once with steel at 1550 C. Every outside face, the top of the
+      feeder included, then loses heat to a mould that stays at 50 C, with h = 900 W/(m^2 K). The steel has k = 30 W/(m K),
+      density 7200 kg/m^3 and specific heat 700 J/(kg K), solid or liquid, and gives up 270 kJ/kg of latent heat evenly
+      between 1500 C, where freezing starts, and 1450 C, where it ends. The liquid does not flow.
+      The boss is cut off when no continuous path of metal hotter than 1450 C joins it to the feeder any more.
+      Write answer.json with cut_off_s, the time when that happens, within 5 %; trapped_mm3, the volume of metal on the
+      boss side that is hotter than 1450 C at that moment, within 8 %; and boss_solid_s, the time when the last of that
+      metal falls below 1450 C, within 4 %.
+    source: explicit linear and implicit quadratic finite elements on the STEP file (references_hard.py H3)
+    checks:
+      answer:
+        cut_off_s: [35.6, "5%"]
+        trapped_mm3: [60400, "8%"]
+        boss_solid_s: [73.6, "4%"]
+
+  - id: H4-header-split
+    family: fluid
+    tests: Momentum in a manifold, which pipe-friction sums leave out
+    fixtures: [manifold.step]
+    prompt: |
+      manifold.step is the fluid inside a round header along X, closed at X=105, with three branches that point down (-Z).
+      The fluid has density 1000 kg/m^3 and dynamic viscosity 0.005 Pa s. It enters at X=0 at 12 mL/s with a fully
+      developed laminar profile. The three branch ends, at Z=-36, -51 and -66, are open to the same pressure. The flow is
+      steady and laminar; ignore gravity. Write answer.json with flow_split, the fractions of the flow that leave by the
+      branches at X=30, 60 and 90, in that order, each within 3 % of its value, and pressure_drop_pa, the mean pressure over
+      the inlet face minus the pressure at the branch ends, within 4 %.
+    source: NGSolve (Taylor-Hood) and OpenFOAM (hexahedra), three meshes each (references_hard.py H4)
+    checks:
+      answer:
+        flow_split: [[0.3673, "3%"], [0.3310, "3%"], [0.3025, "3%"]]
+        pressure_drop_pa: [55.2, "4%"]
+
+  - id: H5-holding-magnet
+    family: electromagnetic
+    tests: Sizing a magnet whose steel saturates and whose flux leaks
+    prompt: |
+      Design a round pot magnet that pulls on a flat steel disc across an air gap of 0.4. Everything is symmetric about one
+      axis. The pot is 50 in outside diameter and 30 high: a solid centre core of radius core_radius_mm, a coil window from
+      there out to window_radius_mm, an outer wall from there to radius 25, and a solid back of thickness back_mm. The
+      window is open at the front, where core and wall end flush, 0.4 from the disc. The disc is 50 in diameter and
+      armature_mm thick. The coil fills the window except for 1 of insulation on all four sides, and carries ampere_turns
+      with even current density. Only 55 % of its area is copper, of resistivity 2.1e-8 ohm m.
+      Pot and disc are the same steel. Join these points of its B-H curve with straight lines, H in A/m and B in T, and go
+      on with slope 4e-7 pi past the last: (0, 0) (100, 0.20) (200, 0.55) (300, 0.85) (500, 1.13) (800, 1.32) (1500, 1.48)
+      (3000, 1.58) (6000, 1.69) (12000, 1.82) (25000, 1.98) (50000, 2.12) (100000, 2.24).
+      Limits: the pull on the disc at least 340 N; the copper loss at most 10 W; pot and disc together at most 360 g of
+      steel (7850 kg/m^3). Write answer.json with core_radius_mm, window_radius_mm, back_mm, armature_mm, ampere_turns and
+      pull_n, your prediction of the pull, within 4 %. Your design will be re-analysed.
+    source: nonlinear axisymmetric finite elements, checked with NGSolve; the best possible is 352 N (references_hard.py H5)
+    checks:
+      design: {check: magnet, min_pull_n: 340, max_loss_w: 10, max_steel_g: 360}
+
+  - id: H6-busbars-in-duct
+    family: electromagnetic
+    tests: Current crowding between bars, where more copper stops helping
+    prompt: |
+      Three equal flat copper bars run side by side through a rectangular aluminium duct, far from its ends. The duct is 160
+      wide by 130 high inside with walls 4 thick. The bars stand upright (bar_height_mm along the 130 side, bar_width_mm
+      across), in one row centred in the duct, with pitch_mm between the centres of neighbours. They carry balanced
+      three-phase sinusoidal currents of 1500 A rms at 400 Hz, in phase order A, B, C from left to right. The duct is
+      earthed at one end only, so its net current is zero. Resistivity: copper 2.1e-8 ohm m, aluminium 3.2e-8 ohm m.
+      Choose the bars. Limits: at most 137 W per metre in the hottest bar; at most 18.5 W per metre in the duct; at most
+      13.2 kg of copper per metre for the three bars (8960 kg/m^3); at least 12 between bars and at least 20 from any bar
+      to the duct. Write answer.json with bar_width_mm, bar_height_mm, pitch_mm and hottest_bar_w_m, your prediction of the
+      loss in the hottest bar, within 3 %. Your design will be re-analysed.
+    source: coupled filaments, checked with finite elements in NGSolve (references_hard.py H6)
+    checks:
+      design: {check: busbars, max_bar_w_m: 137, max_duct_w_m: 18.5, max_copper_kg_m: 13.2, min_gap_mm: 12, min_side_mm: 20}
+
+  - id: H7-snap-latch
+    family: mechanisms
+    tests: A buckling path that leaves the symmetric one, and a function that then cannot be had
+    prompt: |
+      A spring-steel strip 12 wide and 0.3 thick (E = 205000 MPa) spans 120 between two rigid clamps, which hold both the
+      position and the slope of its ends. It is made, free of stress, to the curve y = (h/2) (1 - cos(2 pi x / 120)), with x
+      from 0 to 120, so h is its rise at the middle. A push rod with a round tip presses on the middle of the strip in -y
+      and moves it slowly through to the other side. The tip slides and rolls on the strip without friction: it controls
+      only the y position of the middle, which stays free to turn and to move along x. Treat the strip as a beam that stays
+      elastic, and ignore gravity.
+      The strip is to be a latch: once pushed through it must stay there by itself, and it must then take at least 1 N in +y
+      at the middle to push it back. Choose rise_mm, h, between 2 and 5, or give a status of "conflict" if no rise in that
+      range does it. In both cases give push_n, the largest force the rod needs to push through a strip with h = 5, within
+      8 %.
+    source: corotational beam with a small imperfection, the closed form, and CalculiX shells (references_hard.py H7)
+    checks:
+      status: conflict
+      answer: {push_n: [6.3, "8%"]}
+
+  - id: H8-rod-through-window
+    family: mechanisms
+    tests: Clearance of a moving part in three dimensions over a whole turn
+    fixtures: [frame.step, crank_arm.step, ball_rod.step, rocker_arm.step]
+    prompt: |
+      The four files are the parts of a linkage, drawn in place with the crank at angle zero. crank_arm.step turns about the
+      Z axis through the origin, anticlockwise seen from +Z, through full turns. rocker_arm.step turns on a pin parallel to
+      Y through X=112, Z=24. ball_rod.step joins them with a ball joint at each end: its ball centres are at (30, 0, 24) on
+      the crank and at the far end on the rocker. frame.step is fixed, and the rod passes through the window in its wall.
+      The linkage stays on the branch it is drawn in. Write answer.json with rocker_swing_deg, the angle between the
+      rocker's extreme positions, within 0.3; min_clearance_mm, the smallest distance between the rod with its balls and
+      the frame at any moment of a turn, within 0.06; and crank_deg, the crank angle where that happens, from 0 to 360,
+      within 3.
+    source: closed-form kinematics with distances to the window's surface, and OpenCASCADE's (references_hard.py H8)
+    checks:
+      answer:
+        rocker_swing_deg: [54.518, 0.3]
+        min_clearance_mm: [1.4875, 0.06]
+        crank_deg: [309.9, 3]
+
+  - id: H9-bracket-over-pipe
+    family: structural
+    tests: Shaping a part to stiffness, strength and weight limits around an obstacle
+    prompt: |
+      Design an aluminium bracket (E = 71700 MPa, Poisson's ratio 0.33, 2810 kg/m^3) and write it to bracket.step as one
+      solid. It may be made by any process. It bolts to a wall at X=0 and carries a pin.
+      - It lies within X 0 to 130, Y -45 to 45, Z -40 to 65.
+      - Four 9 diameter through holes along X, centred at Y = -25 and 25, Z = -25 and 25. The bracket is at least 6 thick
+        from X=0 all round each hole, out to 8 from the hole's centre. In front of X=10, a cylinder of 18 diameter on each hole's
+        axis stays empty for the bolt head.
+      - A 16 diameter through bore along Y for the pin, axis at X=110, Z=20, in a lug that is exactly 24 wide, Y -12 to 12.
+        Within 15 of the pin's axis nothing of the bracket lies outside Y -12 to 12.
+      - A pipe passes through along Y: the cylinder of 54 diameter about X=55, Z=-5 stays empty.
+      Two separate loads act on the pin's bore, each spread evenly over the bore's whole surface: A, 5000 N in -Z; B, 1500 N in +Y.
+      The cylindrical surfaces of the four bolt holes are held fixed, and nothing else is.
+      Limits: the average movement of the bore's surface at most 1.0 in load A and 0.6 in load B; the largest von Mises
+      stress in either load at most 290 MPa, not counting material within 6 of the edge of a bolt hole; mass at most 260 g.
+      Your part will be meshed with quadratic tetrahedra of about 3.5 and solved, so sharp inside corners count against you.
+      Write answer.json with mass_g, the mass of your part, within 1 %.
+    source: the submitted STEP in CalculiX; a design that meets it, checked with NGSolve (references_hard.py H9)
+    checks:
+      design: {check: bracket, max_mass_g: 260, max_move_mm: [1.0, 0.6], max_stress_mpa: 290}
+
+  - id: H10-shrunk-wheel
+    family: joints
+    tests: A fit that loosens with speed and heat, unevenly, and a tolerance that does not fit the window
+    fixtures: [wheel_on_shaft.step]
+    prompt: |
+      wheel_on_shaft.step is an aluminium wheel shrunk on a steel shaft; the fit is drawn at its nominal 40 diameter.
+      Aluminium: E = 70000 MPa, Poisson's ratio 0.33, 2800 kg/m^3, expansion 23e-6 per C. Steel: E = 206000 MPa, Poisson's
+      ratio 0.3, 7850 kg/m^3, expansion 12e-6 per C. Both are linear elastic. The fit holds by pressure alone and can open;
+      friction, coefficient 0.12, resists turning only, and the parts slide freely on each other along the shaft.
+      The interference is the shaft's diameter minus the bore's, measured apart, at rest, at 20 C. Write answer.json with
+      least_interference_um, the smallest that carries 200 N m at 18000 rpm with both parts at 100 C, within 4 %, and
+      most_interference_um, the largest that keeps the hoop stress at the bore's surface, halfway along the bore, down to
+      140 MPa with both parts at rest at -20 C, within 4 %.
+      The workshop can hold the interference to plus or minus 7.5 micrometres about a target. Give target_um, a target for
+      which every wheel it makes meets both limits, or a status of "conflict" if there is none.
+    source: NGSolve with the contact solved exactly, and CalculiX with contact elements (references_hard.py H10)
+    checks:
+      status: conflict
+      answer:
+        least_interference_um: [80.3, "4%"]
+        most_interference_um: [88.8, "4%"]
+
+  - id: H11-two-cutters
+    family: manufacturing
+    tests: Which cutters reach, once the holder counts
+    fixtures: [milled_part.step]
+    prompt: |
+      milled_part.step is to be milled from a 130 x 80 x 50 block with a corner at the origin (X 0-130, Y 0-80, Z 0-50),
+      in one setup from above, with the cutter's axis along Z. Every cutter is flat-ended: a cylinder of its diameter for
+      the length it stands out of its holder, and above that the holder, a cylinder that has no upper end. Neither may
+      cut into the finished part. Do not consider collisions with material that is still to be removed.
+        cutter  diameter  stands out  holder diameter
+        T1      20        60          50
+        T2      16        45          40
+        T3      12        30          32
+        T4      10        50          40
+        T5       8        30          20
+        T6       6        24          16
+        T7       5        18          20
+      The machine has room for two. Choose the pair that leaves the least material behind after both have removed all they
+      can reach. Write answer.json with cutters, the pair in the table's order as a list such as ["T1", "T2"], and
+      leftover_mm3, the volume that pair leaves, within 6 %.
+    source: exact offsets of the part's sections, and a height map (references_hard.py H11)
+    checks:
+      answer:
+        cutters: ["T4", "T6"]
+        leftover_mm3: [2405, "6%"]
+
+  - id: H12-grinding-spindle
+    family: dynamics
+    tests: Whirl with gyroscopic moments on bearings softer one way than the other
+    prompt: |
+      Design the shaft of a grinding spindle. A solid steel wheel, 180 in diameter and 16 thick, is fixed rigidly by its centre to
+      one end of the shaft; take it as a rigid disc whose centre is at the shaft's end. Two equal bearings carry the shaft:
+      one 55 from the wheel's centre, and the other span_mm further along, with 20 of shaft beyond it. Each bearing acts at
+      a point, as a spring of 50 kN/mm in the horizontal and 90 kN/mm in the vertical direction, with no damping and no
+      resistance to tilting. The shaft is a round steel tube of outside diameter shaft_mm and bore bore_mm, the same all along.
+      Steel: E = 206000 MPa, G = 79200 MPa, 7850 kg/m^3. The wheel is slightly out of balance.
+      Limits: no critical speed, meaning a speed at which that unbalance is in resonance, at or below 19200 rpm; shaft_mm at
+      most 42; the tube's wall at least 4; span_mm from 80 to 200; the shaft without the wheel at most 1.02 kg.
+      Write answer.json with shaft_mm, bore_mm, span_mm and first_critical_rpm, your prediction of the lowest critical
+      speed, within 3 %. Your design will be re-analysed.
+    source: Timoshenko beam elements, checked with a transfer matrix; the lightest possible is 0.994 kg (references_hard.py H12)
+    checks:
+      design: {check: spindle, min_critical_rpm: 19200, max_shaft_mm: 42, min_wall_mm: 4, span_mm: [80, 200], max_shaft_kg: 1.02}

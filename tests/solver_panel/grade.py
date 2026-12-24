@@ -2,7 +2,8 @@
 
     python grade.py TASK_ID WORKSPACE      print JSON; exit 0 = pass, 1 = fail
 
-Matching rules are the A/B panel's (tests/ab_panel/grade.py), without its geometry checks.
+Matching rules are the A/B panel's (tests/ab_panel/grade.py), without its geometry checks. A task with a
+``design`` check is graded by analysing what the agent designed (designs.py), not by a number it reports.
 """
 import json
 import math
@@ -39,6 +40,19 @@ def match(got, want):
     return got == want
 
 
+def analyse(answer, ws, spec):
+    """Failures and measurements of a submitted design. A design that cannot be analysed fails; a grader
+    without its solvers is not the agent's fault, so that raises."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import designs
+    try:
+        return designs.CHECKS[spec["check"]](answer, Path(ws), spec)
+    except ImportError:
+        raise
+    except Exception as e:                              # noqa: BLE001 - any geometry an agent can write
+        return [f"the design cannot be analysed: {type(e).__name__}: {str(e)[:300]}"], {}
+
+
 def grade(task_id, ws):
     checks = TASKS[task_id]["checks"]
     try:
@@ -53,7 +67,11 @@ def grade(task_id, ws):
     for key, w in checks.get("answer", {}).items():
         if not match(answer.get(key), w):
             fails.append(f"{key} = {answer.get(key)!r}, want {w}")
-    return {"task": task_id, "pass": not fails, "failures": fails}
+    out = {"task": task_id}
+    if "design" in checks:
+        more, out["measured"] = analyse(answer, ws, checks["design"])
+        fails += more
+    return {**out, "pass": not fails, "failures": fails}
 
 
 if __name__ == "__main__":
