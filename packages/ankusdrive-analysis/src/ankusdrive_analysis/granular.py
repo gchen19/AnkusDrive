@@ -34,12 +34,14 @@ SI units throughout: lengths m, density kg/m³, g m/s², mass-flow kg/s, angles
 returned in degrees. ``fidelity="correlation"`` everywhere; ``band`` gives the
 [low, high] the real solve must fall inside, and ``valid_range_ok`` flags when
 the inputs leave the correlation's regime. Escalate to ``dem_pack_submit`` /
-``dem_flow_submit`` (the real YADE solve) for polydisperse mixes, non-spherical
-grains, cohesion, or any geometry this idealization can't see.
+``dem_flow_submit`` (the real YADE solve) for wall effects and actual friction; both
+take equal spheres in a rectangular box only.
 """
 from __future__ import annotations
 
 import math
+
+import numpy as np
 
 from . import materials
 
@@ -69,9 +71,15 @@ def _resolve(explicit, material, accessor, what):
 
 # --- random close packing -----------------------------------------------------
 
+# Where random packings of frictional equal spheres jam (friction coefficient, fraction),
+# from simulations of slowly prepared beds; good to about ±0.02.
+_POURED = ((0.0, 0.639), (0.1, 0.614), (0.2, 0.595), (0.5, 0.574), (1.0, 0.556), (10.0, 0.544))
+
+
 def packing_fraction(
     regime: str = "random_close",
     coordination: float | None = None,
+    friction_coeff: float | None = None,
 ) -> dict:
     """Reference solid-volume fraction φ for monodisperse hard spheres (no solver)
     — the correlation band a poured/tapped DEM pack is gated against.
@@ -80,6 +88,8 @@ def packing_fraction(
       * ``'random_close'`` (RCP, default) — poured-and-tapped, φ ≈ 0.637, the
         target band 0.60–0.66 a real settle must hit.
       * ``'random_loose'`` (RLP) — gently deposited frictional grains, φ ≈ 0.555.
+      * ``'poured'`` (needs ``friction_coeff``) — what a bed of grains with that friction
+        settles to: 0.64 without friction, falling to about 0.57 at μ = 0.5.
       * ``'fcc'`` / ``'hcp'`` / ``'crystalline'`` — the ordered Kepler limit
         φ = π/√18 ≈ 0.7405 (the ceiling a *random* pile must stay below).
 
@@ -89,9 +99,9 @@ def packing_fraction(
     for RCP is ≈ 6 (isostatic for frictional spheres) and ≈ 12 for FCC/HCP — pass
     ``coordination`` to report its margin to the regime's expected contact count.
 
-    Escalate to ``dem_pack_submit`` (a real YADE settle) for polydisperse size
-    distributions, friction/cohesion effects on φ, non-spherical grains, or wall
-    confinement this monodisperse idealization can't see. Returns {regime,
+    Escalate to ``dem_pack_submit`` (a real YADE settle of equal spheres in a box) for wall
+    and friction effects. No tool here covers size distributions, non-spherical grains or
+    cohesion. Returns {regime,
     packing_fraction, void_fraction, band, expected_coordination, coordination,
     coordination_ok, fidelity, band_pct, valid_range_ok, warnings, escalate_to}."""
     r = regime.lower()
@@ -99,11 +109,16 @@ def packing_fraction(
         phi, band, z_exp, label = PHI_RCP, RANDOM_BAND, 6.0, "random_close"
     elif r in ("random_loose", "rlp", "loose"):
         phi, band, z_exp, label = PHI_RLP, (0.54, 0.60), 4.0, "random_loose"
+    elif r == "poured":
+        if friction_coeff is None or friction_coeff < 0:
+            raise ValueError("regime 'poured' needs friction_coeff >= 0")
+        phi = float(np.interp(friction_coeff, *zip(*_POURED)))
+        band, z_exp, label = (phi - 0.025, phi + 0.025), 4.0 + 2.0 / (1 + 5 * friction_coeff), "poured"
     elif r in ("fcc", "hcp", "crystalline", "ordered"):
         phi, band, z_exp, label = PHI_FCC_HCP, (0.72, 0.7405), 12.0, "crystalline"
     else:
         raise ValueError(
-            "regime must be 'random_close', 'random_loose', or 'fcc'/'hcp'")
+            "regime must be 'random_close', 'random_loose', 'poured', or 'fcc'/'hcp'")
 
     warnings: list[str] = []
     coord_ok = None
@@ -131,6 +146,33 @@ def packing_fraction(
         "warnings": warnings,
         "escalate_to": "dem_pack_submit",
     }
+
+
+def bulk_fraction(positions, box_m, inset_radii: float = 2.5):
+    """Solid fraction inside the bed, clear of the walls and the free surface, or None when
+    the bed is too small to have such a region.
+
+    ``positions`` are settled spheres [x, y, z, r] in a box [Lx, Ly] centred on the origin
+    with its floor at z = 0. The cell is sampled on a fine grid of points. Counting the
+    centres in it instead gives every grain near an edge its full volume, and the ordered
+    layers beside a wall put up to 11 % too many there."""
+    p = np.asarray(positions, dtype=float)
+    if not len(p):
+        return None
+    r = p[:, 3].max()
+    tops = np.sort(p[:, 2] + p[:, 3])
+    lo = np.array([-box_m[0] / 2, -box_m[1] / 2, 0.0]) + inset_radii * r
+    hi = np.array([box_m[0] / 2, box_m[1] / 2, tops[int(0.95 * (len(p) - 1))]]) - inset_radii * r
+    if (hi - lo <= 6 * r).any():
+        return None
+    n = np.ceil((hi - lo) / (r / 7.3)).astype(int)     # not a divisor of the layer spacing
+    axes = [lo[a] + (np.arange(n[a]) + 0.5) * (hi[a] - lo[a]) / n[a] for a in range(3)]
+    full = np.zeros(n, dtype=bool)
+    for c, ri in zip(p[:, :3], p[:, 3]):
+        cut = [slice(*np.searchsorted(axes[a], (c[a] - ri, c[a] + ri))) for a in range(3)]
+        dx, dy, dz = ((axes[a][cut[a]] - c[a]) ** 2 for a in range(3))
+        full[tuple(cut)] |= dx[:, None, None] + dy[None, :, None] + dz[None, None, :] <= ri * ri
+    return float(full.mean())
 
 
 def pack_band_gate(packing_fraction, packing_fraction_bulk, band):

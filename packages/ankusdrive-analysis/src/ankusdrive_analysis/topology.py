@@ -429,13 +429,15 @@ def _simp(grid, fixed, cases, weights, keep_fraction, penal, rmin, max_iter, tol
     if change > tol:
         warnings.append(f"not converged in max_iter={max_iter} iterations (largest density "
                         f"change {change:.3g} > tol {tol:g}); raise max_iter")
-    # does the material that is there join every load to the supports?
+    # does the material that is there join each load case to the supports?
     reached = _reached(grid, x >= 0.3, _touching(grid, fixed))
-    if (F.any(axis=1) & ~np.isin(np.arange(grid.ndof), grid.edof[reached])).any():
+    if not F[np.unique(grid.edof[reached])].any(axis=0).all():
         warnings.append(
             "no clear material path from the loads to the supports. `loads` act together: "
             "loads that balance each other need no support. Give alternatives as load_cases")
-    x3 = x.reshape(grid.shape).transpose(0, 2, 1)      # -> (nelz, nely, nelx)
+    # exactly 0 is kept for cells that may not hold material; topology_to_solid reads it
+    shown = np.where(void, 0.0, np.maximum(np.round(x, 4), 1e-4))
+    x3 = shown.reshape(grid.shape).transpose(0, 2, 1)  # -> (nelz, nely, nelx)
     if grid.d == 2:
         x3 = x3[0]                                     # row 0 is the top row
     s2 = scale * scale
@@ -452,7 +454,7 @@ def _simp(grid, fixed, cases, weights, keep_fraction, penal, rmin, max_iter, tol
         "gray_fraction": round(float(np.mean((x[~outside] > 0.1) & (x[~outside] < 0.9))), 4),
         "solver": backend,
         "warnings": warnings,
-        "density": np.round(x3, 4).tolist(),
+        "density": x3.tolist(),
     }
 
 
@@ -577,6 +579,105 @@ def simp_topology_3d(
     fixed, F, w = _problem(grid, None, None, loads, fixed_nodes, load_cases)
     return _simp(grid, fixed, F, w, keep_fraction, penal, rmin, max_iter, tol,
                  grid.cells(keep_out), grid.cells(keep_in))
+
+
+def surface_facets(inside):
+    """The exposed cell faces of a voxel part, each as its 4 nodes (i, j, k).
+    ``inside`` is indexed [k, i, j] like the solver's cells."""
+    pad = np.pad(inside, 1)
+    core = (slice(1, -1),) * 3
+    out = []
+    # (axis of `inside`, i/j/k position of that axis in a node, the two in-face axes)
+    for ax, a, (b, c) in ((1, 0, (1, 2)), (2, 1, (0, 2)), (0, 2, (0, 1))):
+        for side in (0, 1):
+            bare = inside & ~np.roll(pad, 1 - 2 * side, axis=ax)[core]
+            k, i, j = np.nonzero(bare)
+            corner = np.stack([i, j, k], -1)
+            corner[:, a] += side
+            quad = np.repeat(corner[:, None, :], 4, axis=1)
+            quad[:, 1, b] += 1
+            quad[:, 2, b] += 1
+            quad[:, 2, c] += 1
+            quad[:, 3, c] += 1
+            out.append(quad)
+    return np.concatenate(out)
+
+
+def simp_topology_part(inside, cell_mm, fixed_nodes, load_cases, *, keep_fraction,
+                       penal=3.0, rmin=1.5, max_iter=40, tol=0.01, keep_out=None,
+                       keep_in=None, youngs_mpa=None) -> dict:
+    """SIMP over a voxelized part instead of a full box.
+
+    ``inside``, ``keep_out`` and ``keep_in`` are cell masks indexed [k, i, j]; cells are
+    ``cell_mm`` = (cx, cy, cz) bricks. Loads are in newtons. ``keep_fraction`` is of the
+    part, not of its bounding box. With ``youngs_mpa`` the compliance is in N·mm and
+    ``deflection_mm`` gives, per load case, the mean deflection under the loads."""
+    nelz, nelx, nely = inside.shape
+    grid = _Grid(nelx, nely, nelz, cell_mm)
+    fixed, F, w = _problem(grid, None, None, None, fixed_nodes, load_cases)
+    r = _simp(grid, fixed, F, w, keep_fraction, penal, rmin, max_iter, tol,
+              None if keep_out is None else (keep_out & inside).reshape(-1),
+              None if keep_in is None else keep_in.reshape(-1), ~inside.reshape(-1))
+    if youngs_mpa:
+        for k in ("compliance", "compliance_initial"):
+            r[k] /= youngs_mpa
+        r["compliance_per_case"] = [c / youngs_mpa for c in r["compliance_per_case"]]
+        r["deflection_mm"] = [
+            float(f"{c / np.linalg.norm(f.reshape(-1, 3), axis=1).sum():.6g}")
+            for c, f in zip(r["compliance_per_case"], F.T)]
+    return r
+
+
+def solid_voxels(density, threshold=None, cells=None, forbidden=None):
+    """The cells to make solid: a mask shaped like ``density`` ([k][j][i]) that a CAD kernel
+    can turn into a valid body, as {solid, threshold, filled, dropped}.
+
+    Take ``threshold``, or ``cells`` to choose the threshold that keeps that many cells (a
+    fixed 0.5 does not hold the optimized volume). Two cells that meet only along an edge
+    make a non-manifold body, so one of the two empty cells beside the edge is filled, or,
+    when both are ``forbidden``, the lighter solid cell is dropped."""
+    d = np.asarray(density, dtype=float)
+    forbidden = np.zeros(d.shape, dtype=bool) if forbidden is None else forbidden
+
+    def repaired(t):
+        s = (d >= t) & ~forbidden
+        start = s.copy()
+        for _ in range(100):
+            clean = True
+            for ax, bx in ((0, 1), (0, 2), (1, 2)):
+                m = np.moveaxis(s, (ax, bx), (0, 1))   # views: writes land in s
+                dv, fv = np.moveaxis(d, (ax, bx), (0, 1)), np.moveaxis(forbidden, (ax, bx), (0, 1))
+                a, b, c, e = m[:-1, :-1], m[1:, 1:], m[:-1, 1:], m[1:, :-1]
+                for on, (o1, o2) in (((a & b & ~c & ~e), ((0, 1), (1, 0))),
+                                     ((c & e & ~a & ~b), ((0, 0), (1, 1)))):
+                    for u, v, z in np.argwhere(on):
+                        void = [(u + p, v + q, z) for p, q in (o1, o2)]
+                        full = [(u + p, v + q, z) for p in (0, 1) for q in (0, 1)
+                                if (p, q) not in (o1, o2)]
+                        if any(m[q] for q in void) or not all(m[q] for q in full):
+                            continue                   # already settled in this pass
+                        clean = False
+                        free = [q for q in void if not fv[q]]
+                        if free:
+                            m[max(free, key=lambda q: dv[q])] = True
+                        else:
+                            m[min(full, key=lambda q: dv[q])] = False
+            if clean:
+                return s, int((s & ~start).sum()), int((start & ~s).sum())
+        raise ValueError("the thresholded field has edge-only contacts that cannot be closed; "
+                         "use another threshold or a finer grid")
+
+    if cells is None:
+        s, filled, dropped = repaired(threshold)
+    else:
+        levels = np.unique(d[(d > 0) & ~forbidden])[::-1]
+        if not levels.size:
+            raise ValueError("the density field is empty")
+        counts = np.array([int(((d >= t) & ~forbidden).sum()) for t in levels])
+        near = levels[np.argsort(np.abs(counts - cells), kind="stable")[:6]]
+        tried = [(t, *repaired(t)) for t in near]
+        threshold, s, filled, dropped = min(tried, key=lambda r: abs(int(r[1].sum()) - cells))
+    return {"solid": s, "threshold": float(threshold), "filled": filled, "dropped": dropped}
 
 
 def density_to_rects(density, threshold: float = 0.5) -> dict:

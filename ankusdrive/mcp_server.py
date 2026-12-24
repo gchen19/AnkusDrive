@@ -5804,10 +5804,9 @@ def granular_screen(
     fidelity='correlation' + an honest [low, high] band; the band IS the oracle.
     Dispatch on `problem`:
 
-      'packing' (regime='random_close'|'random_loose'|'fcc'[, coordination]) —
-          monodisperse sphere solid-volume fraction φ. RCP ≈ 0.637 (band
-          0.60–0.66), the random pile a real settle must hit, well below the
-          crystalline FCC/HCP 0.7405.
+      'packing' (regime='random_close'|'random_loose'|'fcc'|'poured'[, coordination]) —
+          equal-sphere solid fraction φ. RCP ≈ 0.637, FCC 0.7405; 'poured' takes
+          friction_coeff and gives what such a bed settles to (0.64 to 0.55).
       'beverloo' (outlet_m, particle_d_m[, bulk_density_kg_m3 | material]) —
           flat-bottom hopper discharge W = C·ρ·√g·(D−k·d)^2.5 [kg/s]; flow ∝
           outlet to the 2.5 power, independent of fill height.
@@ -5819,9 +5818,8 @@ def granular_screen(
       'repose_monotone' (mu_low, repose_low_deg, mu_high, repose_high_deg) —
           the steeper-with-friction monotonicity gate.
 
-    SI units (m, kg/m³, kg/s, degrees). Escalate to dem_pack_submit /
-    dem_flow_submit (the real YADE solve) for polydisperse mixes, non-spherical
-    grains, cohesion, or geometry this monodisperse idealization can't see."""
+    SI units (m, kg/m³, kg/s, degrees). dem_pack_submit / dem_flow_submit solve wall
+    and friction effects, for equal spheres in a box."""
     params: dict = {"problem": problem}
     for k, v in (("regime", regime), ("coordination", coordination),
                  ("outlet_m", outlet_m), ("particle_d_m", particle_d_m),
@@ -5846,25 +5844,17 @@ def dem_pack_submit(
     density: float = 2600.0,
     steps: int = 30000,
 ) -> dict:
-    """Pour N monodisperse spheres into a box and settle them under gravity with
-    the REAL YADE discrete-element engine, then measure the random close-packing
-    fraction φ of the settled bed — gated against granular_screen('packing') (RCP
-    band 0.60–0.66, well below the crystalline 0.7405). YADE is GPL-3.0 and is run
-    ONLY in a subprocess (the parent never imports it — same arm's-length
-    isolation as the GPL Elmer/OpenFOAM binaries). Runs OFF the MCP channel via a
-    background job, so a multi-second settle never blocks the worker.
+    """Pour equal spheres into a box, settle them under gravity (YADE DEM, background job)
+    and measure the solid fraction. Box and equal spheres only: no size distribution, other
+    shapes, cohesion or rolling resistance.
 
-    `box_m` is the [Lx, Ly] floor footprint (m; default [0.06, 0.06]); the column
-    height is sized to hold n_spheres. `friction_deg` is the inter-particle
-    friction angle; `young_pa` the contact modulus; `density` the grain density.
-    Returns {job_id, status, cache_hit, oracle} (poll job_status / job_result);
-    the job result carries the oracle band PLUS the measured {packing_fraction,
-    packing_fraction_bulk, in_band, gated_on, gated_fraction, n_settled,
-    settled_height_m, mean_coordination, positions:[[x,y,z,r]]}. `in_band` judges
-    the wall-free bulk φ (the whole-bed φ is deflated by loose wall and surface
-    layers); it falls back to the whole-bed φ only when the bed is too small to
-    have a bulk region, and `gated_on` names which fraction was judged.
-    Absent YADE: {ok:false, reason, install, oracle}."""
+    `box_m` = [Lx, Ly] floor (default [0.06, 0.06]); the column is sized to hold n_spheres.
+    `friction_deg` grain friction angle, `young_pa` contact modulus, `density` of the grain.
+    Returns {job_id, status, oracle}; job_result has {packing_fraction_bulk (clear of walls
+    and surface; null when the bed is too small), packing_fraction (whole bed), in_band
+    (against the band grains of this friction settle in), gated_on, oracle, n_settled,
+    settled_height_m, mean_coordination, positions: [[x,y,z,r]], warnings}. Without YADE:
+    {ok: false, reason, install, oracle}."""
     params = {"n_spheres": n_spheres, "radius_m": radius_m,
               "box_m": box_m or [0.06, 0.06], "friction_deg": friction_deg,
               "young_pa": young_pa, "density": density, "steps": steps}
@@ -5883,20 +5873,17 @@ def dem_flow_submit(
     settle_steps: int = 20000,
     flow_steps: int = 60000,
 ) -> dict:
-    """Discharge spheres from a flat-bottomed hopper box through a central orifice
-    with the REAL YADE discrete-element engine and measure the steady mass-flow
-    rate — gated against granular_screen('beverloo') (flow ∝ outlet^2.5). Submit
-    two `outlet_m` sizes and feed the (outlet, flow) pair to
-    granular_screen('beverloo_exponent') to check the Beverloo 2.5 exponent (vs the
-    Torricelli 2.0 of a draining fluid). YADE is GPL-3.0 and is run ONLY in a
-    subprocess; runs OFF the MCP channel via a background job.
+    """Discharge equal spheres from a flat-bottomed box through a central round outlet (YADE
+    DEM, background job, minutes) and measure the steady mass flow. Box only: no cone, no CAD
+    hopper, no size distribution or cohesion.
 
-    `box_m` is the [Lx, Ly, Lz] hopper box (m; default [0.10, 0.10, 0.20]);
-    `outlet_m` the central orifice diameter; `settle_steps`/`flow_steps` the DEM
-    step budgets. Returns {job_id, status, cache_hit, oracle}; the job result
-    carries the Beverloo oracle PLUS {mass_flow_kg_s, n_discharged,
-    discharge_time_s, positions:[...]}. Absent YADE: {ok:false, reason, install,
-    oracle}."""
+    `box_m` = [Lx, Ly, Lz] (default [0.10, 0.10, 0.20]), `outlet_m` diameter. Fill at least
+    1.5 outlet diameters deep. `young_pa` 1e6 is stiff enough and runs 3x faster than 1e7.
+    Returns {job_id, status, oracle}; job_result has {mass_flow_kg_s (slope while 15-50 % of
+    the bed drains; 0 when jammed), ratio_to_beverloo, oracle (Beverloo at the measured bulk
+    density), flow_window_s, n_in_window, n_placed, bed_height_m, bulk_density_kg_m3,
+    n_discharged, jammed, drained, restitution, positions, warnings}. Without YADE:
+    {ok: false, reason, install, oracle}."""
     params = {"n_spheres": n_spheres, "radius_m": radius_m,
               "box_m": box_m or [0.10, 0.10, 0.20], "outlet_m": outlet_m,
               "friction_deg": friction_deg, "young_pa": young_pa,
@@ -6320,8 +6307,8 @@ def mechanism_simulate_submit(
 
 @mcp.tool()
 def topology_optimize_submit(
-    nelx: int = 60,
-    nely: int = 20,
+    nelx: int | None = None,
+    nely: int | None = None,
     nelz: int | None = None,
     keep_fraction: float = 0.4,
     penal: float = 3.0,
@@ -6334,32 +6321,41 @@ def topology_optimize_submit(
     fixed_nodes: list | None = None,
     keep_out: list | None = None,
     keep_in: list | None = None,
+    load_cases: list | None = None,
+    body: str | None = None,
+    cell_mm: float | None = None,
+    fixed_faces: list | None = None,
+    youngs_gpa: float | None = None,
 ) -> dict:
-    """Minimum-compliance topology optimization (in-house SIMP; NO external solver),
-    asynchronous because each iteration solves an FE system. Optimizes a 2-D
-    rectangular design domain (`nelx`×`nely` unit cells) — or, when `nelz` is set, a
-    3-D `nelx`×`nely`×`nelz` grid of trilinear hexahedra — to the stiffest layout that
-    holds Σdensity = `keep_fraction` (the Optimality-Criteria update holds it exactly);
-    `penal` is the SIMP penalty (≈3), `rmin` the cone filter radius. Default BCs
-    (both): the whole left face clamped + a unit downward load at the right-face
-    centre. 2-D overrides: `fixed_dofs` / `load`=[dof_index, value]. 3-D overrides:
-    `loads`=[[i,j,k,axis,value],...] point loads at node grid coords (axis 'x'|'y'|'z'),
-    `fixed_nodes`=[[i,j,k],...] clamped nodes, and `keep_out`/`keep_in` lists of
-    half-open element-index boxes [i0,i1,j0,j1,k0,k1] forced void / forced solid
-    (keep-out regions and must-keep pads).
+    """Stiffest layout using `keep_fraction` of the design space (SIMP, in-house). Build the
+    result with topology_to_solid(job_id=...).
 
-    Returns immediately {job_id, status, cache_hit}; poll job_result for {density
-    (2-D: nely×nelx grid; 3-D: nelz×nely×nelx voxel field, density[k][j][i] with j=0
-    at the bottom — this IS geometry), mass_fraction (==keep_fraction), compliance,
-    compliance_initial, iterations, converged, gray_fraction, solver (3-D: which
-    linear-solve backend ran)}. Threshold + voxel→solid back in the modeller with
-    `topology_to_solid`, then gate with mass_properties (mass ≤
-    keep_fraction·original) and interference_check vs keep-outs."""
-    params = {"nelx": nelx, "nely": nely, "keep_fraction": keep_fraction,
+    A real part: `body` (the design space), `fixed_faces`=[tag], `loads`=[{"face": tag,
+    "force_n": [Fx,Fy,Fz]}] (the cells behind a loaded face stay solid), optional `keep_out`/`keep_in`=[body handle], `cell_mm`
+    (default ~3000 cells; about a minute), `youngs_gpa` (gives deflection_mm).
+
+    Or a box of unit cells, E=1: 2-D `nelx`×`nely` (default 60×20), 3-D with `nelz`
+    (16×8). Default: x=0 face clamped, unit load down at mid far face. Indices count from
+    the lower corner, y up (leave k out in 2-D): `loads`=[[i,j,k,axis,value]],
+    `fixed_nodes`=[[i,j,k]] (or [i,j,k,'x'] to hold x only), `keep_out`/`keep_in`=
+    [[i0,i1,j0,j1,k0,k1]] half-open cell ranges. 2-D also takes raw `load`=[dof,value] and
+    `fixed_dofs` (node i*(nely+1)+row from the top; dofs 2n, 2n+1). Real deflection there =
+    compliance/(F·E·cell).
+
+    `loads` act together; alternatives go in `load_cases`=[{"loads": [...], "weight": 1}].
+    `penal` SIMP penalty, `rmin` filter radius in cells (>=1). Minimizes compliance only:
+    no stress limit.
+
+    Returns {job_id, status}; job_result has {density (2-D rows top to bottom; 3-D
+    density[k][j][i]), mass_fraction, compliance, compliance_per_case, deflection_mm,
+    iterations, converged, gray_fraction, warnings}."""
+    params = {"keep_fraction": keep_fraction,
               "penal": penal, "rmin": rmin, "max_iter": max_iter, "tol": tol}
-    for k, v in (("nelz", nelz), ("load", load), ("fixed_dofs", fixed_dofs),
-                 ("loads", loads), ("fixed_nodes", fixed_nodes),
-                 ("keep_out", keep_out), ("keep_in", keep_in)):
+    for k, v in (("nelx", nelx), ("nely", nely), ("nelz", nelz), ("load", load),
+                 ("fixed_dofs", fixed_dofs), ("loads", loads), ("fixed_nodes", fixed_nodes),
+                 ("keep_out", keep_out), ("keep_in", keep_in), ("load_cases", load_cases),
+                 ("body", body), ("cell_mm", cell_mm), ("fixed_faces", fixed_faces),
+                 ("youngs_gpa", youngs_gpa)):
         if v is not None:
             params[k] = v
     return _call("topology_optimize_submit", **params)
@@ -6367,37 +6363,32 @@ def topology_optimize_submit(
 
 @mcp.tool()
 def topology_to_solid(
-    density: list,
-    threshold: float = 0.5,
-    cell_mm: float = 1.0,
+    density: list | None = None,
+    threshold: float | None = None,
+    cell_mm: float | list | None = None,
     thickness_mm: float | None = None,
     name: str | None = None,
     placement: list | None = None,
+    job_id: str | None = None,
+    keep_fraction: float | None = None,
 ) -> dict:
-    """Reconstruct a FreeCAD solid from a topology-optimization density field — the
-    modeller-side close of the loop opened by `topology_optimize_submit`, whose
-    `density` this consumes. 2-D (nely×nelx grid): thresholds (a cell is solid when
-    density ≥ `threshold`), run-length-merges each row into solid spans, tiles each
-    span as a `cell_mm` box extruded `thickness_mm` in Z (row 0 at the top). 3-D (a
-    nelz×nely×nelx voxel field from the `nelz` mode): greedy-merges solid voxels into
-    maximal boxes at (i·cx, j·cy, k·cz) — j=0 at the bottom, `thickness_mm` ignored.
-    Fuses into one static Part::Feature. `cell_mm` is a scalar or [cx, cy(, cz)] mm;
-    `thickness_mm` defaults to the smaller cell edge; `placement` is an optional
-    [x, y, z] mm origin offset; `name` names the object. Runs synchronously (it builds
-    geometry — no jobs.py poll).
+    """Build a solid from a topology_optimize_submit result. Pass its `job_id` (cell size,
+    position on the original part and volume target come with it) or a `density` grid.
 
-    Returns {handle, name, volume (mm³), solid_cells, total_cells, mass_fraction
-    (== solid_cells/total_cells — must be ≤ keep_fraction within one cell), n_solids
-    (disjoint bodies; >1 means a split load path), threshold, nelx, nely, nelz (None
-    for 2-D), bbox_mm}. Gate it with mass_properties (mass ≤ keep_fraction·original)
-    and interference_check against keep-out regions, per SIMULATION_EXAMPLES §5."""
-    params = {"density": density, "threshold": threshold, "cell_mm": cell_mm}
-    if thickness_mm is not None:
-        params["thickness_mm"] = thickness_mm
-    if name is not None:
-        params["name"] = name
-    if placement is not None:
-        params["placement"] = placement
+    Without `threshold` it is chosen to hold `keep_fraction` (from the job, or given); with
+    neither, 0.5. `cell_mm`: number or [cx, cy, cz], default 1. A 2-D grid is extruded
+    `thickness_mm` (default one cell). `placement`: [x, y, z] mm origin.
+
+    The body is stair-stepped cells: use it for stiffness and as a guide to remodel; peak
+    stress on it depends on the mesh. Returns {handle, volume (mm³), solid_cells,
+    total_cells, mass_fraction, n_solids (>1 = split load path), threshold, bbox_mm,
+    warnings}."""
+    params = {}
+    for k, v in (("density", density), ("threshold", threshold), ("cell_mm", cell_mm),
+                 ("thickness_mm", thickness_mm), ("name", name), ("placement", placement),
+                 ("job_id", job_id), ("keep_fraction", keep_fraction)):
+        if v is not None:
+            params[k] = v
     return _call("topology_to_solid", **params)
 
 
