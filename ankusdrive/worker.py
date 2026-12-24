@@ -6192,15 +6192,24 @@ def _subst_handle(value, handle):
     return value
 
 
+# MCP tools whose handler has another name; a caller knows only the tool's
+_TOOL_ALIASES = {"granular_screen": "granular_oracle"}
+
+
+def _tool_handler(tool, where):
+    fn = HANDLERS.get(_TOOL_ALIASES.get(tool, tool))
+    if fn is None:
+        raise ValueError(f"{where} names unknown tool {tool!r}; it must measure with a real "
+                         "AnkusDrive tool")
+    return fn
+
+
 def _measure(tool, conditions, handle):
     """Run one measuring tool through the handler registry — the contract layer is a
     thin orchestrator over the existing catalog, never a second implementation of a
     metric. Returns the tool's payload; a submit-style tool returns its {job_id, …} or
     its degradation dict, which the caller resolves."""
-    fn = HANDLERS.get(tool)
-    if fn is None:
-        raise ValueError(f"unknown measuring tool {tool!r}; a requirement must name a "
-                         "real AnkusDrive tool")
+    fn = _tool_handler(tool, "a requirement")
     return fn(_subst_handle(dict(conditions or {}), handle))
 
 
@@ -6488,8 +6497,8 @@ def _h_verify_performance(p):
 
 def _subst_params(value, params, handle=None):
     """Replace the study's substitution tokens anywhere in a conditions tree: ``"$name"``
-    becomes that design point's value for the swept variable ``name``, and ``"$handle"``
-    becomes the part this point materialized.
+    becomes that design point's value for the swept variable ``name``, ``"=2*name"`` the
+    value of that expression, and ``"$handle"`` the part this point materialized.
 
     An unknown ``$token`` is a hard error, not a pass-through. A sweep whose response
     silently measured a literal string ``"$diamter_mm"`` at every point produces a
@@ -6508,8 +6517,11 @@ def _subst_params(value, params, handle=None):
             if key not in params:
                 raise ValueError(
                     f"a response references {value!r}, which is not a swept variable "
-                    f"(this study varies {sorted(params)})")
+                    f"(this study varies {sorted(params)}); write arithmetic as \"=w*h\"")
             return params[key]
+        if value.startswith("="):
+            from ankusdrive.analysis.study import evaluate_expression
+            return evaluate_expression(value, params)
         return value
     if isinstance(value, dict):
         return {k: _subst_params(v, params, handle) for k, v in value.items()}
@@ -6598,11 +6610,11 @@ def _h_study_submit(p):
     variables = _st.validate_variables(p.get("variables"))
     responses = _st.validate_responses(p.get("responses"))
     for resp in responses:
-        if resp["tool"] not in HANDLERS:
-            raise ValueError(f"response {resp['name']!r} names unknown tool "
-                             f"{resp['tool']!r}; a response must measure with a real "
-                             "AnkusDrive tool")
+        _tool_handler(resp["tool"], f"response {resp['name']!r}")
+    if not p.get("recipe"):
+        _st.refuse_unused(variables, [q["conditions"] for q in responses])
     sampling = dict(p.get("sampling") or {})
+    _st.refuse_keys("sampling", sampling, ("method", "n_samples", "seed"))
     method = sampling.get("method", "grid")
     seed = int(sampling.get("seed", 0))
     points = _st.sample_points(variables, method=method,
@@ -6622,6 +6634,10 @@ def _h_study_submit(p):
         if target not in names:
             raise ValueError(f"objective names response {target!r}, which this study does "
                              f"not measure (it measures {sorted(names)})")
+        if set(objective.get("limits") or {}) - names:
+            raise ValueError(f"objective limits {sorted(objective['limits'])} must each be a "
+                             f"response of this study ({sorted(names)})")
+        _st.best_point([], objective)
     recipe = p.get("recipe")
     fixed = dict(p.get("fixed_inputs") or {})
     by_name = {r["name"]: r for r in responses}
@@ -6637,7 +6653,7 @@ def _h_study_submit(p):
     def _dispatch(tool, conds):
         sig = _json.dumps([tool, conds], sort_keys=True, default=str)
         if sig not in seen_calls:
-            seen_calls[sig] = HANDLERS[tool](conds)
+            seen_calls[sig] = _tool_handler(tool, "a response")(conds)
         return seen_calls[sig]
 
     rows, pending = [], []
@@ -6699,6 +6715,10 @@ def _h_study_submit(p):
             "points": rows,
             "responses": _st.summarize_responses(rows, [r["name"] for r in responses]),
         }
+        flat = [k for k, q in out["responses"].items() if q["n"] > 1 and q["min"] == q["max"]]
+        if flat:
+            out["warnings"] = [f"{', '.join(flat)} came out the same at every point: check that "
+                               "the variables reach what it measures"]
         best = _st.best_point(rows, objective)
         if objective:
             out["best"] = best
@@ -6805,8 +6825,11 @@ def _h_optimize_submit(p):
     `budget: {max_evals, max_wall_s}`. Revisited points are served from cache and do NOT
     count against the budget.
 
-    `variables` must be continuous and bounded: {"name": "diameter_mm", "min": 5,
-    "max": 25, "start": 10}. `objective` and each `constraints` entry use the
+    `variables` and the point ranking: analysis.optimize.validate_design_vars / score. An
+    all-discrete space that fits the budget is measured whole; otherwise the simplex
+    restarts from spread points while the budget lasts.
+
+    `objective` and each `constraints` entry use the
     performance-requirement mapping ({tool, metric, conditions, limit, screen}), with
     `"$<variable>"` in `conditions` carrying the candidate's value.
 
@@ -6824,14 +6847,15 @@ def _h_optimize_submit(p):
     Returns {job_id, status}; poll job_result for {ok, proven, stop_reason,
     best_params, best_value, objective, constraints: [{name, state, measured, limit,
     margin_pct, band_pct, detail}], phases: [{tier, n_evals, best_params, best_value,
-    converged, reason}], history: [{i, tier, params, value, score, feasible, cached}],
-    n_evals, n_cached, budget, warnings}."""
+    converged, reason}], history: [{i, tier, params, value, violation, feasible,
+    cached}], optimum, n_evals, n_cached, budget, warnings}."""
     import time as _time
 
     from ankusdrive import jobs, mainthread
     from ankusdrive import recipes as _rc
     from ankusdrive.analysis import optimize as _opt
     from ankusdrive.analysis import performance as _pf
+    from ankusdrive.analysis import study as _st
 
     variables = _opt.validate_design_vars(p.get("variables"))
     objective = _opt.validate_objective(p.get("objective"))
@@ -6876,10 +6900,21 @@ def _h_optimize_submit(p):
         for sub in (block, block.get("screen")):
             if not sub:
                 continue
-            if sub.get("tool") not in HANDLERS:
-                raise ValueError(f"{label} names unknown tool {sub.get('tool')!r}")
+            _tool_handler(sub.get("tool"), label)
             _refuse_unbuildable_handle(label, sub.get("conditions") or sub.get("args"),
                                        has_geometry)
+
+    blocks = [objective, *norm_cons]
+    blocks += [q["screen"] for q in blocks if q.get("screen")]
+    if not recipe:
+        _st.refuse_unused(variables, [q.get("conditions") or q.get("args") for q in blocks])
+    combos = _opt.every_combination(variables, budget["max_evals"])
+    for v in variables:
+        if not combos and any(not isinstance(q, (int, float)) for q in v.get("levels", ())):
+            raise ValueError(
+                f"variable {v['name']!r} is a choice, which only an exhaustive search can "
+                "handle: give every variable `values` or a step, and max_evals at least the "
+                "number of combinations")
 
     names = [v["name"] for v in variables]
     lower = [v["min"] for v in variables]
@@ -6902,7 +6937,8 @@ def _h_optimize_submit(p):
 
     def _measure_block(block, params, use_screen, handle):
         """One measurement of one block at one tier: run the tool, wait out an async
-        solve, and return (value, band_pct, payload)."""
+        solve, and return (value, band_pct, payload, no_band); no_band marks a mesh-based
+        number that came without an error band."""
         src = block.get("screen") if (use_screen and block.get("screen")) else block
         conds = _subst_params(dict(src.get("conditions") or src.get("args") or {}),
                               params, handle)
@@ -6912,35 +6948,58 @@ def _h_optimize_submit(p):
         # backgrounded), which is the same split study_submit relies on, so the wait
         # below still happens on this thread and does not hold the queue.
         if _reads_live_geometry(conds):
-            payload = mainthread.call(lambda: HANDLERS[src["tool"]](conds))
+            payload = mainthread.call(lambda: _tool_handler(src["tool"], "a block")(conds))
         else:
-            payload = HANDLERS[src["tool"]](conds)
+            payload = _tool_handler(src["tool"], "a block")(conds)
+        numeric = src["tool"].startswith("fem_")
         if isinstance(payload, dict) and payload.get("job_id"):
+            numeric = True
             jid = payload["job_id"]
             jobs.pin(jid)
             try:
                 while jobs.status(jid)["status"] not in ("done", "failed"):
                     _time.sleep(0.25)
                 if jobs.status(jid)["status"] == "failed":
-                    return None, None, {"ok": False,
-                                        "reason": jobs.status(jid).get("error")}
+                    raise RuntimeError(jobs.status(jid).get("error"))
                 payload = jobs.result(jid)["result"]
             finally:
                 jobs.unpin(jid)
         metric = src.get("metric") or block.get("metric")
         value = _pf._get_path(payload, metric)
+        if value is None:
+            if isinstance(payload, dict) and payload.get("ok") is False:
+                raise RuntimeError(f"{src['tool']}: {payload.get('reason') or payload.get('error')}")
+            where, _, leaf = metric.rpartition(".")
+            holder = _pf._get_path(payload, where) if where else payload
+            if isinstance(holder, dict) and leaf not in holder:
+                # a misspelled metric fails at every point: stop at the first
+                raise _NoSuchMetric(f"{src['tool']} returns no {metric!r}; it returns "
+                                    f"{', '.join(sorted(holder))}")
+            raise RuntimeError(f"{src['tool']} gives {metric} = null here, so it cannot be "
+                               "judged (is an input it needs missing?)")
         # a block may override the band it inherits from the tool: a pipe correlation
         # reports band_pct=10 for its FRICTION FACTOR, but the bulk velocity it also
         # returns is exact kinematics and should not be tarred with it
-        band = src.get("band_pct", block.get("band_pct"))
-        return (value,
-                _band_of(payload if isinstance(payload, dict) else {}, band),
-                payload)
+        band = _band_of(payload if isinstance(payload, dict) else {},
+                        src.get("band_pct", block.get("band_pct")))
+        numeric = numeric and payload.get("fidelity") != "exact"
+        return value, band, payload, numeric and band is None
+
+    def _unmeasured(params, detail, key):
+        """A point that could not be built or measured: scored out, with the cause kept."""
+        if detail not in warnings and len(warnings) < 8:
+            warnings.append(detail)
+        row = {"params": dict(params), "value": None, "band_pct": None, "constraints": [],
+               "feasible": False, "score": None, "cached": False, "detail": detail}
+        memo[key] = row
+        counters["evals"] += 1
+        return row
 
     def _evaluate(params, use_screen):
         """Objective + every constraint at one point. Returns the recorded row."""
         key = (bool(use_screen),
-               tuple(round(float(params[n]), 9) for n in names))
+               tuple(round(v, 9) if isinstance(v, float) else v
+                     for v in (params[n] for n in names)))
         if key in memo:
             counters["cached"] += 1
             row = dict(memo[key])
@@ -6951,46 +7010,38 @@ def _h_optimize_submit(p):
         try:
             handle = _build_candidate(params)
         except Exception as e:                       # noqa: BLE001 - a point, not a raise
-            detail = (f"the recipe did not build at these parameters: "
-                      f"{type(e).__name__}: {e}")
-            # Surface the CAUSE, not just the symptom. A search where every build
-            # fails otherwise reports only "no point could be measured", which is
-            # true and useless. Deduped: one bad reason repeated 40 times is one
-            # finding, and the parameters that produced it are in the history.
-            if detail not in warnings:
-                warnings.append(detail)
-            row = {"params": dict(params), "value": None, "band_pct": None,
-                   "constraints": [], "feasible": False, "score": None,
-                   "cached": False, "detail": detail}
-            memo[key] = row
-            counters["evals"] += 1
-            return row
-        obj_value, obj_band, _ = _measure_block(objective, params, use_screen, handle)
+            return _unmeasured(params, "the recipe did not build at these parameters: "
+                                       f"{type(e).__name__}: {e}", key)
         cons_rows, violations = [], []
-        for con in norm_cons:
-            value, band, payload = _measure_block(con, params, use_screen, handle)
-            if value is None:
-                cons_rows.append({"name": con["name"], "state": "indeterminate",
-                                  "measured": None,
-                                  "detail": "the tool produced no measurement here"})
-                continue
-            verdict = _pf.evaluate_limit(value, con["limit"], band)
-            verdict["name"] = con["name"]
-            reasons = _pf.check_trust(payload if isinstance(payload, dict) else {},
-                                      con.get("trust"))
-            if reasons and verdict["state"] == "pass":
-                verdict["state"] = "indeterminate"
-                verdict["trust_reasons"] = reasons
-            cons_rows.append(verdict)
-            # scored on the NOMINAL value, so an indeterminate constraint neither
-            # attracts nor repels the search — it is a measurement problem, not a
-            # design problem, and gets resolved at proof time
-            violations.append(_opt.relative_violation(value, con["limit"]))
+        try:
+            what = "the objective"
+            obj_value, obj_band, _, _ = _measure_block(objective, params, use_screen, handle)
+            for con in norm_cons:
+                what = f"constraint {con['name']!r}"
+                value, band, payload, no_band = _measure_block(con, params, use_screen, handle)
+                verdict = _pf.evaluate_limit(value, con["limit"], band)
+                verdict["name"] = con["name"]
+                if no_band:
+                    verdict["unverified"] = True
+                reasons = _pf.check_trust(payload if isinstance(payload, dict) else {},
+                                          con.get("trust"))
+                if reasons and verdict["state"] == "pass":
+                    verdict["state"] = "indeterminate"
+                    verdict["trust_reasons"] = reasons
+                cons_rows.append(verdict)
+                # scored on the NOMINAL value, so an indeterminate constraint neither
+                # attracts nor repels the search — it is a measurement problem, not a
+                # design problem, and gets resolved at proof time
+                violations.append(_opt.relative_violation(value, con["limit"]))
+        except _NoSuchMetric as e:
+            raise ValueError(f"{what}: {e}") from None
+        except Exception as e:                       # noqa: BLE001 - a point, not a raise
+            return _unmeasured(params, f"{what} could not be measured at some points: "
+                                       f"{type(e).__name__}: {e}", key)
         row = {"params": dict(params), "value": obj_value, "band_pct": obj_band,
                "constraints": cons_rows,
                "feasible": all(v <= 0 for v in violations),
-               "score": (_opt.score(obj_value, objective["sense"], violations)
-                         if obj_value is not None else None),
+               "score": _opt.score(obj_value, objective["sense"], violations),
                "cached": False}
         if handle is not None:
             row["handle"] = handle
@@ -6998,34 +7049,57 @@ def _h_optimize_submit(p):
         counters["evals"] += 1
         return row
 
-    def _phase(tier_name, x0, evals):
-        """Run one Nelder-Mead phase and return (result, best_row)."""
+    def _phase(tier_name, x0, evals, restarts):
+        """Search one tier: every combination when there are few enough, else Nelder-Mead
+        from ``x0`` and, with ``restarts``, from its result and from points spread over the
+        box while the budget lasts. A single simplex reports whichever basin it started in.
+        Returns (converged, reason, best_row, best_x)."""
         use_screen = tier_name == "screen"
-        best = {"row": None}
+        best = {"row": None, "x": x0, "start": 0}
+        n_start = 0
 
         def f(x):
             if budget["max_wall_s"] is not None and (
                     _time.monotonic() - t_start) > budget["max_wall_s"]:
                 raise _BudgetExhausted("max_wall_s")
-            params = {n: v for n, v in zip(names, x)}
-            row = _evaluate(params, use_screen)
+            row = _evaluate(_opt.decode(variables, x), use_screen)
             history.append({"i": len(history), "tier": tier_name,
                             "params": row["params"], "value": row["value"],
-                            "score": row["score"], "feasible": row["feasible"],
-                            "cached": row["cached"]})
+                            "violation": row["score"][0] if row["score"] else None,
+                            "feasible": row["feasible"], "cached": row["cached"]})
             if row["score"] is None:
                 return None
             if best["row"] is None or row["score"] < best["row"]["score"]:
-                best["row"] = row
+                best.update(row=row, x=list(x), start=n_start)
             return row["score"]
+
+        if combos:
+            for x in combos:
+                f(x)
+            return True, "every combination measured", best["row"], best["x"]
 
         # the BUDGET is the worker's count of uncached measurements, not the simplex's
         # count of calls: a shrink step revisits coordinates constantly, and charging
         # for results served from memo would let bookkeeping end the search
         baseline = counters["evals"]
-        res = _opt.nelder_mead(f, x0, lower, upper, max_evals=evals,
-                               spent=lambda: counters["evals"] - baseline)
-        return res, best["row"]
+        # a discrete variable must move by a whole level at least
+        steps = [max(0.1 * (u - lo), 1.0 if "levels" in v else 0.0)
+                 for v, lo, u in zip(variables, lower, upper)]
+        starts = [(x0, steps)]
+        if restarts:
+            starts += [(None, [-q for q in steps])]    # again from the best, turned round
+            starts += [(q, steps) for q in _opt.seed_points(lower, upper, 3)]
+            starts += [(None, steps)]
+        results = []
+        for x, step in starts:
+            if results and counters["evals"] - baseline >= evals:
+                break
+            results.append(_opt.nelder_mead(
+                f, x or best["x"], lower, upper, max_evals=evals, steps=step,
+                spent=lambda: counters["evals"] - baseline))
+            n_start += 1
+        won = results[best["start"]]
+        return won["converged"], won["reason"], best["row"], best["x"]
 
     def _work():
         phases, stop_reason = [], "converged"
@@ -7044,9 +7118,9 @@ def _h_optimize_submit(p):
                              if want_solver else budget["max_evals"]))
             if want_solver:
                 legs.append(("solver", budget["max_evals"]))
-            if not legs:                          # tier='screen' with nothing to screen
-                legs = [("solver", budget["max_evals"])]
-            for tier_name, evals in legs:
+            if combos:                            # all of it fits, on the best tool there is
+                legs = legs[-1:]
+            for n_leg, (tier_name, evals) in enumerate(legs):
                 spent = counters["evals"]
                 # max_evals is a TOTAL ceiling, not a per-leg allowance: the solver leg
                 # gets what the screen leg left, so an 'auto' run costs what was asked
@@ -7055,16 +7129,16 @@ def _h_optimize_submit(p):
                 if remaining < 2:
                     stop_reason = "max_evals"
                     break
-                res, row = _phase(tier_name, x, min(evals, remaining))
+                converged, reason, row, x = _phase(tier_name, x, min(evals, remaining),
+                                                   restarts=n_leg == 0)
                 phases.append({"tier": tier_name, "n_evals": counters["evals"] - spent,
                                "best_params": row["params"] if row else None,
                                "best_value": row["value"] if row else None,
-                               "converged": res["converged"], "reason": res["reason"]})
+                               "converged": converged, "reason": reason})
                 if row is not None:
-                    best_row = row
-                    x = [row["params"][n] for n in names]      # polish from here
+                    best_row = row                             # the next leg polishes from x
                 if counters["evals"] >= budget["max_evals"]:
-                    stop_reason = "max_evals"
+                    stop_reason = "converged" if converged else "max_evals"
                     break
         except _BudgetExhausted as e:
             stop_reason = str(e)
@@ -7072,7 +7146,10 @@ def _h_optimize_submit(p):
         out = {"ok": best_row is not None, "stop_reason": stop_reason,
                "phases": phases, "history": history,
                "n_evals": counters["evals"], "n_cached": counters["cached"],
-               "budget": budget, "variables": variables, "warnings": warnings}
+               "budget": budget, "variables": p["variables"], "warnings": warnings,
+               "optimum": ("global: every combination was measured" if combos else
+                           "local: the best basin found from "
+                           f"{'several starts' if len(history) > 1 else 'one start'}")}
         if best_row is None:
             out.update({"proven": False, "best_params": None, "best_value": None,
                         "constraints": []})
@@ -7096,12 +7173,20 @@ def _h_optimize_submit(p):
         failed = [c["name"] for c in final["constraints"] if c.get("state") == "fail"]
         noisy = [c["name"] for c in final["constraints"]
                  if _opt.band_covers_margin(c.get("margin_pct"), c.get("band_pct"))]
-        out["proven"] = not (undecided or failed or noisy) and bool(final["constraints"])
+        unverified = [c["name"] for c in final["constraints"] if c.get("unverified")]
+        out["proven"] = (not (undecided or failed or noisy or unverified)
+                         and bool(final["constraints"]))
         if failed:
             warnings.append(
-                f"the spec was NOT met: {', '.join(failed)} still fails at the best "
-                "point found. The limit may be below the physical floor for these "
-                "variables — check best_value against the bounds before widening them")
+                f"the spec was NOT met: {', '.join(failed)} still fails at the point that "
+                "misses by least" + (" of all combinations" if combos else
+                                     "; the search is local, so a wider budget or another "
+                                     "`start` may still meet it"))
+        if unverified:
+            warnings.append(
+                f"{', '.join(unverified)} was measured on one mesh with no error band, so "
+                "this is not proof: repeat the winner on two or three meshes, put them "
+                "through grid_convergence and give its gci_pct as the constraint's band_pct")
         if undecided:
             warnings.append(
                 f"{', '.join(undecided)} could not be decided even at the final "
@@ -7121,6 +7206,10 @@ def _h_optimize_submit(p):
     return jobs.submit("optimize", _work,
                        meta={"variables": names, "tier": tier,
                              "max_evals": budget["max_evals"]})
+
+
+class _NoSuchMetric(ValueError):
+    """A block names a metric its tool does not return, so no point can be measured."""
 
 
 class _BudgetExhausted(RuntimeError):
@@ -17740,7 +17829,7 @@ def _h_dem_flow_submit(p):
         if not res.get("ok"):
             return {**res, "oracle": oracle}
         res["oracle"] = ref = beverloo(res["bulk_density_kg_m3"])
-        warn = _dem_warnings(res, problem) + ref["warnings"]
+        warn = _dem_warnings(res, problem)
         ratio = res["mass_flow_kg_s"] / ref["mass_flow_kg_s"] if ref["mass_flow_kg_s"] else None
         res["ratio_to_beverloo"] = None if ratio is None else round(ratio, 4)
         if res["jammed"]:

@@ -238,7 +238,7 @@ def beverloo_discharge(
     eff = outlet_m - shape_factor * particle_d_m
     warnings: list[str] = []
     d_over_d = outlet_m / particle_d_m
-    if d_over_d < 6.0:
+    if d_over_d < 6.0 - 1e-9:
         warnings.append(
             f"outlet/grain = {d_over_d:.1f} < 6 — orifice too narrow; flow can "
             "arch/jam and Beverloo over-predicts (use dem_flow_submit)")

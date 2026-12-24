@@ -4984,6 +4984,17 @@ def verify_performance(handle: str, tier: str = "auto") -> dict:
     return _call("verify_performance", handle=handle, tier=tier)
 
 
+def _check_conditions(*blocks) -> None:
+    """Refuse a condition its tool does not take. A study calls the tools' handlers past the
+    server's own argument check, and a misspelled key gave the same answer at every point."""
+    from .analysis import _unknown_args
+    for block in blocks:
+        if isinstance(block, dict):
+            _unknown_args.refuse(mcp._tool_manager._tools.get(block.get("tool")),
+                                 block.get("tool"), block.get("conditions", block.get("args")))
+            _check_conditions(block.get("screen"))
+
+
 @mcp.tool()
 def study_submit(
     variables: list,
@@ -4995,61 +5006,31 @@ def study_submit(
     objective: dict | None = None,
     max_points: int = 64,
 ) -> dict:
-    """Sweep parameters over a sampled design space and record the WHOLE search as a
-    table — the DOE primitive between the parametric layer and the solver catalog.
+    """Sweep parameters over a design space and record every point as a table.
 
-    Without it, exploring a design space means hand-rolling `recipe(params)` -> solve ->
-    mutate -> repeat and keeping only the last point, so nobody can tell afterwards
-    whether the design is good or merely the one you stopped on. A study keeps every
-    point, with the parameters that produced it.
+    `variables`: {"name": "d", "values": [8, 10, 12]} or {"name": "d", "min": 8, "max": 12,
+    "levels": 3}. `sampling`: {"method": "grid"} (default, every combination) or
+    {"method": "lhs", "n_samples": 20, "seed": 0} (use it past 2-3 variables). Both are
+    repeatable, so a re-run or a widened grid only solves what is new (`n_cached`).
 
-    `variables` declares the space; each entry is either explicit levels or a range:
-    - `{"name": "diameter_mm", "values": [8, 10, 12]}` — these and only these
-    - `{"name": "diameter_mm", "min": 8, "max": 12, "levels": 3}` — evenly spaced
+    `responses` measure each point: {"name": "dp", "tool": "cfd_pipe_flow", "metric":
+    "pressure_drop_pa", "conditions": {"diameter_mm": "$d", "length_mm": 200}}. `tool` is any
+    AnkusDrive tool, `metric` a dotted path into its result. In `conditions` "$d" is the
+    variable, "=2*d+1" arithmetic on variables, "$handle" the part of this point. Unknown
+    tokens, keys and variables nothing uses are refused.
 
-    `sampling` picks how they combine:
-    - `{"method": "grid"}` (default) — full factorial. Exhaustive, and the only thing
-      that can prove a trend, but it is the PRODUCT of the level counts: three variables
-      at five levels is 125 evaluations.
-    - `{"method": "lhs", "n_samples": 20, "seed": 0}` — Latin hypercube. Each variable's
-      range is cut into `n_samples` strata and every stratum used once, so cost is
-      decoupled from dimensionality: 20 points cover 6 variables as well as 2. Use it
-      past 2-3 variables.
-    Both are deterministic from `seed`, which is what makes a re-run hit the cache.
+    `recipe` (+ `fixed_inputs`) rebuilds geometry per point; or pass one fixed `handle`.
+    `objective` {"response": "dp", "sense": "min", "limits": {"sf": {"min": 1.5}}} adds
+    `best` among the points within `limits`. `max_points` (default 64) refuses a bigger sweep.
 
-    `responses` says how to measure each point, in the same mapping a performance
-    requirement uses: `{"name": "dp", "tool": "cfd_pipe_flow", "metric":
-    "pressure_drop_pa", "conditions": {"diameter_mm": "$diameter_mm", "length_mm": 200}}`.
-    Inside `conditions`, `"$<variable>"` is that point's value and `"$handle"` is the part
-    it built; an unknown `$token` is refused up front, because a sweep that silently
-    measured a literal string at every point returns a flat, plausible, wrong table.
-
-    `tool` can be ANY AnkusDrive tool, including `verify_performance` — and that is the
-    interesting case. A response that is a contract verdict carries a band, a trust block
-    and a pass/fail/indeterminate state, so points stay comparable across fidelity tiers
-    instead of being bare floats of unknown quality.
-
-    `recipe` (+ `fixed_inputs`) rebuilds geometry per point; omit it and pass `handle`
-    (or nothing) to sweep analysis parameters against fixed geometry. Screening-tier
-    responses evaluate inline in milliseconds, so thousand-point studies are viable;
-    solver-tier responses fan out concurrently and one collector job joins them.
-
-    Caching IS resumability: identical points hash to the same job content key, so
-    re-submitting a study after a crash, or widening its grid, re-runs only what is new —
-    `n_cached` is what tells you the re-run was free. `max_points` (default 64) refuses a
-    sweep larger than you probably meant.
-
-    `objective` — `{"response": "dp", "sense": "min"}` — additionally reports `best`.
-
-    Returns EITHER the finished table or {job_id, status, points, pending}; poll
-    job_result for the completed table. A point that failed to build or measure is a row
-    with `ok: false`, never an exception. Result: {ok, n_points, n_evaluated, n_cached,
-    n_failed, sampling, variables, points: [{index, params, handle?, ok, responses:
-    {name: {ok, value, band_pct?, converged?, state?, job_id?, cache_hit?, detail?}},
-    warnings}], responses: {name: {n, n_missing, min, max, mean, argmin, argmax}},
-    best?}."""
+    Returns the finished table, or {job_id, status, points, pending}: poll job_result. A
+    point that failed is a row with ok: false. Result: {ok, n_points, n_evaluated, n_cached,
+    n_failed, points: [{index, params, handle?, ok, responses: {name: {ok, value, band_pct?,
+    converged?, state?, detail?}}, warnings}], responses: {name: {n, n_missing, min, max, mean,
+    argmin, argmax}}, best?, warnings?}."""
     params = {"variables": variables, "responses": responses,
               "max_points": max_points}
+    _check_conditions(*(responses if isinstance(responses, list) else [responses]))
     for k, v in (("recipe", recipe), ("fixed_inputs", fixed_inputs),
                  ("handle", handle), ("sampling", sampling),
                  ("objective", objective)):
@@ -5069,64 +5050,36 @@ def optimize_submit(
     fixed_inputs: dict | None = None,
     handle: str | None = None,
 ) -> dict:
-    """Vary parameters until the spec is met, then say whether it was PROVEN — the step
-    that closes the design-to-spec loop.
+    """Vary parameters until every constraint is met and the objective is best, then say
+    whether that was PROVEN.
 
-    Everything else in this family measures; this searches. Two things make it different
-    from a generic minimizer, and both come from the performance-contract layer
-    underneath it:
+    `variables`: {"name": "d", "min": 5, "max": 25, "start": 10}; add "type": "integer" or
+    "step"; or {"name": "d", "values": [...]} for these only. `objective`: {"tool", "metric",
+    "sense": "min"|"max", "conditions"}. Each of `constraints`: {"name", "tool", "metric",
+    "conditions", "limit": {"max" and/or "min"}, "band_pct"?}. In `conditions` "$d" is the
+    candidate's value, "=2*d+1" arithmetic on variables, "$handle" its part. Any block may
+    carry a cheaper `screen` {"tool", "metric", "conditions"}: `tier='auto'` searches on it,
+    then polishes on the real tool; 'screen' or 'solver' runs one.
 
-    **A constraint verdict has three states.** `indeterminate` — the measurement's
-    uncertainty band straddles the limit — is NOT a failed step. An optimizer that reads
-    it as a failure walks away from good designs; one that reads it as a pass converges
-    on unproven ones. During the search an indeterminate constraint is scored on its
-    nominal value, so it neither attracts nor repels, and the winner is proved properly
-    at the end.
+    `budget` {max_evals (default 40), max_wall_s}: every evaluation is a real measurement,
+    revisited points are free. A discrete space that fits the budget is measured whole, else
+    Nelder-Mead restarts from spread points until the budget is spent: `optimum` says
+    whether the result is global or local. A feasible point always beats an infeasible one.
+    A point that fails to build or measure is scored out, its cause in `warnings`.
 
-    **Convergence is not proof.** A simplex can settle on a point that clears its limit
-    by 2 % while its own grid-convergence band is 5 % wide — noise with a favourable
-    sign. `proven` is therefore reported separately from `converged`, and is True only
-    when the final measurement has every constraint at `pass` and no margin swallowed by
-    its own band.
+    `proven` is true only when every constraint passes by more than its error band. A mesh
+    result without a band is not proof: run grid_convergence on the winner and give its
+    gci_pct as `band_pct`.
 
-    `variables` must be continuous and bounded — `{"name": "diameter_mm", "min": 5,
-    "max": 25, "start": 10}`. An optimizer without a box walks to values that satisfy the
-    arithmetic and mean nothing physically.
+    `recipe` (+ `fixed_inputs`) is rebuilt per candidate for shape optimization; or measure one
+    fixed `handle`. Geometry is built while you poll, so keep polling job_status/job_result.
 
-    `objective` and each `constraints` entry use the performance-requirement mapping
-    (`{tool, metric, conditions, limit, screen, band_pct}`), with `"$<variable>"` in
-    `conditions` carrying the candidate's value. `tier='auto'` searches cheaply on each
-    block's `screen` estimator, then polishes on the real tool from where the screen
-    landed; `'screen'` or `'solver'` runs just that leg.
-
-    The search is a bounded Nelder-Mead — derivative-free because there is no adjoint
-    through a CFD solve — so every evaluation is a real measurement. `budget`
-    (`{max_evals, max_wall_s}`, default 40 evaluations) is the ceiling; revisited points
-    are served from cache and do NOT count against it.
-
-    **Shape optimization.** Pass a `recipe` (+ `fixed_inputs`) and it is rebuilt for
-    every candidate, so the search varies GEOMETRY rather than only numbers —
-    `"$handle"` in a response's conditions is that candidate's part, and the returned
-    history carries the handle each point built. Pass `handle` instead to optimize
-    parameters against one fixed part; pass neither and the search is purely parametric.
-
-    Geometry-driven candidates are built on the MAIN thread through the worker's
-    work queue, because FreeCAD's document API is not thread-safe and this search runs
-    as a background job. That queue is drained once per incoming request, so **a shape
-    search only advances while you are polling** `job_status`/`job_result` — the poll
-    you must do anyway is what gives it its turn. Poll at your normal cadence and it
-    simply works; stop polling and it stalls rather than finishing in the background.
-    A candidate whose recipe fails to build is scored out as an infeasible point, not
-    an error. `study_submit` remains the right tool for a FIXED grid over recipe
-    geometry, which needs no queue at all.
-
-    Returns {job_id, status}; poll job_result for {ok, proven, stop_reason, best_params,
-    best_value, objective: {name, metric, sense, value, band_pct}, constraints: [{name,
-    state, measured, limit, band_pct, margin, margin_pct, detail, trust_reasons?}],
-    phases: [{tier, n_evals, best_params, best_value, converged, reason}], history:
-    [{i, tier, params, value, score, feasible, cached}], n_evals, n_cached, budget,
-    variables, warnings}."""
+    Returns {job_id, status}; job_result has {ok, proven, optimum, stop_reason, best_params,
+    best_value, objective, constraints: [{name, state, measured, limit, band_pct, margin_pct,
+    detail, unverified?}], phases, history: [{i, tier, params, value, violation, feasible,
+    cached}], n_evals, n_cached, budget, warnings}."""
     params = {"variables": variables, "objective": objective, "tier": tier}
+    _check_conditions(objective, *(constraints if isinstance(constraints, list) else [constraints]))
     for k, v in (("constraints", constraints), ("budget", budget),
                  ("recipe", recipe), ("fixed_inputs", fixed_inputs),
                  ("handle", handle)):

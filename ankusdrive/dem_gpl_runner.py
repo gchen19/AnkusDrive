@@ -108,12 +108,12 @@ def _pack(problem, G):
     mat = O.materials.append(FrictMat(
         young=young, poisson=0.3, density=density, frictionAngle=fric))
 
-    # Size the pour column so all n_target spheres fit as a LOOSE cloud (~25%
+    # Size the pour column so all n_target spheres fit as a LOOSE cloud (~17%
     # initial solid fraction) above the floor, then let gravity densify it. A
     # column sized to the dense-packed height would be too short for makeCloud's
-    # rejection sampler to place every sphere; ~4× that height gives it room.
+    # rejection sampler to place every sphere; ~4× was too: it left 144 of 800 out.
     sph_vol = 4.0 / 3.0 * math.pi * radius ** 3
-    col_h = max(0.08, 4.0 * n_target * sph_vol / (lx * ly) + 6 * radius)
+    col_h = max(0.08, 6.0 * n_target * sph_vol / (lx * ly) + 6 * radius)
     walls = utils.aabbWalls(
         ((-lx / 2, -ly / 2, 0), (lx / 2, ly / 2, col_h)),
         thickness=0, oversizeFactor=1.0, material=mat)
