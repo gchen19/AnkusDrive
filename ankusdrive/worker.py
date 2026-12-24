@@ -19485,6 +19485,60 @@ def _h_cht_graetz_submit(p):
 
 # --- acoustics + harmonic response (SIMULATION_NEXT B1/B2; Elmer-backed) --------
 
+def _acoustic_body_modes_submit(p):
+    """Eigenfrequencies of a CAD air volume (rigid walls, `open_faces` at p = 0)."""
+    from ankusdrive import jobs
+    from ankusdrive.analysis import acoustics as _ac
+    _, shape = _shape_of(p["body"])
+    if not shape.Solids:
+        raise ValueError(f"{p['body']} has no solid: model the air itself (the inside of the box), not its walls")
+    c, n_modes = float(p.get("c_m_s", 343.0)), int(p.get("n_modes", 6))
+    if not 1 <= n_modes <= 50 or c <= 0:
+        raise ValueError("n_modes must be 1..50 and c_m_s > 0")
+    open_faces = sorted({int(str(f).replace("Face", "")) for f in p.get("open_faces") or []})
+    if any(not 1 <= f <= len(shape.Faces) for f in open_faces):
+        raise ValueError(f"open_faces out of range 1..{len(shape.Faces)}")
+    # five quadratic elements to the shortest wavelength asked for, read off the mode count
+    bb = shape.BoundBox
+    longest = max(bb.XLength, bb.YLength, bb.ZLength)
+    k = max((6 * math.pi ** 2 * (n_modes + 1) / shape.Volume) ** (1 / 3), math.pi * (n_modes + 1) / longest / 3)
+    edge = min(2 * math.pi / k / 5, longest / 6)
+    if p.get("char_length_mm"):
+        edge = float(p["char_length_mm"])
+    if shape.Volume * 8.5 / edge ** 3 > 25000:
+        raise ValueError(f"{n_modes} modes of this volume need elements of {edge:.3g} mm, over 25000 of them; "
+                         "ask for fewer modes or give a larger char_length_mm")
+    doc = _active_doc()
+    mesh = ObjectsFem.makeMeshGmsh(doc, "AirMesh")
+    try:
+        mesh.Shape = _shape_handle_to_obj(p["body"])
+        mesh.ElementOrder = "2nd"
+        mesh.CharacteristicLengthMax = edge
+        doc.recompute()
+        _create_fem_mesh(mesh)
+        fm = mesh.FemMesh
+        ids = {i: n for n, i in enumerate(fm.Nodes)}
+        nodes = [(v.x / 1e3, v.y / 1e3, v.z / 1e3) for v in fm.Nodes.values()]
+        tets = [[ids[i] for i in fm.getElementNodes(v)] for v in fm.Volumes]
+        at_open = {ids[i] for f in open_faces for i in fm.getNodesByFace(shape.Faces[f - 1])}
+    finally:
+        doc.removeObject(mesh.Name)
+        doc.recompute()
+    if len(nodes) > 60000:
+        raise ValueError(f"small features took the mesh to {len(nodes)} nodes (limit 60000): remove them from the volume")
+    if open_faces and not at_open:
+        raise RuntimeError("no mesh nodes were found on open_faces")
+
+    def _work():
+        t0 = time.time()
+        return {"ok": True, "kind": "body", "f_hz": [round(f, 4) for f in
+                                                     _ac.body_modes(nodes, tets, c, n_modes, at_open)],
+                "c_m_s": c, "nodes": len(nodes), "tets": len(tets), "element_mm": round(edge, 3),
+                "wall_s": round(time.time() - t0, 2)}
+
+    return jobs.submit("acoustic_fem", _work, key=_solve_key(p, "acoustic_fem", {}), meta={"kind": "body"})
+
+
 @handler("acoustic_fem_submit")
 def _h_acoustic_fem_submit(p):
     """Acoustic FEM via Elmer HelmholtzSolve, OFF the MCP channel (SIMULATION_NEXT
@@ -19495,8 +19549,13 @@ def _h_acoustic_fem_submit(p):
     rectangular cavity swept around the exact (mode_nx, mode_ny) eigenfrequency
     by a Wave Flux corner source; the in-phase corner-probe response flips sign
     through resonance -> f_solved_hz / f_exact_hz ~ 1 (<0.1% in practice). Also
-    accepts a prepared case_dir. Returns the degradation dict or {job_id, status,
-    cache_hit}; poll job_result."""
+    accepts a prepared case_dir. kind='body': eigenfrequencies of a CAD air volume, solved
+    here (no Elmer). Returns the degradation dict or {job_id, status, cache_hit}; poll
+    job_result."""
+    if p.get("kind") == "body" and not p.get("case_dir"):
+        if not p.get("body"):
+            raise ValueError("kind='body' needs `body`, the handle of the air volume")
+        return _acoustic_body_modes_submit(p)
     info = _require_solver("elmer")
     if not info["ok"]:                               # graceful degradation (verified)
         return info
@@ -19558,6 +19617,10 @@ def _h_acoustic_fem_submit(p):
                 out["p_mean_re"] = round(parsed["p_mean_re"], 6)
                 out["p_end_ratio"] = round(parsed["p_end_re"] / built["p_end_exact"], 6)
                 out["p_mean_ratio"] = round(parsed["p_mean_re"] / built["p_mean_exact"], 6)
+                out["n_elements"] = built["n_elements"]
+                if abs(out["p_end_ratio"] - 1.0) > 0.02:
+                    out["ok"] = False
+                    out["reason"] = "the solved end pressure is over 2 % from the exact one"
             return out
 
         return jobs.submit("acoustic_fem", _work, key=key,
@@ -19592,16 +19655,19 @@ def _h_acoustic_fem_submit(p):
                 if f_est is not None:
                     out["f_solved_hz"] = round(f_est, 4)
                     out["mode_ratio"] = round(f_est / built["f_exact_hz"], 6)
+                    if abs(out["mode_ratio"] - 1.0) > 0.005:
+                        out["ok"] = False
+                        out["reason"] = "the resonance found is over 0.5 % from the mode asked for; raise nx and ny"
                 else:
                     out["ok"] = False
                     out["reason"] = ("no resonance sign-flip captured in the sweep "
-                                     "window — widen span_pct or check the mode")
+                                     "window: raise nx and ny")
             return out
 
         return jobs.submit("acoustic_fem", _work_cavity, key=key,
                            meta={"kind": "cavity"})
 
-    raise ValueError(f"unknown kind {kind!r}; choose 'duct' or 'cavity'")
+    raise ValueError(f"unknown kind {kind!r}; choose 'duct', 'cavity' or 'body'")
 
 
 @handler("harmonic_response")

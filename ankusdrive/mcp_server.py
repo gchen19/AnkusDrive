@@ -4558,30 +4558,35 @@ def acoustic_fem_submit(
     c_m_s: float = 343.0,
     case_dir: str | None = None,
     sif: str = "case.sif",
+    body: str | None = None,
+    n_modes: int = 6,
+    open_faces: list | None = None,
+    char_length_mm: float | None = None,
 ) -> dict:
-    """Acoustic FEM via Elmer HelmholtzSolve (SIMULATION_NEXT Tier B1),
-    asynchronous — the higher-order twin of `acoustic_screen`, gated against its
-    exact closed forms. Requires ElmerSolver; when absent this returns {ok:false,
-    reason, install} rather than raising.
+    """Acoustic finite elements, asynchronous.
 
-    kind='duct': a closed duct driven p=1 at x=0, rigid at x=L, at f = kL·c/(2πL)
-    (keep `kl` off the quarter-wave resonances) — the rigid-end pressure has the
-    exact oracle 1/cos(kL), so `p_end_ratio` ≈ 1 machine-tight. kind='cavity': a
-    rigid lx_m × ly_m cavity excited by a corner Wave Flux source, swept ±span_pct%
-    around the exact (mode_nx, mode_ny) eigenfrequency in n_steps Scanning steps;
-    the in-phase corner-probe response flips sign through resonance, and the 1/A
-    zero-crossing gives `f_solved_hz` with `mode_ratio` ≈ 1 (<0.1%). Also accepts
-    a prepared `case_dir`.
+    kind='body': the first `n_modes` eigenfrequencies of a CAD air volume (`body`: a solid
+    of the AIR inside the enclosure, duct or room, not its walls). Walls are rigid;
+    `open_faces` (1-based) are held at p=0, an opening without end correction. Needs no
+    solver install. Returns {f_hz:[...], nodes, tets, element_mm}.
 
-    Returns the degradation dict or {job_id, status, cache_hit}; poll job_result
-    for duct {ok, p_end_re, p_end_exact, p_end_ratio (≈1), p_mean_ratio,
-    frequency_hz, case_dir} | cavity {ok, f_solved_hz, f_exact_hz, mode_ratio
-    (≈1), mode, case_dir}."""
+    The other kinds check Elmer (needs ElmerSolver) against closed forms. 'duct': a
+    closed duct driven p=1 at x=0 at f = kl·c/(2π·length_m): {p_end_re, p_end_exact
+    (1/cos kl), p_end_ratio, p_mean_ratio, frequency_hz, n_elements}. 'cavity': rigid
+    lx_m x ly_m rectangle swept up to ±span_pct% about mode (mode_nx, mode_ny), narrower
+    when another mode is near: {f_solved_hz, f_exact_hz, mode_ratio}. `n_elements`, `nx`,
+    `ny` are minimums, raised to resolve the wave. ok is false when a ratio is off by
+    over 2 % (duct) or 0.5 % (cavity). `case_dir`+`sif` runs a prepared Elmer case."""
     params = {"kind": kind, "c_m_s": c_m_s}
     if case_dir is not None:
         params.update({"case_dir": case_dir, "sif": sif})
     elif kind == "duct":
         params.update({"length_m": length_m, "kl": kl, "n_elements": n_elements})
+    elif kind == "body":
+        params["n_modes"] = n_modes
+        for k, v in (("body", body), ("open_faces", open_faces), ("char_length_mm", char_length_mm)):
+            if v is not None:
+                params[k] = v
     else:
         params.update({"lx_m": lx_m, "ly_m": ly_m, "nx": nx, "ny": ny,
                        "mode_nx": mode_nx, "mode_ny": mode_ny,

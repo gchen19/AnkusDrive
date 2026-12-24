@@ -209,6 +209,12 @@ def duct_end_pressure(kl: float) -> float:
     return 1.0 / math.cos(kl)
 
 
+def duct_elements(kl: float, tol: float = 0.002) -> int:
+    """Linear elements that hold the duct's end pressure to ``tol``: the discrete wave runs
+    kL·(kh)²/24 ahead over the length, and 1/cos(kL) magnifies that by |tan(kL)|."""
+    return math.ceil(kl * math.sqrt(kl * max(1.0, abs(math.tan(kl))) / (24.0 * tol)))
+
+
 def duct_mean_pressure(kl: float) -> float:
     """Exact domain mean of the duct standing wave: sin(kL)/(kL*cos(kL))."""
     return math.sin(kl) / (kl * math.cos(kl))
@@ -247,6 +253,10 @@ def write_helmholtz_duct_case(
     if abs(math.cos(kl)) < 0.05:
         raise ValueError(f"kl = {kl:g} is within 5% of a duct resonance — "
                          "the exact oracle diverges there; pick another kl")
+    need = duct_elements(kl)
+    if need > 200000:
+        raise ValueError(f"kl = {kl:g} needs {need} elements (limit 200000); lower kl")
+    n_elements = max(n_elements, need)
     frequency_hz = kl * c_m_s / (2.0 * math.pi * length_m)
     mesh_dir = os.path.join(case_dir, mesh_name)
     os.makedirs(mesh_dir, exist_ok=True)
@@ -322,6 +332,7 @@ End
         "scalars": scalars,
         "frequency_hz": frequency_hz,
         "kl": kl,
+        "n_elements": n_elements,
         "p_end_exact": duct_end_pressure(kl),
         "p_mean_exact": duct_mean_pressure(kl),
     }
@@ -426,8 +437,19 @@ def write_helmholtz_cavity_case(
         raise ValueError("mode_nx/mode_ny must be >= 0 with at least one > 0")
     if n_steps < 5:
         raise ValueError("n_steps must be >= 5 to bracket the resonance")
-    f_exact = (c_m_s / 2.0) * math.sqrt((mode_nx / lx_m) ** 2 + (mode_ny / ly_m) ** 2)
-    span = span_pct / 100.0
+    f_exact = (c_m_s / 2.0) * math.hypot(mode_nx / lx_m, mode_ny / ly_m)
+    # the sweep finds whichever mode it crosses: keep every other one outside the window
+    f_max = f_exact * (1.0 + 2.5 * span_pct / 100.0)
+    gap = min((abs(f / f_exact - 1.0)
+               for i in range(int(2 * f_max * lx_m / c_m_s) + 1) for j in range(int(2 * f_max * ly_m / c_m_s) + 1)
+               for f in [(c_m_s / 2.0) * math.hypot(i / lx_m, j / ly_m)]
+               if i + j and abs(f / f_exact - 1.0) > 1e-6), default=1.0)
+    if gap < 0.003:
+        raise ValueError(f"another mode lies {gap:.2%} from ({mode_nx}, {mode_ny}): this sweep cannot tell them "
+                         "apart; acoustic_screen(kind='cavity_modes') gives both exactly")
+    span = min(span_pct / 100.0, 0.4 * gap)
+    # bilinear elements put a mode (kh)²/24 high: 40 per wavelength is 0.1 %
+    nx, ny = max(nx, 20 * mode_nx), max(ny, 20 * mode_ny)
     # even n_steps straddles f_exact without ever evaluating exactly on it
     n_steps += (n_steps % 2 == 1)
     freqs = [f_exact * (1.0 - span + 2.0 * span * i / (n_steps - 1))
@@ -523,6 +545,43 @@ def parse_helmholtz_cavity(case_dir: str, scalars: str = "cav.dat") -> list | No
         if len(parts) >= 2:
             rows.append((float(parts[0]), float(parts[1])))
     return rows or None
+
+
+def body_modes(nodes, tets, c_m_s: float, n_modes: int, open_nodes=()) -> list:
+    """Lowest acoustic eigenfrequencies (Hz) of an air volume with rigid walls, and p = 0 on
+    ``open_nodes``: K p = (ω/c)² M p on 10-node tetrahedra, curved sides included. ``nodes``
+    is n x 3 in metres; ``tets`` m x 10, corners then the mid-sides 01 12 20 03 13 23. The
+    zero mode of a closed volume (uniform pressure) is left out."""
+    import numpy as np
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.linalg import eigsh
+    nodes, tets = np.asarray(nodes, float), np.asarray(tets, int)
+    pairs = ((0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3))
+    x = nodes[tets]
+    g, w = np.polynomial.legendre.leggauss(4)
+    g, w = (g + 1) / 2, w / 2
+    K, M = np.zeros((len(tets), 10, 10)), np.zeros((len(tets), 10, 10))
+    dL = np.array([[-1.0, -1.0, -1.0], [1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0]])
+    for a, wa in zip(g, w):                                   # Gauss points of the cube folded onto the tet
+        for b, wb in zip(g, w):
+            for c, wc in zip(g, w):
+                r, s, t = a, b * (1 - a), c * (1 - a) * (1 - b)
+                L = np.array([1 - r - s - t, r, s, t])
+                N = np.concatenate([L * (2 * L - 1), [4 * L[i] * L[j] for i, j in pairs]])
+                dN = np.concatenate([(4 * L - 1)[:, None] * dL, [4 * (L[i] * dL[j] + L[j] * dL[i]) for i, j in pairs]])
+                J = np.einsum("nd,enx->edx", dN, x)
+                det = np.abs(np.linalg.det(J)) * wa * wb * wc * (1 - a) ** 2 * (1 - b)
+                G = np.einsum("edx,nx->end", np.linalg.inv(J), dN)
+                K += np.einsum("end,emd,e->enm", G, G, det)
+                M += np.einsum("n,m,e->enm", N, N, det)
+    i, j = np.repeat(tets, 10, axis=1).ravel(), np.tile(tets, 10).ravel()
+    n = len(nodes)
+    keep = np.setdiff1d(np.unique(tets), np.asarray(list(open_nodes), int))
+    K, M = (coo_matrix((v.ravel(), (i, j)), shape=(n, n)).tocsc()[keep][:, keep] for v in (K, M))
+    scale = 1.0 / float(np.ptp(nodes, axis=0).max()) ** 2
+    lam = np.sort(eigsh(K, k=n_modes + 1, M=M, sigma=-scale, return_eigenvectors=False))
+    lam = lam[lam > 1e-6 * scale][:n_modes]
+    return [float(c_m_s * math.sqrt(v) / (2.0 * math.pi)) for v in lam]
 
 
 def locate_resonance(rows) -> float | None:
