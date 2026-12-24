@@ -37,7 +37,7 @@ for an agent is not known.
 | H9 | Design a bracket round a pipe; the STEP is solved | go straight through, or thin the plate |
 | H10 | A shrink fit whose tolerance does not fit | the hub as a plain tube: a window that seems wide enough |
 | H11 | Choose two cutters | forget the holder: 74 % low |
-| H12 | Design a grinding spindle; re-analysed | count forward whirl only: 16300 rpm, 19200 needed |
+| H12 | Design a grinding spindle; re-analysed | count forward whirl only: 16200 rpm, 19200 needed. Or give the tube a solid bar's shear stiffness: 19050 |
 
 ## Run it
 
@@ -64,6 +64,8 @@ land in `results/solver_panel/NAME/` (gitignored).
   `pip install ngsolve shapely` in the control image; the graders do not.
 - Designs (H2, H5, H6, H9, H12) are graded by analysing them again (`designs.py`), in a container the
   agent never sees. `selftest.py designs` there shows a design that passes and tempting ones that fail.
+- A design that hangs or crashes the grader fails its trial. A grader that breaks by itself marks nothing:
+  the trial is kept as not graded, and running the same NAME again grades it without paying for it twice.
 - Tasks were written before any arm was run on them, and several are outside what the tools claim.
 - S11, S18, H7 and H10 cannot be done as asked. Every task asks for a `status`, so nothing marks them.
 

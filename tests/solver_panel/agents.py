@@ -93,14 +93,46 @@ def start_box(name, image, ws, cpus):
               "-v", f"{ws}:/work", "-v", f"{HERE / 'box.py'}:/box.py:ro", f"{IMAGE}:{image}", "sleep", "infinity")
 
 
+GRADER_S = 1200
+# How a grader ends when the design was too much for it: out of time, or OpenCASCADE, gmsh or CalculiX took the
+# process down (SIGILL, SIGABRT, SIGBUS, SIGFPE, SIGSEGV). Docker's own failures are 125 to 127, and 137 is a kill from outside.
+KILLED = {124: f"grading it took over {GRADER_S // 60} minutes", **dict.fromkeys((132, 134, 135, 136, 139), "analysing it crashed the mesher or solver")}
+
+
+class GraderDown(RuntimeError):
+    """The grader broke, which says nothing about the answer."""
+
+
 def grade(task_id, ws):
     r = ab.docker("run", "--rm", "--network", "none", "-v", f"{HERE.parent}:/tests:ro", "-v", f"{ws}:/ws:ro",
-                  "-e", "PYTHONDONTWRITEBYTECODE=1", f"{IMAGE}:control", "timeout", "1200", "/opt/cad/bin/python3",
+                  "-e", "PYTHONDONTWRITEBYTECODE=1", f"{IMAGE}:control", "timeout", str(GRADER_S), "/opt/cad/bin/python3",
                   "/tests/solver_panel/grade.py", task_id, "/ws", check=False)
     try:
-        return json.loads(r.stdout.splitlines()[-1])                  # OpenCASCADE prints its complaints above it
-    except (ValueError, IndexError):
-        raise RuntimeError(f"grader crashed on {task_id}: {(r.stderr or r.stdout)[-800:]}") from None
+        return {"pass": None, **json.loads(r.stdout.splitlines()[-1])}  # OpenCASCADE prints its complaints above it
+    except (ValueError, IndexError, TypeError):
+        if r.returncode in KILLED and "design" in TASKS[task_id]["checks"]:
+            return {"task": task_id, "pass": False, "failures": [f"the design cannot be analysed: {KILLED[r.returncode]}"]}
+        raise GraderDown(f"grader crashed on {task_id}, exit {r.returncode}: {(r.stderr or r.stdout)[-800:]}") from None
+
+
+def grade_or_say(task_id, ws):
+    """The verdict, or none and why. A trial is paid for by now, so a broken grader must not lose it."""
+    try:
+        return grade(task_id, ws)
+    except GraderDown as e:
+        return {"pass": None, "failures": [str(e)]}
+
+
+def regrade(job, opts):
+    """A trial that ran but was never graded needs only its grading, not another agent. None if there is none."""
+    f = trial_dir(opts.name, job) / "result.json"
+    rec = json.loads(f.read_text(encoding="utf-8")) if f.is_file() else None
+    if not rec or rec["pass"] is not None or rec["stop"] == "api_error":
+        return None
+    graded = grade_or_say(job[2], f.parent / "ws")
+    rec.update({"pass": graded["pass"], "failures": graded["failures"]})
+    f.write_text(json.dumps(rec, indent=2), encoding="utf-8")
+    return rec
 
 
 def trial_dir(name, job):
@@ -144,7 +176,7 @@ def run_trial(job, opts):
     down = [s["name"] for s in init.get("mcp_servers", []) if s.get("status") in ("failed", "disconnected")]
     if stop != "api_error" and down:
         stop = "api_error"                      # the arm never had its tools: not a trial of that arm
-    graded = {"pass": None, "failures": [f"server down: {down}"] if down else []} if stop == "api_error" else grade(task_id, ws)
+    graded = {"pass": None, "failures": [f"server down: {down}"] if down else []} if stop == "api_error" else grade_or_say(task_id, ws)
     rec = {"model": model, "arm": arm_name, "task": task_id, "trial": job[3], "pass": graded["pass"],
            "failures": graded["failures"], "stop": stop, "cost_usd": (result or {}).get("total_cost_usd"),
            "charged_usd": ab.charge_for(result, opts.trial_usd), "turns": (result or {}).get("num_turns"),
@@ -263,8 +295,8 @@ def cmd_run(opts):
             t: ab.docker("image", "inspect", "-f", "{{.Id}}", f"{IMAGE}:{t}").stdout.strip() for t in ("control", opts.tools_tag)}}) + "\n")
 
     def one(job):
-        r = None
-        for _ in range(2):                      # a trial lost to an API error gets one more attempt
+        r = regrade(job, opts)
+        for _ in range(0 if r else 2):          # a trial lost to an API error gets one more attempt
             attempt = uuid.uuid4().hex
             with lock:
                 if ledger.total() + opts.trial_usd > opts.max_usd:
@@ -284,9 +316,11 @@ def cmd_run(opts):
 
     with ThreadPoolExecutor(opts.jobs) as pool:
         results = list(pool.map(one, todo))
-    skipped, broken = sum(r is None for r in results), sum(r is not None and r["pass"] is None for r in results)
-    print(f"spent ${ledger.total():.2f}; {skipped} trials not started (cap), {broken} lost to API errors")
-    return bool(skipped or broken)
+    skipped = sum(r is None for r in results)
+    lost = [r["stop"] == "api_error" for r in results if r is not None and r["pass"] is None]
+    print(f"spent ${ledger.total():.2f}; {skipped} trials not started (cap), {sum(lost)} lost to API errors, "
+          f"{len(lost) - sum(lost)} not graded because the grader broke" + (" (run the same NAME again to grade them, unpaid)" if len(lost) > sum(lost) else ""))
+    return bool(skipped or lost)
 
 
 def load_results(name):

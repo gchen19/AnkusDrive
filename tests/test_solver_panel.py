@@ -6,6 +6,7 @@
 Run:  python3 tests/test_solver_panel.py
 """
 import importlib.util
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -78,6 +79,88 @@ def test_panel_report():
     assert "| H, 12 | m1 | solvers | 6/12 | 50%, 25% to 75% | $1.00 |" in text, text          # 12 x $0.50 over 6
     assert "| H, 12 | m2 | solvers | 0/12 | 0%, 0% to 24% | none correct |" in text, text
     assert "| S, 1 | m1 |" in text and "ankusdrive-only" not in text, text
+
+
+def test_panel_survives_its_grader():
+    """A paid trial is never lost to the grader: a design that kills it fails, a broken grader is asked again, unpaid."""
+    if importlib.util.find_spec("yaml") is None or not hasattr(os, "getuid"):
+        print("    SKIP: no PyYAML, or Windows")
+        return
+    import contextlib
+    import io
+    import tempfile
+    from types import SimpleNamespace as Reply
+    a = _agents()
+    hard, plain = "H9-bracket-over-pipe", "H8-rod-through-window"
+    old = {k: getattr(a, k) for k in ("RUNS", "start_box", "claude_args")}
+    old_ab = {k: getattr(a.ab, k) for k in ("docker", "read_trace", "outcome", "RUNS")}
+    ends, asked, agents_run = {}, [], []
+
+    def docker(*args, **_):
+        if "timeout" not in args:
+            return Reply(returncode=0, stdout="", stderr="")
+        asked.append(args[-2])
+        code, out = ends[args[-2]]
+        return Reply(returncode=code, stdout=out, stderr="")
+
+    def results():
+        return {r["task"]: r for r in a.load_results("t")}
+    try:
+        a.ab.docker = docker
+        for code in (124, 134, 139):
+            ends[hard] = code, "some words from the mesher\n"
+            r = a.grade(hard, "/x")
+            assert r["pass"] is False and "cannot be analysed" in r["failures"][0], r
+        for task, end in ((hard, (125, "")), (hard, (1, "Traceback\n")), (hard, (137, "")), (hard, (1, "7\n")), (plain, (124, ""))):
+            ends[task] = end
+            try:
+                a.grade(task, "/x")
+            except a.GraderDown:
+                continue
+            raise AssertionError(f"{task} {end}: the grader's own trouble was marked as an answer")
+        # a whole run, with a stand-in for the agent: one design hangs the grader, one trial meets a broken one
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()) as out:
+            a.RUNS = Path(d)
+            a.start_box = lambda *_: agents_run.append(1)
+            a.claude_args = lambda *_: [sys.executable, "-c", ""]
+            a.ab.read_trace = lambda _: ({}, {}, {"total_cost_usd": 1.0, "num_turns": 3})
+            a.ab.outcome = lambda *_: "done"
+            ends.update({hard: (124, ""), plain: (125, "")})
+            run = ["run", "t", "--models", "m", "--tasks", "H8,H9", "--arms", "solvers", "--max-usd", "20"]
+            assert a.main(run), "a run with an ungraded trial is not finished"
+            r = results()
+            assert r[hard]["pass"] is False and r[plain]["pass"] is None and r[plain]["charged_usd"] == 1, r
+            assert "1 not graded" in out.getvalue(), out.getvalue()
+            asked.clear()
+            ends[plain] = 0, '{"pass": true, "failures": []}\n'
+            assert not a.main(run)
+            assert results()[plain]["pass"] is True and asked == [plain] and len(agents_run) == 2, "the agent was paid twice"
+            assert "spent $2.00" in out.getvalue().splitlines()[-1]
+    finally:
+        for k, v in old.items():
+            setattr(a, k, v)
+        for k, v in old_ab.items():
+            setattr(a.ab, k, v)
+
+
+def test_panel_design_checks():
+    """The parts of the design graders that need only numpy."""
+    if importlib.util.find_spec("yaml") is None or importlib.util.find_spec("numpy") is None:
+        print("    SKIP: no PyYAML or numpy")
+        return
+    import numpy as np
+    _agents()
+    import designs
+    # H12: solid elements give a 42/33 tube 0.578 and a 42/32 one 0.581; a solid bar has 0.93
+    for bore, want in ((33, .5779), (32, .5812), (0, .925)):
+        assert abs(designs.tube_shear(42, bore) - want) < 1e-3, (bore, designs.tube_shear(42, bore))
+    # H9: only what is within 6 of a hole is let off, not all that lies along its axis
+    a = np.radians(np.arange(0, 360, 10))
+    holes = [np.array([[x, y + 4.5 * np.cos(t), z + 4.5 * np.sin(t)] for x in (0, 10) for t in a]) for y, z in designs.BRACKET["holes"]]
+    points = np.array([[5, 25 + 4.5 + 5.9, 25], [5, 25 + 4.5 + 6.1, 25], [40, 34.7, 25], [15.8, 25 + 4.5, 25], [16.2, 25 + 4.5, 25], [14, 25 + 4.5 + 5, 25]])
+    assert designs.far_from_holes(points, holes).tolist() == [False, True, True, False, True, True]
+    import grade
+    assert not grade.is_num(10 ** 400) and not grade.is_num(True) and grade.is_num(3)
 
 
 def test_bench_cases_are_complete():
