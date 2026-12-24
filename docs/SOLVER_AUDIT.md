@@ -63,7 +63,7 @@ AnkusDrive now runs the equation solver on one thread.
 |---|---|---|---|
 | Mechanisms | **Replaced** PyBullet with MuJoCo | Closed loops, CAD inertia, springs, stops, friction, gears, contact, reactions; gates on loop closure, energy and time step | No flexible links. A planet gear on a moving carrier needs a workaround. The force of hitting a stop depends on the time step |
 | Impact | Own elastic solver first, CalculiX for plastic | Seconds instead of minutes; follows the part until it leaves the floor | Thin plates landing flat: contact time 23 to 55 % long (it warns). No fracture, no crash |
-| Manufacturability | Own geometry checks | One ray caster for walls, undercuts and tool reach; rules per process; additive screen; flat patterns keep their holes | Works face by face. No feature recognition, tool, fastener or service access, casting depth, or toolpath time |
+| Manufacturability | Own geometry checks | One ray caster for walls, undercuts and tool reach; rules per process; additive screen; flat patterns keep their holes. `access_check`: tools, screws, parts and hands on assemblies | Straight moves only: no tilting a part out, no room kept for the hand on a tool. Only hexagon drives; slotted, cross and Torx screws come back unknown. Most tool sizes are typical, not from a standard. DFX rules still work face by face. No casting depth or toolpath time |
 | Structural | Keep CalculiX | `fem_solve`, a study in one call with its convergence; buckling, thermal stress, prestress, contact, several bodies, reactions, principal stress | Bolt preload, tie, springs, bearing loads; harmonic sweep of a CAD part; angled composite plies |
 | CFD | Keep OpenFOAM | Pressure between openings, mesh inside the pipe, regime checks, several outlets | Wing lift and drag, unsteady flow, rotating parts, heat transfer through a CAD body |
 | Heat and EM | Keep Elmer and openEMS | One tool for heat, current and electrostatics on CAD solids; radiation between faces | Magnetostatics with saturation, force, torque; properties that vary with temperature |
@@ -84,7 +84,7 @@ documentation.
 | Motion of FreeCAD assemblies | Ondsel, inside FreeCAD | LGPL | Worth a trial: runs headless and needs no retyped joints. Gives motion, not forces |
 | Crash, fracture | OpenRadioss | AGPL-3 | Wait. Reported closed in October 2026; the OpenCourant fork is months old |
 | EM resonances on CAD | [NGSolve](https://pypi.org/project/ngsolve/) | LGPL-2.1 | **Good next step.** Tested: cavity modes within 0.02 % in 0.3 s. Installs with pip, unlike openEMS |
-| Feature recognition for DFX | [quiddity](https://pypi.org/project/quiddity/) | Apache-2.0 | Evaluate first. Not tested |
+| Feature recognition for DFX | [quiddity](https://pypi.org/project/quiddity/) | Apache-2.0 | **Not adopted.** Tested, [below](#quiddity-for-feature-recognition) |
 | Machining time from real toolpaths | FreeCAD CAM | LGPL | Later. Already installed with FreeCAD |
 | Stress limits in topology | [pyMOTO](https://pypi.org/project/pymoto/) | MIT | Later |
 | Search with failing or discrete solves | [Optuna](https://pypi.org/project/optuna/) | MIT | Later |
@@ -93,6 +93,28 @@ documentation.
 | Robotics dynamics | Drake, Pinocchio, OpenSim | various | Not better for this use |
 
 Two licence notes: PyPI lists gmsh 5 as AGPL-3, and CoolProp as MIT.
+
+## quiddity for feature recognition
+
+quiddity 0.7.3 on 13 parts with 96 planted features. The scores were the same after a STEP round
+trip through FreeCAD.
+
+| Parts | Right | Missed | False |
+|---|---|---|---|
+| 8 machined | 62 | 3 | 1 |
+| 3 moulded | 16 | 6 | 2 |
+| 2 sheet metal | 9 | 0 | 0 |
+| **All** | **87** | **9** | **3** |
+
+- Holes 39 of 41, fillets 27 of 27, ribs 7 of 7 (straight ribs come back as pads), bends 3 of 3.
+  Pockets 3 of 6, bosses 2 of 6: it missed all four drafted ones.
+- It lists features and gives no verdicts. On 9 parts with a planted defect and 2 clean ones,
+  `dfm_check` named all 9 and passed the 2. quiddity reported an undercut cavity as a plain blind
+  hole, which hides the defect.
+- It does not recognise screws, which `access_check` needs, and wants Python 3.11 where AnkusDrive
+  supports 3.10.
+
+Worth another look if a feature list is wanted for its own sake, such as hole tables.
 
 ## The agent panel
 
@@ -137,6 +159,6 @@ How far to trust it:
 
 1. **Structural:** bolt preload, bearing loads and springs. They come up in most real assemblies.
 2. **Mechanisms:** Exudyn for flexible links, beside MuJoCo.
-3. **Manufacturability:** tool, fastener and service access. Try quiddity for the features first.
+3. **Manufacturability:** slotted, cross and Torx drives in `access_check`, then casting depth.
 4. **EM:** NGSolve for resonances and for magnetostatics with saturation and force.
 5. **Panel:** harder tasks, more trials, and a weaker model, which may gain more from checked tools.

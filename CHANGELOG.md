@@ -59,6 +59,9 @@ refusals changed; read the "Changed" list before upgrading.
 - `dfm_check` screens a part for FDM, SLA and SLS: overhangs, bridges, supports, sealed
   voids and the best way up.
 - `mechanism_kinematics` returns how far a four-bar's crank can turn.
+- `access_check`: whether a key, driver, socket or wrench reaches each screw and can turn
+  it, whether the screw goes in, which way a part comes out, and room for a hand. It
+  names what blocks and by how much.
 
 ### Changed
 
