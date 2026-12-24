@@ -77,7 +77,8 @@ def write_fsi_case(
            f"nu              nu [ 0 2 -1 0 0 0 0 ] {nu_m2_s};")])
     _sub(os.path.join(fluid, "system", "controlDict"),
          [(r"endTime\s+[0-9eE.+-]+;", f"endTime         {end_time_s};"),
-          (r"deltaT\s+[0-9eE.+-]+;", f"deltaT          {time_window_s};")])
+          (r"deltaT\s+[0-9eE.+-]+;", f"deltaT          {time_window_s};"),
+          (r"rhoInf\s+[0-9eE.+-]+;", f"rhoInf          {rho_kg_m3};")])
     # fluid preciceDict rho
     pd = os.path.join(fluid, "system", "preciceDict")
     if os.path.exists(pd):
@@ -172,9 +173,10 @@ def run_coupled_fsi(case_dir: str, *, timeout_s: int = 600) -> dict:
     concurrently coupled over preCICE sockets. Parses the flap-tip watch-point
     log for the final tip displacement.
 
-    Returns ``{ok, returncode_fluid, returncode_solid, time_windows, tip_disp_m,
-    tip_history, coupling_converged, log_tail (Solid), fluid_log_tail}``. ``ok`` is true when both
-    participants exit 0 and preCICE reached the final time window."""
+    Returns ``{ok, returncode_fluid, returncode_solid, time_windows, tip_disp_m (at the
+    end), tip_peak_m, tip_history, coupling_converged, unconverged_windows, force_balance,
+    log_tail (Solid), fluid_log_tail}``. ``ok`` is true when both participants exit 0,
+    every time window converged and the forces balance."""
     from .. import cases as _cases
     _cases.snapshot(case_dir)              # the deck, before blockMesh writes into it
     fluid = os.path.join(case_dir, "fluid-openfoam")
@@ -277,22 +279,28 @@ def run_coupled_fsi(case_dir: str, *, timeout_s: int = 600) -> dict:
 
     tip = parse_tip_watchpoint(solid)
     windows = _count_time_windows(solid_log)
-    converged = _reached_end(solid_log)
+    unconverged = _unconverged_windows(solid)
+    converged = _reached_end(solid_log) and not unconverged
+    balance = force_balance(case_dir)
     def _tail(path):
         if not os.path.exists(path):
             return ""
         with open(path, encoding="utf-8", errors="replace") as fh:
             return fh.read()[-1500:]
 
-    ok = (rc_fluid == 0 and rc_solid == 0 and converged)
+    ok = (rc_fluid == 0 and rc_solid == 0 and converged
+          and (balance is None or balance["balanced"]))
     return {
         "ok": ok,
         "returncode_fluid": rc_fluid,
         "returncode_solid": rc_solid,
         "time_windows": windows,
         "tip_disp_m": tip.get("tip_disp_m") if tip else None,
+        "tip_peak_m": tip.get("tip_peak_m") if tip else None,
         "tip_history": tip.get("history") if tip else None,
         "coupling_converged": converged,
+        "unconverged_windows": unconverged,
+        "force_balance": balance,
         "log_tail": _tail(solid_log),
         # the Solid log alone shows only a stalled handshake when the FLUID is what
         # failed — which is the usual way this solve breaks
@@ -336,7 +344,63 @@ def parse_tip_watchpoint(solid_dir: str) -> dict | None:
         return None
     _, dx, dy = rows[-1]
     mag = (dx * dx + dy * dy) ** 0.5
-    return {"tip_disp_m": mag, "history": rows}
+    return {"tip_disp_m": mag, "tip_peak_m": max((x * x + y * y) ** 0.5 for _, x, y in rows),
+            "history": rows}
+
+
+def _table(path: str) -> list:
+    """Numeric rows of a whitespace-separated log, header and comments skipped."""
+    rows = []
+    with open(path, encoding="utf-8") as fh:
+        for ln in fh:
+            try:
+                rows.append([float(x) for x in ln.replace("(", " ").replace(")", " ").split()])
+            except ValueError:
+                continue
+    return [r for r in rows if r]
+
+
+def _unconverged_windows(solid_dir: str) -> int:
+    path = os.path.join(solid_dir, "precice-Solid-iterations.log")
+    if not os.path.exists(path):
+        return 0
+    return sum(1 for r in _table(path) if len(r) > 3 and r[3] == 0)
+
+
+def force_balance(case_dir: str) -> dict | None:
+    """The streamwise force three ways: on the flap in the fluid solver, as it arrived on the
+    solid, and at the clamp. The first two must agree at every instant. The clamp also sees the
+    flap's inertia, so there it is Newton's law over the run: the impulse of the load less that
+    of the clamp is the flap's momentum. None when a log is missing."""
+    solid = os.path.join(case_dir, "solid-calculix")
+    try:
+        fluid = {round(r[0], 9): r[1] for r in _table(
+            os.path.join(case_dir, "fluid-openfoam", "postProcessing", "flapForce", "0", "force.dat"))}
+        rows = _table(os.path.join(solid, "precice-Solid-watchintegral-Flap-Load.log"))
+        with open(os.path.join(solid, "flap.dat"), encoding="utf-8") as fh:
+            clamp = {round(float(t), 9): -float(fx) for t, fx in re.findall(
+                r"set NFIX1 and time\s+(\S+)\s+(\S+)", fh.read())}
+        with open(os.path.join(solid, "flap.inp"), encoding="utf-8") as fh:
+            mass = 0.1 * float(re.search(r"\*DENSITY\s*\n\s*(\S+)", fh.read()).group(1))   # 1 x 0.1 x 1 m
+        with open(os.path.join(solid, "interface_beam.nam"), encoding="utf-8") as fh:
+            nodes = sum(ln.strip().rstrip(",").isdigit() for ln in fh) / 2      # coupled in the plane
+    except (OSError, AttributeError, ValueError):
+        return None
+    times = [round(r[0], 9) for r in rows]
+    if len(rows) < 4 or not all(t in fluid and t in clamp for t in times[1:]):
+        return None
+    load = [r[-2] for r in rows]
+    off = max(abs(f - fluid[t]) for t, f in zip(times[1:], load[1:], strict=True)) / max(map(abs, load))
+    # impulses to the last window but one, where the mean velocity can be centred
+    steps = range(1, len(rows) - 1)
+    pushed = sum(load[i] * (times[i] - times[i - 1]) for i in steps)
+    held = sum(clamp[times[i]] * (times[i] - times[i - 1]) for i in steps)
+    momentum = mass * (rows[-1][1] - rows[-3][1]) / nodes / (times[-1] - times[-3])
+    missing = abs(pushed - held - momentum) / max(abs(pushed), 1e-30)
+    return {"fluid_force_n": round(fluid[times[-1]], 6), "solid_load_n": round(load[-1], 6),
+            "interface_error_pct": round(100 * off, 4), "load_impulse_ns": round(pushed, 4),
+            "clamp_impulse_ns": round(held, 4), "flap_momentum_ns": round(momentum, 4),
+            "momentum_error_pct": round(100 * missing, 3), "balanced": off < 0.01 and missing < 0.05}
 
 
 def _count_time_windows(log_path: str) -> int:

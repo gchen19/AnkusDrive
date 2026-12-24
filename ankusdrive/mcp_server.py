@@ -4181,23 +4181,20 @@ def fsi_pressure_plate_submit(
     max_iterations: int = 50,
     timeout: int = 900,
 ) -> dict:
-    """Partitioned fluid-structure-interaction solve on the preCICE OpenFOAM↔
-    CalculiX stack, asynchronous (OFF the MCP channel) — the real coupled-field
-    twin of the analytic `fsi_plate_deflection` / `fsi_interface_balance` oracles.
-    A flexible flap clamped at a channel floor deflects under the flow: OpenFOAM
-    (pimpleFoam) writes the wet-interface Force, ccx_preCICE returns the
-    Displacement, and preCICE drives the implicit coupling to convergence each
-    time window. preCICE is LGPL-3.0 and the two heavy solvers run ONLY as
-    subprocesses; degrades to {ok:false, reason, install, stack} when the stack is
-    absent (build via scripts/install-solvers.sh fsi).
+    """A flexible flap in a channel flow, coupled both ways: OpenFOAM (pimpleFoam) and
+    CalculiX through preCICE, transient. Asynchronous. For a plate under a known pressure
+    use fsi_plate_deflection.
 
-    Physics knobs: `inlet_velocity_m_s`, `nu_m2_s`, `rho_kg_m3` (fluid),
-    `youngs_pa`/`poisson`/`density_kg_m3` (solid), `end_time_s`/`time_window_s`/
-    `max_iterations` (coupling). Geometry/mesh come from the validated vendored
-    template (no FreeCAD touch). Returns the degradation dict, or {job_id, status,
-    cache_hit}; poll `job_result` for {ok, time_windows, tip_disp_m, tip_history,
-    coupling_converged, case_dir} — the tip displacement is the field the
-    `fsi_plate_deflection` oracle gates."""
+    The geometry is fixed: a flap 1 m high, 0.1 m thick and 1 m deep, clamped to the floor
+    of a channel 6 m long and 4 m high (preCICE's perpendicular flap); no `model` is read.
+    `inlet_velocity_m_s`, `nu_m2_s`, `rho_kg_m3`: fluid, laminar. `youngs_pa`, `poisson`,
+    `density_kg_m3`: solid. `end_time_s`, `time_window_s`, `max_iterations`: coupling. The
+    flow starts at once, so the flap swings about its steady position.
+
+    Poll job_result for {ok, time_windows, tip_disp_m (at the end), tip_peak_m,
+    tip_history: [[t, dx, dy]], coupling_converged, unconverged_windows, force_balance:
+    {fluid_force_n, solid_load_n, interface_error_pct, load_impulse_ns, clamp_impulse_ns,
+    flap_momentum_ns, momentum_error_pct, balanced}, case_dir}."""
     return _call("fsi_pressure_plate_submit",
                  inlet_velocity_m_s=inlet_velocity_m_s, nu_m2_s=nu_m2_s,
                  rho_kg_m3=rho_kg_m3, youngs_pa=youngs_pa, poisson=poisson,
