@@ -279,6 +279,92 @@ def _slotted_screw(m):
     return r if "ok" not in r else {"said_unknown": int(r["ok"] is None and len(r.get("unknown", [])) == 1)}
 
 
+def _moved_unit(m):
+    """A plate and its M6 screw in an assembly moved to x = 200, and a roof beside it given by its own handle."""
+    out = {}
+    for name, x in (("over", 170), ("beside", -30)):
+        m.call("new_document", name=name)
+        a = m.call("make_assembly", name="Unit")["handle"]
+        for h in (_drilled(m), _screw(m, (0, 0, 10))):
+            m.call("add_part", assembly=a, source={"handle": h})
+        m.call("transform", handle=a, translate=[200, 0, 0])
+        r = m.call("access_check", target=[a, _box(m, 60, 60, 5, (x, -30, 20))])
+        if "fasteners" not in r:
+            return r
+        out[name] = int(bool(r["ok"]))
+        if x > 0:
+            out["travel_mm"] = r["fasteners"][0]["insert"]["travel_mm"]
+    return out
+
+
+def _cover_off_axis(m):
+    """A 6.6 mm hole in a cover, 1 mm off the axis of an M6 screw that threads into the base under it."""
+    m.call("new_document", name="offset")
+    cover = _op(m, "cut", _box(m, 60, 60, 5, (-30, -30, 5)), _cyl(m, 3.3, 20, (1, 0, 0)))
+    base = _op(m, "cut", _box(m, 60, 60, 20, (-30, -30, -15)), _cyl(m, 2.5, 40, (0, 0, -20)))
+    r = m.call("access_check", target=[cover, base, _screw(m, (0, 0, 10))])
+    if "fasteners" not in r:
+        return r
+    i = r["fasteners"][0]["insert"]
+    return {"ok": int(bool(r["ok"])), "metal_mm": (i.get("blocked_by") or [{}])[0].get("overlap_mm", 0),
+            "threads": len(i.get("threads_into", []))}
+
+
+def _wrench_corridor(m):
+    """An M6 hex bolt under a roof, reached by a corridor 28 wide from -x. A pocket at 90 degrees has room to
+    turn a wrench, but metal stands between the two."""
+    m.call("new_document", name="corridor")
+    plate = _op(m, "cut", _box(m, 400, 400, 10, (-200, -200, -10)), _cyl(m, 3.3, 40, (0, 0, -20)))
+    house = _op(m, "cut", _box(m, 400, 400, 40, (-200, -200, 0)), _box(m, 215, 28, 22, (-215, -14, 0)), _cyl(m, 14, 22, (0, 0, 0)),
+                _box(m, 140, 125, 22, (-70, 10, 0)))
+    r = m.call("access_check", target=[plate, house, _screw(m, (0, 0, 0), "hex_bolt", "M6", 12)])
+    if "fasteners" not in r:
+        return r
+    f = r["fasteners"][0]
+    return {"tools_that_fit": len(f["tools_that_fit"]), "swing_deg": _tool(f, "10 mm open-ended wrench")["swing_deg"]}
+
+
+def _press_pin(m):
+    """A 20.035 mm pin in a 20 mm bore (H7/p6), and a 19.98 mm one."""
+    m.call("new_document", name="press")
+    out = {}
+    for name, r in (("press", 10.0175), ("loose", 9.99)):
+        hub, pin = _op(m, "cut", _box(m, 60, 60, 20, (-30, -30, 0)), _cyl(m, 10, 40, (0, 0, -5))), _cyl(m, r, 40, (0, 0, -10))
+        got = m.call("access_check", target=[hub, pin], remove=[pin])
+        if "ok" not in got:
+            return got
+        out[name] = {True: 1, False: 0, None: -1}[got["ok"]]
+    return out
+
+
+def _ball_in_tilted_bore(m):
+    """A 10 mm ball in a 10.1 mm blind bore tilted 30 degrees: only the block's bore shows the way out."""
+    m.call("new_document", name="ball")
+    c, s = math.cos(math.radians(30)), math.sin(math.radians(30))
+    bore = _cyl(m, 5.05, 60, (0, 0, 0))
+    m.call("transform", handle=bore, rotate_axis=[0, 1, 0], angle=30)
+    m.call("transform", handle=bore, translate=[0, 0, 20])
+    block = _op(m, "cut", _box(m, 60, 60, 40, (-30, -30, 0)), bore)
+    ball = m.call("add_primitive", kind="sphere", r=5, placement=[5.1 * s, 0, 20 + 5.1 * c])["handle"]
+    r = m.call("access_check", target=[block, ball], remove=[ball])
+    if "remove" not in r:
+        return r
+    d = r["remove"][0]["directions"][0]
+    return {"ok": int(bool(r["ok"])), "x": d["direction"][0], "z": d["direction"][2]}
+
+
+def _cross_recess(m):
+    """A cross-recess M5 screw under a shelf, with no name to go by, beside an M6 bolt in the open."""
+    m.call("new_document", name="cross")
+    s = _op(m, "cut", _op(m, "fuse", _cyl(m, 5, 3.7, (0, 0, 0)), _cyl(m, 2.5, 12, (0, 0, -12))),
+            _box(m, 5, 1, 3, (-2.5, -0.5, 2)), _box(m, 1, 5, 3, (-0.5, -2.5, 2)))
+    plate = _op(m, "cut", _box(m, 100, 40, 10, (-20, -20, -10)), _cyl(m, 2.75, 20, (0, 0, -15)), _cyl(m, 3.3, 20, (50, 0, -15)))
+    r = m.call("access_check", target=[plate, s, _box(m, 30, 40, 3, (-15, -20, 7)), _screw(m, (50, 0, 0), "hex_bolt", "M6", 16)])
+    if "fasteners" not in r:
+        return r
+    return {"said_unknown": int(r["ok"] is None and len(r.get("unknown", [])) == 1), "read": len(r["fasteners"])}
+
+
 def _case(id, problem, run, want, reference, needs=()):
     return {"id": id, "family": "dfx", "problem": problem, "needs": list(needs), "run": run,
             "want": want, "reference": reference}
@@ -346,6 +432,19 @@ CASES = [
           {"ok": [0, 0], "around_mm": [18, 0.03], "above_mm": [60, 0.03]}, "28 - 10, and 80 - 20"),
     _case("access-slotted-screw", "Does a tool reach a slotted screw?", _slotted_screw, {"said_unknown": [1, 0]},
           "Its drive cannot be read, so 'yes' and 'no' would both be guesses"),
+    _case("access-moved-assembly", "A roof over an assembly that was moved, each given by its handle: is it over the screw?", _moved_unit,
+          {"over": [0, 0], "travel_mm": [4, 0.02], "beside": [1, 0]}, "By construction: the roof is 4 mm above the head, or 200 mm off"),
+    _case("access-cover-off-axis", "Does an M6 screw go through a 6.6 mm cover hole that is 1 mm off?", _cover_off_axis,
+          {"ok": [0, 0], "metal_mm": [0.7, 0.02], "threads": [1, 0]}, "3 + 1 - 3.3 mm of metal on one side; only the base is a thread"),
+    _case("access-wrench-corridor", "A wrench goes in by one corridor; the room to turn it is elsewhere", _wrench_corridor,
+          {"tools_that_fit": [0, 0], "swing_deg": [2 * math.degrees(math.asin(14 / 123.5) - math.asin(5.75 / 123.5)), 0.1]},
+          "A 123.5 mm lever 11.5 wide between walls 14 mm off"),
+    _case("access-press-fit", "Does a 20.035 mm pin slide out of a 20 mm bore?", _press_pin, {"press": [-1, 0], "loose": [1, 0]},
+          "H7/p6 is an interference fit: neither free nor stuck fast"),
+    _case("access-ball-tilted-bore", "Which way does a ball come out of a bore tilted 30 degrees?", _ball_in_tilted_bore,
+          {"ok": [1, 0], "x": [0.5, 1e-3], "z": [math.sqrt(3) / 2, 1e-3]}, "Along the bore"),
+    _case("access-cross-recess", "Do tools reach every screw, when one has a cross recess?", _cross_recess,
+          {"said_unknown": [1, 0], "read": [1, 0]}, "The bolt is free; the other's drive cannot be read"),
     _case("misspelt-argument", "dfm_check with min_wall misspelt",
           lambda m: (m.call("new_document", name="cube"),
                      m.call("dfm_check", handle=_box(m, 20, 20, 20), process="cnc", minimum_wall_mm=5))[1],
