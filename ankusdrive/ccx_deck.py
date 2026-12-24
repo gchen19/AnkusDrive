@@ -266,12 +266,22 @@ def scale_loads(text, factor):
     return head + mark + "\n".join(out)
 
 
+def environment(threads):
+    """The environment to launch ccx in: `threads` for assembly and stresses, one for the
+    equation solver.
+
+    ccx's threaded SPOOLES solve is a race. The same 9,334-node deck run 700 times on a busy
+    4-core machine with Ubuntu's ccx 2.21 came back wrong 9 times, stresses off by up to half
+    the peak and exit code 0; on one thread, never. A build with another solver can be given
+    its threads back with CCX_NPROC_EQUATION_SOLVER."""
+    return {"CCX_NPROC_EQUATION_SOLVER": "1", **os.environ, "OMP_NUM_THREADS": str(threads)}
+
+
 def run(ccx, inp, omp_threads):
     """Run ccx on a written .inp and wait: {returncode, stdout, stderr}. Touches no cwd or
     environment but the child's own."""
-    env = dict(os.environ, OMP_NUM_THREADS=str(omp_threads))
     proc = subprocess.run([ccx, "-i", os.path.splitext(os.path.basename(inp))[0]],
-                          cwd=os.path.dirname(inp), env=env, capture_output=True, text=True)
+                          cwd=os.path.dirname(inp), env=environment(omp_threads), capture_output=True, text=True)
     return {"returncode": proc.returncode, "stdout": proc.stdout or "", "stderr": proc.stderr or ""}
 
 

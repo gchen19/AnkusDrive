@@ -19916,13 +19916,15 @@ def _molding_warpage_submit(p, info):
     plate_mm = None
     if one_way and behind < 0.02 and abs(wall_mm - built["thickness_mm"]) < 0.02 * wall_mm:
         plate_mm = _warp.free_plate_warp(nodes, built["anchors_full"], cte * dT / wall_mm)
+    threads = _fem_omp_threads()
     key = _solve_key(p, "molding_warpage", {"char": char_length, "E": E, "nu": nu, "cte": cte, "dT": dT})
 
     def _work():
         import subprocess
         argv = [ccx_bin] + built["argv"][1:]
         _cases.snapshot(case_dir)
-        proc = subprocess.run(argv, cwd=case_dir, capture_output=True, text=True)
+        proc = subprocess.run(argv, cwd=case_dir, capture_output=True, text=True,
+                              env=_ccx_deck.environment(threads))
         parsed = _warp.parse_warp_frd(
             os.path.join(case_dir, built["job_name"] + ".frd"),
             axis_index=built["axis_index"], nodes=None if one_way else nodes)
@@ -20146,7 +20148,7 @@ def _impact_dynamics_submit(p):
         argv = [ccx_bin] + built["argv"][1:]
         _cases.snapshot(case_dir)              # the deck, before ccx writes into it
         proc = subprocess.run(argv, cwd=case_dir, capture_output=True, text=True,
-                              env=dict(os.environ, OMP_NUM_THREADS=str(threads)))
+                              env=_ccx_deck.environment(threads))
         hist = _imp.parse_impact_dat(
             os.path.join(case_dir, built["job_name"] + ".dat"), tuple(built["direction"]))
         out = {
@@ -21510,7 +21512,7 @@ def _h_solve_deck_submit(p):
     def _work():
         import subprocess
         t0 = time.time()
-        env = dict(os.environ, OMP_NUM_THREADS=str(threads))
+        env = _ccx_deck.environment(threads)
         try:
             if solver == "openfoam":
                 rc, log = _run_foam(case_dir, steps, bashrc, timeout=timeout)

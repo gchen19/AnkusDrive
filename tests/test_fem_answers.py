@@ -7,6 +7,7 @@ or dropped an input, with status ok.
 
 Run:  python3 tests/test_fem_answers.py
 """
+import os
 import math
 import sys
 import time
@@ -255,6 +256,21 @@ def test_modal_of_a_pulled_strip_and_of_a_free_bar():
         free = 4.730041 ** 2 / (2 * math.pi) * math.sqrt(E / 7.85e-9 * 20 ** 2 / 12) / 160 ** 2
         _near(a, b, 1e-3)
         assert 0.90 * free < a < free, (a, free)     # shear and rotary inertia lower a stubby bar
+
+
+def test_the_equation_solver_runs_on_one_thread():
+    """ccx's threaded SPOOLES gives a wrong answer about once in a hundred runs, exit code 0."""
+    from ankusdrive import ccx_deck
+    had = os.environ.pop("CCX_NPROC_EQUATION_SOLVER", None)
+    try:
+        env = ccx_deck.environment(4)
+        assert (env["CCX_NPROC_EQUATION_SOLVER"], env["OMP_NUM_THREADS"]) == ("1", "4"), env
+        os.environ["CCX_NPROC_EQUATION_SOLVER"] = "3"           # the user's own choice stands
+        assert ccx_deck.environment(4)["CCX_NPROC_EQUATION_SOLVER"] == "3"
+    finally:
+        os.environ.pop("CCX_NPROC_EQUATION_SOLVER", None)
+        if had is not None:
+            os.environ["CCX_NPROC_EQUATION_SOLVER"] = had
 
 
 def test_two_bodies_in_contact_and_bonded():
