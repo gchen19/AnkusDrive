@@ -83,7 +83,8 @@ refusals changed; read the "Changed" list before upgrading.
 - `fem_cantilever_demo` moved from the `fem` toolset to `simulation`.
 - FEM temperatures are in Celsius. A bare number used to be read as kelvin.
 - `cfd_*_flow_submit` with a `case_dir` runs only OpenFOAM's or SU2's own programs, and
-  OpenFOAM's `#calc`, `coded` and `systemCall` are off unless `ANKUSDRIVE_ALLOW_RUN_SCRIPT`
+  OpenFOAM's `#calc`, `coded`, `systemCall` and libraries of the case's own (however it
+  names them: another `-case`, an include, a linked folder) are off unless `ANKUSDRIVE_ALLOW_RUN_SCRIPT`
   is on. `application` used to run any program.
 - PyBullet is gone; the `mbd` extra installs MuJoCo, which has wheels for every platform.
 - `drop_impact` counts the part's own weight: G = 1 + h/d.

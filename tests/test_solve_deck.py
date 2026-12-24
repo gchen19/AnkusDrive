@@ -193,10 +193,56 @@ def test_openfoam():
                      'functions { f { type forces; libs ( "../own.so" ); } }', '#include "$HOME/more"'):
             control.write_text(plain + code + "\n", encoding="utf-8")
             refused(w, "holds code: ", solver="openfoam", case_dir=d, commands=["simpleFoam"])
+        refused(w, "holds code: ", solver="openfoam", case_dir=d, commands=["simpleFoam -case /tmp/other"])
         Path(d, "more").unlink()
         for fine in ('// libs ("./own.so");', 'functions { f { type yPlus; libs (fieldFunctionObjects); } }'):
             control.write_text(plain + fine + "\n", encoding="utf-8")
             assert solve(w, solver="openfoam", case_dir=d, commands=["simpleFoam"])["ok"], fine
+
+
+def test_openfoam_cases_name_no_library_of_their_own():
+    """Each of these loaded the caller's library in OpenFOAM v2512. Needs no OpenFOAM."""
+    import gzip
+
+    from ankusdrive import foam_code
+    if sys.platform == "win32":
+        print("SKIP openfoam libraries: the paths are Linux paths")
+        return
+    with tempfile.TemporaryDirectory() as t:
+        t = os.path.realpath(t)
+        case, other = Path(t, "case"), Path(t, "other")
+        for d in (case, other):
+            (d / "system").mkdir(parents=True)
+        control, own = case / "system" / "controlDict", f"{t}/own"
+        Path(t, "own.so").write_bytes(b"\x7fELF")
+        (other / "system" / "controlDict").write_text(f'libs ("{own}");\n', encoding="utf-8")
+        (other / "packed.gz").write_bytes(gzip.compress(f'libs ("{own}");\n'.encode()))
+        theirs, env = f"{other}/system/controlDict", {"HOME": t, "FOAM_ETC": "/opt/foam/etc"}
+        for bad in (f'libs ("{own}");', f'libs("{own}");', f'"libs" ("{own}");', f'"li.*" ("{own}");', f'k libs;\n$k ("{own}");',
+                    f'a "/*"; libs ("{own}"); b "*/";', f'a "http://x"; libs ("{own}");', f'// x \\\nlibs ("{own}");',
+                    f'x #{{ " #}};\na "// "; "libs" ("{own}"); y "z";', f'"libs" ("\\\n//{own}");',
+                    'libs ("$HOME/own");', '"libs" ("${HOME}/own");', '"libs" ("~/own");', '"libs" ("<case>/../own");',
+                    f'"libs" ("$FOAM_ETC/../../..{own}");', f'"libs" ("${{no:-${{none:-{own}}}}}");', f'"libs" ("${{HOME:+{t}}}/own");',
+                    f'#include "{theirs}"', f'#include"{theirs}"', f'#sinclude "{theirs}"', f'#includeIfPresent "{theirs}"',
+                    '#include "../../other/system/controlDict"', f'#include "{other}/packed"', '#include "$a/b"',
+                    f'#includeEtc "../../..{theirs}"', '#include "/not/here"', f'FOAM_CASE "{other}";\n#include "$FOAM_CASE/x"',
+                    f'libs ("{own}");\n// ' + "x" * 65_000_000):
+            control.write_text(bad + "\n", encoding="utf-8")
+            assert foam_code.in_case(str(case), env), bad[:200]
+        control.write_text('libs (forces);\n// libs ("./own.so");\na "OpenFOAM ${x:-y} $z"; b "http://x"; c <system>/d;\n'
+                           '#include "$FOAM_CASE/system/more"\n#includeEtc "caseDicts/setConstraintTypes"\n', encoding="utf-8")
+        (case / "system" / "more").write_text('e "(U|k)/$f";\n', encoding="utf-8")
+        (case / "Allrun").write_text('#!/bin/sh\ncd "${0%/*}" || exit\n. "$WM_PROJECT_DIR/bin/tools/RunFunctions"\n', encoding="utf-8")
+        assert foam_code.in_case(str(case), env) is None, foam_code.in_case(str(case), env)
+        (case / "0.gz").write_bytes(gzip.compress(f'libs ("{own}");\n'.encode() + os.urandom(9000))[:-4000])
+        assert foam_code.in_case(str(case), env), "a cut-off packed file"
+        (case / "0.gz").unlink()
+        if sys.platform != "win32":
+            (case / "constant").symlink_to(other / "system")
+            assert foam_code.in_case(str(case), env), "a linked folder"
+        for args in (["-case", t], ["-case=x"], ["-lib", "x"], ["-dict", theirs], ["-dict", "../other/system/controlDict"]):
+            assert foam_code.in_commands(str(case), [["simpleFoam", *args]]), args
+        assert not foam_code.in_commands(str(case), [["blockMesh", "-dict", "system/more"], ["simpleFoam", "-postProcess", "-func", "yPlus"]])
 
 
 def test_openfoam_stops_at_the_timeout():
@@ -214,7 +260,8 @@ def test_openfoam_stops_at_the_timeout():
         bashrc.write_text(f'export FOAM_APPBIN={d}/bin WM_PROJECT_DIR={d} PATH="{d}/bin:$PATH"\n', encoding="utf-8")
         with changed_env(ANKUSDRIVE_OPENFOAM_PATH=str(quiet), ANKUSDRIVE_OPENFOAM_BASHRC=str(bashrc)), \
                 Worker() as w:
-            r = solve(w, solver="openfoam", case_dir=d, commands=["quietFoam"], timeout_s=1.5)
+            Path(d, "case").mkdir()
+            r = solve(w, solver="openfoam", case_dir=str(Path(d, "case")), commands=["quietFoam"], timeout_s=1.5)
             assert r["ok"] is False and "timeout_s=1.5" in r["stdout_tail"] and r["wall_s"] < 4, r
             time.sleep(4)
             assert not mark.exists(), "the program ran on after its timeout"

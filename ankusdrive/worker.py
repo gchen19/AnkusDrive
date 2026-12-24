@@ -21705,39 +21705,26 @@ def _elmer_code(case_dir, deck):
     return None
 
 
-def _foam_library(case_dir):
-    """A library an OpenFOAM case would load that is not OpenFOAM's own, or None. The switch below
-    does not cover `libs (...)`, but a library from elsewhere needs a path there."""
-    case_dir = os.path.realpath(case_dir)
-    todo, seen = [os.path.join(root, n) for root, _dirs, names in os.walk(case_dir) for n in names], set()
-    while todo:
-        full = os.path.realpath(todo.pop())
-        if full in seen or not os.path.isfile(full) or os.path.getsize(full) > 64_000_000:
-            continue
-        seen.add(full)
-        with open(full, "rb") as fh:
-            raw = fh.read()
-        if b"lib" not in raw and b"#include" not in raw:
-            continue
-        text = re.sub(r"/\*.*?\*/|//[^\n]*", " ", raw.decode("utf-8", "replace"), flags=re.S)
-        name = os.path.relpath(full, case_dir)
-        for libs in re.findall(r"\blibs?\s+([^;]*);|\blibs?\s*(\([^)]*\))", text):
-            if re.search(r"[/\\$]", "".join(libs)):
-                return f"{''.join(libs).strip()} in {name}"
-        for inc in re.findall(r"""#include(?:IfPresent)?\s+["<]([^">]+)[">]""", text):
-            inc = re.sub(r"\$\{?FOAM_CASE\}?|<case>", lambda _m: case_dir, inc)
-            if "$" in inc:
-                return f"#include {inc} in {name}, which cannot be checked"
-            todo.append(os.path.join(os.path.dirname(full), inc))
-    return None
+def _foam_env(case_dir):
+    """The environment OpenFOAM's programs run in, or {} without OpenFOAM."""
+    import subprocess
+
+    from ankusdrive import solvers
+    bashrc = solvers.openfoam_bashrc()
+    if not bashrc:
+        return {}
+    r = subprocess.run(solvers.bash_argv(f"source '{bashrc}' >/dev/null 2>&1\nenv -0", case_dir), cwd=case_dir, stdin=subprocess.DEVNULL,
+                       capture_output=True, timeout=60)
+    return dict(v.split("=", 1) for v in r.stdout.decode("utf-8", "replace").split("\0") if "=" in v)
 
 
-def _refuse_case_code(solver, case_dir, deck=None):
+def _refuse_case_code(solver, case_dir, deck=None, steps=()):
     """ValueError when a caller's case would run code of its own and the install does not allow it."""
     if _case_code_allowed():
         return
+    from ankusdrive import foam_code
     code = _elmer_code(case_dir, deck) if solver == "elmer" else \
-        _foam_library(case_dir) if solver == "openfoam" else None
+        foam_code.in_commands(case_dir, steps) or foam_code.in_case(case_dir, _foam_env(case_dir)) if solver == "openfoam" else None
     if code:
         from ankusdrive import script_policy
         raise ValueError(f"the case holds code: {code}. This install does not run code an agent supplies. "
@@ -21951,7 +21938,7 @@ def _openfoam_submit(p, kind):
     if is_openfoam:
         steps = _deck_foam_steps(case_dir, [app] if p.get("application") else None)[-1:]
         app = steps[0][0]
-        _refuse_case_code("openfoam", case_dir)
+        _refuse_case_code("openfoam", case_dir, steps=steps)
 
         def has(*rel):
             return os.path.exists(os.path.join(case_dir, *rel))
@@ -22061,8 +22048,8 @@ def _h_solve_deck_submit(p):
             raise ValueError("mesh= converts a .unv or .msh file for elmer only")
         inside(mesh)
         grid = [_sibling_bin(info["path"], "ElmerGrid", "elmer"), kind, "2", mesh, "-autoclean", "-out", "mesh"]
-    _refuse_case_code(solver, case_dir, deck)
-    steps = _deck_foam_steps(case_dir, p.get("commands")) if solver == "openfoam" else None
+    steps = _deck_foam_steps(case_dir, p.get("commands")) if solver == "openfoam" else []
+    _refuse_case_code(solver, case_dir, deck, steps)
     bashrc = solvers.openfoam_bashrc() if solver == "openfoam" else None
     threads, timeout = _fem_omp_threads(), float(p.get("timeout_s", 3600))
     if timeout <= 0:
