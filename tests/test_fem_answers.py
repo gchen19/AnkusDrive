@@ -273,6 +273,39 @@ def test_the_equation_solver_runs_on_one_thread():
             os.environ["CCX_NPROC_EQUATION_SOLVER"] = had
 
 
+def test_meshing_again_replaces_the_mesh():
+    """A convergence check is fem_mesh and fem_run again, not a second analysis."""
+    if not _live():
+        return
+    with Worker() as w:
+        p = Part(w, 60, 10, 6)
+        p.on("fixed", "Face1")
+        p.on("force", "Face2", force=100, direction=[0, 0, -1])
+        tip = {}
+        for size in (10, 4):
+            mesh = p.mesh(size)
+            p.do("fem_run")
+            tip[mesh["nodes"]] = p.do("fem_results")["max_displacement_mm"]
+        assert len(tip) == 2, tip
+        want = 100 * 60 ** 3 / (3 * E * 10 * 6 ** 3 / 12)
+        for got in tip.values():
+            _near(got, want, 0.03)
+        first = p.mesh(3)["handle"]                              # and a mesh that fails keeps the last
+        before = p.do("fem_run")["status"]
+        try:
+            w.call("fem_mesh", analysis=p.a, body=p.body, char_length=5, min_length=9)
+        except Exception as e:                                   # noqa: BLE001
+            assert "min_length" in str(e), e
+        assert before == p.do("fem_run")["status"] == "ok" and first
+
+        # two parts, meshed twice
+        up = p.box(60, 10, 6, (0, 0, 6))
+        p.material(up)
+        for size in (8, 6):
+            p.mesh(size, [p.body, up])
+        assert p.do("fem_run")["status"] == "ok"
+
+
 def test_two_bodies_in_contact_and_bonded():
     """Two touching blocks squeezed by 0.02 mm over 20 mm of steel."""
     if not _live():

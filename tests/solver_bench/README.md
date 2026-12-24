@@ -12,8 +12,8 @@ no API key.
 
 The per-solver tests ask each tool the textbook case its deck was written for, with the arguments
 that make it converge. An engineer asks something else: the default arguments, a real part, a load
-in the regime next door. The first run of these cases is why the benchmark exists: tools with green
-tests gave confident wrong answers to a third of them.
+in the regime next door. The first run of these cases is why the benchmark exists: AnkusDrive 0.7.0,
+with green tests, got 76 of 145 wrong ([the audit](../../docs/SOLVER_AUDIT.md)).
 
 | Verdict | Meaning |
 |---|---|
@@ -25,7 +25,7 @@ tests gave confident wrong answers to a third of them.
 ## Add a case
 
 Each `FAMILY.py` holds `CASES`, a list of dicts: `id`, `family`, `problem` (one sentence an engineer
-would say), `needs` (family names from `solve_capabilities`), `run(m)`, `want` and `reference`.
+would say), `needs` (solver or family names from `solve_capabilities`), `run(m)`, `want` and `reference`.
 
 - `run` calls tools as an agent would and returns `{name: value}`. `m.call(tool, **args)` is one call;
   `m.job(tool, **args)` submits and waits.

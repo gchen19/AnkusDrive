@@ -14528,6 +14528,7 @@ def _h_fem_mesh(p):
     `body` may be a list of handles: one mesh of several parts, bonded where they touch,
     or with bonded=False (implied by an earlier contact_setup) apart, each with its own
     nodes, for contact. Give each part its material through its own handle.
+    Called again for the same analysis, the new mesh replaces the old one: fem_run takes one.
     `char_length` caps the element size (mm). `element_order` is '1st' or '2nd'
     (quadratic, the default): linear tets (C3D4) shear-lock and badly overstiffen
     slender parts. `min_length` floors the element size
@@ -14536,6 +14537,10 @@ def _h_fem_mesh(p):
     node/element counts and the applied min_length."""
     doc = _active_doc()
     analysis = _resolve_analysis(p["analysis"])
+    if _fem_inflight_job(analysis):
+        raise RuntimeError("a fem_run_submit solve is still running on this analysis; poll "
+                           "job_status until it finishes before meshing again")
+    old = [o for o in analysis.Group if o.isDerivedFrom("Fem::FemMeshObject")]
     bonded = p.get("bonded")
     if bonded is None:
         bonded = not any("ConstraintContact" in o.TypeId for o in analysis.Group)
@@ -14564,7 +14569,18 @@ def _h_fem_mesh(p):
     mesh.CoherenceMesh = bool(bonded)
     doc.recompute()
 
-    _create_fem_mesh(mesh)
+    try:
+        _create_fem_mesh(mesh)
+    except Exception:
+        doc.removeObject(mesh.Name)              # the analysis keeps the mesh it had
+        raise
+    for o in old:
+        was = getattr(o, "Shape", None)
+        for h in [h for h, obj in _handles.items() if obj is o]:
+            del _handles[h]
+        doc.removeObject(o.Name)
+        if was is not None and hasattr(was, "MeshedParts"):
+            doc.removeObject(was.Name)
     analysis.addObject(mesh)
     h = _register("mesh", mesh)
     return {
@@ -14706,12 +14722,13 @@ def _remove_own_fem_workdir():
 _FEM_INFLIGHT: dict = {}
 
 
-def _fem_inflight_job(analysis, workdir):
+def _fem_inflight_job(analysis, workdir=None):
     """The job_id of a still-running fem_run_submit that owns this analysis or this
     workdir, else None. Entries whose job has finished are pruned on the way past."""
     from ankusdrive import jobs
-    keys = [("analysis", analysis.Document.Name, analysis.Name),
-            ("workdir", os.path.abspath(workdir))]
+    keys = [("analysis", analysis.Document.Name, analysis.Name)]
+    if workdir is not None:
+        keys.append(("workdir", os.path.abspath(workdir)))
     for k in keys:
         jid = _FEM_INFLIGHT.get(k)
         if jid is None:

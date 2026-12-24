@@ -28,7 +28,7 @@ off-design engineering questions to every solver family through the MCP server a
 checked the replies against independent references. Many tools with green tests gave
 confident wrong answers: they had only ever been asked the textbook case their deck was
 written for. The faults are fixed, mechanism dynamics has a new engine, and two
-evaluations now guard the result. Some defaults and refusals changed; read the
+evaluations now guard the result ([the audit](docs/SOLVER_AUDIT.md)). Some defaults and refusals changed; read the
 "Changed" list before upgrading.
 
 ### Added
@@ -81,6 +81,9 @@ evaluations now guard the result. Some defaults and refusals changed; read the
 - **Structural.** Buckling factors were wrong above about 1.4 times the critical load;
   thermal loads were left out of static runs, and tension out of modal ones; contact broke
   equilibrium on some CalculiX builds; mode shapes were reported as stress.
+- **CalculiX's threads.** Its multi-threaded equation solver gave a wrong stress field in 9 of
+  700 identical runs, with exit code 0. It now runs on one thread. Set
+  `CCX_NPROC_EQUATION_SOLVER` if your build uses another solver.
 - **CFD.** Internal pressure drop was twice the mean pressure instead of the difference
   between the openings; an elbow could be meshed outside the pipe; a laminar solve at a
   turbulent Reynolds number was trusted.

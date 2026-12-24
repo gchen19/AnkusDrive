@@ -3763,7 +3763,8 @@ def fem_mesh(
     min_length: float | None = None,
     bonded: bool | None = None,
 ) -> dict:
-    """Create a Gmsh mesh of `body`, attached to `analysis`.
+    """Mesh `body` with Gmsh for `analysis`. Call again to replace the mesh: to check that a
+    result has converged, halve char_length and run again.
 
     body: a handle, or a list of handles to solve several parts together, each with its
     own fem_set_material. bonded: parts that touch are joined (default), or with false
@@ -3800,8 +3801,8 @@ def _fem_source(analysis: str | None, job_id: str | None) -> dict:
 @mcp.tool()
 def fem_run(analysis: str, workdir: str | None = None) -> dict:
     """Run CalculiX on an analysis, BLOCKING the MCP channel until it finishes (up to
-    600 s). Use it for solves of seconds; fem_run_submit for any that may take a minute or
-    more (fine or 2nd-order meshes, many modes, nonlinear).
+    600 s). For solves of seconds; use fem_run_submit for any that may take a minute (over
+    30,000 nodes, many modes, nonlinear).
 
     `workdir` defaults to a temporary folder removed when the worker exits; name your own
     to keep the .inp/.frd/.dat. Raises if ccx fails (with its *ERROR lines), if forces do
@@ -3818,10 +3819,9 @@ def fem_run(analysis: str, workdir: str | None = None) -> dict:
 def fem_run_submit(analysis: str, workdir: str | None = None) -> dict:
     """fem_run OFF the MCP channel, for solves long enough to stall it.
 
-    The solver input is written before this returns, so a missing solver, material or
-    mesh fails here, as fem_run would. Poll job_status until 'done': the results are
-    imported on a poll once ccx exits, so a job nobody polls never finishes. A ccx error
-    fails the job with its *ERROR lines.
+    A missing solver, material or mesh fails here, as in fem_run. Poll job_status until
+    'done': the results are imported on a poll once ccx exits, so a job nobody polls never
+    finishes. A ccx error fails the job with its *ERROR lines.
 
     Then read fem_results, fem_result_probe or fem_*_results by `analysis` or this `job_id`
     (not after job_result(discard=True)). While the job runs, fem_run or another submit on
