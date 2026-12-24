@@ -159,10 +159,8 @@ runs three OCC booleans per face against the whole shape it is given. That measu
 23 s per face, roughly three days for the call. It is now refused at once, naming
 the assembly and its parts. Fanning out per part was rejected: draft and undercut
 are relative to one pull axis and scored for one process, and the enclosure's parts
-share neither. It would also not have finished, because the cost of one part grows
-with the square of its face count (0.03 s per face at 104 faces, 1.2 s per face on
-the 2,534-face busbar, about 50 minutes for that part alone). A part of a few
-hundred faces is the practical size for a `dfm_check` handle.
+share neither. One part no longer costs booleans at all: the screen casts rays through
+one triangle mesh, and a 967-face plate takes about a minute.
 
 ### Evenstar (#498)
 
@@ -297,11 +295,9 @@ needs the full assembly.
   (under `untested`); the bare list still cannot say a pair was not tested.
 - `interference_check` on the full radio unit still takes 54 minutes on one core.
   The time is now a few dozen grouped booleans against very large parts.
-- `dfm_check` on one very large part is still slow: the screen is quadratic in face
-  count, so the 2,534-face busbar takes about 50 minutes (extrapolated from 10
-  faces). `optics_moldability_check` and `moldability_check` share the per-face
-  machinery and the same limit on a large part; they refuse an assembly as
-  `dfm_check` does.
+- `dfm_check` has not been timed on the 2,534-face busbar since it stopped using
+  booleans (a 967-face plate takes about a minute). `optics_moldability_check` and
+  `moldability_check` share its mesh and refuse an assembly as it does.
 - Solving A2plus constraints is out of scope; cached placements are used.
 - A conjugate heat-transfer run of the Evenstar heatsink housing, once component
   powers are available from a source other than the Icepak archives.

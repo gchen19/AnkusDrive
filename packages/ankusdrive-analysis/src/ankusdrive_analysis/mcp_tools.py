@@ -228,10 +228,10 @@ def seal_check(
     max_gland_fill_pct: float = 90.0,
 ) -> dict:
     """Rate an O-ring gland (pairs with oring_groove): squeeze=W-depth, fill=
-    (pi/4 W^2)/(width*depth). Squeeze must sit in the application band (static
-    15-30%, dynamic 10-20%), fill below max_gland_fill_pct. Returns {squeeze_mm,
-    squeeze_pct, gland_fill_pct, squeeze_range_pct, within_squeeze, within_fill,
-    pass}."""
+    (pi/4 W^2)/(width*depth). Squeeze must sit in the application band (static_radial,
+    static_axial 15-30%; dynamic, i.e. reciprocating, 10-20%; others are refused), fill
+    below max_gland_fill_pct. Returns {squeeze_mm, squeeze_pct, gland_fill_pct,
+    squeeze_range_pct, within_squeeze, within_fill, pass}."""
     return _run("seal_check", cross_section_dia_mm=cross_section_dia_mm,
                  groove_depth_mm=groove_depth_mm, groove_width_mm=groove_width_mm,
                  application=application, max_gland_fill_pct=max_gland_fill_pct)
@@ -1188,9 +1188,9 @@ def moldability_screen(
     section uniform enough (uniformity_ratio = t_max/t_min; warn >2, fail >3) to
     avoid sink/warp; thick-lobe samples (> sink_factor·nominal, k≈1.5) flagged;
     cooling tied to the thickest wall (t ∝ s²). (2) SHRINKAGE — first-order from
-    the resin CTE: S_linear = alpha·ΔT, S_vol ≈ 3·S_linear, cavity_scale_factor =
-    1/(1−S_linear); semicrystalline resins (PP/PE/PA/POM/PLA/HDPE/LDPE) flag
-    model_underpredicts and carry a published_shrinkage_pct.
+    the resin CTE: S_linear = alpha·ΔT, S_vol ≈ 3·S_linear. That is a lower bound for
+    semicrystalline resins (model_underpredicts, a warning), so cavity_scale_factor =
+    1/(1−S) uses published_shrinkage_pct when the resin has one (cavity_scale_basis).
 
     Pass ``wall_samples`` (local wall thicknesses, mm) and/or ``nominal_mm``, plus
     ``material``. Degrades gracefully when the corpus lacks the (issue #106)
@@ -1217,8 +1217,9 @@ def dfa_check(
     symmetric_fraction: float = 0.0,
 ) -> dict:
     """Grade an assembly (Boothroyd-Dewhurst-lite). assembly_efficiency =
-    theoretical_min/(part_count+fastener_count) (theoretical_min = unique_part_count
-    or 1); assembly_score scales that by a handling penalty from insertion_axes/
+    theoretical_min/(part_count+fastener_count), theoretical_min = unique_part_count
+    or 1: NOT the number of distinct parts but of those that must exist, because they
+    move relative to the rest, need another material, or must come apart; assembly_score scales that by a handling penalty from insertion_axes/
     symmetry and decreases monotonically as part/fastener count rises. The grade is
     an ordinal index for comparing variants (fidelity='correlation', band_pct=None)
     — rank with it, don't gate on the absolute value. Returns
@@ -1261,14 +1262,16 @@ def cost_estimate(
     tolerance_class: str | None = None,
     machine_time_hr: float | None = None,
     machine_time_band_pct: float | None = None,
+    stock_volume_mm3: float | None = None,
 ) -> dict:
     """Per-unit cost rollup (Design for Cost). material_cost = volume·density·price
-    ·(1+scrap) from the Materials DB (process: cnc | fdm | casting | injection).
+    ·(1+scrap) from the Materials DB (process: cnc | fdm | casting | injection), on
+    `stock_volume_mm3` when given: pass it for cnc, where the billet is what is bought.
     process_cost = amortized setup + per-process machine time; tooling amortized
     over quantity, so unit_cost falls as quantity rises. The machine-time table is
     order-of-magnitude (fidelity='correlation', band_pct=100) — trust the ratios
-    between processes/quantities, not the absolute dollars; material_cost alone is
-    exact given its inputs.
+    between processes/quantities, not the absolute dollars. `warnings` says what is left
+    out (billet, tooling).
 
     `material` may be any Materials-DB card name (material_list / material_get), or
     anything at all if you price it yourself: `price_usd_kg` and `density_kg_m3`
@@ -1280,14 +1283,13 @@ def cost_estimate(
     Two optional inputs sharpen it. `tolerance_class` ('IT7', '9', …) scales the
     TABLE machine time by the tolerance-cost curve (see tolerance_cost_check):
     holding tighter than the process's natural capability roughly doubles cost every
-    1.5 IT grades. `machine_time_hr` REPLACES the table with a time a real model
-    computed (cnc_time_estimate) and drops band_pct from 100 to that model's band
-    (50 by default, or machine_time_band_pct); the tolerance factor is then not
-    applied again, because cnc_time_estimate already applied the same curve.
-    Both default to None, reproducing the pre-existing behaviour exactly.
+    1.5 IT grades. `machine_time_hr` REPLACES the table with a real cutting time
+    (cnc_time_estimate's cycle_time_hr, with its setup_min_total as setup_min) and drops
+    band_pct to 50, or machine_time_band_pct; the tolerance factor is then not applied
+    again.
 
     Returns {material_cost, process_cost, tooling_amortized, unit_cost, mass_kg,
-    fidelity, band_pct, breakdown:{…, density_kg_m3, price_usd_kg, density_basis,
+    fidelity, band_pct, warnings, breakdown:{…, density_kg_m3, price_usd_kg, density_basis,
     price_basis, machine_time_hr, machine_time_basis, base_machine_time_hr,
     tolerance_class, tolerance_factor, tolerance_applied, tolerance_basis}}. Errors
     on a material with no usable density/price and no override, an unknown
@@ -1298,7 +1300,8 @@ def cost_estimate(
                  scrap_fraction=scrap_fraction, density_kg_m3=density_kg_m3,
                  price_usd_kg=price_usd_kg, tolerance_class=tolerance_class,
                  machine_time_hr=machine_time_hr,
-                 machine_time_band_pct=machine_time_band_pct)
+                 machine_time_band_pct=machine_time_band_pct,
+                 stock_volume_mm3=stock_volume_mm3)
 
 
 def slice_estimate(
@@ -1312,12 +1315,14 @@ def slice_estimate(
     nozzle_mm: float = 0.4,
     filament_dia_mm: float = 1.75,
     density_g_cc: float | None = None,
+    area_mm2: float | None = None,
 ) -> dict:
     """First-order FDM slice estimate (analytic, NO slicer needed; see
     slice_gcode_submit for the real PrusaSlicer CLI). mass_g = volume·density
-    (Materials DB); deposited = volume·(wall_fraction + infill·(1−wall_fraction))
-    so at 100% infill filament_g == mass_g; layer_count = ceil(bbox
-    height/layer_height); print_time from nozzle volumetric flow.
+    (Materials DB); layer_count = ceil(bbox height/layer_height); print_time from nozzle
+    volumetric flow. Pass the part's surface `area_mm2`: the solid shell is then three
+    perimeters over it and the estimate usually lands within 35 %. Without it the shell is a guessed
+    `wall_fraction` of the volume, off by 2x or more on thin-walled parts.
 
     `material` may be any Materials-DB card name (material_list / material_get), or
     anything at all if you supply `density_g_cc` yourself — it overrides the DB
@@ -1327,13 +1332,14 @@ def slice_estimate(
     stock the filament length is computed against.
 
     Returns {mass_g, filament_g, deposited_volume_mm3, layer_count, print_time_min,
-    infill_fraction}. Errors on a material with no density and no override, a
+    infill_fraction, fidelity, band_pct, warnings}. Errors on a material with no density and no override, a
     negative volume, a bbox shorter than [x,y,z], or a non-positive layer height."""
     return _run("slice_estimate", volume_mm3=volume_mm3, bbox_mm=bbox_mm,
                  material=material, infill_fraction=infill_fraction,
                  layer_height_mm=layer_height_mm, wall_fraction=wall_fraction,
                  print_speed_mm_s=print_speed_mm_s, nozzle_mm=nozzle_mm,
-                 filament_dia_mm=filament_dia_mm, density_g_cc=density_g_cc)
+                 filament_dia_mm=filament_dia_mm, density_g_cc=density_g_cc,
+                 area_mm2=area_mm2)
 
 
 def gdt_check(

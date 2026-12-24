@@ -165,9 +165,24 @@ def test_moldability_screen_combined():
     # thickness failure (thick lobe) sinks the combined pass.
     bad_wall = mo.moldability_screen(wall_samples=[2.0, 2.0, 6.0], nominal_mm=2.0, material="ABS")
     assert bad_wall["pass"] is False, bad_wall
-    # a semicrystalline resin (PP) also fails the combined gate (underprediction).
+    # a uniform in-band PP part is mouldable: that the CTE underpredicts its shrink is a
+    # limit of the model, so a warning (it used to fail every PP, PE, PA and POM part)
     pp = mo.moldability_screen(wall_samples=[2.0, 2.0, 2.0], nominal_mm=2.0, material="PP")
-    assert pp["pass"] is False, pp
+    assert pp["pass"] is True and pp["shrinkage"]["model_underpredicts"], pp
+    assert any("semicrystalline" in w for w in pp["warnings"]), pp
+
+
+def test_cavity_is_cut_to_the_published_shrinkage():
+    # A 100 mm HDPE part at 1.5-4 % handbook shrink: the CTE alone (0.7 %) would leave it
+    # 2 mm small.
+    r = mo.shrinkage_estimate(material="HDPE", nominal_mm=100.0)
+    s = r["published_shrinkage_pct"] / 100.0
+    assert 0.015 <= s <= 0.04, r
+    assert abs(r["cavity_scale_factor"] - 1.0 / (1.0 - s)) < 1e-6, r
+    assert abs(r["predicted_final_mm"] - 100.0 * (1.0 - s)) < 1e-3, r
+    # your own CTE outranks the table
+    own = mo.shrinkage_estimate(material="HDPE", alpha_per_k=1e-4)
+    assert own["cavity_scale_basis"] == "cte", own
 
 
 def test_moldability_input_validation():

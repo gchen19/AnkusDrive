@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from ankusdrive.analysis import dfx  # noqa: E402
+from ankusdrive.analysis import cost, dfx, machine_elements, slicing, tolerance  # noqa: E402
 
 
 def test_dfm_box_no_draft_fails():
@@ -44,7 +44,7 @@ def test_dfm_undercut_and_wall_two_sided():
     # a thin wall under the injection 1.0 mm default is a min-wall violation.
     faces = [
         {"name": "side_hole", "draft_deg": -1.0},
-        {"name": "thin_rib", "draft_deg": 3.0, "wall_mm": 0.6},
+        {"name": "thin_rib", "draft_deg": 3.0, "wall_mm": 0.9},
         {"name": "good_wall", "draft_deg": 3.0, "wall_mm": 2.0},
     ]
     r = dfx.dfm_check(faces, process="injection")
@@ -52,7 +52,7 @@ def test_dfm_undercut_and_wall_two_sided():
     assert "side_hole" not in r["draft_violations"]
     assert r["min_wall_violations"] == ["thin_rib"]
     assert r["pass"] is False
-    # process default differs: cnc allows 0.5 mm, so the 0.6 mm wall now passes.
+    # process default differs: cnc allows 0.8 mm, so the 0.9 mm wall now passes.
     r_cnc = dfx.dfm_check(faces[1:], process="cnc")
     assert r_cnc["min_wall_violations"] == []
     # an unknown process with no override must raise (no silent default).
@@ -133,6 +133,73 @@ def test_pack_oversized_part_does_not_fit():
 
 
 # --- runner -------------------------------------------------------------------
+
+def _raises(fn, *a, **k):
+    try:
+        fn(*a, **k)
+    except ValueError as e:
+        return str(e)
+    raise AssertionError("expected ValueError")
+
+
+def test_draft_is_a_moulding_rule():
+    faces = [{"name": f"side_{i}", "draft_deg": 0.0, "wall_mm": 5.0} for i in range(4)]
+    for process in ("cnc", "sheet", "fdm", "sla", "sls"):
+        r = dfx.dfm_check(faces, process=process)
+        assert r["pass"] and r["findings"] == [], (process, r)
+    # and a casting's wall depends on the alloy and the sand: it must be given
+    assert "min_wall_mm" in _raises(dfx.dfm_check, faces, process="casting")
+    assert len(dfx.dfm_check(faces, process="casting", min_wall_mm=4.0)["draft_violations"]) == 4
+
+
+def test_nonsense_inputs_are_refused():
+    assert "theoretical minimum" in _raises(dfx.dfa_check, 2, unique_part_count=10)
+    _raises(dfx.pack_check, [-10, 20, 30], [100, 100, 100], 50)
+    assert "rotary" in _raises(machine_elements.seal_check, 3.53, 2.75, 4.75, application="rotary")
+    _raises(machine_elements.seal_check, 3.53, 0.0, 4.75)
+    # +0.1/+0.1 is a zero-width band; the caller meant +-0.1
+    assert "tol=" in _raises(tolerance.stackup, [{"nominal": 10, "plus": 0.1, "minus": 0.1}])
+
+
+def test_billet_is_what_is_bought():
+    # Ti-6Al-4V tub, 48.992 cm3 from a 458.304 cm3 billet at 4.43 g/cm3 and $30/kg
+    kw = {"material": "Ti-6Al-4V", "process": "cnc", "density_kg_m3": 4430.0, "price_usd_kg": 30.0}
+    r = cost.cost_estimate(48992.0, stock_volume_mm3=458304.0, **kw)
+    assert abs(r["material_cost"] - 458.304 * 4.43e-3 * 30.0) < 0.01, r
+    # leaving it out is allowed and said
+    assert any("stock_volume_mm3" in w for w in cost.cost_estimate(48992.0, **kw)["warnings"])
+    _raises(cost.cost_estimate, 48992.0, stock_volume_mm3=40000.0, **kw)
+
+
+def test_slice_estimate_against_a_slicer():
+    # PrusaSlicer 2.7.2, stock profile, 20 % infill: (volume, area, bbox) -> grams, seconds
+    for vol, area, box, grams, secs in (
+            (64000.0, 9600.0, [40, 40, 40], 26.10, 5439),
+            (5400.0, 3340.0, [80, 10, 33], 5.93, 2885)):
+        r = slicing.slice_estimate(vol, box, infill_fraction=0.2, area_mm2=area)
+        assert abs(r["filament_g"] / grams - 1) < 0.35, r
+        assert abs(r["print_time_min"] * 60 / secs - 1) < 0.35, r
+        assert r["warnings"] == []
+    # without the area the shell is a guess, and the result says so
+    r = slicing.slice_estimate(64000.0, [40, 40, 40], infill_fraction=0.2)
+    assert r["band_pct"] == 100.0 and "area_mm2" in r["warnings"][0], r
+
+
+def test_gcode_says_what_the_print_needs():
+    moves = "\n".join([
+        "M82", ";TYPE:Perimeter", "G1 X10 Y10 Z0.2", "G1 X20 Y10 E10", "G92 E0",
+        ";TYPE:Support material", "G1 X30 Y10 E5", "G1 E3", "G1 X40 Y10", "G1 X{x} Y10 E7",
+        "; filament used [mm] = 20", "; bed_shape = 0x0,200x0,200x200,0x200", "; max_print_height = 200"])
+    r = slicing.parse_gcode_stats(moves.format(x=50))
+    # 5 mm, then 4 mm more (a 2 mm retract is not extrusion), of 1.75 mm filament
+    assert abs(r["support_cm3"] - 9 * 3.14159265 * 0.875 ** 2 / 1000) < 1e-3, r
+    assert r["warnings"] == [] and r["printer"]["bed_mm"] == [200.0, 200.0], r
+    assert "does not fit" in slicing.parse_gcode_stats(moves.format(x=350))["warnings"][0]
+    log = "69 => Alert\nprint warning: Detected print stability issues:\n\nbody.stl\nLoose extrusions\n\n" \
+          "Consider enabling supports.\n89 => Calculating\n"
+    assert slicing.slicer_warnings(log) == [
+        "Detected print stability issues: body.stl Loose extrusions Consider enabling supports."]
+
 
 def _discover():
     return [

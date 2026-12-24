@@ -45,13 +45,34 @@ def _mat_value(material: str | None, accessor: str):
 
 # Default minimum wall thickness (mm) by process — order-of-magnitude handbook
 # values for a manufacturability *screen*, not a process spec. Injection moulding
-# wants the thickest wall (flow/sink), CNC the thinnest (rigidity-limited).
+# wants the thickest wall (flow/sink), CNC the thinnest (rigidity-limited). Casting has
+# no default: sand, investment and die casting differ by a factor of five.
 _MIN_WALL_MM = {
     "injection": 1.0,
-    "cnc": 0.5,
+    "casting": None,
+    "cnc": 0.8,
     "sheet": 0.8,
     "fdm": 0.8,
+    "sla": 0.5,
+    "sls": 0.8,
 }
+
+#: Processes that pull the part off a rigid mould: the only ones draft and undercut
+#: are rules of. A cutter, a brake or a printer does not care about draft.
+MOULDED = ("injection", "casting")
+
+
+def min_wall(process: str, override: float | None = None) -> float:
+    """The wall limit for ``process``. Raises on an unknown process, and for casting
+    without an ``override``."""
+    if process not in _MIN_WALL_MM:
+        raise ValueError(f"unknown process {process!r}; choose from "
+                         f"{', '.join(sorted(_MIN_WALL_MM))}")
+    limit = override if override is not None else _MIN_WALL_MM[process]
+    if limit is None:
+        raise ValueError("casting has no default minimum wall; pass min_wall_mm (about "
+                         "1 for die or investment casting, 3 to 5 for sand)")
+    return float(limit)
 
 
 def dfm_check(
@@ -73,49 +94,46 @@ def dfm_check(
     - ``undercut_faces``    — faces with ``draft_deg < 0``.
     - ``min_wall_violations`` — faces carrying a ``wall_mm`` below ``min_wall_mm``.
 
-    ``min_wall_mm`` defaults by ``process`` (injection 1.0, cnc 0.5, sheet 0.8,
-    fdm 0.8); an unknown process with no override raises ValueError. ``score`` is
-    ``1 - (#violations / max(#faces, 1))`` and ``pass`` is true only when no face
-    is flagged.
+    Draft and undercut are graded for ``injection`` and ``casting`` only (:data:`MOULDED`).
+    ``min_wall_mm`` defaults by ``process`` (:func:`min_wall`). ``score`` is
+    ``1 - (#violations / max(#faces, 1))`` and ``pass`` is true only when nothing is
+    flagged. ``findings`` says for each what was measured, against what limit, and
+    ``at_mm`` when the descriptor carries it.
 
-    ``sheet`` opts a sheet-metal part into the press-brake rules — minimum bend
-    radius by material, minimum flange length, hole-to-bend distance, refold
-    collision — as ``{thickness_mm, material?, bends: [...], holes: [...],
-    interferences: [...], min_flange_t?, hole_to_bend_t?}``. It DELEGATES to
-    ``ankusdrive_analysis.sheetmetal.check_bends``, the same function the worker's
-    ``sheet_check`` calls, so the face-level screen and the bend-level screen can
-    never drift into two different answers about the same part. The sub-result lands
-    under ``sheet`` and its failures gate ``pass``; ``score`` stays a face-coverage
-    ratio and is untouched by it.
+    ``sheet`` opts a sheet-metal part into the press-brake rules: either a finished
+    ``sheetmetal.check`` result, or ``{thickness_mm, material?, bends: [...],
+    holes: [...], interferences: [...], min_flange_t?, hole_to_bend_t?}``, graded by
+    ``sheetmetal.check_bends``. Its failures gate ``pass``; ``score`` stays a
+    face-coverage ratio.
 
     Returns {process, pull_axis, min_wall_mm, draft_violations, undercut_faces,
-    min_wall_violations, score, pass, sheet?}."""
-    if min_wall_mm is None:
-        if process not in _MIN_WALL_MM:
-            raise ValueError(
-                f"unknown process {process!r}; pass min_wall_mm "
-                f"(known: {', '.join(sorted(_MIN_WALL_MM))})"
-            )
-        min_wall_mm = _MIN_WALL_MM[process]
+    min_wall_violations, findings, score, pass, sheet?}."""
+    min_wall_mm = min_wall(process, min_wall_mm)
 
     draft_violations: list = []
     undercut_faces: list = []
     min_wall_violations: list = []
+    findings: list = []
+
+    def flag(kept, f, code, value, limit, at="at_mm"):
+        kept.append(f.get("name"))
+        findings.append({"code": code, "severity": "fail", "feature": f.get("name"),
+                         "value": round(value, 4), "limit": limit,
+                         **({"at_mm": f[at]} if f.get(at) else {})})
+
     for f in faces:
-        name = f.get("name")
         draft = f.get("draft_deg")
         wall = f.get("wall_mm")
-        if draft is not None:
+        if draft is not None and process in MOULDED:
             if draft < 0:
-                undercut_faces.append(name)
-            elif draft < min_draft_deg:
-                draft_violations.append(name)
-        if wall is not None and wall < min_wall_mm:
-            min_wall_violations.append(name)
+                flag(undercut_faces, f, "undercut", f.get("blocked_fraction", 1.0), 0.0,
+                     "blocked_at_mm")
+            elif draft < min_draft_deg - 1e-6:
+                flag(draft_violations, f, "draft", draft, min_draft_deg)
+        if wall is not None and wall < min_wall_mm - 1e-6:
+            flag(min_wall_violations, f, "thin_wall", wall, min_wall_mm)
 
-    n_viol = len(draft_violations) + len(undercut_faces) + len(min_wall_violations)
-    n_faces = max(len(faces), 1)
-    score = 1.0 - n_viol / n_faces
+    score = 1.0 - len(findings) / max(len(faces), 1)
     result = {
         "process": process,
         "pull_axis": pull_axis,
@@ -123,8 +141,9 @@ def dfm_check(
         "draft_violations": draft_violations,
         "undercut_faces": undercut_faces,
         "min_wall_violations": min_wall_violations,
+        "findings": findings,
         "score": round(score, 3),
-        "pass": n_viol == 0,
+        "pass": not findings,
     }
     if sheet is not None:
         # One implementation of the press-brake rules, two front doors. Imported
@@ -133,10 +152,10 @@ def dfm_check(
         from .sheetmetal import check_bends
         kw = {k: float(sheet[k]) for k in ("min_flange_t", "hole_to_bend_t")
               if sheet.get(k) is not None}
-        sub = check_bends(sheet.get("bends") or [], sheet["thickness_mm"],
-                          material=sheet.get("material"),
-                          holes=sheet.get("holes"),
-                          interferences=sheet.get("interferences"), **kw)
+        sub = sheet if "fail_count" in sheet else check_bends(
+            sheet.get("bends") or [], sheet["thickness_mm"],
+            material=sheet.get("material"), holes=sheet.get("holes"),
+            interferences=sheet.get("interferences"), **kw)
         result["sheet"] = sub
         result["pass"] = result["pass"] and sub["ok"]
     return result
@@ -153,8 +172,10 @@ def dfa_check(
 ) -> dict:
     """Grade an assembly's design-for-assembly (Boothroyd-Dewhurst-lite).
 
-    ``theoretical_min_parts`` is ``unique_part_count`` if given, else 1 (the
-    Boothroyd ideal — one monolithic part). ``assembly_efficiency`` is the classic
+    ``unique_part_count`` is the theoretical minimum number of parts, NOT the number of
+    distinct part numbers: count a part only if it must move relative to the others, be
+    of a different material, or come apart for assembly or service. Else 1 (the
+    Boothroyd ideal — one monolithic part). ``assembly_efficiency`` is the ratio
     ratio ``theoretical_min / (part_count + fastener_count)``: fewer parts and
     fasteners for the same function score higher. ``handling_difficulty`` follows
     ``insertion_axes`` (1 -> 'low', 2-3 -> 'medium', >=4 -> 'high'), nudged up one
@@ -177,6 +198,10 @@ def dfa_check(
         raise ValueError("part_count must be > 0")
     if fastener_count < 0:
         raise ValueError("fastener_count must be >= 0")
+    if unique_part_count is not None and not 1 <= unique_part_count <= part_count:
+        raise ValueError(
+            f"unique_part_count ({unique_part_count}) must be between 1 and part_count "
+            f"({part_count}): it is the theoretical minimum number of parts")
     if insertion_axes < 1:
         raise ValueError("insertion_axes must be >= 1")
 
@@ -246,8 +271,8 @@ def pack_check(
     dimension or negative mass."""
     if len(part_bbox_mm) != 3 or len(carton_mm) != 3:
         raise ValueError("part_bbox_mm and carton_mm must each be [l, w, h]")
-    if any(c <= 0 for c in carton_mm):
-        raise ValueError("carton_mm dimensions must be > 0")
+    if any(c <= 0 for c in (*part_bbox_mm, *carton_mm)):
+        raise ValueError("part_bbox_mm and carton_mm dimensions must be > 0")
     if mass_g < 0:
         raise ValueError("mass_g must be >= 0")
 

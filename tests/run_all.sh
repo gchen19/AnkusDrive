@@ -545,6 +545,12 @@ python3 tests/test_bbox_tight.py
 echo
 echo "== CNC machinability screen + tolerance-cost handle path (issue #231/#235 — worker) =="
 python3 tests/test_machining_worker.py
+
+echo
+echo "== Design-for-X screens on planted defects and clean twins (worker) =="
+python3 tests/test_dfx_worker.py
+
+echo
 echo "== Release packages (issue #233 — vendor/RFQ bundle, lifecycle/ECO/title-block gates, byte-identical re-release) =="
 python3 tests/test_release_package.py
 python3 tests/test_release_package_worker.py

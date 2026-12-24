@@ -177,8 +177,11 @@ def setup_cover(faces: list) -> dict:
     stock = [f for f in faces if f.get("on_stock")]
     unreachable = [str(f.get("name")) for f in machined if not f.get("reachable")]
 
-    remaining = {str(f.get("name")): set(f.get("reachable") or [])
-                 for f in machined if f.get("reachable")}
+    # A face no single direction clears carries `approaches`, one list per part of it,
+    # and is only done when every part is.
+    remaining = {(str(f.get("name")), i): set(dirs)
+                 for f in machined if f.get("reachable")
+                 for i, dirs in enumerate(f.get("approaches") or [f["reachable"]])}
     directions: list = []
     coverage: dict = {}
     while remaining:
@@ -190,7 +193,7 @@ def setup_cover(faces: list) -> dict:
         if best_dir is None:
             break                       # cannot happen: every entry has >=1 direction
         directions.append(best_dir)
-        coverage[best_dir] = best_hit
+        coverage[best_dir] = [n for n, _ in best_hit]
         for n in best_hit:
             remaining.pop(n, None)
 
@@ -215,8 +218,8 @@ MAX_L_OVER_D = 8.0
 # A Ø1 mm cutter is the smallest most job shops will quote without a micro-machining
 # conversation, so 0.5 mm is the smallest ordinary internal corner radius.
 MIN_TOOL_RADIUS_MM = 0.5
-# dfx.dfm_check's CNC min wall is 0.5 mm — the absolute floor. 0.8 is where a wall
-# stops chattering and needing support, which is the useful screening line.
+# 0.5 mm is the absolute floor; 0.8 is where a wall stops chattering and needing
+# support, which is the useful screening line. dfx.dfm_check uses the same.
 MIN_WALL_MM = 0.8
 # Beyond three setups the fixturing and datum-transfer cost stops being incidental.
 MAX_SETUPS = 3
@@ -226,6 +229,7 @@ def machinability_screen(
     faces: list,
     internal_radii: list | None = None,
     wall_samples: list | None = None,
+    slots: list | None = None,
     max_l_over_d: float = MAX_L_OVER_D,
     min_tool_radius_mm: float = MIN_TOOL_RADIUS_MM,
     min_wall_mm: float = MIN_WALL_MM,
@@ -238,6 +242,9 @@ def machinability_screen(
     or pocket — the corner radius caps the tool diameter and the depth sets the
     reach it needs, which together are the classic ``L/D`` machinability number.
     ``wall_samples``: ``{name, wall_mm}`` (or plain floats) from thickness probes.
+    ``slots``: ``{name, width_mm, depth_mm}`` per pair of facing walls; the cutter must
+    fit between them, so the width caps its diameter as a corner radius does.
+    A record's ``at_mm`` [x, y, z] is carried onto its finding.
 
     Four findings, each with a code an agent can branch on:
 
@@ -245,6 +252,8 @@ def machinability_screen(
       special tool, or a redesign; this is what fails a part.
     * ``deep_pocket`` — ``depth / (2·radius) > max_l_over_d``: the corner radius
       forces a cutter too small to reach the bottom without special tooling.
+      ``narrow_slot`` is the same limit on ``depth / width`` of a slot, or a slot
+      narrower than the smallest cutter.
     * ``small_radius`` — an internal corner tighter than ``min_tool_radius_mm``,
       i.e. below the smallest cutter the shop will quote. Almost always cheaper to
       open the radius than to buy the tool. A radius of exactly 0 is reported
@@ -275,8 +284,8 @@ def machinability_screen(
             "code": "undercut", "severity": "fail", "feature": name,
             "detail": f"{name} is reachable from none of "
                       f"{'/'.join(PRINCIPAL_DIRECTIONS)} — no 3-axis approach "
-                      "addresses it; 5-axis, a T-slot/undercut cutter, or a "
-                      "redesign",
+                      "addresses it; a tilted setup, 5-axis, a T-slot "
+                      "cutter, or a redesign",
         })
 
     radii = list(internal_radii or [])
@@ -320,6 +329,20 @@ def machinability_screen(
                           "reduced feeds, chatter risk",
             })
 
+    for g in slots or []:
+        width, depth = float(g["width_mm"]), float(g["depth_mm"])
+        ld = depth / width
+        max_ld = ld if max_ld is None else max(max_ld, ld)
+        if ld > max_l_over_d or width < 2.0 * min_tool_radius_mm - 1e-6:
+            findings.append({
+                "code": "narrow_slot", "severity": "fail", "feature": str(g["name"]),
+                "value": round(ld, 2), "limit": max_l_over_d,
+                "detail": f"{width:g} mm wide, {depth:g} mm deep slot: the cutter is at "
+                          f"most Ø{width:g}, L/D {ld:.1f} (limit {max_l_over_d:g}, "
+                          f"smallest cutter Ø{2 * min_tool_radius_mm:g})",
+                **({"at_mm": g["at_mm"]} if g.get("at_mm") else {}),
+            })
+
     for w in (wall_samples or []):
         if isinstance(w, dict):
             name, wall = str(w.get("name", "wall")), float(w.get("wall_mm") or 0.0)
@@ -328,8 +351,11 @@ def machinability_screen(
         if 0.0 < wall < min_wall_mm:
             findings.append({
                 "code": "thin_wall", "severity": "fail", "feature": name,
+                "value": wall, "limit": min_wall_mm,
                 "detail": f"{wall:g} mm wall is below the {min_wall_mm:g} mm "
                           "screening floor — it will deflect under the cutter",
+                **({"at_mm": w["at_mm"]}
+                   if isinstance(w, dict) and w.get("at_mm") else {}),
             })
 
     warnings: list = []
@@ -355,6 +381,7 @@ def machinability_screen(
                                    if min_radius is not None else None),
         "max_l_over_d_seen": round(max_ld, 3) if max_ld is not None else None,
         "undercut_faces": cover["unreachable"],
+        "min_wall_mm": min_wall_mm,
         "findings": findings,
         "warnings": warnings,
         "score": round(score, 4),
@@ -366,10 +393,9 @@ def machinability_screen(
                   "L/D from internal corner radii; no toolpath is computed"),
         "escalate_to": "cnc_time_estimate",
         "limitations": (
-            "reachability is sampled at each face centroid, so a face that is "
-            "partly shadowed can read as reachable; pocket depth comes from the "
-            "corner-radius records, not from a swept toolpath; and nothing here "
-            "checks holder collision"),
+            "reachability is a line of sight from points spread over each face, not a "
+            "cutter with a radius; pocket depth comes from the corner and slot records, "
+            "not from a swept toolpath; and nothing here checks holder collision"),
     }
 
 
@@ -449,9 +475,10 @@ def machining_time(
 
     Fidelity ``correlation`` at ``band_pct`` :data:`BAND_PCT` — derived in this
     module's source from the MRR and utilisation scatter, not asserted. Feed
-    ``machine_time_hr`` to ``cost_estimate`` to replace its flat volume table.
+    ``cycle_time_hr`` (cutting only) to ``cost_estimate`` with ``setup_min_total`` as its
+    ``setup_min``, so setup is spread over the lot; ``machine_time_hr`` includes setup.
 
-    Returns ``{machine_time_min, machine_time_hr, roughing_min, finishing_min,
+    Returns ``{machine_time_min, machine_time_hr, cycle_time_hr, roughing_min, finishing_min,
     cutting_min, setup_min_total, removed_volume_mm3, stock_volume_mm3,
     removal_fraction, machined_area_mm2, setups, material_class, mrr_cm3_min,
     finish_cm2_min, utilisation, tolerance, fidelity, band_pct, basis, warnings}``.
@@ -513,6 +540,7 @@ def machining_time(
     return {
         "machine_time_min": round(total_min, 4),
         "machine_time_hr": round(total_min / 60.0, 6),
+        "cycle_time_hr": round(cutting_min / 60.0, 6),
         "roughing_min": round(roughing_min, 4),
         "finishing_min": round(finishing_min, 4),
         "cutting_min": round(cutting_min, 4),

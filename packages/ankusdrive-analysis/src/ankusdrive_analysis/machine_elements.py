@@ -691,7 +691,7 @@ def weld_group(
 _SQUEEZE_RANGE = {
     "static_radial": (0.15, 0.30),
     "static_axial": (0.15, 0.30),
-    "dynamic": (0.10, 0.20),
+    "dynamic": (0.10, 0.20),        # reciprocating
 }
 
 
@@ -706,11 +706,20 @@ def seal_check(
 
     squeeze = W - depth; squeeze_pct = squeeze/W. gland_fill = O-ring CS area
     (pi/4 W^2) / groove area (width*depth). Squeeze must fall in the application
-    band (static 15-30%, dynamic 10-20%); fill must stay below max_gland_fill_pct
-    (room for thermal expansion).
+    band (static_radial and static_axial 15-30%, dynamic i.e. reciprocating 10-20%);
+    fill must stay below max_gland_fill_pct (room for thermal expansion). Any other
+    application raises: a rotary seal runs at a few percent and shrinks onto the shaft
+    as it warms, which this rating does not model.
 
     Returns {squeeze_mm, squeeze_pct, gland_fill_pct, squeeze_range_pct,
     within_squeeze, within_fill, pass}."""
+    if application not in _SQUEEZE_RANGE:
+        raise ValueError(f"unknown application {application!r}; choose from "
+                         f"{', '.join(_SQUEEZE_RANGE)} (dynamic = reciprocating; rotary "
+                         "seals are not rated here)")
+    if min(cross_section_dia_mm, groove_depth_mm, groove_width_mm) <= 0:
+        raise ValueError("cross_section_dia_mm, groove_depth_mm and groove_width_mm must "
+                         "be > 0")
     w = cross_section_dia_mm
     squeeze = w - groove_depth_mm
     squeeze_pct = squeeze / w * 100.0
@@ -718,7 +727,7 @@ def seal_check(
     groove_area = groove_width_mm * groove_depth_mm
     fill_pct = ring_area / groove_area * 100.0
 
-    lo, hi = _SQUEEZE_RANGE.get(application, (0.15, 0.30))
+    lo, hi = _SQUEEZE_RANGE[application]
     within_sq = (lo * 100.0) <= squeeze_pct <= (hi * 100.0)
     within_fill = fill_pct <= max_gland_fill_pct
     return {

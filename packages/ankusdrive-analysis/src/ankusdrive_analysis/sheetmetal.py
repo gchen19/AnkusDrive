@@ -1385,15 +1385,95 @@ def check(model, flat=None, interferences=None, **kw):
         if nearest is not None:
             holes.append({"id": h.get("id"), "diameter_mm": h["diameter_mm"],
                           "bend": nearest, "distance_to_bend_mm": best})
+    for i, loop in enumerate(flat.get("cutouts", [])):
+        d, bend = min(((_segment_gap(s, line), b["name"])
+                       for b in flat["bends"] if b["angle_deg"] > 1e-9
+                       for line in (b["tangent_start"], b["tangent_end"])
+                       for s in _edges(loop)), default=(None, None))
+        if d is not None:
+            holes.append({"id": f"cutout_{i + 1}", "bend": bend,
+                          "distance_to_bend_mm": d})
+    extra += _cut_findings(flat, model["thickness"])
     result = check_bends(
         [dict(b, id=b["name"]) for b in flat["bends"]], model["thickness"],
         material=model.get("material"), holes=holes, interferences=interferences,
         extra_findings=extra, **kw)
     result["flat_size"] = flat["flat_size"]
     result["blank_area_mm2"] = flat["blank_area_mm2"]
+    result["rules"].update(hole_min_diameter_mm="1*t", hole_to_edge_mm="1*t",
+                           hole_to_hole_mm="1*t")
+    result["not_checked"] = ["tool access and bend sequence", "springback",
+                             "press-brake tonnage and bed length",
+                             "distance between parallel bends"]
     result["k_factors"] = [{"bend": b["name"], "k": b["k_factor"],
                             "source": b["k_source"]} for b in flat["bends"]]
     return result
+
+
+def _edges(loop):
+    return list(zip(loop, list(loop[1:]) + [loop[0]]))
+
+
+def _segment_gap(a, b):
+    """Shortest distance between two segments, 0 where they cross."""
+    def side(p, q, r):
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    if side(*a, b[0]) * side(*a, b[1]) < 0 and side(*b, a[0]) * side(*b, a[1]) < 0:
+        return 0.0
+    return min(_point_to_segment(a[0], b), _point_to_segment(a[1], b),
+               _point_to_segment(b[0], a), _point_to_segment(b[1], a))
+
+
+def _cut_findings(flat, t):
+    """What can be wrong with the cuts themselves, on the flat: a hole smaller than the
+    sheet is thick, a web under 1t to an edge or to the next hole (punching rules; a
+    laser holds about half that), and a bend ending part-way along an edge."""
+    out = []
+
+    def web(code, a, b, d):
+        if d < t - 1e-6:
+            out.append({
+                "code": code, "severity": "fail", "hole": a, "other": b,
+                "value_mm": round(d, 4), "limit_mm": t,
+                "message": f"{a} is {d:.3g} mm from {b}, under the {t:g} mm (1t) a "
+                           "punched web needs"})
+
+    outline = _edges(flat["outline"])
+    cuts = [(h.get("id"), [((h["x"], h["y"]), (h["x"], h["y"]))], h["diameter_mm"] / 2.0)
+            for h in flat.get("holes", [])]
+    cuts += [(f"cutout_{i + 1}", _edges(loop), 0.0)
+             for i, loop in enumerate(flat.get("cutouts", []))]
+    for h in flat.get("holes", []):
+        if h["diameter_mm"] < t - 1e-6:
+            out.append({
+                "code": "hole_min_diameter", "severity": "fail", "hole": h.get("id"),
+                "value_mm": round(h["diameter_mm"], 4), "limit_mm": t,
+                "message": f"Ø{h['diameter_mm']:g} hole in {t:g} mm sheet: a punch "
+                           "thinner than the sheet breaks (drill it, or laser down to "
+                           "about 0.5t)"})
+    for i, (name, segs, r) in enumerate(cuts):
+        web("hole_to_edge", name, "the edge",
+            min(_segment_gap(s, e) for s in segs for e in outline) - r)
+        for other, segs2, r2 in cuts[i + 1:]:
+            web("hole_to_hole", name, other,
+                min(_segment_gap(s, e) for s in segs for e in segs2) - r - r2)
+
+    bends = [b for b in flat["bends"] if b["angle_deg"] > 1e-9]
+    ends = [(b, i) for b in bends for i in (0, 1)]
+    for b, i in ends:
+        p, q = b["tangent_start"][i], b["tangent_start"][1 - i]
+        if any(c is not b and math.dist(p, e) < 1e-3
+               for c in bends for e in c["tangent_start"]):
+            continue                    # two flanges meeting at a corner
+        on = _a2(tuple(p), _m2(_n2(_s2(p, q)), 0.1 * t))
+        if min(_point_to_segment(on, e) for e in outline) < 1e-5:
+            out.append({
+                "code": "bend_relief", "severity": "fail", "bend": b["name"],
+                "at_flat_mm": [round(c, 3) for c in p],
+                "message": f"{b['name']} ends part-way along an edge with no relief: the "
+                           f"sheet tears there. Cut a notch about {t:g} mm wide and "
+                           f"{t + b['inner_radius_mm']:g} mm deep (t + R)"})
+    return out
 
 
 def _point_to_segment(p, seg):

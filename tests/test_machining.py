@@ -240,7 +240,7 @@ def test_screen_labels_its_fidelity_and_its_limits():
            "cnc_time_estimate")
     _ok("it says no toolpath is computed", "no toolpath" in res["basis"],
         res["basis"])
-    _ok("and admits centroid sampling", "centroid" in res["limitations"],
+    _ok("and admits line-of-sight reachability", "line of sight" in res["limitations"],
         res["limitations"])
 
 

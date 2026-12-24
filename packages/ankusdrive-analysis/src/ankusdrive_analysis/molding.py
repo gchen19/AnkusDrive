@@ -498,9 +498,11 @@ def shrinkage_estimate(
     (the molding ``_POLYMERS`` table, else the card's service temp); ``T_ambient``
     defaults to 23 °C. Both are overridable.
 
-    - ``S_volumetric ≈ 3·S_linear``; ``cavity_scale_factor = 1/(1−S_linear)``
-      (the tool-maker cavity upscale). Given a nominal dim or list ``nominal_mm``
-      = L, ``predicted_final_mm`` = ``L·(1−S_linear)``.
+    - ``S_volumetric ≈ 3·S_linear``; ``cavity_scale_factor = 1/(1−S)`` (the
+      tool-maker cavity upscale), where S is the resin's published mold shrinkage when
+      there is one (``cavity_scale_basis`` 'published'), else, or when you pass
+      ``alpha_per_k``, the CTE's ``S_linear`` ('cte'). Given a nominal dim or list
+      ``nominal_mm`` = L, ``predicted_final_mm`` = ``L·(1−S)``.
     - **Semicrystalline caveat** — for PP/PE/PA/POM/PLA/HDPE/LDPE (or a card
       ``crystallinity`` flag) the crystallization shrink ≫ this CTE estimate, so
       ``model_underpredicts=True`` and ``escalate_to='molding_fill_submit'``. When the
@@ -511,7 +513,7 @@ def shrinkage_estimate(
 
     Returns {material, alpha_per_k, t_solidify_c, t_ambient_c, delta_t_c,
     linear_shrinkage_pct, volumetric_shrinkage_pct, cavity_scale_factor,
-    predicted_final_mm, published_shrinkage_pct, model_underpredicts,
+    cavity_scale_basis, predicted_final_mm, published_shrinkage_pct, model_underpredicts,
     warpage_risk, fidelity, band_pct, warnings, escalate_to}. Raises ValueError
     when alpha cannot be resolved or ΔT ≤ 0."""
     card = _card_for(material)
@@ -540,23 +542,14 @@ def shrinkage_estimate(
 
     s_linear = alpha * delta_t                    # fraction
     s_volumetric = 3.0 * s_linear
-    cavity_scale_factor = 1.0 / (1.0 - s_linear)
-
-    predicted_final_mm = None
-    if nominal_mm is not None:
-        if isinstance(nominal_mm, (list, tuple)):
-            predicted_final_mm = [round(float(L) * (1.0 - s_linear), 4) for L in nominal_mm]
-        else:
-            predicted_final_mm = round(float(nominal_mm) * (1.0 - s_linear), 4)
-
     warnings: list[str] = []
     semicrystalline = _is_semicrystalline(material, card)
     model_underpredicts = semicrystalline
     if semicrystalline:
         warnings.append(
             f"{material or 'this resin'} is semicrystalline — crystallization "
-            "shrink exceeds the CTE first-order estimate; treat the number as a "
-            "lower bound and escalate to a flow/warp solve")
+            "shrink exceeds the CTE estimate, so linear_shrinkage_pct is a lower bound; "
+            "published_shrinkage_pct is the figure to use")
 
     # published linear mold-shrinkage: card field (issue #106) > generic table.
     published = None
@@ -568,6 +561,15 @@ def shrinkage_estimate(
             published = float(materials.parse_quantity(card["mold_shrinkage_pct"])[0])
     if published is None:
         published = _GENERIC_MOLD_SHRINK_PCT.get(_resin_key(material))
+
+    measured = published is not None and alpha_per_k is None
+    shrink = published / 100.0 if measured else s_linear
+    predicted_final_mm = None
+    if nominal_mm is not None:
+        if isinstance(nominal_mm, (list, tuple)):
+            predicted_final_mm = [round(float(L) * (1.0 - shrink), 4) for L in nominal_mm]
+        else:
+            predicted_final_mm = round(float(nominal_mm) * (1.0 - shrink), 4)
 
     if warpage_risk is None:
         warpage_risk = bool(uniformity_ratio is not None and uniformity_ratio > 2.0)
@@ -583,7 +585,8 @@ def shrinkage_estimate(
         "delta_t_c": round(delta_t, 3),
         "linear_shrinkage_pct": round(s_linear * 100.0, 4),
         "volumetric_shrinkage_pct": round(s_volumetric * 100.0, 4),
-        "cavity_scale_factor": round(cavity_scale_factor, 6),
+        "cavity_scale_factor": round(1.0 / (1.0 - shrink), 6),
+        "cavity_scale_basis": "published" if measured else "cte",
         "predicted_final_mm": predicted_final_mm,
         "published_shrinkage_pct": (round(published, 4) if published is not None else None),
         "model_underpredicts": model_underpredicts,
@@ -613,7 +616,8 @@ def moldability_screen(
     Runs ``thickness_screen`` on the wall samples / nominal, then feeds its
     ``uniformity_ratio`` into ``shrinkage_estimate`` so the warp flag is wired.
     The combined ``pass`` is true only when the thickness sub-screen passes *and*
-    the shrinkage model does not flag a warp risk or underprediction; ``score``
+    the walls do not flag a warp risk. That the CTE underpredicts a semicrystalline
+    resin is a limit of this model, not a defect of the part: a warning. ``score``
     is the mean of the sub-scores (thickness ``score`` and a shrinkage proxy).
     This is the low-fidelity gate — ``escalate_to='molding_fill_submit'`` always points
     at the higher-fidelity fill/warp solve.
@@ -629,16 +633,13 @@ def moldability_screen(
         uniformity_ratio=th["uniformity_ratio"])
 
     warnings = list(th["warnings"]) + list(sh["warnings"])
-    # shrinkage sub-score proxy: full marks unless it warps or underpredicts.
+    # shrinkage sub-score proxy: full marks unless it warps.
     sh_score = 1.0
     if sh["warpage_risk"]:
         sh_score -= 0.4
-    if sh["model_underpredicts"]:
-        sh_score -= 0.2
-    sh_score = max(0.0, sh_score)
     score = 0.5 * (th["score"] + sh_score)
 
-    passed = th["pass"] and not sh["warpage_risk"] and not sh["model_underpredicts"]
+    passed = th["pass"] and not sh["warpage_risk"]
     return {
         "material": material,
         "thickness": th,

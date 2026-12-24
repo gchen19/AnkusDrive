@@ -51,6 +51,11 @@ def _devs(dim: dict) -> tuple[float, float, float, int]:
             f"plus ({plus}) must be >= minus ({minus}) — deviations are signed "
             f"(upper, lower); for ±{plus} pass plus=+{plus}, minus=-{plus}"
         )
+    if plus == minus and plus != 0.0:
+        raise ValueError(
+            f"plus and minus are both {plus:+g}: deviations are signed, so that is a "
+            f"zero-width band. For ±{abs(plus):g} pass tol={abs(plus):g} or "
+            f"plus=+{abs(plus):g}, minus=-{abs(plus):g}")
     direction = int(dim.get("direction", 1))
     if direction not in (1, -1):
         raise ValueError(f"direction must be +1 or -1, got {direction}")

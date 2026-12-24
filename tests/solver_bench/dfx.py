@@ -1,0 +1,219 @@
+"""Design-for-X screens on parts whose defects are planted by construction, each beside a clean
+twin, plus cost, slicing and fit figures with a published or first-principles reference."""
+import json
+
+SHEET = [[0, 0], [80, 0], [80, 50], [0, 50]]
+
+
+def _box(m, w, d, h, at=(0, 0, 0)):
+    return m.call("add_primitive", kind="box", w=w, d=d, h=h, placement=list(at))["handle"]
+
+
+def _cyl(m, r, h, at):
+    return m.call("add_primitive", kind="cylinder", r=r, h=h, placement=list(at))["handle"]
+
+
+def _op(m, op, base, *tools):
+    for t in tools:
+        base = m.call("boolean_op", op=op, base=base, tool=t)["handle"]
+    return base
+
+
+def _verdicts(reply):
+    """{'pass': 1 or 0}, or the refusal."""
+    return {"pass": int(reply["pass"])} if "pass" in reply else reply
+
+
+def _drilled_sheet(m, z, depth, at=(40, 25), r=3):
+    b = m.call("sheet_base", thickness_mm=2, profile=SHEET, material="Steel-A36")["handle"]
+    return _op(m, "cut", b, _cyl(m, r, depth, (*at, z)))
+
+
+def _flat_hole(m):
+    """The same through hole, drilled from three start heights."""
+    m.call("new_document", name="sheet")
+    areas = [m.call("sheet_unfold", handle=_drilled_sheet(m, z, h))["blank_area_mm2"]
+             for z, h in ((-2, 10), (-3, 10), (0, 2))]
+    return {"largest_mm2": max(areas), "smallest_mm2": min(areas)}
+
+
+def _bracket(m, hole=None):
+    m.call("new_document", name="bracket")
+    b = m.call("sheet_base", thickness_mm=2, profile=SHEET, material="Steel-A36")["handle"]
+    # a list comes back as one JSON text per edge
+    edges = json.loads("[" + m.call("list_edges", handle=b)["text"].replace("}\n{", "},{") + "]")
+    edge = next(e["tag"] for e in edges if abs(e["length"] - 80) < 1e-6
+                and abs(e["centroid"][1] - 50) < 1e-6 and e["centroid"][2] > 1.99)
+    f = m.call("sheet_flange", handle=b, edge=edge, length_mm=25, inner_radius_mm=2)["handle"]
+    return _op(m, "cut", f, _cyl(m, hole[2], 10, (*hole[:2], -2))) if hole else f
+
+
+def _hole_by_bend(m):
+    r = m.call("dfm_check", handle=_bracket(m, (40, 46, 3)), process="sheet")
+    if "sheet" not in r:
+        return r
+    gap = [f["value_mm"] for f in r["sheet"]["findings"] if f["code"] == "hole_to_bend"]
+    return {"pass": int(r["pass"]), "gap_mm": gap[0] if gap else -1.0}
+
+
+def _sheet_ok(m, hole):
+    r = m.call("sheet_check", handle=_bracket(m, hole))
+    return {"pass": int(r["ok"])} if "ok" in r else r
+
+
+def _pocketed(m, *cuts):
+    """A 100 x 60 x 30 block with one 20 deep pocket (round, so no sharp corners)."""
+    m.call("new_document", name="block")
+    return _op(m, "cut", _box(m, 100, 60, 30), _cyl(m, 12, 30, (25, 30, 10)), *cuts)
+
+
+def _cnc(m, part):
+    return _verdicts(m.call("cnc_machinability_check", model=part))
+
+
+def _narrow_slot(m):
+    p = _pocketed(m)
+    return _cnc(m, _op(m, "cut", p, _box(m, 1, 80, 30, (70, -10, 5))))
+
+
+def _thin_rib(m):
+    p = _pocketed(m)
+    return _cnc(m, _op(m, "cut", p, _box(m, 10, 80, 20, (60, -10, 20)),
+                       _box(m, 10, 80, 20, (70.5, -10, 20))))
+
+
+def _tilted(m):
+    """The same block modelled 30 degrees round: the machinist does not care."""
+    p = _pocketed(m)
+    a = m.call("cnc_time_estimate", model=p, material="AL6061-T6")
+    m.call("transform", handle=p, rotate_axis=[0, 0, 1], angle=30)
+    b = m.call("cnc_time_estimate", model=p, material="AL6061-T6")
+    v = m.call("cnc_machinability_check", model=p)
+    if "machine_time_min" not in b:
+        return b
+    return {"time_ratio": b["machine_time_min"] / a["machine_time_min"], "setups": v["setups"]}
+
+
+def _web(m):
+    """Two 20 mm bores, centres 20.5 mm apart: 0.5 mm between them at the nearest."""
+    m.call("new_document", name="web")
+    p = _op(m, "cut", _box(m, 80, 50, 20), _cyl(m, 10, 40, (25, 25, -10)), _cyl(m, 10, 40, (45.5, 25, -10)))
+    r = m.call("dfm_check", handle=p, process="cnc")
+    if "wall_thickness_stats" not in r:
+        return r
+    return {"pass": int(r["pass"]), "thinnest_mm": r["wall_thickness_stats"]["min_mm"]}
+
+
+def _tee(m):
+    m.call("new_document", name="tee")
+    return _op(m, "fuse", _box(m, 10, 10, 30, (-5, -5, 0)), _box(m, 80, 10, 3, (-40, -5, 30)))
+
+
+def _tee_prints(m):
+    t = _tee(m)
+    up, down = (m.call("dfm_check", handle=t, process="fdm", pull_axis=a) for a in ("+z", "-z"))
+    if "pass" not in up or "pass" not in down:
+        return up
+    return {"upright": int(up["pass"]), "bar_down": int(down["pass"])}
+
+
+def _cube_sliced(m):
+    m.call("new_document", name="cube")
+    r = m.job("slice_gcode_submit", body=_box(m, 40, 40, 40))
+    q = r.get("result") or {}
+    return {k: q[k] for k in ("filament_cm3", "print_time_s")} if q.get("filament_cm3") else r
+
+
+def _thin_box_estimate(m):
+    r = m.call("slice_estimate", volume_mm3=9626.11, bbox_mm=[60, 40, 30], infill_fraction=0.2, area_mm2=16168)
+    return {"filament_g": r["filament_g"], "minutes": r["print_time_min"]} if "filament_g" in r else r
+
+
+def _ti_billet(m):
+    r = m.call("cost_estimate", volume_mm3=48992, stock_volume_mm3=458304, material="Ti-6Al-4V", process="cnc")
+    return {"material_usd": r["material_cost"]} if "material_cost" in r else r
+
+
+def _setup_once(m):
+    """The hand-off the tools document, for one part and for a thousand."""
+    p = _pocketed(m)
+    t = m.call("cnc_time_estimate", model=p, material="AL6061-T6")
+    hours = t.get("cycle_time_hr", t["machine_time_hr"])
+    cost = [m.call("cost_estimate", volume_mm3=1.7e5, material="AL6061-T6", quantity=q, machine_time_hr=hours,
+                   setup_min=t["setup_min_total"], machine_rate_usd_hr=60)["process_cost"] for q in (1, 1000)]
+    # at $1 a minute the one-off costs the whole time, and the thousandth only the cutting
+    return {"one": cost[0] / t["machine_time_min"],
+            "thousand": cost[1] / (t["cutting_min"] + t["setup_min_total"] / 1000)}
+
+
+def _fit(m):
+    r = m.call("fit_class", basic_size=50, fit="H7/p6")
+    return {"hole_upper_um": 1e3 * r["hole"]["upper_dev"], "shaft_upper_um": 1e3 * r["shaft"]["upper_dev"],
+            "shaft_lower_um": 1e3 * r["shaft"]["lower_dev"]}
+
+
+def _gap(m):
+    chain = [{"name": "housing", "nominal": 50, "plus": 0.1, "minus": 0},
+             {"name": "bearing", "nominal": 20, "tol": 0.05, "direction": -1},
+             {"name": "spacer", "nominal": 29.5, "plus": 0, "minus": -0.2, "direction": -1}]
+    r = m.call("tolerance_stackup", chain=chain, method="montecarlo", samples=40000, spec_min=0.4, spec_max=0.8)
+    return {"cpk": r["montecarlo"]["cpk"]}
+
+
+def _hdpe(m):
+    r = m.call("moldability_screen", nominal_mm=2.5, material="HDPE")
+    return {"pass": int(r["pass"]), "cavity": r["shrinkage"]["cavity_scale_factor"]}
+
+
+def _case(id, problem, run, want, reference, needs=()):
+    return {"id": id, "family": "dfx", "problem": problem, "needs": list(needs), "run": run,
+            "want": want, "reference": reference}
+
+
+CASES = [
+    _case("sheet-hole-in-flat", "One 6 mm hole through an 80 x 50 x 2 sheet, drilled from three start heights: is it in the blank?",
+          _flat_hole, {"largest_mm2": [3971.7257, 0.01], "smallest_mm2": [3971.7257, 0.01]}, "4000 - 9 pi"),
+    _case("sheet-hole-by-bend", "A 6 mm hole whose edge is 1 mm from the bend tangent of a 2 mm bracket",
+          _hole_by_bend, {"pass": [0, 0], "gap_mm": [1.0, 0.01]}, "By construction: 50 - 46 - 3; the limit is 2t + R = 6 mm"),
+    _case("sheet-clean-bracket", "The same bracket with the hole well clear of everything",
+          lambda m: _sheet_ok(m, (40, 20, 3)), {"pass": [1, 0]}, "By construction: every rule met"),
+    _case("sheet-hole-at-edge", "The same bracket with a 6 mm hole 0.5 mm from a free edge",
+          lambda m: _sheet_ok(m, (3.5, 20, 3)), {"pass": [0, 0]}, "Under one thickness of web tears out when punched"),
+    _case("cnc-clean-pocket", "An aluminium block with one round pocket", lambda m: _cnc(m, _pocketed(m)),
+          {"pass": [1, 0]}, "By construction: 24 mm pocket 20 deep, one setup"),
+    _case("cnc-narrow-slot", "The same block with a 1 mm wide slot 25 mm deep", _narrow_slot, {"pass": [0, 0]},
+          "Depth over width 25; stock cutters reach about 3 to 5"),
+    _case("cnc-thin-rib", "The same block with a 0.5 mm rib standing 10 mm between two pockets", _thin_rib, {"pass": [0, 0]},
+          "Twenty times as tall as thick; it chatters off"),
+    _case("cnc-turned-in-cad", "The clean block modelled 30 degrees round z: same time, same setups", _tilted,
+          {"time_ratio": [1.0, 0.02], "setups": [1, 0]}, "The part is the same part"),
+    _case("wall-between-bores", "The web between two 20 mm bores 20.5 mm apart", _web,
+          {"pass": [0, 0], "thinnest_mm": [0.5, "10%"]}, "20.5 - 20"),
+    _case("fdm-tee", "A T printed upright needs support; printed on its bar it does not", _tee_prints,
+          {"upright": [0, 0], "bar_down": [1, 0]}, "Facet normals: 700 mm2 facing down, against none"),
+    _case("fdm-cube-sliced", "Filament and time for a 40 mm cube at 20 % infill", _cube_sliced,
+          {"filament_cm3": [21.05, "5%"], "print_time_s": [5439, "10%"]}, "PrusaSlicer 2.7.2 run by hand", ["slicing"]),
+    _case("fdm-thin-box-estimate", "Filament and time for a 1.2 mm walled box without a slicer", _thin_box_estimate,
+          {"filament_g": [11.58, "35%"], "minutes": [63.4, "35%"]}, "PrusaSlicer 2.7.2: 11.58 g, 3803 s"),
+    _case("cost-titanium-billet", "Material cost of a titanium tub cut from a 458 cm3 billet", _ti_billet,
+          {"material_usd": [60.91, "2%"]}, "458.304 cm3 x 4.43 g/cm3 x $30/kg"),
+    _case("cost-setup-once", "Machining cost per part at quantity 1 and 1000: the setup is paid once per batch", _setup_once,
+          {"one": [1.0, 0.02], "thousand": [1.0, 0.02]}, "$1 per minute of cutting plus setup over quantity"),
+    _case("fit-50-h7-p6", "Limits of a 50 H7/p6 press fit", _fit,
+          {"hole_upper_um": [25, 0.6], "shaft_upper_um": [42, 0.6], "shaft_lower_um": [26, 0.6]}, "ISO 286-2 tables"),
+    _case("stackup-gap", "Cpk of a three-part gap against 0.4 to 0.8 mm", _gap, {"cpk": [1.2247, "3%"]},
+          "Mean 0.650, sigma = sqrt(0.05^2 + 0.05^2 + 0.1^2)/3 = 0.0408"),
+    _case("mould-cooling", "Cooling time of a 2 mm ABS wall to its mean ejection temperature",
+          lambda m: {"cooling_s": m.call("molding_screen", wall_thickness_mm=2.0, material="ABS",
+                                         flow_length_mm=150)["cooling_time_s"]},
+          {"cooling_s": [6.43, "2%"]}, "1-D finite-difference Fourier solve"),
+    _case("mould-hdpe-cavity", "How much to oversize the cavity for a uniform 2.5 mm HDPE part", _hdpe,
+          {"pass": [1, 0], "cavity": [1.028, 0.012]}, "Handbook mould shrinkage of HDPE, 1.5 to 4 %"),
+    _case("seal-rotary", "Rate an O-ring gland for a rotary shaft seal",
+          lambda m: m.call("seal_check", cross_section_dia_mm=3.53, groove_depth_mm=2.75, groove_width_mm=4.75,
+                           application="rotary"), "refuse", "Static squeeze limits burn up a rotary ring"),
+    _case("misspelt-argument", "dfm_check with min_wall misspelt",
+          lambda m: (m.call("new_document", name="cube"),
+                     m.call("dfm_check", handle=_box(m, 20, 20, 20), process="cnc", minimum_wall_mm=5))[1],
+          "refuse", "An argument that is ignored is an answer to another question"),
+]

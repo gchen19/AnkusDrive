@@ -424,7 +424,7 @@ Each family lists: the agent question it answers · backend · new-dependency we
   `optics_moldability_check` is purely geometric: per-face draft vs the pull axis
   (draft_deg = 90 − angle(normal, pull)) plus a ray-cast occlusion test on the live
   FreeCAD solid — a face the straight pull frees in neither direction is a
-  re-entrant **undercut** — scored through `analysis/dfx.dfm_check`.
+  re-entrant **undercut**. It is `dfm_check` on a handle.
 - Acceptance evidence: **Example D** in
   [`run_simulation_examples.py`](../examples/simulation/run_simulation_examples.py) (+ the
   `optics.png` figure); fast-lane gates in
@@ -465,13 +465,15 @@ Each family lists: the agent question it answers · backend · new-dependency we
 A cluster of mostly-heuristic checks that grade a design against a downstream
 process. Several reuse existing AnkusDrive tools directly.
 
-- **DfM / Manufacturing** — pure-Python + face-tagging. Generalizes the diffuser
-  moldability scorer; reuses `draft`, `thickness`, `query_faces`.
+- **DfM / Manufacturing** — one screen, with the rules of the process.
   ```
-  dfm_check(model, process='cnc'|'injection'|'sheet'|'fdm')
+  dfm_check(handle, process='injection'|'casting'|'cnc'|'sheet'|'fdm'|'sla'|'sls')
     -> {draft_violations, undercut_faces, min_wall_violations,
-        min_radius_violations, tool_access_issues, score}
+        findings: [{code, feature, value, limit, at_mm}], score, pass, sheet?, printing?}
   ```
+  Moulded processes get draft, undercut and wall; `cnc` the machinability screen (setups,
+  tool reach, slots, corners, walls); `sheet` the press-brake rules; the printed ones
+  overhang, bridges, support volume and sealed voids for `pull_axis` as the build direction.
 - **DfA / Assembly** — Boothroyd-Dewhurst-lite over the assembly graph +
   `interference_check`.
   ```
@@ -481,8 +483,10 @@ process. Several reuse existing AnkusDrive tools directly.
 - **Slicing / print** — PrusaSlicer / OrcaSlicer / CuraEngine CLI on exported STL.
   Self-contained external CLI, high value.
   ```
-  slice_estimate(model, profile='draft'|'standard'|'fine', material)
-    -> {print_time_min, support_volume_mm3, layer_count, filament_g, mass_g}
+  slice_estimate(volume_mm3, bbox_mm, material, infill_fraction, area_mm2)
+    -> {print_time_min, layer_count, filament_g, mass_g, band_pct, warnings}
+  slice_gcode_submit(body, supports, ...)     # the real slicer; job
+    -> {filament_g, support_cm3, print_time_s, layer_count, printer, warnings}
   ```
 - **Packaging / shipping** — reuse `mass_properties`, `envelope_check`.
   ```
@@ -494,8 +498,7 @@ process. Several reuse existing AnkusDrive tools directly.
   cost_estimate(model, process, material, quantity)
     -> {material_cost, process_cost, unit_cost, breakdown}
   ```
-- **Status: shipped (P0, v1 explicit-input)** — `dfm_check` (draft/undercut/min-wall
-  from explicit face descriptors), `dfa_check` (Boothroyd-lite), `pack_check`
+- **Status: shipped** — `dfm_check`, `dfa_check` (Boothroyd-lite), `pack_check`
   (carton fit + dimensional weight) in `ankusdrive_analysis/dfx.py`; `cost_estimate`
   (exact `material_cost = volume·density·price` + a per-process machine-time model)
   in `cost.py`; `slice_estimate` (first-order FDM estimate) +
@@ -503,12 +506,11 @@ process. Several reuse existing AnkusDrive tools directly.
   headless argv builder + G-code footer/layer parser in `slicing.py` — a real
   PrusaSlicer slice of an exported body, async, degrading cleanly; live gate: a
   20 mm cube at 100% infill slices to within 1% of its exact volume). 21 two-sided toys across
-  `tests/test_dfx.py` / `test_cost.py` / `test_slicing.py`. v1 takes **explicit**
-  geometry summaries (face draft angles, bbox, volume) like `tolerance.py` takes an
-  explicit chain. **v2 Shape wiring (issue #175):** `dfm_check` now also reads a
-  live `handle` — per-face draft/undercut/wall descriptors are derived off the
-  solid (`_dfm_face_descriptors`, the moldability face-classification machinery)
-  and scored identically, with a golden parity test vs the hand-built descriptor.
+  `tests/test_dfx.py` / `test_cost.py` / `test_slicing.py`. `dfm_check` also takes
+  hand-built face descriptors. On a live `handle` every screen reads one triangle mesh
+  of the part (`ankusdrive/facets.py`: wall thickness at the thinnest place, largest
+  inscribed ball, trapped faces, tool approaches, slots, overhang);
+  `tests/test_dfx_worker.py` holds it to parts with planted defects and clean twins.
   The tolerance half shipped too: `tolerance_stackup` reads a live `handle` —
   planar step faces perpendicular to the measurement `axis` become
   station-to-station links (ISO 2768-1 general tolerances by default,
@@ -572,7 +574,7 @@ returns life / safety-factor, turning "I drew a gear" into "this gear survives."
                    engagement_length_mm, material, friction_coef)        # Lamé
     -> {contact_pressure_mpa, hub_hoop_stress_mpa, torque_capacity_nm, hub_yield_sf}
   seal_check(cross_section_dia_mm, groove_depth_mm, groove_width_mm,
-             application)                                                # O-ring gland
+             application)     # O-ring gland: static_radial | static_axial | dynamic
     -> {squeeze_pct, gland_fill_pct, within_squeeze, within_fill, pass}
   ```
 - **Result:** every tool returns a safety-factor / life number and a `pass` bool,
