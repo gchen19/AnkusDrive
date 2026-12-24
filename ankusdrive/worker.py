@@ -14564,6 +14564,9 @@ def _h_fem_add_constraint(p):
         extra = {"force_n": list(push), "moment_nmm": turn}
     elif kind in _FEM_JOINT_KINDS:
         props, extra = _fem_joint_check(p, refs)
+        for o in _fem_joints(analysis, kind) if kind == "bolt_preload" else ():
+            if {(b, sub) for b, subs in o.References for sub in subs} & set(refs):
+                raise ValueError(f"this shank already has a preload, {o.Name} of {o.ForceN:g} N: a bolt has one")
         c = doc.addObject("Fem::ConstraintPython", p.get("name") or {
             "bolt_preload": "Bolt", "bearing": "Bearing", "spring": "Spring", "tie": "Tie"}[kind])
         c.References = refs
@@ -16112,8 +16115,8 @@ _FEM_FINER = 1.4        # a mesh with fewer than this many times the nodes shows
 
 def _fem_solve_sizes(shape, study, contact=False):
     """Two element sizes, coarse to fine: about one and then two elements through the mean
-    wall (2 V/A), within what solves in a minute or so; contact solves ten times over."""
-    n = 12000 if contact else 40000 if study == "static" else 20000
+    wall (2 V/A), within what solves in a minute or so; contact solves twenty times over."""
+    n = 5000 if contact else 40000 if study == "static" else 20000
     wall = 2.0 * shape.Volume / shape.Area
     # tets of size h: 12 V/h^3 in a block, and 4 A/h^2 where the wall is thinner than h
     fine = max(0.62 * wall, (12.0 * shape.Volume / n) ** (1 / 3), (4.0 * shape.Area / n) ** 0.5)
