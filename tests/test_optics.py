@@ -344,6 +344,38 @@ def test_optiland_optimize_returns_what_it_found():
     assert far["ok"] is False and "f2" in far["reason"], far
 
 
+def test_optiland_limits_and_typos():
+    """Radius limits hold; an unreachable spot, a misspelt key and a wavelength in nm get no answer."""
+    if not _has("optiland"):
+        return                                        # SKIP
+    from ankusdrive.analysis import optics_design as od
+    lens = [{"radius": 60.0, "thickness": 4.0, "material": 1.5, "stop": True}, {"radius": -60.0}]
+    f75, free = [{"operand": "f2", "target": 75.0}], {"type": "radius", "surface": 2}
+    # f = 75 mm needs R2 = -97.8
+    for limits, r2, ok in (({"min": -200, "max": -20}, -97.7778, True), ({"min": -70}, -70, False),
+                           ({"max": -120}, -120, False)):
+        r = od.optimize({"surfaces": lens}, [{**free, **limits}], f75)
+        assert r["ok"] is ok and abs(r["surfaces"][1]["radius"] / r2 - 1) < 1e-4, (limits, r)
+    r = od.optimize({"surfaces": lens}, [{"type": "thickness", "surface": 1, "max": 5}],
+                    [{"operand": "rms_spot_size", "target": 1e-6}])
+    assert r["ok"] is False and "rms_spot_size" in r["reason"], r
+    for variables, targets in (([{**free, "maximum": -20}], f75), ([{**free, "min": -20, "max": 20}], f75),
+                               ([free], [{"operand": "f2"}])):
+        try:
+            od.optimize({"surfaces": lens}, variables, targets)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {variables} {targets}")
+    for call in (lambda: od.glass_index("N-BK7", 550.0), lambda: od.analyze(
+            {"surfaces": [dict(lens[0], material="N-BK7"), lens[1]], "wavelengths_um": [587.6]})):
+        try:
+            call()
+        except ValueError as e:
+            assert "micrometres" in str(e)
+        else:
+            raise AssertionError("a wavelength in nm was answered")
+
+
 # --- non-sequential STL solid trace (KrakenOS, subprocess-isolated, GPL-3.0) ---
 
 def test_kraken_runner_subprocess_clean():

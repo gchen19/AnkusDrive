@@ -4727,6 +4727,50 @@ def test_topology_to_solid_empty_threshold_is_a_clean_error():
         assert w.call("ping") == "pong", "worker poisoned by the error path"
 
 
+def _job(w, method, **params):
+    r = w.call(method, **params)
+    while (s := w.call("job_result", job_id=r["job_id"]))["status"] == "running":
+        time.sleep(0.2)
+    assert s["status"] == "done", s
+    return s["result"]
+
+
+def test_sound_of_a_filleted_box_and_the_air_in_a_long_pipe():
+    """Small fillets and thin round parts used to be meshed past the element limits. A body small
+    against the wavelength radiates rho c k^2 Q^2 / 8 pi; the air in an open pipe rings at n c / 2L."""
+    try:
+        import scipy  # noqa: F401
+    except ImportError:
+        print("    SKIP — scipy not installed")
+        return
+    with Worker() as w:
+        w.call("new_document", name="sound")
+        box = w.call("add_primitive", kind="box", w=200, d=100, h=40)["handle"]
+        part = w.call("fillet_edges", handle=box, edges=list(range(1, 13)), radius=3)["handle"]
+        rod = w.call("add_primitive", kind="cylinder", r=5, h=500)["handle"]
+        k = 2 * math.pi * 60.0 / 343.0
+        for h in (part, rod):
+            flow = w.call("mass_properties", handle=h)["surface_area_mm2"] * 1e-6      # at 1 m/s
+            got = _job(w, "acoustic_radiation_submit", problem="mesh_solve", model=h, freq_hz=60.0)
+            want = 1.204 * 343.0 * k * k * flow ** 2 / (8 * math.pi)
+            assert abs(got["radiated_power_w"] / want - 1) < 0.02, (got, want)
+        pipe = w.call("add_primitive", kind="cylinder", r=5, h=1000)["handle"]
+        f = _job(w, "acoustic_fem_submit", kind="body", body=pipe, open_faces=[2, 3], n_modes=3)["f_hz"]
+        for i, got in enumerate(f, 1):
+            assert abs(got / (i * 343.0 / 2.0) - 1) < 1e-3, f
+        for method, extra in (("acoustic_fem_submit", {"body": pipe}),              # kind left at 'duct'
+                              ("acoustic_radiation_submit", {"problem": "mesh_solve", "model": pipe, "a_m": 0.1}),
+                              ("molding_fill_submit", {"hold_pressure_pa": 5e6}),
+                              ("molding_fill_submit", {"stages": "pack"}),
+                              ("optics_solid_trace", {"model": pipe, "n_refractive": 1.5, "glass": "N-BK7",
+                                                      "rays": [{"origin": [0, 0, -5], "dir": [0, 0, 1]}]})):
+            try:
+                w.call(method, **extra)
+            except WorkerError:
+                continue
+            raise AssertionError(f"{method} left out part of {extra}")
+
+
 def test_geometry_bridge_validation_errors_are_clean():
     """The M4 bridge modes reject bad inputs as structured errors before any
     meshing/solving happens — and the worker survives them. (Runs only when

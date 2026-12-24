@@ -253,7 +253,8 @@ def test_ccx_warpage_matches_analytic_and_balanced_is_flat():
         return
     base = tempfile.mkdtemp(prefix="warp_ccx_")
     try:
-        nodes = _write_hex_plate_mesh(os.path.join(base, "mesh_src.inp"))
+        # ccx takes one temperature per C3D8I: n layers bend 1 - 1/n^2 of the way
+        nodes = _write_hex_plate_mesh(os.path.join(base, "mesh_src.inp"), nz=6)
         # asymmetric through-thickness field → bow ≈ analytic, directionally correct
         cd = os.path.join(base, "asym"); os.makedirs(cd)
         shutil.copy(os.path.join(base, "mesh_src.inp"), os.path.join(cd, "mesh.inp"))
@@ -267,9 +268,10 @@ def test_ccx_warpage_matches_analytic_and_balanced_is_flat():
         assert 0.7 <= ratio <= 1.5, f"warp {parsed['max_warp_mm']} vs {tw['bow_mm']}"
         # the distortion is genuinely out-of-plane (warp ≈ total displacement)
         assert parsed["max_warp_mm"] >= 0.9 * parsed["max_disp_mm"]
-        gate = W.warpage_gate(parsed, span_mm=built["span_mm"],
-                              analytic_bow_mm=tw["bow_mm"])
-        assert gate["warp_faithful"] is True
+        # the gate compares with the plate, not the strip: kappa = cte dT / t over both spans
+        plate = W.free_plate_warp(nodes, built["anchors_full"], 7e-5 * 100.0 / built["thickness_mm"])
+        gate = W.warpage_gate(parsed, span_mm=built["span_mm"], analytic_bow_mm=plate)
+        assert gate["warp_faithful"] is True, (gate, plate)
 
         # balanced (no through-thickness gradient) → essentially flat
         cd0 = os.path.join(base, "bal"); os.makedirs(cd0)

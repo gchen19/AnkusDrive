@@ -17853,6 +17853,8 @@ def _face_hit(shape):
 
 def _refractive_index(p):
     if p.get("n_refractive") is not None:
+        if p.get("glass"):
+            raise ValueError("give either n_refractive or a glass, not both")
         return float(p["n_refractive"])
     if not p.get("glass"):
         raise ValueError("give n_refractive, or a glass name such as 'N-BK7'")
@@ -17874,7 +17876,11 @@ def _h_optics_solid_trace(p):
     if not rays:
         raise ValueError("optics_solid_trace needs a non-empty `rays` list "
                          "([{origin:[x,y,z], dir:[l,m,n]}])")
+    if any(set(r) != {"origin", "dir"} for r in rays):
+        raise ValueError("every ray is {origin:[x,y,z], dir:[l,m,n]}, nothing else")
     handle = p.get("model") or p.get("handle")
+    if handle and p.get("stl_path"):
+        raise ValueError("give either a `model` or an `stl_path`, not both")
     if handle:
         _, shape = _shape_of(handle)
         if not shape.Solids:
@@ -18427,6 +18433,7 @@ def _skin_triangles(shape, edge_mm):
         mesh.ElementOrder = "1st"
         mesh.CharacteristicLengthMax = edge_mm
         mesh.CharacteristicLengthMin = edge_mm / 10
+        mesh.MeshSizeFromCurvature = 0               # 12 round every 3 mm fillet is 67000 on a small box
         doc.recompute()
         _create_fem_mesh(mesh)
         fm = mesh.FemMesh
@@ -18447,9 +18454,14 @@ def _h_acoustic_radiation_submit(p):
     in a plane wave over `ka_list` and `theta_deg`. See analysis/acoustics_bem.py."""
     from ankusdrive import jobs
     from ankusdrive.analysis import acoustics_bem as _bem
+    import numpy as np
     kind = p.get("problem", "radiation")
     if p.get("model") and kind != "mesh_solve":
         raise ValueError("`model` is solved by problem='mesh_solve'")
+    unused = [k for k in {"scattering": ("h", "r_m"), "mesh_solve": ("a_m", "ka_list", "theta_deg")}.get(
+        kind, ("ka_list", "theta_deg")) if p.get(k) is not None]
+    if unused:
+        raise ValueError(f"problem={kind!r} does not use {', '.join(unused)}: leave them out or change `problem`")
     if kind == "scattering":
         a = float(p.get("a_m") or 1.0)
         ka_list = [float(x) for x in p.get("ka_list") or [1.0, 2.0, 3.0, 4.0]]
@@ -18497,12 +18509,14 @@ def _h_acoustic_radiation_submit(p):
         tri = _bem.geodesic_sphere(a, edge) if kind == "radiation" else _skin_triangles(shape, edge / scale) * scale
         if len(tri) > _bem.MAX_ELEMENTS:
             raise too_big(len(tri))
+        # flat elements cut the corners of a thin rod: keep the volume it moves
+        u_amp *= area / (0.5 * float(np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1).sum()))
         meta = {"n_faces": len(tri)}
 
         def _solve():
             out = _bem.radiation(tri, freq, u_amp, [centre[0], centre[1], centre[2] + r_m], rho, c)
             return {"a_m": a, "freq_hz": freq, "ka": round(2 * math.pi * a / wl, 6), "rho": rho, "c": c,
-                    "u_amp": u_amp, "r_m": r_m, "elements_per_wavelength": round(wl / edge, 1),
+                    "u_amp": float(p.get("u_amp", 1.0)), "r_m": r_m, "elements_per_wavelength": round(wl / edge, 1),
                     "farfield_pressure_x_r": out["farfield_pressure_abs"] * r_m, **out}
     else:
         raise ValueError(f"unknown acoustic_radiation problem {kind!r} "
@@ -19767,7 +19781,7 @@ def _wall_temperatures(shape, nodes, axis, hot_faces, dT):
         hot = [faces[i - 1] for i in ids]
     else:
         down = App.Vector(*[-1.0 if k == axis else 0.0 for k in range(3)])
-        hot = [f for f in faces if _outward_normal(f).dot(down) > 0.7]
+        hot = [f for f in faces if _outward_normal(f).dot(down) > 0.72]      # not an edge fillet, at 45 deg
     if not hot:
         raise ValueError("no skin faces down the thickness axis: name the hotter side's faces in hot_faces")
     hit, size = _face_hit(shape)
@@ -19869,6 +19883,8 @@ def _molding_warpage_submit(p, info):
     mesh = ObjectsFem.makeMeshGmsh(doc, "WarpMesh")
     mesh.Shape = obj
     mesh.CharacteristicLengthMax = char_length
+    mesh.MeshSizeFromCurvature = 0     # 12 elements round every edge fillet never finishes,
+    mesh.SecondOrderLinear = True      # and curved elements that coarse fold there
     mesh.ElementOrder = "2nd"          # C3D10 quadratic tets bend without locking
     doc.recompute()
     case_dir = _cases.new("warpage_ccx")
@@ -20696,6 +20712,13 @@ def _acoustic_body_modes_submit(p):
     longest = max(bb.XLength, bb.YLength, bb.ZLength)
     k = max((6 * math.pi ** 2 * (n_modes + 1) / shape.Volume) ** (1 / 3), math.pi * (n_modes + 1) / longest / 3)
     edge = min(2 * math.pi / k / 5, longest / 6)
+    # a mesh much coarser than the radius of a pipe folds over; small fillets do not matter
+    round_area = {}
+    for f in shape.Faces:
+        r = getattr(f.Surface, "Radius", None)
+        if r:
+            round_area[round(r, 6)] = round_area.get(round(r, 6), 0.0) + f.Area
+    edge = min([edge] + [r for r, area in round_area.items() if area > 0.2 * shape.Area])
     if p.get("char_length_mm"):
         edge = float(p["char_length_mm"])
     if shape.Volume * 8.5 / edge ** 3 > 25000:
@@ -20706,19 +20729,35 @@ def _acoustic_body_modes_submit(p):
     try:
         mesh.Shape = _shape_handle_to_obj(p["body"])
         mesh.ElementOrder = "2nd"
-        mesh.CharacteristicLengthMax = edge
-        doc.recompute()
-        _create_fem_mesh(mesh)
-        fm = mesh.FemMesh
-        ids = {i: n for n, i in enumerate(fm.Nodes)}
-        nodes = [(v.x / 1e3, v.y / 1e3, v.z / 1e3) for v in fm.Nodes.values()]
-        tets = [[ids[i] for i in fm.getElementNodes(v)] for v in fm.Volumes]
+        # No sizing by curvature: 12 elements round a 3 mm fillet is a million nodes on a small box, and
+        # curved elements follow it without. The volume shows a mesh that folded or failed there.
+        mesh.MeshSizeFromCurvature = 0
+        mesh.HighOrderOptimize = "Optimization"
+        volume = 0.0
+        for edge in (edge, 0.7 * edge):
+            mesh.CharacteristicLengthMax = edge
+            doc.recompute()
+            try:
+                _create_fem_mesh(mesh)
+            except RuntimeError:
+                continue
+            fm = mesh.FemMesh
+            if fm.NodeCount > 60000:
+                raise ValueError(f"small features took the mesh to {fm.NodeCount} nodes (limit 60000): remove them "
+                                 "from the volume")
+            ids = {i: n for n, i in enumerate(fm.Nodes)}
+            nodes = [(v.x / 1e3, v.y / 1e3, v.z / 1e3) for v in fm.Nodes.values()]
+            tets = [[ids[i] for i in fm.getElementNodes(v)] for v in fm.Volumes]
+            volume = _ac.tet_volume(nodes, tets) * 1e9 / shape.Volume
+            if abs(volume - 1) < 0.01:
+                break
+        if abs(volume - 1) >= 0.01:
+            raise ValueError("no sound mesh of this volume came out: remove small features, or give another "
+                             "char_length_mm")
         at_open = {ids[i] for f in open_faces for i in fm.getNodesByFace(shape.Faces[f - 1])}
     finally:
         doc.removeObject(mesh.Name)
         doc.recompute()
-    if len(nodes) > 60000:
-        raise ValueError(f"small features took the mesh to {len(nodes)} nodes (limit 60000): remove them from the volume")
     if open_faces and not at_open:
         raise RuntimeError("no mesh nodes were found on open_faces")
 
@@ -20749,6 +20788,9 @@ def _h_acoustic_fem_submit(p):
         if not p.get("body"):
             raise ValueError("kind='body' needs `body`, the handle of the air volume")
         return _acoustic_body_modes_submit(p)
+    unused = [k for k in ("body", "open_faces", "char_length_mm") if p.get(k) is not None]
+    if unused:
+        raise ValueError(f"only kind='body' reads {', '.join(unused)}")
     info = _require_solver("elmer")
     if not info["ok"]:                               # graceful degradation (verified)
         return info
@@ -20809,7 +20851,8 @@ def _h_acoustic_fem_submit(p):
                 out["p_end_re"] = round(parsed["p_end_re"], 6)
                 out["p_mean_re"] = round(parsed["p_mean_re"], 6)
                 out["p_end_ratio"] = round(parsed["p_end_re"] / built["p_end_exact"], 6)
-                out["p_mean_ratio"] = round(parsed["p_mean_re"] / built["p_mean_exact"], 6)
+                if abs(built["p_mean_exact"]) > 1e-3:        # it vanishes at kl = m pi
+                    out["p_mean_ratio"] = round(parsed["p_mean_re"] / built["p_mean_exact"], 6)
                 out["n_elements"] = built["n_elements"]
                 if abs(out["p_end_ratio"] - 1.0) > 0.02:
                     out["ok"] = False
@@ -22979,7 +23022,15 @@ def _h_molding_fill_submit(p):
     max_pressure_pa, pressure_ok, warnings}, expected_fill_time_s, stdout_tail}."""
     from ankusdrive import solvers
 
-    app = p.get("application")
+    app, stages = p.get("application"), p.get("stages", "fill")
+    if stages not in ("fill", "fill_pack"):
+        raise ValueError(f"unknown stages {stages!r}; choose 'fill' or 'fill_pack'")
+    if not p.get("case_dir") and app not in (None, "openInjMoldSim", "interFoam"):
+        raise ValueError(f"unknown application {app!r}; choose 'openInjMoldSim' or 'interFoam'")
+    pack = [k for k in ("pack_phases", "cool_window_s", "eject_temp_c", "pack_wall_h_w_m2k", "pack_wall_h_low_w_m2k",
+                        "pack_wall_h_high_w_m2k", "hold_pressure_pa", "room_temp_c") if p.get(k) is not None]
+    if pack and stages != "fill_pack":
+        raise ValueError(f"only stages='fill_pack' reads {', '.join(pack)}")
     vof_only = [k for k in ("inject_velocity_m_s", "flow_rate_cm3_s", "gate_height_mm", "melt_rho_kg_m3",
                             "melt_nu_m2_s", "carreau") if p.get(k) is not None]
     if vof_only and app is None and not p.get("case_dir"):
@@ -22993,8 +23044,11 @@ def _h_molding_fill_submit(p):
         if unused:
             raise ValueError(f"{', '.join(unused)} are not used by the velocity-driven interFoam fill: leave them "
                              "out, or drop the velocity and melt_nu inputs to run the resin")
-    if (app is None and not p.get("case_dir") and p.get("stages", "fill") == "fill"
-            and p.get("wall_h_w_m2k") is None):
+    if app is None and not p.get("case_dir") and stages == "fill" and p.get("wall_h_w_m2k") is None:
+        mesh = [k for k in ("nx", "ny", "fill_end") if p.get(k) is not None]
+        if mesh:
+            raise ValueError(f"the front equation has no mesh for {', '.join(mesh)}: leave them out, or ask for the "
+                             "two-phase solve with application='openInjMoldSim'")
         return _molding_lubrication_submit(p)
     oims = solvers.openinjmoldsim_bin()
     if not oims and (app == "openInjMoldSim" or (app is None and not p.get("case_dir"))):
