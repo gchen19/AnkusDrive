@@ -279,6 +279,14 @@ def flex_rod_out(m):
     return {"sag_mm": r["deflection_mm"], "stress_mpa": r["stress_mpa"]}
 
 
+def flex_mast(m):
+    r = solve(m, "mechanism_flex_submit", duration_s=0, drivers=[{"link": 1, "position_mm": 700}], links=[
+        {"name": "mast", "box_mm": [40, 60, 1000], "com_mm": [0, 0, 500], "joint_type": "fixed", "density_g_cm3": 7.85, "flexible": {"youngs_mpa": 210000}},
+        {"name": "carriage", "box_mm": [80, 80, 80], "mass_g": 20000, "parent": 0, "joint_type": "prismatic", "joint_axis": [0, 0, 1],
+         "joint_at_mm": [80, 0, 100], "initial_mm": 700}])
+    return {"lean_mm": r["static"][0]["deflection_mm"]}
+
+
 def flex_struck(m):
     r = solve(m, "mechanism_flex_submit", duration_s=0.06, gravity=[0, 0, 0], links=[
         {"name": "lever", "box_mm": [400, 20, 10], "com_mm": [200, 0, 0], "joint_axis": [0, 1, 0], "density_g_cm3": 7.85,
@@ -376,6 +384,9 @@ FLEX = [
     dict(id="flex-rod-out", problem="The same rod, 400 mm out", run=flex_rod_out,
          want={"sag_mm": [98.0665 * 0.4 ** 3 / (3 * 210e9 * math.pi * 0.016 ** 4 / 64) * 1e3, "4%"], "stress_mpa": [98.0665 * 0.4 * 32 / math.pi / 0.016 ** 3 / 1e6, "4%"]},
          reference="cantilever from the housing's mouth; the rod's own weight adds 3 %"),
+    dict(id="flex-stacker-mast", problem="How far a 1 m mast leans with 20 kg held 80 mm to its side, 800 mm up", run=flex_mast,
+         want={"lean_mm": [20 * G * 0.08 * (0.8 ** 2 / 2 + 0.8 * 0.2) / (210e9 * 0.06 * 0.04 ** 3 / 12) * 1e3, "1%"]},
+         reference="constant moment below the carriage, straight above it"),
     dict(id="flex-struck-lever", problem="Stress in a sprung lever hit for 2 ms, 1 % damping", run=flex_struck,
          want={"stress_mpa": [100.54, "3%"]}, reference="linear finite elements, mode by mode"),
     dict(id="flex-overloaded-bar", problem="An aluminium bar bent to four times its yield", run=flex_overload,

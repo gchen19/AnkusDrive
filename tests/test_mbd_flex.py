@@ -290,6 +290,14 @@ def test_a_post_that_buckles_is_not_called_safe():
     near(run(push, 0.0, gravity=(0, 0, 0))["checks"]["buckling_load_fraction"], 0.7, 0.03, "sideways")
     push["loads"][0]["force_n"][2] = -1.3 * crit
     raises(lambda: run(push, 0.0, gravity=(0, 0, 0)), "blade buckles")
+    # a thrust that turns with the end does not buckle a bar but shakes it apart, from 20.05 E I / L^2 up (Beck)
+    jet = bar("jet", [0.5, 0.02, 0.006], joint_type="fixed")
+
+    def thrust(k):
+        return run(dict(links=[jet], loads=[dict(link=0, at_m=[0.5, 0, 0], force_n=[-k * jet["flex"]["E"] * jet["flex"]["Iy"] / 0.25, 0, 0], follower=True)]),
+                   0.0, gravity=(0, 0, 0))
+    assert thrust(19.3)["gated"]
+    raises(lambda: thrust(20.8), "jet flutters")
 
 
 def test_buckling_in_motion():
@@ -339,6 +347,9 @@ def test_a_rod_through_a_guide():
                                                                                 joint_type="prismatic", joint_axis=[1, 0, 0], joint_pos_m=[0.1, 0, 0])],
                 drivers=[dict(link=1, mode="position", law=0.2)])
     ei, w = 210e9 * 0.02 ** 4 / 12, 7850 * 4e-4 * G
+    # and hands it the moment of a load to its side there too, brake and all
+    r = dict(rail, links=[rail["links"][0], dict(rail["links"][1], joint_pos_m=[0.1, 0.02, 0.0])], drivers=[dict(link=1, mode="position", law=0.2)])
+    near(run(r, 0.0, gravity=(-50 * G / 50, 0, 0))["static"][0]["deflection_mm"], 1e3 * 50 * G * 0.02 * (0.3 ** 2 / 2 + 0.3 * 0.2) / ei, 0.01, "bent by its moment")
     near(run(rail, 0.0)["static"][0]["deflection_mm"], 1e3 * (50 * G * 0.3 ** 2 * 1.2 / (6 * ei) + w * 0.5 ** 4 / (8 * ei)), 0.01, "sag of the rail")
 
 
@@ -458,6 +469,33 @@ def test_reactions_are_in_the_gate():
     assert r["gates"]["reactions"] is False and r["gated"] is False and any("reaction" in w for w in r["warnings"]), r["checks"]
 
 
+def test_a_shaft_that_only_twists():
+    """Its end stays where it is, and the joint of its disc bears no bending: neither may upset the answer or its gate."""
+    shaft = dict(bar("shaft", [0.4, 0.01, 0.01], joint_type="fixed"), flex=_fx().beam([0.4, 0.01, 0.01], 0.2466, 210e9, shape="round"), mass_kg=0.2466)
+    disc = dict(name="disc", mass_kg=2.0, half_extents_m=[0.01, 0.05, 0.05], parent=0, joint_type="fixed", joint_pos_m=[0.4, 0, 0])
+    r = _fx().run(dict(links=[shaft, disc], loads=[dict(link=1, torque_nm=[5, 0, 0], t_start_s=0.01)]), 0.03, gravity=(0, 0, 0), damping_ratio=0.0)
+    assert r["gated"] and r["links"][0]["after_stop"]["amplitude_mm"] < 1e-6, (r["checks"], r["links"])
+    twice = 2 * 5 * 0.005 / (math.pi * 0.01 ** 4 / 32) * math.sqrt(3) / 1e6           # a torque put on at once; the disc is the inertia
+    near(r["links"][0]["peak_stress_mpa"], twice, 0.02, "stress")
+    # an arm held level by its motor: nothing moves, the load's joint bears no moment
+    arm = bar("arm", [0.4, 0.02, 0.02], ALU)
+    load = dict(name="load", mass_kg=1.0, half_extents_m=[0.01] * 3, parent=0, joint_type="fixed", joint_pos_m=[0.4, 0, 0])
+    r = _fx().run(dict(links=[arm, load], drivers=[dict(link=0, mode="torque", law=G * (arm["mass_kg"] * 0.2 + 0.4))]), 0.1)
+    assert r["gated"] and not r["warnings"], (r["checks"], r["warnings"])
+
+
+def test_a_falling_link_has_no_swing():
+    """Only a pose in balance has frequencies of its weight: a hanging bar swings, a thrown or falling one does not."""
+    bend = 22.3733 / (2 * math.pi) * math.sqrt(ALU[0] * 0.01 ** 2 / 12 / ALU[1]) / 0.16
+    r = _fx().run(dict(links=[bar("bar", [0.4, 0.01, 0.02], ALU, joint_type="free")]), 0.02)
+    near(r["natural_frequencies"][0]["hz"], bend, 0.01, "free at both ends")
+    assert r["gated"] and not r["warnings"], (r["checks"], r["warnings"])
+    down = dict(bar("bar", [0.4, 0.01, 0.02], ALU), initial=math.pi / 2, joint_axis=[0, 1, 0])
+    near(_fx().run(dict(links=[down]), 0.0)["natural_frequencies"][0]["hz"], math.sqrt(1.5 * G / 0.4) / (2 * math.pi), 0.002, "a hanging bar")
+    level = _fx().run(dict(links=[dict(down, initial=0.0)]), 0.0)["natural_frequencies"][0]["hz"]
+    near(level, 1.87510407 ** 2 / (2 * math.pi) * math.sqrt(ALU[0] * 0.01 ** 2 / 12 / ALU[1]) / 0.16, 0.01, "let go level, it only bends, sideways first")
+
+
 def test_a_motor_already_on_at_rest_is_pointed_out():
     arm = bar("arm", [0.5, 0.008, 0.03], ALU, joint_axis=[0, 0, 1], joint_type="fixed", parent=0)
     hub = dict(name="hub", mass_kg=1.0, half_extents_m=[0.04, 0.04, 0.02])
@@ -500,6 +538,7 @@ def test_what_it_does_not_simulate_is_refused():
     raises(lambda: run(dict(links=[arm, dict(name="cart", mass_kg=1.0, half_extents_m=[0.01] * 3, parent=0, joint_type="prismatic",
                                              joint_axis=[1, 0, 0], joint_pos_m=[0.2, 0, 0])]), 1.0), "slides along a flexible link")
     raises(lambda: _fx().beam([0.02, 0.01, 0.01], 1.0, 2e11), "under 3 times")
+    raises(lambda: _fx().beam([0.4, -0.01, -0.01], 1.0, 2e11), "box_mm must be > 0")
     across = dict(arm, com_m=[0, 0.2, 0])
     raises(lambda: run(dict(links=[across]), 0.0), "its joint is 200 mm to the side")
     raises(lambda: run(dict(links=[arm], loads=[dict(link=0, at_m=[0.4, 0.3, 0], force_n=[0, 0, 1])]), 0.0), "loads[0] is 300 mm", "joint_type 'fixed'")
