@@ -116,6 +116,10 @@ def test_requirement_schema_is_policed():
          "screen": {"metric": "cd"}},                              # screen without tool
         {"name": "x", "metric": "cd", "tool": "t", "limit": {"max": 1.0},
          "trust": "yes"},
+        # a dropped key would prove something the author did not ask for
+        {"name": "x", "metric": "cd", "tool": "t", "limit": {"max": 1.0, "mn": 0.5}},
+        {"name": "x", "metric": "cd", "tool": "t", "limit": {"max": 1.0}, "fidelity": "solver"},
+        {"name": "x", "metric": "cd", "tool": "t", "limit": {"max": 1.0}, "trust": {"convergd": True}},
         "not a dict",
     ]
     for req in bad:

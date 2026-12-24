@@ -28,6 +28,8 @@ worker collects. See ``tests/test_performance.py``.
 """
 from __future__ import annotations
 
+import difflib
+
 _TIERS = ("screen", "solver")
 _STATES = ("pass", "fail", "indeterminate")
 
@@ -51,6 +53,22 @@ def _get_path(payload, path: str):
         if cur is None:
             return None
     return cur
+
+
+_KEYS = {"": {"name", "metric", "tool", "conditions", "limit", "screen", "fidelity_floor", "trust", "description",
+              "band_pct"},
+         "limit": {"max", "min"}, "screen": {"tool", "metric", "conditions", "band_pct"},
+         "trust": {"converged", "mesh_ok", "gated", "band_max_pct"}}
+
+
+def _refuse_unknown(name, req):
+    """A dropped key here is a proof of something the author did not ask for."""
+    for part, known in _KEYS.items():
+        block = req.get(part) if part else req
+        for key in sorted(set(block if isinstance(block, dict) else ()) - known):
+            near = difflib.get_close_matches(key, known, 1)
+            raise ValueError(f"requirement {name!r}: unknown key '{part + '.' if part else ''}{key}'"
+                             + (f", did you mean '{near[0]}'?" if near else f"; use {', '.join(sorted(known))}"))
 
 
 def validate_requirement(req: dict) -> dict:
@@ -82,6 +100,7 @@ def validate_requirement(req: dict) -> dict:
     name = req.get("name")
     if not name or not isinstance(name, str):
         raise ValueError("every requirement needs a non-empty string 'name'")
+    _refuse_unknown(name, req)
     if not req.get("metric"):
         raise ValueError(f"requirement {name!r} needs a 'metric' (a dotted path into "
                          "the measuring tool's result, e.g. 'cd')")
@@ -172,6 +191,8 @@ def evaluate_limit(measured, limit: dict, band_pct=None) -> dict:
     detail = " and ".join(details)
     if band:
         detail += f" (band ±{band:g} % spans {lo:.6g}..{hi:.6g})"
+    elif band_pct in (None, ""):
+        detail += " (no error band was reported, so this is the bare number)"
     if state == "indeterminate":
         detail += " — the band straddles the limit, so this measurement cannot decide it"
     return {

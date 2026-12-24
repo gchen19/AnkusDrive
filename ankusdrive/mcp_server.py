@@ -4912,7 +4912,8 @@ def declare_performance(handle: str, requirements: list) -> dict:
                     "conditions": {"shape": "sphere", "diameter_mm": 50,
                                    "velocity_m_s": 30}},
          "fidelity_floor": "solver",            # "screen" if an estimate is proof enough
-         "trust": {"converged": true, "band_max_pct": 5}}
+         "trust": {"converged": true, "band_max_pct": 5},
+         "band_pct": 5}                         # the solve's error, if it reports none
 
     `"$handle"` anywhere in `conditions` is replaced with this part's handle at
     verification time, so a contract is portable between parts. `trust` demands are

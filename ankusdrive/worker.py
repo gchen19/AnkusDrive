@@ -6230,6 +6230,8 @@ def _evaluate_measurement(req, payload, tier, metric=None, band=None):
     """Turn one tool payload into a per-requirement verdict row."""
     from ankusdrive.analysis import performance as _pf
     metric = metric or req["metric"]
+    if band is None and tier == "solver":
+        band = req.get("band_pct")
     row = {"name": req["name"], "tier": tier, "metric": metric}
     if isinstance(payload, dict) and payload.get("ok") is False and "reason" in payload:
         row.update({"state": "indeterminate", "measured": None,
