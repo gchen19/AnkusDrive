@@ -15241,16 +15241,19 @@ def _fem_edit_deck(fea, analysis, kind, loads_deck, supports):
     with open(fea.inp_file_name, encoding="utf-8") as f:
         text = f.read()
     # a modal run takes its joints and loads from the static deck that goes before it
-    base, info = loads_deck or text, None
+    base, info = _ccx_deck.whole_forces(loads_deck or text, [
+        o.Force.getValueAs("N").Value for o in analysis.Group if o.isDerivedFrom("Fem::ConstraintForce")]), None
     contact, joints = "*CONTACT PAIR" in base, _fem_joints(analysis)
-    if contact or joints:
+    apart = not getattr(fea.mesh, "CoherenceMesh", True) and bool(
+        getattr(fea.mesh, "Shape", None)) and len(fea.mesh.Shape.Shape.Solids) > 1
+    if contact or joints or apart:
         femmesh, deck = fea.mesh.FemMesh, _ccx_deck.read(base)
         part_nodes = _fem_part_nodes(analysis, femmesh, deck["elems"])
         if not deck["solid"]:
             if joints:
                 raise RuntimeError(f"{joints[0].AnkusKind} needs a mesh of solid tets")
         else:
-            if not getattr(fea.mesh, "CoherenceMesh", True) and len(fea.mesh.Shape.Shape.Solids) > 1:
+            if apart:
                 base = _fem_keep_parts(base, analysis, part_nodes, deck["elems"])
             if contact:
                 base = _contact_faces_by_part(base, analysis, part_nodes, deck["elems"])
@@ -15275,8 +15278,7 @@ def _fem_edit_deck(fea, analysis, kind, loads_deck, supports):
                 raise RuntimeError(f"{_fem_solid_of(fea.mesh, femmesh, deck['elems'], info['adrift'])} is held by "
                                    "nothing: no support, tie or contact joins it to the rest. fem_add_constraint has "
                                    "'tie' for faces that move together, contact_setup is for faces that press")
-            solids = len(fea.mesh.Shape.Shape.Solids) if getattr(fea.mesh, "Shape", None) else 1
-            if solids > 1 and not getattr(fea.mesh, "CoherenceMesh", True):
+            if apart:
                 info["warnings"] += _fem_untold_touching(analysis)
     text = _ccx_deck.prestressed_modal(text, base) if loads_deck else base
     if kind in ("static", "thermomech"):

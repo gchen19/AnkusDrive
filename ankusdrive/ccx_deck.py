@@ -6,6 +6,7 @@ the text of the deck or of the .dat. Units are FreeCAD's: mm, N, tonne, s, K. No
 import, so this is tested on its own."""
 from __future__ import annotations
 
+import math
 import os
 import re
 import subprocess
@@ -74,6 +75,24 @@ def read(text):
             loads[key] += data
     return {"nodes": nodes, "elems": elems, "elsets": elsets, "nsets": nsets, "surfaces": surfaces,
             "density": density, "sections": sections, "loads": loads, "solid": solid and bool(elems)}
+
+
+def whole_forces(text, newtons):
+    """Make each force load add up to what was asked, `newtons` in the deck's order. FreeCAD shares
+    a force out by the area of flat facets, so on a face with round edges up to 1% went missing."""
+    head, title, rest = text.partition("** constraints force node loads\n")
+    block, end, tail = rest.partition("\n****")
+    cards = re.split(r"(?m)^(?=\*CLOAD)", block)
+    if len(cards) != len(newtons) + 1:
+        return text
+    for i, want in enumerate(newtons, 1):
+        lines = [ln.split(",") for ln in cards[i].split("\n")]
+        total = [sum(float(w[2]) for w in lines if len(w) == 3 and w[1] == axis) for axis in "123"]
+        size = math.hypot(*total)
+        if size > 0:
+            cards[i] = "\n".join(",".join(w if len(w) != 3 else [w[0], w[1], f"{float(w[2]) * want / size:.13G}"])
+                                 for w in lines)
+    return head + title + "".join(cards) + end + tail
 
 
 def keep_parts(text, elems, sets, refs):

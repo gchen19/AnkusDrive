@@ -155,7 +155,7 @@ faces, reads the results back, and reports what it could not check.
 _START = {
     "drawings": "Drawings: make_drawing_page, then drawing_gate.",
     "fem": "Stress, deflection, modes or buckling of a part: fem_solve, ONE call that meshes twice and says whether "
-           "the answer converged. Contact, plasticity, long solves: fem_new_analysis and the other fem_* tools.",
+           "the answer converged. Plasticity, long solves: fem_new_analysis and the other fem_* tools.",
     "manufacturing": "Manufacturability of a part: moldability_check (draft, undercuts, walls), cnc_machinability_check, "
                      "dfm_check, dfa_check. Fits: tolerance_stackup.",
     "simulation": "Mechanisms with real inertias, joints, springs, contact: mechanism_simulate_submit. Flow: "
