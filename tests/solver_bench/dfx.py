@@ -1,6 +1,10 @@
 """Design-for-X screens on parts whose defects are planted by construction, each beside a clean
-twin, plus cost, slicing and fit figures with a published or first-principles reference."""
+twin, plus cost, slicing and fit figures with a published or first-principles reference. The access cases put an obstacle
+a known distance from a screw, a part or a hand."""
 import json
+import math
+import tempfile
+from pathlib import Path
 
 SHEET = [[0, 0], [80, 0], [80, 50], [0, 50]]
 
@@ -166,6 +170,115 @@ def _hdpe(m):
     return {"pass": int(r["pass"]), "cavity": r["shrinkage"]["cavity_scale_factor"]}
 
 
+def _screw(m, at, kind="socket_head_cap_screw", size="M6", length=20):
+    return m.call("add_fastener", kind=kind, size=size, length=length, placement=list(at))["handle"]
+
+
+def _tool(row, name):
+    return next(t for t in row["tools_that_fit"] + row["tools_that_do_not"] if t["tool"] == name)
+
+
+def _drilled(m, r=3.3):
+    return _op(m, "cut", _box(m, 60, 60, 10, (-30, -30, 0)), _cyl(m, r, 30, (0, 0, -10)))
+
+
+def _wall_by_screw(m):
+    """An M6 cap screw 9 mm from a wall: what fits, and by how much the rest does not."""
+    m.call("new_document", name="wall")
+    r = m.call("access_check", target=[_drilled(m), _box(m, 5, 60, 60, (9, -30, 10)), _screw(m, (0, 0, 10))])
+    if "fasteners" not in r:
+        return r
+    f = r["fasteners"][0]
+    key, bit = _tool(f, "5 mm hex key, short arm in"), _tool(f, "5 mm bit in a 1/4 in bit ratchet")
+    return {"ok": int(r["ok"]), "key_gap_mm": key["clearance_mm"], "key_swing_deg": key["swing_deg"],
+            "largest_dia_mm": bit["largest_dia_mm"], "ratchet_over_mm": bit["blocked_by"][0]["overlap_mm"]}
+
+
+def _channel_screw(m):
+    """The same screw at the bottom of a channel 30 mm wide: no key turns 60 degrees in it."""
+    m.call("new_document", name="channel")
+    r = m.call("access_check", target=[_drilled(m), _box(m, 400, 5, 250, (-200, 15, 10)),
+                                       _box(m, 400, 5, 250, (-200, -20, 10)), _screw(m, (0, 0, 10))])
+    if "fasteners" not in r:
+        return r
+    f = r["fasteners"][0]
+    return {"tools_that_fit": len(f["tools_that_fit"]), "key_swing_deg": _tool(f, "5 mm hex key, long arm in")["swing_deg"],
+            "ratchet_swing_deg": _tool(f, "5 mm bit in a 1/4 in bit ratchet")["swing_deg"]}
+
+
+def _shim_over_screw(m):
+    """A 0.05 mm shim with an 8 mm hole, 12 mm above the 10 mm head of a 20 mm screw."""
+    m.call("new_document", name="shim")
+    shim = _op(m, "cut", _box(m, 60, 60, 0.05, (-30, -30, 28)), _cyl(m, 4, 5, (0, 0, 26)))
+    r = m.call("access_check", target=[_drilled(m), shim, _screw(m, (0, 0, 10))])
+    if "fasteners" not in r:
+        return r
+    i = r["fasteners"][0]["insert"]
+    return {"ok": int(i["ok"]), "travel_mm": i["travel_mm"], "short_by_mm": i.get("short_by_mm", 0)}
+
+
+def _slotted_tongue(m):
+    """A tongue 20 wide under lips that leave 10.4 open."""
+    m.call("new_document", name="tee")
+    block = _op(m, "cut", _box(m, 60, 60, 30, (-30, -30, 0)), _box(m, 80, 10.4, 30, (-40, -5.2, 10)),
+                _box(m, 80, 20.4, 8.4, (-40, -10.2, 9.8)))
+    tongue = _op(m, "fuse", _box(m, 20, 10, 40, (-10, -5, 10)), _box(m, 20, 20, 8, (-10, -10, 10)))
+    free = m.call("access_check", target=[block, tongue], remove=[tongue])
+    up = m.call("access_check", target=[block, tongue], remove=[tongue], directions=["+z"])
+    if "remove" not in free or "remove" not in up:
+        return free
+    ways = [d["direction"] for d in free["remove"][0]["directions"] if d["ok"]]
+    return {"ways_out": len(ways), "along_x": min(abs(d[0]) for d in ways), "up": int(up["ok"]),
+            "caught_mm": up["remove"][0]["directions"][0]["overlap_mm"]}
+
+
+def _step_bolt_in_well(m):
+    """An M8 hex bolt that comes back from STEP with no name to go by, in a 26 mm well 60 deep."""
+    m.call("new_document", name="well")
+    a = m.call("make_assembly", name="Unit")["handle"]
+    block = _op(m, "cut", _box(m, 80, 80, 80, (-40, -40, -20)), _cyl(m, 13, 80, (0, 0, 0)), _cyl(m, 4.5, 60, (0, 0, -30)))
+    for h in (block, _screw(m, (0, 0, 0), "hex_bolt", "M8", 25)):
+        m.call("add_part", assembly=a, source={"handle": h})
+    with tempfile.TemporaryDirectory() as d:
+        path = str(Path(d) / "unit.step")
+        m.call("export_shape", path=path, object="Unit")
+        o = m.call("open_document", path=path)
+    if "imported" not in o:
+        return o
+    roots = [q["handle"] for q in o["objects"] if q["type"] == "App::Part"] or [q["handle"] for q in o["objects"]]
+    r = m.call("access_check", target=roots[0])
+    if not r.get("fasteners"):
+        return r
+    f = r["fasteners"][0]
+    return {"wrench_mm": f["drive"]["mm"], "ok": int(r["ok"]),
+            "socket_gap_mm": _tool(f, "13 mm socket on a 3/8 in ratchet with a 75 mm extension")["clearance_mm"],
+            "open_wrench": int(any("open-ended" in t["tool"] for t in f["tools_that_fit"]))}
+
+
+def _knob(m):
+    """A 20 mm knob with a post 28 mm from its axis and a roof 60 mm above it."""
+    m.call("new_document", name="knob")
+    knob = _cyl(m, 10, 15, (0, 0, 5))
+    side = m.call("query_faces", handle=knob, predicate={"type": "cylindrical"})
+    side = side[0] if isinstance(side, list) else json.loads(side["text"]) if "text" in side else side
+    r = m.call("access_check", target=[knob, _box(m, 300, 300, 5, (-150, -150, 0)), _box(m, 10, 40, 10, (28, -20, 5)),
+                                       _box(m, 120, 120, 5, (-60, -60, 80))],
+               hand_faces=[{"part": knob, "face": side["tag"]}])
+    if "hand" not in r:
+        return r
+    h = r["hand"][0]
+    return {"ok": int(r["ok"]), "around_mm": h["gap_around_mm"], "above_mm": h["room_above_mm"]}
+
+
+def _slotted_screw(m):
+    """A slotted screw has no hexagon: whether a tool reaches it is not known."""
+    m.call("new_document", name="slotted")
+    s = _op(m, "cut", _op(m, "fuse", _cyl(m, 5, 3, (0, 0, 10)), _cyl(m, 3, 16, (0, 0, -6))), _box(m, 1.2, 12, 4, (-0.6, -6, 11.5)))
+    plate = _drilled(m)
+    r = m.call("access_check", target=[plate, s], fasteners=[s])
+    return r if "ok" not in r else {"said_unknown": int(r["ok"] is None and len(r.get("unknown", [])) == 1)}
+
+
 def _case(id, problem, run, want, reference, needs=()):
     return {"id": id, "family": "dfx", "problem": problem, "needs": list(needs), "run": run,
             "want": want, "reference": reference}
@@ -213,6 +326,26 @@ CASES = [
     _case("seal-rotary", "Rate an O-ring gland for a rotary shaft seal",
           lambda m: m.call("seal_check", cross_section_dia_mm=3.53, groove_depth_mm=2.75, groove_width_mm=4.75,
                            application="rotary"), "refuse", "Static squeeze limits burn up a rotary ring"),
+    _case("access-screw-by-wall", "Which tools reach an M6 cap screw whose axis is 9 mm from a wall?", _wall_by_screw,
+          {"ok": [1, 0], "key_gap_mm": [9 - 5 / math.sqrt(3), 0.03], "largest_dia_mm": [18, 0.05], "ratchet_over_mm": [1, 0.05],
+           "key_swing_deg": [360 - 2 * math.degrees(math.atan2(30, 9) + math.asin(5 / math.sqrt(3) / math.hypot(9, 30))), 0.5]},
+          "By construction; the arm meets the wall's ends at (9, 30)"),
+    _case("access-screw-in-channel", "Can a hex key turn an M6 screw at the bottom of a deep 30 mm channel?", _channel_screw,
+          {"tools_that_fit": [1, 0],
+           "key_swing_deg": [2 * math.degrees(math.asin(15 / 33) - math.asin(5 / math.sqrt(3) / 33)), 0.3],
+           "ratchet_swing_deg": [2 * math.degrees(math.asin(15 / 90) - math.asin(6 / 90)), 0.3]},
+          "A 33 mm arm between walls 15 mm off turns 44 deg of the 60 a hexagon needs; a 90 mm ratchet 11.5 of 10"),
+    _case("access-thin-shim", "Can a 20 mm screw come out past a 0.05 mm shim 12 mm above its head?", _shim_over_screw,
+          {"ok": [0, 0], "travel_mm": [12, 0.02], "short_by_mm": [8, 0.02]}, "By construction: a 10 mm head, an 8 mm hole"),
+    _case("access-t-slot", "Which way does a tongue come out of its T slot?", _slotted_tongue,
+          {"ways_out": [2, 0], "along_x": [1, 1e-6], "up": [0, 0], "caught_mm": [4.8, 0.06]}, "Half of 20 less half of 10.4"),
+    _case("access-step-bolt", "An M8 bolt in a 26 mm well, read back from STEP: what turns it?", _step_bolt_in_well,
+          {"wrench_mm": [13, 0], "ok": [1, 0], "socket_gap_mm": [13 - (1.3 * 13 + 2) / 2, 0.03], "open_wrench": [0, 0]},
+          "ISO 4014 width across flats; the well's radius less the socket's"),
+    _case("access-hand-at-knob", "Is there room for a hand round a knob?", _knob,
+          {"ok": [0, 0], "around_mm": [18, 0.03], "above_mm": [60, 0.03]}, "28 - 10, and 80 - 20"),
+    _case("access-slotted-screw", "Does a tool reach a slotted screw?", _slotted_screw, {"said_unknown": [1, 0]},
+          "Its drive cannot be read, so 'yes' and 'no' would both be guesses"),
     _case("misspelt-argument", "dfm_check with min_wall misspelt",
           lambda m: (m.call("new_document", name="cube"),
                      m.call("dfm_check", handle=_box(m, 20, 20, 20), process="cnc", minimum_wall_mm=5))[1],
