@@ -14773,7 +14773,7 @@ def _remove_own_fem_workdir():
 # A ccx solve is three phases with different threading needs, split so fem_run and
 # fem_run_submit share every line of them (#308):
 #   _fem_prepare  MAIN thread — walks the document, purges old results, writes the .inp
-#   _fem_ccx_exec ANY thread  — the ccx subprocess only; never touches FreeCAD
+#   _fem_ccx_solve ANY thread  — the ccx subprocess only; never touches FreeCAD
 #   _fem_finish   MAIN thread — imports the .frd/.dat back into the analysis
 # fem_run runs all three inline. fem_run_submit runs the first on the request thread,
 # backgrounds the second, and hands the third to the main-thread queue (#260), so it
@@ -14894,7 +14894,7 @@ def _contact_faces_by_part(text, analysis, femmesh, elems):
 
 
 def _fem_prepare(p):
-    """Main-thread setup for a ccx solve. Returns the state _fem_ccx_exec and
+    """Main-thread setup for a ccx solve. Returns the state _fem_ccx_solve and
     _fem_finish need. Raises before anything is purged if the analysis cannot run, or
     if a background solve already owns this analysis or workdir — a second solve
     would purge the first one's results mid-flight or overwrite its .inp.
@@ -15070,14 +15070,11 @@ def _fem_omp_threads():
     return len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
 
 
-def _fem_ccx_exec(state):
+def _fem_ccx_solve(state):
     """Run ccx on a written .inp and wait, then read its .dat. Background-safe: no FreeCAD,
     no process-wide cwd or environment change."""
     inp = state["inp"]
-    # ccx's whole input is the .inp; the workdir also holds the last run's .frd/.dat,
-    # which are not this run's deck (#437)
-    _cases.snapshot(os.path.dirname(inp), only=[os.path.basename(inp)])
-    run = _fem_ccx_once(state, inp)
+    run = _fem_ccx_exec(state, inp)
     if state["contact"] and not _fem_run_adds_up(run):
         # The ccx 2.23 that FreeCAD 1.1 bundles pushes one face of a face-to-face contact and not
         # the other. Its node-to-surface contact is right.
@@ -15086,7 +15083,7 @@ def _fem_ccx_exec(state):
         if text:
             with open(inp, "w", encoding="utf-8") as f:
                 f.write(text)
-            again = _fem_ccx_once(state, inp)
+            again = _fem_ccx_exec(state, inp)
             if again.get("balance") and _fem_run_adds_up(again):
                 return {**again, "node_contact": True}
     return run
@@ -15096,7 +15093,10 @@ def _fem_run_adds_up(run):
     return run["returncode"] == 0 and (not run.get("balance") or _ccx_deck.in_equilibrium(run["balance"]))
 
 
-def _fem_ccx_once(state, inp):
+def _fem_ccx_exec(state, inp):
+    # ccx's whole input is the .inp; the workdir also holds the last run's .frd/.dat,
+    # which are not this run's deck (#437)
+    _cases.snapshot(os.path.dirname(inp), only=[os.path.basename(inp)])
     buckling = state["analysis_type"] == "buckling"
     if buckling:
         run = _ccx_deck.run_buckling(state["ccx"], inp, state["omp_threads"])
@@ -15302,7 +15302,7 @@ def _h_fem_run(p):
     Raises when ccx exits non-zero. Returns {workdir, status, returncode,
     analysis_type, result_objects, analysis}."""
     state = _fem_prepare(p)
-    return _fem_finish(state, _fem_ccx_exec(state))
+    return _fem_finish(state, _fem_ccx_solve(state))
 
 
 @handler("fem_run_submit")
@@ -15321,7 +15321,7 @@ def _h_fem_run_submit(p):
     analysis = state["analysis"]
 
     def _work():
-        run = _fem_ccx_exec(state)
+        run = _fem_ccx_solve(state)
         return mainthread.call(lambda: _fem_finish(state, run))
 
     sub = jobs.submit("fem_run", _work, meta={
