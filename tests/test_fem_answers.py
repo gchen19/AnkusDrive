@@ -460,6 +460,39 @@ def test_fem_solve_says_what_it_cannot_vouch_for():
         assert again["refinements_kept"] == 1 and again["nodes"] > 0.8 * fine["nodes"] > mesh["nodes"], (fine, again)
 
 
+def test_two_materials_write_their_deck_quickly():
+    """FreeCAD took 100 s to sort 60,000 nodes between two materials, and the client gave up at
+    120. Ours must sort them the same way."""
+    if not _live():
+        return
+    with Worker() as w:
+        w.call("new_document", name="t")
+        core = w.call("add_primitive", kind="cylinder", r=10, h=15)["handle"]
+        case = w.call("boolean_op", op="cut", base=w.call("add_primitive", kind="cylinder", r=12, h=15)["handle"],
+                      tool=w.call("add_primitive", kind="cylinder", r=10, h=15)["handle"])["handle"]
+        cap = w.call("add_primitive", kind="box", w=30, d=30, h=5, placement=[-15, -15, 15])["handle"]
+        a = w.call("fem_new_analysis")["handle"]
+        w.call("fem_mesh", analysis=a, body=[core, case, cap], char_length=8)
+        got = w.call("run_script", code="""
+import sys, time
+from femmesh import meshtools
+worker = next(m for m in list(sys.modules.values()) if hasattr(m, "_fem_elements_by_solid"))
+M = [o for o in FreeCAD.ActiveDocument.Objects if o.isDerivedFrom("Fem::FemMeshObject")][0]
+solids = M.Shape.Shape.Solids
+table = meshtools.get_femelement_table(M.FemMesh)
+t = time.time()
+new = worker._fem_elements_by_solid(M.Shape.Shape, table, M.FemMesh, solids)
+new_s = time.time() - t
+old = []
+for s in solids:
+    on = set(M.FemMesh.getNodesBySolid(s))
+    old.append({i for i, n in table.items() if on.issuperset(n)})
+__result__ = {"same": new is not None and [set(n) for n in new] == old, "sizes": [len(o) for o in old],
+              "s": new_s}
+""")["result"]
+        assert got["same"] and min(got["sizes"]) > 50 and got["s"] < 5, got
+
+
 def test_two_bodies_in_contact_and_bonded():
     """Two touching blocks squeezed by 0.02 mm over 20 mm of steel."""
     if not _live():

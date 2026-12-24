@@ -29,6 +29,8 @@ Three tiers, each skipping (and saying so) when its prerequisite is missing:
 
   worker (needs `mcp` + FreeCAD) — the REAL FastMCP tool functions + real freecadcmd:
     Part A — correctness under concurrent calls
+    - worker_test_a_poll_waits_for_the_job : job_status holds until the job ends and
+      lets other calls through meanwhile.
     - worker_test_concurrent_calls_no_protocol_corruption : N threads hammering
       ping / new_document / mass_properties on the shared default worker never
       produce an id-mismatch, WorkerDied, or a crossed read.
@@ -401,6 +403,29 @@ def server_fake_test_reaper_spares_a_busy_workspace():
 
 
 # --- Part A -------------------------------------------------------------------
+
+def worker_test_a_poll_waits_for_the_job():
+    """One job_status answers when the job ends, and other calls run while it waits. An agent
+    has no clock: polls that answered at once cost it 40 to 60 turns a solve."""
+    _reset_pool()
+    try:
+        job = srv.async_demo_submit(duration_s=3.0, value=2.0)["job_id"]
+        assert srv.job_status(job, wait_s=0)["status"] == "running"
+        assert srv.job_result(job, wait_s=0.5)["status"] == "running"
+        got = {}
+        t0 = time.monotonic()
+        waiter = threading.Thread(target=lambda: got.update(srv.job_status(job), waited=time.monotonic() - t0))
+        waiter.start()
+        time.sleep(0.2)
+        t = time.monotonic()
+        srv.ping()
+        assert time.monotonic() - t < 1.0, "a call waited behind the poll"
+        waiter.join(20)
+        assert got["status"] == "done" and 1.0 < got["waited"] < 6.0, got
+        assert srv.job_result(job)["status"] == "done"
+    finally:
+        _reset_pool()
+
 
 def worker_test_concurrent_calls_no_protocol_corruption():
     """The regression for the shared-worker hazard: without serialization, two

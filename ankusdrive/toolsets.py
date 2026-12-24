@@ -146,7 +146,7 @@ BUNDLE_DEFAULT = ("core", "drawings", "fem")
 _ABOUT = """\
 FreeCAD and engineering solvers in one live session. Units: mm, N, MPa, kg, degrees C. Parts are
 handles: open_document or step_open, then list_objects; pick faces with query_faces. A *_submit
-tool returns a job_id: poll job_result. A result's `fidelity` says closed-form estimate or solve;
+tool returns a job_id: job_result waits for it. A result's `fidelity` says closed-form estimate or solve;
 `warnings` and `ok` matter. Unknown arguments are errors. solve_capabilities lists the solvers.
 
 Prefer these over writing your own script: each already meshes the part, binds loads to CAD
@@ -154,8 +154,8 @@ faces, reads the results back, and reports what it could not check.
 """
 _START = {
     "drawings": "Drawings: make_drawing_page, then drawing_gate.",
-    "fem": "Stress, heat, modes, buckling of a part: fem_new_analysis, fem_set_material, fem_add_constraint, "
-           "fem_mesh, fem_run, fem_results. Halve the mesh once before you trust a peak stress.",
+    "fem": "Stress, deflection, modes or buckling of a part: fem_solve, ONE call that meshes twice and says whether "
+           "the answer converged. Contact, plasticity, long solves: fem_new_analysis and the other fem_* tools.",
     "manufacturing": "Manufacturability of a part: moldability_check (draft, undercuts, walls), cnc_machinability_check, "
                      "dfm_check, dfa_check. Fits: tolerance_stackup.",
     "simulation": "Mechanisms with real inertias, joints, springs, contact: mechanism_simulate_submit. Flow: "

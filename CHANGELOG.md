@@ -72,6 +72,10 @@ evaluations now guard the result ([the audit](docs/SOLVER_AUDIT.md)). Some defau
 - `fem_add_constraint` refuses a value its kind ignores, a missing one, and a displacement
   that holds nothing. A moment on a `force` was dropped.
 - A part its supports do not hold fully solves with a warning: its displacement is drift.
+- `job_status` and `job_result` wait for the job, up to `wait_s` (45 s unless told
+  otherwise; 0 answers at once). An agent used to spend 40 to 60 calls on one solve.
+- A CalculiX deck with several materials is written in seconds. FreeCAD took 100 s for
+  60,000 nodes, and past 120 s the client gave up and the open document was lost.
 - `fem_mesh` called again replaces the mesh and keeps its refinements. It used to add a second one, which `fem_run`
   then refused.
 - `fem_cantilever_demo` moved from the `fem` toolset to `simulation`.

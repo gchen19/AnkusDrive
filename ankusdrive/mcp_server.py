@@ -3767,7 +3767,7 @@ def fem_mesh_refinement(
     Solve again afterwards. An error leaves the mesh as it was. Returns {handle, name, nodes, tets, char_length}.
     """
     return _call(
-        "fem_mesh_refinement",
+        "fem_mesh_refinement", _timeout=900.0,
         mesh=mesh, refs=refs, char_length=char_length, name=name,
     )
 
@@ -3803,7 +3803,7 @@ def fem_mesh(
         params["min_length"] = min_length
     if bonded is not None:
         params["bonded"] = bonded
-    return _call("fem_mesh", **params)
+    return _call("fem_mesh", _timeout=900.0, **params)
 
 
 def _fem_source(analysis: str | None, job_id: str | None) -> dict:
@@ -3846,7 +3846,7 @@ def fem_run_submit(analysis: str, workdir: str | None = None) -> dict:
     params = {"analysis": analysis}
     if workdir is not None:
         params["workdir"] = workdir
-    return _call("fem_run_submit", _timeout=120.0, **params)
+    return _call("fem_run_submit", _timeout=900.0, **params)
 
 
 @mcp.tool()
@@ -6172,30 +6172,47 @@ def async_demo_submit(duration_s: float = 0.5, value: float = 1.0) -> dict:
     return _call("async_demo_submit", duration_s=duration_s, value=value)
 
 
-@mcp.tool()
-def job_status(job_id: str) -> dict:
-    """Lightweight poll of any async job (from an *_submit tool). Returns {job_id,
-    kind, status: 'running'|'done'|'failed', elapsed_s, meta} (+ error when failed)
-    WITHOUT the result payload — cheap to call in a loop."""
-    return _call("job_status", job_id=job_id)
+# An agent has no clock: told "running", it asks again at once, and one solve cost it 40 to
+# 60 turns. So a poll waits. Under a minute, because some clients drop a call after 60 s.
+_JOB_WAIT_S = 45.0
+_JOB_WAIT_MAX_S = 110.0
+
+
+def _wait_for_job(method, wait_s, **params):
+    """Ask for a job until it has ended or `wait_s` is up. Every ask also runs what the job
+    has queued for the worker's main thread; other calls get their turn in between."""
+    end = time.monotonic() + min(max(float(wait_s), 0.0), _JOB_WAIT_MAX_S)
+    while True:
+        r = _call(method, **params)
+        left = end - time.monotonic()
+        if r.get("status") != "running" or left <= 0:
+            return r
+        time.sleep(min(0.3, left))
 
 
 @mcp.tool()
-def job_result(job_id: str, discard: bool = False) -> dict:
-    """Fetch an async job's outcome. Returns {job_id, kind, status, elapsed_s,
-    result (when done) | error (when failed)}; while running neither is set.
-    discard=True frees a terminal job (and its cache entry) once you have it."""
-    return _call("job_result", job_id=job_id, discard=discard)
+def job_status(job_id: str, wait_s: float = _JOB_WAIT_S) -> dict:
+    """Wait for a *_submit job, without its result: {job_id, kind, status: 'running'|'done'|
+    'failed', elapsed_s, meta, error?} when it ends or after wait_s (at most 110; 0 = now).
+    Other calls work meanwhile."""
+    return _wait_for_job("job_status", wait_s, job_id=job_id)
+
+
+@mcp.tool()
+def job_result(job_id: str, discard: bool = False, wait_s: float = _JOB_WAIT_S) -> dict:
+    """Wait for a job as job_status does and fetch its outcome: {job_id, kind, status,
+    elapsed_s, result | error}; while 'running', neither: call again. discard=True frees a
+    finished job and its cache entry."""
+    return _wait_for_job("job_result", wait_s, job_id=job_id, discard=discard)
 
 
 @mcp.tool()
 def job_list() -> dict:
     """List every async job this worker session. Returns {count, jobs:[{job_id,
     kind, status, elapsed_s}]} in submit order, plus main_thread_queue:{queued, ran,
-    failed, drains, pending} — the diagnostic for a shape optimization that looks
-    stuck. Those builds run on the worker's main thread, and that queue is drained
-    once per request: `pending` high with `drains` climbing means the work is slow;
-    `drains` flat means nothing is polling, so nothing is advancing."""
+    failed, drains, pending}, for a shape optimization that looks stuck: its builds run
+    between requests, so `pending` high with `drains` climbing means slow work, and
+    `drains` flat that nothing is polling."""
     return _call("job_list")
 
 

@@ -14869,16 +14869,23 @@ def _contact_faces_by_part(text, analysis, femmesh, elems):
     """Where two parts touch, FreeCAD lists both parts' elements in both contact surfaces.
     Keep in each the elements of the part its face was picked on."""
     from femtools.femutils import type_of_obj
+    mesh = next(o for o in analysis.Group if o.isDerivedFrom("Fem::FemMeshObject"))
+    parts, tets = mesh.Shape.Shape.Solids if getattr(mesh, "Shape", None) else [], None
     for c in analysis.Group:
         if type_of_obj(c) != "Fem::ConstraintContact":
             continue
+        if tets is None:
+            tets = _fem_elements_by_solid(mesh.Shape.Shape, elems, femmesh, parts) if parts else []
         picked = [(o, f) for o, subs in c.References for f in subs]
         for side, (obj, face) in zip(("DEP", "IND"), picked):
             shape = obj.Shape.getElement(face)
             solid = next((s for s in obj.Shape.Solids if any(f.isSame(shape) for f in s.Faces)), None)
             if solid is None:
                 continue
-            on = set(femmesh.getNodesBySolid(solid))
+            same = [k for k, s in enumerate(parts) if tets and s.CenterOfMass.distanceToPoint(
+                solid.CenterOfMass) < 1e-6 * s.BoundBox.DiagonalLength]
+            on = {n for i in tets[same[0]] for n in elems[i]} if len(same) == 1 else set(
+                femmesh.getNodesBySolid(solid))
             head, mark, rest = text.partition(f"*SURFACE, NAME={side}{c.Name}\n")
             block = re.match(r"(?:\d+,S\d\n)*", rest)[0]
             keep = [ln for ln in block.splitlines(True) if on.issuperset(elems[int(ln.split(",")[0])])]
@@ -14946,13 +14953,14 @@ def _fem_prepare(p):
             raise RuntimeError(
                 f"CalculiX binary ccx not usable (resolved to {fea.ccx_binary!r}); install "
                 "CalculiX or set its path in the FEM preferences — see setup_status")
-        fea.write_inp_file()
         loads_deck = None
-        if prestress and fea.inp_file_name:
-            with open(fea.inp_file_name, encoding="utf-8") as f:
-                loads_deck = f.read()
-            solver.AnalysisType = kind
+        with _fast_material_sets(fea.mesh):
             fea.write_inp_file()
+            if prestress and fea.inp_file_name:
+                with open(fea.inp_file_name, encoding="utf-8") as f:
+                    loads_deck = f.read()
+                solver.AnalysisType = kind
+                fea.write_inp_file()
     finally:
         solver.AnalysisType = kind
         solver.ThermoMechType = thermo      # a later run may have supports
@@ -15153,6 +15161,87 @@ def _fem_finish(state, run):
         "result_objects": n_results,
         "analysis": state["handle"],
     }
+
+
+def _fem_elements_by_solid(shape, table, femmesh, solids):
+    """The element ids of a tet mesh in each of `solids`, or None when it cannot tell.
+
+    FreeCAD measures every node's distance to every solid: 100 s for 60,000 nodes and two
+    materials, during which the client gave up and the open document was lost. Walk from tet
+    to tet instead, stopping at the faces two solids share, and ask one point in each piece."""
+    import numpy as np
+    ids = list(table)
+    corners = np.array([table[i][:4] for i in ids])
+    seen, shared = {}, []
+    for s in shape.Solids:
+        for f in s.Faces:
+            if any(f.isSame(g) for g in seen.get(f.hashCode(), [])):
+                shared.append(f)
+            seen.setdefault(f.hashCode(), []).append(f)
+    tris = np.sort(np.concatenate([corners[:, c] for c in ([0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3])]), axis=1)
+    border = np.zeros(len(tris), dtype=bool)
+    for f in shared:
+        border |= np.isin(tris, femmesh.getNodesByFace(f)).all(axis=1)
+    order = np.lexsort(tris.T[::-1])
+    a, b = order[:-1], order[1:]
+    pairs = (tris[a] == tris[b]).all(axis=1) & ~border[a]
+    near = [[] for _ in ids]
+    for i, j in zip(a[pairs] % len(ids), b[pairs] % len(ids)):
+        near[i].append(j)
+        near[j].append(i)
+    nodes = femmesh.Nodes
+    found, todo = [[] for _ in solids], set(range(len(ids)))
+    while todo:
+        piece, stack = [], [todo.pop()]
+        while stack:
+            i = stack.pop()
+            piece.append(i)
+            new = [j for j in near[i] if j in todo]
+            todo.difference_update(new)
+            stack += new
+        hits = [0] * len(solids)
+        for i in piece[::max(1, len(piece) // 25)]:
+            mid = sum((nodes[int(n)] for n in corners[i]), App.Vector()) * 0.25
+            for k, s in enumerate(solids):
+                hits[k] += s.isInside(mid, 1e-7, False)
+        if sum(h > 0 for h in hits) != 1:
+            return None
+        found[hits.index(max(hits))] += [ids[i] for i in piece]
+    return found if all(found) else None
+
+
+@contextlib.contextmanager
+def _fast_material_sets(mesh_obj):
+    """Let FreeCAD's deck writer sort elements into materials with _fem_elements_by_solid,
+    and its own way where that has no answer."""
+    from femmesh import meshtools
+    real = meshtools.get_femelement_sets
+    at_place = getattr(meshtools, "sub_shape_at_global_placement", None)      # FreeCAD 1.1
+    if at_place is None or getattr(mesh_obj, "Shape", None) is None:
+        yield
+        return
+
+    def sets(femmesh, table, objects, nodes_table=None):
+        refs = [[at_place(o, n) for o, subs in d["Object"].References for n in subs]
+                for d in objects]
+        solids = [s for shapes in refs for r in shapes for s in r.Solids]
+        found = None
+        if all(refs) and all(r.Solids for shapes in refs for r in shapes) and all(
+                len(n) in (4, 10) for n in table.values()):
+            found = _fem_elements_by_solid(mesh_obj.Shape.Shape, table, femmesh, solids)
+        if found is None or sum(map(len, found)) != len(table):
+            return real(femmesh, table, objects, nodes_table)
+        rest = iter(found)
+        for i, (d, shapes) in enumerate(zip(objects, refs)):
+            d["ShortName"] = meshtools.get_elset_short_name(d["Object"], i)
+            d["FEMElements"] = sorted(e for r in shapes for _s in r.Solids for e in next(rest))
+        return True
+
+    meshtools.get_femelement_sets = sets
+    try:
+        yield
+    finally:
+        meshtools.get_femelement_sets = real
 
 
 @contextlib.contextmanager
