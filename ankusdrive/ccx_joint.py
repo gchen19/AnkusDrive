@@ -487,7 +487,7 @@ def _replace_elements(text, swap):
 def _soften_contact(text, length):
     """Give contacts without a stiffness of their own one that suits a bolted joint: each acts as 1%
     more bolt length. With ccx's own, 50 E per mm, a joint that opens at its rim took 35 iterations
-    where this takes 20, for the same bolt force."""
+    where 5 E took 21, for the same bolt force."""
     stiff = max((float(data[0][0]) for key, _, data in _cards(text) if key == "ELASTIC"), default=0.0)
     slope = stiff * min(50.0, max(1.0, 100.0 / length))
     return re.sub(r"(\*SURFACE BEHAVIOR,\s*PRESSURE-OVERCLOSURE=LINEAR\n)\s*0(?:\.0*)?\s*\n",
