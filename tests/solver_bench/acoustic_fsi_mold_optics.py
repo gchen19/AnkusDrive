@@ -42,6 +42,17 @@ def ball_power(m):
     return {"power_w": r["radiated_power_w"]}
 
 
+def filleted_power(m):
+    b = shape(m, "box", w=200, d=100, h=40)
+    b = m.call("fillet_edges", handle=b, edges=list(range(1, 13)), radius=3)["handle"]
+    return {"power_w": solve(m, "acoustic_radiation_submit", problem="mesh_solve", freq_hz=60.0, model=b)["radiated_power_w"]}
+
+
+def nanometres(m):
+    return m.call("optics_solid_trace", model=shape(m, "box", w=5, d=5, h=5), glass="N-BK7", wavelength_um=550.0,
+                  rays=[{"origin": [2, 2, -5], "dir": [0, 0, 1]}])
+
+
 def ball_exact():
     x = 2 * math.pi * 1000.0 / C_AIR * 0.05
     return 1.204 * C_AIR / 2 * 4 * math.pi * 0.05 ** 2 * x * x / (1 + x * x)
@@ -97,6 +108,11 @@ WARP = {"dT_through_k": 10.0, "cte_per_k": 8e-5, "poisson": 0.35, "youngs_mpa": 
 
 def plate_warp(m):
     return {"warp_mm": solve(m, "molding_warpage_submit", body=shape(m, "box", w=100, d=60, h=2), **WARP)["gate"]["max_warp_mm"]}
+
+
+def rounded_plate_warp(m):
+    b = m.call("fillet_edges", handle=shape(m, "box", w=100, d=60, h=2), edges=list(range(1, 13)), radius=0.5)["handle"]
+    return {"warp_mm": solve(m, "molding_warpage_submit", body=b, **WARP)["gate"]["max_warp_mm"]}
 
 
 def disk_warp(m):
@@ -190,6 +206,9 @@ CASES = [
          cube_power, {"power_w": [12.71, "3%"]}, "a separate Burton-Miller boundary-element code, mesh-converged"),
     case("cad_ball_sound_power", "What sound power does a 100 mm ball radiate at 1 kHz, breathing at 1 m/s?",
          ball_power, {"power_w": [ball_exact(), "3%"]}, "pulsating sphere, rho c u^2/2 * S * x^2/(1+x^2)"),
+    case("filleted_box_sound_power", "What power does a 200 x 100 x 40 mm housing with 3 mm fillets radiate at 60 Hz, breathing at 1 m/s?",
+         filleted_power, {"power_w": [1.204 * C_AIR * (2 * math.pi * 60 / C_AIR * 0.0622387) ** 2 / (8 * math.pi), "3%"]},
+         "small source: rho c (k Q)^2 / 8 pi, Q the skin's area times its velocity"),
     case("room_oblique_mode", "Where is the (3,2) resonance of a 1.0 x 0.7 m cavity?",
          room_mode, {"f_hz": [C_AIR / 2 * math.hypot(3 / 1.0, 2 / 0.7), "0.5%"]}, "c/2 sqrt((m/a)^2 + (n/b)^2)", ["thermal_transient"]),
     case("room_first_mode", "Where is the first resonance of a 1.0 x 0.7 m cavity?",
@@ -205,6 +224,8 @@ CASES = [
          strip, {"tip_mm": [0.001 * 100 ** 4 * 12 / (8 * 70000 * 2 ** 3), "0.5%"]}, "q L^4 / 8 E I per unit width"),
     case("plate_warp", "How far does a 100 x 60 x 2 mm molding bow when one face freezes 10 K hotter?",
          plate_warp, {"warp_mm": [8e-5 * 10 / 2 * (100 ** 2 + 60 ** 2) / 8, "3%"]}, "free plate, w = kappa r^2/2 at the corners", ["warpage"]),
+    case("rounded_plate_warp", "How far does that plate bow with 0.5 mm radii on all its edges?",
+         rounded_plate_warp, {"warp_mm": [8e-5 * 10 / 2 * (100 ** 2 + 60 ** 2) / 8, "4%"]}, "free plate, w = kappa r^2/2 at the corners", ["warpage"]),
     case("disk_warp", "How far does an 80 mm disk 2 mm thick dish when one face freezes 10 K hotter?",
          disk_warp, {"warp_mm": [8e-5 * 10 / 2 * 40 ** 2 / 2, "3%"]}, "free plate, kappa R^2/2", ["warpage"]),
     case("ribbed_plate_warp", "How far does a 100 x 60 x 2 mm plate with three 10 mm ribs bow when its face freezes 10 K hotter?",
@@ -221,6 +242,8 @@ CASES = [
          lens_solid, {"turn_1mm": [lens_turn(1.0), "0.5%"], "turn_5mm": [lens_turn(5.0), "0.5%"]}, "Snell's law on the sphere's normal"),
     case("rays_beside_the_part", "Trace a ray that passes beside the light pipe.",
          missed, "refuse", "no ray meets the part: there is no result to report"),
+    case("wavelength_in_nanometres", "Trace a ray through N-BK7 at a wavelength_um of 550.",
+         nanometres, "refuse", "the glass is measured from 0.3 to 2.5 um; its formula gives a meaningless index beyond", ["optics"]),
     case("achromat_focus", "What are the focal length and back focus of an R 33.3 / -22.3 / -291.1 N-BAF10/N-SF10 doublet?",
          achromat, {"efl_mm": [50.104, "0.1%"], "bfl_mm": [43.382, "0.1%"]},
          "paraxial trace by hand with the maker's Sellmeier indices; the catalogue lens has f 50.0, back focus 43.4", ["optics"]),

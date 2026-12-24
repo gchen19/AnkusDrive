@@ -547,6 +547,33 @@ def parse_helmholtz_cavity(case_dir: str, scalars: str = "cav.dat") -> list | No
     return rows or None
 
 
+def _tet_points(x):
+    """(shape functions, their gradients, volume weight) of 10-node tetrahedra ``x`` (m x 10 x 3)
+    at each Gauss point of the cube folded onto the tet."""
+    import numpy as np
+    pairs = ((0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3))
+    dL = np.array([[-1.0, -1.0, -1.0], [1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0]])
+    g, w = np.polynomial.legendre.leggauss(4)
+    g, w = (g + 1) / 2, w / 2
+    for a, wa in zip(g, w):
+        for b, wb in zip(g, w):
+            for c, wc in zip(g, w):
+                r, s, t = a, b * (1 - a), c * (1 - a) * (1 - b)
+                L = np.array([1 - r - s - t, r, s, t])
+                N = np.concatenate([L * (2 * L - 1), [4 * L[i] * L[j] for i, j in pairs]])
+                dN = np.concatenate([(4 * L - 1)[:, None] * dL, [4 * (L[i] * dL[j] + L[j] * dL[i]) for i, j in pairs]])
+                J = np.einsum("nd,enx->edx", dN, x)
+                yield N, dN, J, np.linalg.det(J) * wa * wb * wc * (1 - a) ** 2 * (1 - b)
+
+
+def tet_volume(nodes, tets) -> float:
+    """Volume of a 10-node tetrahedral mesh; 0 when an element is folded over, which a solve
+    would not show."""
+    import numpy as np
+    dets = np.array([d for *_, d in _tet_points(np.asarray(nodes, float)[np.asarray(tets, int)])])
+    return 0.0 if dets.min() * dets.max() <= 0 else float(abs(dets.sum()))
+
+
 def body_modes(nodes, tets, c_m_s: float, n_modes: int, open_nodes=()) -> list:
     """Lowest acoustic eigenfrequencies (Hz) of an air volume with rigid walls, and p = 0 on
     ``open_nodes``: K p = (ω/c)² M p on 10-node tetrahedra, curved sides included. ``nodes``
@@ -556,24 +583,11 @@ def body_modes(nodes, tets, c_m_s: float, n_modes: int, open_nodes=()) -> list:
     from scipy.sparse import coo_matrix
     from scipy.sparse.linalg import eigsh
     nodes, tets = np.asarray(nodes, float), np.asarray(tets, int)
-    pairs = ((0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3))
-    x = nodes[tets]
-    g, w = np.polynomial.legendre.leggauss(4)
-    g, w = (g + 1) / 2, w / 2
     K, M = np.zeros((len(tets), 10, 10)), np.zeros((len(tets), 10, 10))
-    dL = np.array([[-1.0, -1.0, -1.0], [1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0]])
-    for a, wa in zip(g, w):                                   # Gauss points of the cube folded onto the tet
-        for b, wb in zip(g, w):
-            for c, wc in zip(g, w):
-                r, s, t = a, b * (1 - a), c * (1 - a) * (1 - b)
-                L = np.array([1 - r - s - t, r, s, t])
-                N = np.concatenate([L * (2 * L - 1), [4 * L[i] * L[j] for i, j in pairs]])
-                dN = np.concatenate([(4 * L - 1)[:, None] * dL, [4 * (L[i] * dL[j] + L[j] * dL[i]) for i, j in pairs]])
-                J = np.einsum("nd,enx->edx", dN, x)
-                det = np.abs(np.linalg.det(J)) * wa * wb * wc * (1 - a) ** 2 * (1 - b)
-                G = np.einsum("edx,nx->end", np.linalg.inv(J), dN)
-                K += np.einsum("end,emd,e->enm", G, G, det)
-                M += np.einsum("n,m,e->enm", N, N, det)
+    for N, dN, J, det in _tet_points(nodes[tets]):
+        G = np.einsum("edx,nx->end", np.linalg.inv(J), dN)
+        K += np.einsum("end,emd,e->enm", G, G, np.abs(det))
+        M += np.einsum("n,m,e->enm", N, N, np.abs(det))
     i, j = np.repeat(tets, 10, axis=1).ravel(), np.tile(tets, 10).ravel()
     n = len(nodes)
     keep = np.setdiff1d(np.unique(tets), np.asarray(list(open_nodes), int))

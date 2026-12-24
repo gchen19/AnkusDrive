@@ -4581,13 +4581,13 @@ def acoustic_fem_submit(
         params.update({"length_m": length_m, "kl": kl, "n_elements": n_elements})
     elif kind == "body":
         params["n_modes"] = n_modes
-        for k, v in (("body", body), ("open_faces", open_faces), ("char_length_mm", char_length_mm)):
-            if v is not None:
-                params[k] = v
     else:
         params.update({"lx_m": lx_m, "ly_m": ly_m, "nx": nx, "ny": ny,
                        "mode_nx": mode_nx, "mode_ny": mode_ny,
                        "span_pct": span_pct, "n_steps": n_steps})
+    for k, v in (("body", body), ("open_faces", open_faces), ("char_length_mm", char_length_mm)):
+        if v is not None:
+            params[k] = v
     return _call("acoustic_fem_submit", **params)
 
 
@@ -5629,12 +5629,13 @@ def optics_lens_optimize(
 
     `surfaces`, `epd`, `wavelengths_um`, `field_angles_deg`: as in optics_lens_design; the
     image stays at the paraxial focus. `variables`: [{type: 'radius'|'thickness'|'conic',
-    surface: 1-based, min?, max?}]. `targets`: [{operand: 'f2' (EFL, mm)|'bfl'|'fno'|
-    'rms_spot_size' (mm)|an optiland operand with its arguments, target, weight?}].
+    surface: 1-based, min?, max? (a radius keeps their sign)}]. `targets`: [{operand: 'f2'
+    (EFL, mm)|'bfl'|'fno'|'rms_spot_size' (mm)|an optiland operand with its arguments,
+    target, weight?}].
 
     Returns {ok, converged, n_fev, before:{efl_mm, rss}, after:{efl_mm, rss}, targets:
     [{operand, target, value}], surfaces: [optimized]}; ok is false, with a reason, when a
-    target other than the spot is missed by more than 1 %."""
+    target is missed by over 1 % (spot target 0: as small as it gets)."""
     params: dict = {"surfaces": surfaces, "variables": variables, "targets": targets,
                     "maxiter": maxiter}
     for k, v in (("epd", epd), ("wavelengths_um", wavelengths_um),
@@ -5657,7 +5658,8 @@ def optics_solid_trace(
     """Trace rays through a real solid in air (light pipe, prism, lens): Snell and
     total internal reflection at every face, no split or scattered rays.
 
-    Geometry: a `model` handle (traced on its exact faces) or an `stl_path`.
+    Geometry: a `model` handle (exact faces) or an `stl_path` (facets under 30 deg
+    apart are taken as one curved surface).
     Material: `n_refractive`, or a catalogue `glass` ('N-BK7') at `wavelength_um`.
     `rays`: [{origin:[x,y,z], dir:[l,m,n]}] in the model's coordinates (mm); an
     origin may lie inside the part.

@@ -22,6 +22,7 @@ build shows up as an EFL deviation, not a silent number.
 """
 from __future__ import annotations
 
+import functools
 import math
 
 
@@ -55,6 +56,26 @@ _SURFACE_KEYS = {"radius", "thickness", "material", "stop", "conic"}
 _SYSTEM_KEYS = {"surfaces", "epd", "fno", "wavelengths_um", "field_angles_deg", "image_solve"}
 
 
+@functools.lru_cache(maxsize=64)
+def _glass_range(glass: str):
+    """(shortest, longest) wavelength in um the catalogue measured this glass at."""
+    from optiland.materials import Material
+    try:
+        data = Material(glass).material_data
+    except (ValueError, KeyError) as e:
+        raise ValueError(f"glass {glass!r} is not in optiland's catalogue: {e}") from None
+    return float(data.get("min_wavelength") or 0.0), float(data.get("max_wavelength") or math.inf)
+
+
+def _check_glass(glass: str, wavelengths_um) -> None:
+    """optiland extrapolates: 550 (nm meant) gives N-BK7 an index of 1.81."""
+    low, high = _glass_range(glass)
+    for wl in wavelengths_um:
+        if not low <= float(wl) <= high:
+            raise ValueError(f"no index on file for {glass} at {float(wl):g} um, only {low:g} to {high:g} um "
+                             "(wavelengths are in micrometres)")
+
+
 def _build(system: dict):
     """Construct an optiland ``Optic`` from a system dict. Imported lazily so the
     module stays import-cheap and degrades only at call time."""
@@ -85,6 +106,8 @@ def _build(system: dict):
         material = s.get("material", "air")
         if isinstance(material, (int, float)):
             material = IdealMaterial(n=float(material))
+        elif str(material).lower() not in ("air", "mirror"):
+            _check_glass(material, wls)
         lens.add_surface(index=i, radius=radius, thickness=float(s.get("thickness", 0.0)),
                          material=material, is_stop=bool(s.get("stop", False)),
                          conic=float(s.get("conic", 0.0)))
@@ -165,7 +188,7 @@ def analyze(system: dict, want_spot: bool = True) -> dict:
             and surfaces[1].get("material", "air") == "air"):
         n = float(lens.n(wls[0])[1])
         oracle = thick_lens_efl(n, float(surfaces[0].get("radius", math.inf)),
-                                float(surfaces[1].get("radius", math.inf)), float(surfaces[0]["thickness"]))
+                                float(surfaces[1].get("radius", math.inf)), float(surfaces[0].get("thickness", 0.0)))
         if math.isfinite(oracle):
             out["oracle_efl_mm"] = round(oracle, 6)
             out["oracle_dev_pct"] = round(100.0 * (efl - oracle) / oracle, 6)
@@ -175,13 +198,15 @@ def analyze(system: dict, want_spot: bool = True) -> dict:
 def optimize(system: dict, variables: list, targets: list,
              maxiter: int = 200) -> dict:
     """Least-squares optimization of a sequential system. ``variables`` is a list of
-    {type:'radius'|'thickness'|'conic', surface:<1-based int>, min?, max?}; ``targets`` a list
+    {type:'radius'|'thickness'|'conic', surface:<1-based int>, min?, max?} (a radius keeps
+    the sign of its limits); ``targets`` a list
     of {operand, target, weight?}: 'f2' (or 'efl'), 'bfl', 'fno', 'rms_spot_size' (mm, every
     field and wavelength), or another optiland operand with its own arguments. Every trial
     rebuilds the system, so image_solve keeps it in focus.
 
     Returns {ok, converged, n_fev, before, after, targets (value reached), surfaces}; ok is
-    false when a target other than the spot is missed by more than 1 %."""
+    false when a target is missed by more than 1 % (a spot may be smaller than its target,
+    and a spot target of 0 only means as small as it gets)."""
     import numpy as np
     from optiland.optimization.operand.operand import operand_registry
     from scipy.optimize import least_squares
@@ -195,8 +220,14 @@ def optimize(system: dict, variables: list, targets: list,
         if name not in known and name != "rms_spot_size" and operand_registry.get(name) is None:
             raise ValueError(f"unknown operand {name!r}: use f2, bfl, fno, rms_spot_size or an optiland operand")
 
+    for t, name in zip(targets, names, strict=True):
+        if "target" not in t and name != "rms_spot_size":
+            raise ValueError(f"target {name!r} has no 'target' value")
+
     x0, lo, hi = [], [], []
     for v in variables:
+        if unknown := set(v) - {"type", "surface", "min", "max"}:
+            raise ValueError(f"variable: unknown key(s) {sorted(unknown)}; known: type, surface, min, max")
         kind, i = v.get("type", "radius"), int(v["surface"])
         if kind not in ("radius", "thickness", "conic"):
             raise ValueError(f"unknown variable type {kind!r}: use radius, thickness or conic")
@@ -206,10 +237,16 @@ def optimize(system: dict, variables: list, targets: list,
             raise ValueError("the last thickness is set by image_solve; pass image_solve=false to vary it")
         s, low, high = surfaces[i - 1], v.get("min"), v.get("max")
         if kind == "radius":                             # curvature passes smoothly through flat
-            if low is not None or high is not None:
-                raise ValueError("min and max apply to thickness and conic, not radius")
+            ends = [float(q) for q in (low, high) if q is not None]
+            if ends and min(ends) * max(ends) <= 0:
+                raise ValueError(f"variable surface {i}: a radius range cannot reach or cross 0")
+            if ends and ends[0] < 0:
+                low, high = (-np.inf if high is None else 100.0 / high), (0.0 if low is None else 100.0 / low)
+            elif ends:
+                low, high = (0.0 if high is None else 100.0 / high), (np.inf if low is None else 100.0 / low)
+            else:
+                low, high = -np.inf, np.inf
             x0.append(100.0 / float(s.get("radius", math.inf)))
-            low, high = -np.inf, np.inf
         elif kind == "thickness":
             x0.append(float(s.get("thickness", 0.0)) / 10.0)
             low, high = (0.0 if low is None else low / 10.0), (np.inf if high is None else high / 10.0)
@@ -265,8 +302,8 @@ def optimize(system: dict, variables: list, targets: list,
     reached = [{"operand": name, "target": float(t.get("target", 0.0)),
                 "value": round(value(t, name, lens, wls, fields), 6)}
                for t, name in zip(targets, names, strict=True)]
-    missed = [r for r in reached if r["operand"] != "rms_spot_size"
-              and abs(r["value"] - r["target"]) > 0.01 * max(abs(r["target"]), 1e-3)]
+    missed = [r for r in reached if (0 < 1.01 * r["target"] < r["value"] if r["operand"] == "rms_spot_size"
+                                     else abs(r["value"] - r["target"]) > 0.01 * max(abs(r["target"]), 1e-3))]
     out = {
         "ok": not missed,
         "backend": "optiland",
@@ -289,10 +326,8 @@ def optimize(system: dict, variables: list, targets: list,
 def glass_index(glass: str, wavelength_um: float) -> float:
     """Refractive index of a catalogue glass at one wavelength."""
     from optiland.materials import Material
-    try:
-        return float(Material(glass).n(wavelength_um).item())
-    except (ValueError, KeyError) as e:
-        raise ValueError(f"glass {glass!r} is not in optiland's catalogue: {e}") from None
+    _check_glass(glass, [wavelength_um])
+    return float(Material(glass).n(wavelength_um).item())
 
 
 def rayoptics_flat_trace(n1, n2, angles_deg) -> dict:
