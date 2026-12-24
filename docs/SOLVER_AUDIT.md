@@ -64,7 +64,7 @@ AnkusDrive now runs the equation solver on one thread.
 | Mechanisms | **Replaced** PyBullet with MuJoCo | Closed loops, CAD inertia, springs, stops, friction, gears, contact, reactions; gates on loop closure, energy and time step | No flexible links. A planet gear on a moving carrier needs a workaround. The force of hitting a stop depends on the time step |
 | Impact | Own elastic solver first, CalculiX for plastic | Seconds instead of minutes; follows the part until it leaves the floor | Thin plates landing flat: contact time 23 to 55 % long (it warns). No fracture, no crash |
 | Manufacturability | Own geometry checks | One ray caster for walls, undercuts and tool reach; rules per process; additive screen; flat patterns keep their holes | Works face by face. No feature recognition, tool, fastener or service access, casting depth, or toolpath time |
-| Structural | Keep CalculiX | `fem_solve`, a study in one call with its convergence; buckling, thermal stress, prestress, contact, several bodies, reactions, principal stress | Bolt preload, tie, springs, bearing loads; harmonic sweep of a CAD part; angled composite plies |
+| Structural | Keep CalculiX | `fem_solve`, a study in one call with its convergence; buckling, thermal stress, prestress, contact, several bodies, reactions, principal stress. Since then bolt preload, pin loads on holes, springs and ties, in static and modal runs | A bolted joint takes minutes with friction, needs the bolt modelled as a solid, and cannot go into a buckling run; harmonic sweep of a CAD part; angled composite plies |
 | CFD | Keep OpenFOAM | Pressure between openings, mesh inside the pipe, regime checks, several outlets | Wing lift and drag, unsteady flow, rotating parts, heat transfer through a CAD body |
 | Heat and EM | Keep Elmer and openEMS | One tool for heat, current and electrostatics on CAD solids; radiation between faces | Magnetostatics with saturation, force, torque; properties that vary with temperature |
 | Optimisation | Keep | Never returns a design that breaks a limit; discrete variables; real parts in topology | The search can stop 1.5 to 4 % short of the best when a limit is active |
@@ -135,7 +135,8 @@ How far to trust it:
 
 ## What to do next
 
-1. **Structural:** bolt preload, bearing loads and springs. They come up in most real assemblies.
+1. **Structural:** harmonic sweep of a CAD part, and bolts as beams, so that a flange with many of
+   them solves in seconds. Bolt preload, bearing loads, springs and ties are done.
 2. **Mechanisms:** Exudyn for flexible links, beside MuJoCo.
 3. **Manufacturability:** tool, fastener and service access. Try quiddity for the features first.
 4. **EM:** NGSolve for resonances and for magnetostatics with saturation and force.
