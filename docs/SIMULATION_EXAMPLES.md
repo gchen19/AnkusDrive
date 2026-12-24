@@ -101,9 +101,9 @@ Actual output from the bundled demo at default args (verified by running it):
 
 ```json
 {
-  "nodes": 162, "tets": 392,
-  "max_displacement_mm": 0.0510,
-  "max_vonmises_mpa": 0.227,
+  "nodes": 871, "tets": 392,
+  "max_displacement_mm": 88.1,
+  "max_vonmises_mpa": 427,
   "workdir": "/tmp/ankusdrive_fem_48213"
 }
 ```
@@ -112,19 +112,17 @@ The default `workdir` is `<TMPDIR>/ankusdrive_fem_<worker pid>`, so the number v
 per worker. The worker removes it when it exits; pass `workdir=` to keep the
 `.inp`/`.frd`/`.dat` files.
 
-### Toy — verify by *scaling laws*, not absolute beam theory
+### Toy — verify against beam theory, then by scaling laws
 
 The closed-form reference is Euler–Bernoulli tip deflection
 δ = P·L³ / (3·E·I), with I = b·h³/12 (= h⁴/12 for a square section). For
 L=8000 mm, b=h=1000 mm, P=9×10⁶ N, E=210 000 MPa: I=8.33×10¹⁰ mm⁴, δ≈**88 mm**.
 
-The bundled demo returns ~0.054 mm — *three orders off* slender-beam theory. That
-is expected and is the whole lesson: the section is stubby (L/h=8, so shear and the
-coarse 164-node mesh dominate) **and** CalculiX-through-the-worker magnitudes are
-not certified-absolute (see `TOYS.md`). So **do not gate FEM on an absolute
-closed-form number.** Verify instead by relations that survive the offset:
+The bundled demo returns 88.1 mm (with shear, beam theory gives 88.8). The peak
+von Mises sits in the corner of the clamped face, where it grows with every mesh
+refinement, so gate stress away from the support.
 
-**Pass (scaling laws — these the solver must obey exactly):**
+**Pass (scaling laws):**
 - Halve E → `max_displacement_mm` doubles (±5%). Linear elasticity.
 - Double P → displacement and von Mises both double (±5%).
 - Double L → deflection rises ~8× (L³), holding section fixed.

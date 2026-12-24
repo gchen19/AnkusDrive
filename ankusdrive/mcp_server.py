@@ -3525,7 +3525,7 @@ def fem_set_material(
 
     material: at least {"Name": "Steel-Generic", "YoungsModulus": "210000 MPa",
     "PoissonRatio": "0.30", "Density": "7900 kg/m^3"}, or a whole material_get card. Values
-    carry their unit. A thermal run also needs "ThermalConductivity" ('167 W/m/K'),
+    carry their unit. Calling again for the same solids replaces it. A thermal run also needs "ThermalConductivity" ('167 W/m/K'),
     "SpecificHeat" ('896 J/kg/K') and "ThermalExpansionCoefficient" ('23.6e-6 1/K')."""
     params = {"analysis": analysis, "body": body, "material": material, "name": name}
     if solids is not None:
@@ -3658,7 +3658,7 @@ def contact_setup(
     the Coulomb coefficient (0 = frictionless); `slope` the penalty contact stiffness
     in MPa/mm (default: CalculiX's own, stiff; try 1e5 if the solve does not converge).
 
-    Run fem_run + fem_results after.
+    Static runs only: then fem_run + fem_results.
     Returns {contacts:[handles], n_pairs, friction, nonlinear}."""
     params = {"analysis": analysis, "face_pairs": face_pairs, "friction": friction,
               "nonlinear": nonlinear, "name": name}

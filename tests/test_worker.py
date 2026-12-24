@@ -1287,7 +1287,9 @@ def test_fem_cantilever():
         r = w.call("fem_cantilever_demo", _timeout=180.0, mesh_size=500.0)
         elapsed = time.time() - t0
         assert r["nodes"] > 0 and r["tets"] > 0, f"empty mesh: {r}"
-        assert r["max_displacement_mm"] > 0
+        # F L^3 / 3EI plus shear, for 9 kN on 8 x 1 x 1 m of steel
+        want = 9000.0 * 8000.0 ** 3 / (3 * 210000.0 * 1000.0 ** 4 / 12) + 9000.0 * 8000.0 * 1.2 * 2.6 / 210000.0 / 1e6
+        assert abs(r["max_displacement_mm"] / want - 1) < 0.02, (r["max_displacement_mm"], want)
         assert r["max_vonmises_mpa"] > 0
         print(
             f"    FEM: nodes={r['nodes']} tets={r['tets']} "

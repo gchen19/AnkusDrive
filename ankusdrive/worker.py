@@ -14261,6 +14261,9 @@ def _h_fem_set_solver(p):
 # material_get's names for what FreeCAD's solid card calls something else
 _CARD_KEYS = {"name": "Name", "thermal_conductivity": "ThermalConductivity",
               "cte": "ThermalExpansionCoefficient", "specific_heat": "SpecificHeat"}
+# the ones CalculiX is given; anything else on a card is carried along unread
+_CARD_WITH_UNIT = {"YoungsModulus", "Density", "ThermalConductivity", "ThermalExpansionCoefficient",
+                   "ThermalExpansionReferenceTemperature", "SpecificHeat"}
 
 
 @handler("fem_set_material")
@@ -14283,15 +14286,21 @@ def _h_fem_set_material(p):
     for k, v in spec.items():
         k = _CARD_KEYS.get(k, k)
         try:
-            bare = k not in ("PoissonRatio", "Name") and float(v) is not None
+            bare = k in _CARD_WITH_UNIT and float(v) is not None
         except (TypeError, ValueError):
             bare = False
         if bare:
             raise ValueError(f"material {k} needs a unit, for example '210000 MPa' (got {v!r})")
         mat[k] = str(v)
-    mat_obj = ObjectsFem.makeMaterialSolid(doc, p.get("name", "Material"))
-    mat_obj.Material = {**mat_obj.Material, **mat}
-    mat_obj.References = [(body_obj, tuple(f"Solid{i}" for i in solids))]
+    # called again for the same solids, it replaces: ccx would read both and use one
+    from femtools.femutils import type_of_obj
+    on = [(body_obj, tuple(f"Solid{i}" for i in solids))]
+    mat_obj = next((o for o in analysis.Group if type_of_obj(o) == "Fem::MaterialCommon"
+                    and [(b, tuple(subs)) for b, subs in o.References] == on), None)
+    if mat_obj is None:
+        mat_obj = ObjectsFem.makeMaterialSolid(doc, p.get("name", "Material"))
+    mat_obj.Material = mat
+    mat_obj.References = on
     analysis.addObject(mat_obj)
     doc.recompute()
     h = _register("material", mat_obj)
@@ -14796,11 +14805,15 @@ def _fem_prepare(p):
     kind = solver.AnalysisType
     if thermal and kind == "static":
         kind = solver.AnalysisType = "thermomech"
+    elif kind in ("frequency", "buckling") and any(
+            type_of_obj(o) == "Fem::ConstraintContact" for o in analysis.Group):
+        # ccx's eigen steps drop the friction: pressed blocks slid apart at 0 Hz
+        raise RuntimeError(f"a {kind} analysis cannot carry contact: use a separate analysis with "
+                           "the parts bonded, fem_mesh(body=[...], bonded=true)")
     elif thermal and kind in ("frequency", "buckling"):
         raise RuntimeError(f"a {kind} analysis cannot carry the thermal constraints {thermal}: "
                            "use a separate analysis without them")
-    if kind == "thermomech" and not supports and not loads:
-        solver.ThermoMechType = "pure heat transfer"   # nothing holds the part: heat only
+    thermo = solver.ThermoMechType
     if solver.MaterialNonlinearity in ("linear", False) and any(
             type_of_obj(o) == "Fem::MaterialMechanicalNonlinear" for o in analysis.Group):
         raise RuntimeError("the analysis has a yield curve but its solver is linear: call "
@@ -14813,6 +14826,8 @@ def _fem_prepare(p):
     try:
         if prestress:
             solver.AnalysisType = "static"
+        if kind == "thermomech" and not supports and not loads:
+            solver.ThermoMechType = "pure heat transfer"   # nothing holds the part: heat only
         fea.update_objects()
         fea.setup_working_dir(workdir)
         prereq = fea.check_prerequisites()
@@ -14832,6 +14847,7 @@ def _fem_prepare(p):
             fea.write_inp_file()
     finally:
         solver.AnalysisType = kind
+        solver.ThermoMechType = thermo      # a later run may have supports
     if not fea.inp_file_name:
         raise RuntimeError("CalculiX input file was not written")
     _fem_edit_deck(fea, analysis, kind, loads_deck, supports)
@@ -14891,6 +14907,8 @@ def _fem_edit_deck(fea, analysis, kind, loads_deck, supports):
     """What FreeCAD's writer cannot write, put into the deck it wrote."""
     with open(fea.inp_file_name, encoding="utf-8") as f:
         text = f.read()
+    if loads_deck:
+        text = _ccx_deck.prestressed_modal(text, loads_deck)
     if "*CONTACT PAIR" in text:
         text = _contact_faces_by_part(text, analysis, fea.mesh.FemMesh, _ccx_deck.read(text)["elems"])
         shared = _ccx_deck.shared_contact_nodes(_ccx_deck.read(text))
@@ -14898,9 +14916,7 @@ def _fem_edit_deck(fea, analysis, kind, loads_deck, supports):
             raise RuntimeError(
                 f"the faces of {sorted(shared)} share mesh nodes, so they are bonded and contact "
                 "cannot act. Mesh again with fem_mesh(bonded=false)")
-    if loads_deck:
-        text = _ccx_deck.prestressed_modal(text, loads_deck)
-    elif kind in ("static", "thermomech"):
+    if kind in ("static", "thermomech"):
         text = _ccx_deck.print_forces(text, list(supports))
     with open(fea.inp_file_name, "w", encoding="utf-8") as f:
         f.write(text)
@@ -16153,6 +16169,7 @@ def _h_fem_cantilever(p):
     mesh = ObjectsFem.makeMeshGmsh(doc, "Mesh")
     mesh.Shape = box
     mesh.CharacteristicLengthMax = float(p.get("mesh_size", 500.0))
+    mesh.ElementOrder = "2nd"
     doc.recompute()
     analysis.addObject(mesh)
     _create_fem_mesh(mesh)

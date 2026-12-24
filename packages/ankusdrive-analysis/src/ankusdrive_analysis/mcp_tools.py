@@ -68,7 +68,8 @@ def bolted_joint_check(
     bolt_stress_mpa, preload_pct_proof, bolt_stress_with_load_mpa,
     tightening_stress_mpa, separation_load_n, separation_margin, pass, governing}.
     `preload_target_pct` is the preload aimed for, as a fraction of proof (0.75 default;
-    0.65 for a reused bolt, 0.90 for a permanent joint): under 0.7 of it fails."""
+    0.65 for a reused bolt, 0.90 for a permanent joint): under 0.7 of it fails, and so does
+    torque_nm whose torsion adds up past proof, which 0.90 reaches at K = 0.2."""
     params = {"k_factor": k_factor, "external_load_n": external_load_n,
               "joint_stiffness_ratio": joint_stiffness_ratio, "material": material,
               "preload_target_pct": preload_target_pct}
