@@ -14,9 +14,9 @@ written the repair.
    written for, with the arguments that make it converge. None called a simulation tool over
    MCP, and a missing solver counted as a pass.
 3. **A strong agent with a shell and the solvers does not need AnkusDrive for these tasks.** It
-   passed all 18 panel tasks without it, and never called it when it was there. See
-   [the panel](#the-agent-panel). The tools earn their place where there is no shell, where an
-   answer needs a check on it, and where the solver is hard to drive.
+   passed all 18 panel tasks without it, for less money, and mostly ignored it when it was
+   there. The tools earn their place where there is no shell. There they were slow to use, and
+   are now 40 % cheaper with 60 % fewer tokens. See [the panel](#the-agent-panel).
 
 The 145 questions were chosen from what the audit found, so 32 of 145 is not the share of all
 answers that were right. It is a list of faults that existed, most of them in ordinary use.
@@ -64,7 +64,7 @@ AnkusDrive now runs the equation solver on one thread.
 | Mechanisms | **Replaced** PyBullet with MuJoCo | Closed loops, CAD inertia, springs, stops, friction, gears, contact, reactions; gates on loop closure, energy and time step | No flexible links. A planet gear on a moving carrier needs a workaround. The force of hitting a stop depends on the time step |
 | Impact | Own elastic solver first, CalculiX for plastic | Seconds instead of minutes; follows the part until it leaves the floor | Thin plates landing flat: contact time 23 to 55 % long (it warns). No fracture, no crash |
 | Manufacturability | Own geometry checks | One ray caster for walls, undercuts and tool reach; rules per process; additive screen; flat patterns keep their holes | Works face by face. No feature recognition, tool, fastener or service access, casting depth, or toolpath time |
-| Structural | Keep CalculiX | Buckling, thermal stress, prestress, contact, several bodies, reactions, principal stress | Bolt preload, tie, springs, bearing loads; harmonic sweep of a CAD part; angled composite plies |
+| Structural | Keep CalculiX | `fem_solve`, a study in one call with its convergence; buckling, thermal stress, prestress, contact, several bodies, reactions, principal stress | Bolt preload, tie, springs, bearing loads; harmonic sweep of a CAD part; angled composite plies |
 | CFD | Keep OpenFOAM | Pressure between openings, mesh inside the pipe, regime checks, several outlets | Wing lift and drag, unsteady flow, rotating parts, heat transfer through a CAD body |
 | Heat and EM | Keep Elmer and openEMS | One tool for heat, current and electrostatics on CAD solids; radiation between faces | Magnetostatics with saturation, force, torque; properties that vary with temperature |
 | Optimisation | Keep | Never returns a design that breaks a limit; discrete variables; real parts in topology | The search can stop 1.5 to 4 % short of the best when a limit is active |
@@ -96,4 +96,46 @@ Two licence notes: PyPI lists gmsh 5 as AGPL-3, and CoolProp as MIT.
 
 ## The agent panel
 
-PANEL
+18 engineering tasks, the same strong agent, three sets of hands, graded pass or fail
+([how](../tests/solver_panel/README.md)). One trial per task.
+
+| Hands | Version | Passed | Mean cost | Turns | Tokens | Called AnkusDrive |
+|---|---|---|---|---|---|---|
+| Solvers and a shell | | 18/18 | $0.14 | 5 | 50k | |
+| Those plus AnkusDrive | 0.7.0 | 18/18 | $0.18 | 5 | 74k | 0/18 |
+| Those plus AnkusDrive | now | 18/18 | $0.18 | 6 | 82k | 3/18 |
+| AnkusDrive only, no shell | 0.7.0 | 18/18 | $0.51 | 37 | 497k | 13/18 |
+| AnkusDrive only, no shell | now | 18/18 | $0.31 | 15 | 191k | 17/18 |
+
+What it says:
+
+- **With a shell, the agent writes its own script.** It is quick, right, and cheaper than the tools.
+  Having AnkusDrive's tools listed adds about 30 % to its bill.
+- **Without a shell, every task still gets done.** That is the case for the tools: a chat client has
+  no other way to run a solver on a part.
+- **Right answers did not make the tools cheaper.** A run after the solver repairs, before the three
+  changes below, cost $0.49 and 40 turns. Reading its transcripts showed where the turns went.
+
+| Where the turns went | Change |
+|---|---|
+| Asking "is it done yet": 40 to 60 calls for one solve. The agent rendered pictures to pass the time, and one killed the session | `job_status` and `job_result` wait for the job |
+| Building the same study again to check convergence, ten or more calls each time | `fem_solve`, and `fem_mesh` replaces the mesh |
+| A model with two materials took over 120 s to write, and the session died with the document in it | FreeCAD's search replaced: 105 s became 2.4 s |
+
+How far to trust it:
+
+- One trial per task shows cost and behaviour, not a small difference in pass rate. All arms passing
+  means the tasks are too easy to separate them on correctness.
+- Those three changes were made after reading transcripts of these tasks. The saving on tasks nobody has
+  read may be smaller.
+- The run before the changes had one failure in 36: with a shell, the agent stopped while its own
+  solve was still running and wrote no answer. AnkusDrive was not involved.
+- The runs cost about $40 of model use in all.
+
+## What to do next
+
+1. **Structural:** bolt preload, bearing loads and springs. They come up in most real assemblies.
+2. **Mechanisms:** Exudyn for flexible links, beside MuJoCo.
+3. **Manufacturability:** tool, fastener and service access. Try quiddity for the features first.
+4. **EM:** NGSolve for resonances and for magnetostatics with saturation and force.
+5. **Panel:** harder tasks, more trials, and a weaker model, which may gain more from checked tools.

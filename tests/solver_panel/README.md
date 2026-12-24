@@ -48,3 +48,5 @@ land in `results/solver_panel/NAME/` (gitignored).
 - A task every arm passes still says something: at what cost, and whether the agent used the tool.
 - The second table says which solvers ran. An answer without one was derived by hand, which is often
   right and is never the tool's credit.
+
+The first runs, and what they changed: [the audit](../../docs/SOLVER_AUDIT.md#the-agent-panel).

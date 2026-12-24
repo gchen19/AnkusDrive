@@ -279,7 +279,7 @@ def load_results(name):
 SOLVERS = {"CalculiX": r"\bccx\b", "Elmer": r"ElmerSolver", "OpenFOAM": r"(simple|pimple|ico|piso|buoyant\w*)Foam|chtMultiRegion|openfoam2512",
            "MuJoCo": r"import mujoco|mj_step", "openEMS": r"openEMS", "YADE": r"\byade\b",
            "FreeCAD": r"freecadcmd", "scipy": r"scipy\.(sparse|integrate|optimize|linalg)|eigsh|spsolve"}
-NOT_SOLVING = re.compile(r"(add|boolean|bounding|check|delete|describe|export|face|fillet|import|job|list|mass|measure|new|open|render|run_script|"
+NOT_SOLVING = re.compile(r"(add|boolean|bounding|check|contact|delete|describe|export|face|fillet|get|import|job|list|mass|measure|new|open|query|render|resolve|restart|run_script|"
                          r"save|section|set|solve_cap|transform|undo)_|solve_capabilities|bounding_box|fem_(new|set|add|mesh|\w*result)")
 
 
@@ -323,7 +323,7 @@ def cmd_report(opts):
                   f"{ab.mean([r['turns'] for r in ok]):.0f} | {ab.mean([r['wall_s'] for r in ok]):.0f} s | {used} | "
                   f"{sum(r['stop'] != 'done' for r in ok)} |")
         used = {a: [effort(r) for r in rs if r["arm"] == a] for a in arms}
-        print("\n| Arm | Tokens read and written, mean | Runs that ran a solver | What was run, in how many runs |\n|---|---|---|---|")
+        print("\n| Arm | Tokens read and written, mean | Runs that ran a solver or an analysis tool | What was run, in how many runs |\n|---|---|---|---|")
         for a, es in used.items():
             tally = Counter(x for e in es for x in e["ran"])
             print(f"| {a} | {ab.mean([e['tokens'] for e in es]) / 1000:.0f}k | {sum(bool(e['ran']) for e in es)}/{len(es)} | "
