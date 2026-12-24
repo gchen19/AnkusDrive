@@ -29,6 +29,7 @@ YADE in this process.
 Run:  python3 tests/test_granular.py   (host-side subprocess mgmt is stdlib)
 """
 import json
+import math
 import os
 import subprocess
 import sys
@@ -122,6 +123,30 @@ def test_pack_band_gate():
     assert not loose_bulk["in_band"] and loose_bulk["gated_fraction"] == 0.55, loose_bulk
     print(f"    pack gate: bulk 0.602 in {band} (whole-bed 0.502 would fail); "
           f"no bulk → whole-bed fallback")
+
+
+def test_bulk_fraction_measures_volume_not_centres():
+    """A simple cubic lattice fills pi/6 = 0.5236 of any region, FCC pi/sqrt(18) = 0.7405.
+    The inset leaves whole lattice cells, or an ordered bed would show its partial layers."""
+    r, n = 0.004, 14
+    sc = [[(i - (n - 1) / 2) * 2 * r, (j - (n - 1) / 2) * 2 * r, r + 2 * r * k, r]
+          for i in range(n) for j in range(n) for k in range(n)]
+    got = g.bulk_fraction(sc, [2 * r * n] * 2, inset_radii=3)
+    assert abs(got - math.pi / 6) < 0.003, got
+    a = 2 * math.sqrt(2) * r
+    fcc = [[(i + u) * a - 5 * a, (j + v) * a - 5 * a, r + (k + w) * a, r]
+           for i in range(10) for j in range(10) for k in range(10)
+           for u, v, w in ((0, 0, 0), (.5, .5, 0), (.5, 0, .5), (0, .5, .5))]
+    got = g.bulk_fraction(fcc, [10 * a, 10 * a], inset_radii=a / r)
+    assert abs(got - math.pi / math.sqrt(18)) < 0.012, got
+    assert g.bulk_fraction(sc[:50], [2 * r * n] * 2) is None     # no middle to measure
+
+
+def test_poured_band_follows_friction():
+    smooth, rough = (g.packing_fraction("poured", friction_coeff=mu) for mu in (0.0, 0.49))
+    assert smooth["band"][0] < g.PHI_RCP < smooth["band"][1], smooth
+    # sampled on settled beds at 26 degrees: 0.563 and 0.569
+    assert rough["band"][0] < 0.563 < 0.569 < rough["band"][1] < 0.61, rough
 
 
 def test_beverloo_oracle():
@@ -227,6 +252,25 @@ def test_dem_pack_live():
         f"(gas≈0, FCC≈12)")
     print(f"    dem_pack: YADE settled {n} spheres → φ={phi:.3f} "
           f"(RCP band {orc['band']}, crystal 0.740), coordination {z:.2f} ≈ 6")
+
+
+def test_dem_flow_live():
+    """REAL YADE discharge of 6 mm spheres through a 36 mm hole, against Beverloo with the
+    usual constants (C 0.58, k 1.4) at the bed's own bulk density. A separate YADE script
+    without artificial damping lands within 15 % of it; with the damping left on, at 0.35."""
+    if skip_heavy("YADE DEM"):
+        return
+    if not _yade_available():
+        print("    SKIP — yade executable not found (set ANKUSDRIVE_YADE)")
+        return
+    res = _run_yade({"problem": "flow", "n_spheres": 900, "radius_m": 0.003,
+                     "box_m": [0.05, 0.05, 0.20], "outlet_m": 0.036, "young_pa": 1e6})
+    assert res.get("ok"), res
+    want = 0.58 * res["bulk_density_kg_m3"] * math.sqrt(9.81) * (0.036 - 1.4 * 0.006) ** 2.5
+    ratio = res["mass_flow_kg_s"] / want
+    assert 0.75 < ratio < 1.3 and not res["jammed"], (ratio, res["mass_flow_kg_s"], want)
+    assert 1200 < res["bulk_density_kg_m3"] < 1600, res["bulk_density_kg_m3"]
+    print(f"    dem_flow: {res['mass_flow_kg_s']:.3f} kg/s = {ratio:.2f} of Beverloo")
 
 
 def test_dem_repose_monotone_live():

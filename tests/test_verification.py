@@ -121,6 +121,24 @@ def test_oscillation_and_non_asymptotic_are_reported_not_smoothed():
     assert abs(same["extrapolated_value"] - 7.0) < 1e-12
 
 
+def test_growing_differences_are_called_a_divergence():
+    """von Mises stress beside a 90 degree re-entrant corner, from a plane-stress solve on
+    halved meshes. Williams: stress goes as r^-0.4555, so it grows 1.371x per halving for ever."""
+    vals = [18.3583, 13.1942, 9.2500]
+    got = ver.grid_convergence(vals, cell_sizes=[1.0, 2.0, 4.0])
+    assert got["diverging"] is True and got["extrapolated_value"] is None, got
+    assert got["observed_order"] < 0, got
+    assert any("singularity" in w for w in got["warnings"]), got["warnings"]
+    # with unequal refinement the differences alone mislead: h^0.3 converges, yet its finer
+    # step, taken over a 3x ratio, changes the value more than the coarser one
+    sizes = [1.0, 3.0, 3.9]
+    slow = [100 + h ** 0.3 for h in sizes]
+    assert slow[1] - slow[0] > slow[2] - slow[1]
+    assert ver.grid_convergence(slow, cell_sizes=sizes)["diverging"] is False
+    grows = [100 + h ** -0.3 for h in sizes]
+    assert ver.grid_convergence(grows, cell_sizes=sizes)["diverging"] is True
+
+
 def test_input_validation():
     sizes = [1.0, 2.0, 4.0]
     vals = [1003.0, 1012.0, 1048.0]

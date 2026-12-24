@@ -153,14 +153,16 @@ def every_combination(variables, limit: int):
 
 
 def seed_points(lower, upper, n: int, seed: int = 0) -> list:
-    """``n`` further starts spread over the box, one per stratum on every axis."""
+    """``n`` points spread over the box: its two extreme corners, where designs often end up,
+    and one per stratum on every axis."""
+    n = max(n - 2, 0)
     rng = random.Random(seed)
     cols = []
     for lo, hi in zip(lower, upper):
         strata = list(range(n))
         rng.shuffle(strata)
         cols.append([lo + (hi - lo) * (s + 0.5) / n for s in strata])
-    return [list(p) for p in zip(*cols)]
+    return [list(lower), list(upper)] + [list(p) for p in zip(*cols)]
 
 
 def validate_objective(objective) -> dict:

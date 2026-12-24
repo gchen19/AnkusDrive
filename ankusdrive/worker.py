@@ -7085,19 +7085,33 @@ def _h_optimize_submit(p):
         # a discrete variable must move by a whole level at least
         steps = [max(0.1 * (u - lo), 1.0 if "levels" in v else 0.0)
                  for v, lo, u in zip(variables, lower, upper)]
-        starts = [(x0, steps)]
-        if restarts:
-            starts += [(None, [-q for q in steps])]    # again from the best, turned round
-            starts += [(q, steps) for q in _opt.seed_points(lower, upper, 3)]
-            starts += [(None, steps)]
-        results = []
-        for x, step in starts:
-            if results and counters["evals"] - baseline >= evals:
-                break
+        def left():
+            return evals - (counters["evals"] - baseline)
+
+        def descend(x, step):
+            nonlocal n_start
+            if results and left() < 1:
+                return
             results.append(_opt.nelder_mead(
-                f, x or best["x"], lower, upper, max_evals=evals, steps=step,
+                f, x, lower, upper, max_evals=evals, steps=step,
                 spent=lambda: counters["evals"] - baseline))
             n_start += 1
+
+        results = []
+        descend(x0, steps)
+        if restarts:
+            descend(best["x"], [-q for q in steps])    # again from the best, turned round
+            # look over the whole box with half of what is left, then descend from the best
+            # places seen away from the current answer
+            seen = []
+            for x in _opt.seed_points(lower, upper, min(left() // 2, 12 * len(x0))):
+                if left() < 1:
+                    break
+                seen.append((f(x) or (math.inf, math.inf), x))
+            far = [x for _, x in sorted(seen) if any(
+                abs(c - b) > 0.15 * (u - lo) for c, b, lo, u in zip(x, best["x"], lower, upper))]
+            for x in (best["x"], *far[:2], None):
+                descend(x or best["x"], steps)
         won = results[best["start"]]
         return won["converged"], won["reason"], best["row"], best["x"]
 

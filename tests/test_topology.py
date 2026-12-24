@@ -60,7 +60,102 @@ def test_input_validation():
             raise AssertionError("expected ValueError")
 
 
+# --- against an independent code and the linearity of the problem --------------
+
+def test_half_mbb_beam_matches_the_published_88_line_result():
+    """Compliance 216.8 for the 60x20 half MBB beam (volume 0.5, penal 3, rmin 2.4): the
+    Andreassen et al. example, and 216.789 in 103 iterations from a separate sparse code."""
+    r = topo.simp_topology_2d(
+        60, 20, 0.5, 3.0, 2.4, max_iter=200, loads=[[0, 20, "y", -1.0]],
+        fixed_nodes=[[0, j, "x"] for j in range(21)] + [[60, 0, "y"]])
+    assert r["converged"] and abs(r["compliance"] - 216.79) < 0.5, r["compliance"]
+
+
+def test_the_layout_does_not_depend_on_the_size_of_the_load():
+    """Linear elasticity: a load k times bigger gives k^2 the compliance and the same best
+    layout. At 1e5 the volume constraint used to be lost and the design filled up."""
+    for solve, kw in ((topo.simp_topology_2d, {"nelx": 16, "nely": 8}),
+                      (topo.simp_topology_3d, {"nelx": 8, "nely": 4, "nelz": 2})):
+        end = [kw["nelx"], 4, 0, "y"]
+        one, big = (solve(**kw, keep_fraction=0.4, max_iter=15, loads=[[*end, -f]])
+                    for f in (1.0, 1e6))
+        assert big["density"] == one["density"], solve.__name__
+        assert abs(big["mass_fraction"] - 0.4) < 1e-3, big["mass_fraction"]
+        assert abs(big["compliance"] / one["compliance"] / 1e12 - 1) < 1e-6
+
+
+def test_alternative_load_cases_are_not_added_together():
+    """The two-load cantilever: a separate two-case code gives 37.5 for each load. As one
+    case the loads cancel and the best design does not touch the wall."""
+    up, down = [[20, 20, "y", 1.0]], [[20, 0, "y", -1.0]]
+    kw = {"nelx": 20, "nely": 20, "keep_fraction": 0.4, "max_iter": 100}
+    r = topo.simp_topology_2d(**kw, load_cases=[{"loads": up}, {"loads": down}])
+    assert all(abs(c - 37.5) < 0.8 for c in r["compliance_per_case"]), r["compliance_per_case"]
+    both = topo.simp_topology_2d(**kw, loads=up + down)
+    assert any("load_cases" in w for w in both["warnings"]), both["warnings"]
+
+
+def test_2d_takes_the_same_terms_as_3d():
+    import numpy as np
+    r = topo.simp_topology_2d(30, 10, 0.4, max_iter=10, keep_out=[[10, 20, 0, 4]],
+                              keep_in=[[28, 30, 0, 2, 0, 1]], loads=[[30, 0, "y", -1.0]])
+    d = np.array(r["density"])[::-1]                 # row 0 is the top: flip to j up
+    assert d[:4, 10:20].max() == 0.0 and d[:2, 28:].min() == 1.0
+    assert d[4:, 10:20].min() > 0.0, "0 is kept for cells that may not hold material"
+
+
+def test_problems_without_an_answer_are_refused():
+    box3 = {"nelx": 10, "nely": 5, "nelz": 2, "max_iter": 2}
+    box2 = {"nelx": 20, "nely": 8, "max_iter": 2}
+    for solve, kw, why in (
+        (topo.simp_topology_3d, {**box3, "fixed_nodes": [[0, 0, 0]]}, "rotate"),
+        (topo.simp_topology_2d, {**box2, "fixed_dofs": [0, 1]}, "rotate"),
+        (topo.simp_topology_2d, {**box2, "fixed_nodes": [[0, 0, "y"], [20, 0, "y"]]}, "rigid"),
+        (topo.simp_topology_3d, {**box3, "keep_out": [[8, 10, 0, 5, 0, 2]]}, "no material"),
+        (topo.simp_topology_3d, {**box3, "keep_out": [[4, 5, 0, 5, 0, 2]]}, "no material"),
+        (topo.simp_topology_2d, {**box2, "rmin": 0.0}, "rmin"),
+        (topo.simp_topology_2d, {**box2, "load": [5, 0.0]}, "no load"),
+        (topo.simp_topology_2d, {**box2, "load": [99999, 1.0]}, "outside"),
+        (topo.simp_topology_2d, {**box2, "loads": [[20, 4, "z", 1.0]]}, "axis"),
+    ):
+        try:
+            got = solve(**kw)
+        except ValueError as e:
+            assert why in str(e), (why, e)
+        else:
+            raise AssertionError(f"{kw} should have been refused, got {got['compliance']}")
+
+
+def test_a_voxelized_bar_stretches_by_FL_over_EA():
+    """A 40 x 10 x 20 mm steel bar pulled by 1000 N spread over its end: F L / (E A). Uniform
+    material at penal 1 scales E by the density; bricks of unequal edges check the element."""
+    import numpy as np
+    inside = np.ones((4, 5, 4), dtype=bool)          # k, i, j: cells of 8 x 2.5 x 5 mm
+    end = [[5, j, k, "x", 1000.0 * (0.5 if j in (0, 4) else 1) * (0.5 if k in (0, 4) else 1) / 16]
+           for j in range(5) for k in range(5)]
+    held = [[0, j, k, "x"] for j in range(5) for k in range(5)] + [[0, 0, 0], [0, 4, 0, "z"]]
+    r = topo.simp_topology_part(inside, (8.0, 2.5, 5.0), held, [{"loads": end}],
+                                keep_fraction=0.999, penal=1.0, max_iter=1, youngs_mpa=210e3)
+    # deflection_mm is the work over the summed node loads, here the end's displacement
+    exact = 1000.0 * 40.0 / (210e3 * 0.999 * 10.0 * 20.0)
+    assert abs(r["deflection_mm"][0] / exact - 1) < 1e-3, (r["deflection_mm"], exact)
+
+
 # --- density -> solid reconstruction (the modeller-side follow-on) ------------
+
+def test_solid_voxels_close_edge_contacts_and_hold_the_volume():
+    import numpy as np
+    ring = np.array([[[1, 1, 1], [1, 0, 1], [1, 1, 0.2]]])
+    got = topo.solid_voxels(ring, 0.5)               # (1,2) and (2,1) meet along one edge
+    assert got["filled"] == 1 and got["solid"][0, 2, 2] and not got["solid"][0, 1, 1]
+    barred = np.zeros(ring.shape, dtype=bool)
+    barred[0, 1, 1] = barred[0, 2, 2] = True         # both empty cells are off limits
+    got = topo.solid_voxels(ring, 0.5, forbidden=barred)
+    assert got["dropped"] and not (got["solid"] & barred).any()
+    field = np.linspace(0.01, 0.99, 60).reshape(3, 4, 5)
+    for n in (6, 20, 45):
+        assert abs(int(topo.solid_voxels(field, cells=n)["solid"].sum()) - n) <= 1
+
 
 def test_density_to_rects_run_length_merges_rows():
     grid = [

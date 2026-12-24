@@ -313,13 +313,21 @@ def test_a_bad_substitution_is_refused_before_any_evaluation():
             ({"model": "$handle", "diameter_mm": 10, "length_mm": 1000,
               "flow_rate_lpm": 0.4}, "$handle with no recipe"),
         ):
-            got = w.call("study_submit",
-                         variables=[{"name": "diameter_mm", "values": [8, 10]}],
-                         responses=[{"name": "dp", "tool": "cfd_pipe_flow",
-                                     "metric": "pressure_drop_pa",
-                                     "conditions": bad}])
-            # substitution failures land as per-point rows with a reason, and the study
-            # is not ok — never a silently flat table
+            responses = [{"name": "dp", "tool": "cfd_pipe_flow",
+                          "metric": "pressure_drop_pa", "conditions": bad}]
+            # no condition uses the variable, which is refused before any point
+            try:
+                w.call("study_submit", responses=responses,
+                       variables=[{"name": "diameter_mm", "values": [8, 10]}])
+            except WorkerError as e:
+                assert "diameter_mm" in str(e) and "$" in str(e), (why, e)
+            else:
+                raise AssertionError(f"{why} should have been refused")
+            # and with the variable used elsewhere, the failure is a row with a reason and
+            # the study is not ok — never a silently flat table
+            got = w.call("study_submit", variables=[{"name": "q", "values": [0.4, 0.5]}],
+                         responses=[{**responses[0],
+                                     "conditions": {**bad, "flow_rate_lpm": "$q"}}])
             assert got["ok"] is False, (why, got)
             assert got["n_evaluated"] == 0, (why, got)
             detail = got["points"][0]["responses"]["dp"]["detail"]
@@ -339,6 +347,28 @@ def test_a_bad_substitution_is_refused_before_any_evaluation():
                 pass
             else:
                 raise AssertionError(f"study_submit({kwargs!r}) should have raised")
+
+
+def test_conditions_take_arithmetic_and_nothing_else():
+    assert st.evaluate_expression("=w*h**2/12", {"w": 3, "h": 4}) == 4
+    assert abs(st.evaluate_expression("= 2*pi*sqrt(r)", {"r": 9}) - 18.849555921538759) < 1e-12
+    assert st.names_used({"a": "=w*2", "b": ["$h", "$x"]}, ["w", "h", "q"]) == {"w", "h"}
+    for bad in ("=__import__('os')", "=w.real", "=q*2", "=w*", "=(lambda: 1)()", "=[w][0]"):
+        try:
+            st.evaluate_expression(bad, {"w": 1})
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"{bad} should have been refused")
+
+
+def test_the_best_point_respects_the_other_responses():
+    rows = [{"index": i, "params": {"t": i}, "responses": {
+        "vol": {"value": v}, "sf": {"value": sf}}} for i, (v, sf) in enumerate(
+            [(1.0, 0.9), (2.0, 1.6), (3.0, 2.5), (0.5, None)])]
+    best = st.best_point(rows, {"response": "vol", "limits": {"sf": {"min": 1.5}}})
+    assert best["index"] == 1, best
+    assert st.best_point(rows, {"response": "vol", "limits": {"sf": {"min": 9}}}) is None
 
 
 def test_an_oversized_sweep_is_refused_rather_than_run():

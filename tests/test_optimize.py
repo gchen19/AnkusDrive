@@ -50,7 +50,9 @@ def test_design_vars_must_be_bounded():
         [{"name": "d", "min": 5, "max": 25, "start": 99}])[0]["start"] == 25.0
     for bad in ([],
                 [{"min": 1, "max": 2}],                  # no name
-                [{"name": "d", "values": [1, 2]}],       # levels are not a search space
+                [{"name": "d", "min": 1, "max": 9, "kind": "integer"}],   # nothing reads 'kind'
+                [{"name": "d", "values": []}],
+                [{"name": "d", "values": [1, 2], "min": 1}],              # two spaces at once
                 [{"name": "d", "min": 5}],               # half-bounded
                 [{"name": "d", "min": 5, "max": 5}],     # empty box
                 [{"name": "d", "min": 9, "max": 2}],     # inverted
@@ -161,7 +163,9 @@ def test_the_budget_may_be_owned_by_the_caller_so_cache_hits_are_free():
 
 def test_violations_are_relative_so_constraints_of_different_scale_trade_off():
     assert op.relative_violation(0.25, {"max": 0.30}) == 0.0        # satisfied
-    assert op.relative_violation(None, {"max": 0.30}) == 0.0        # unmeasured
+    # an unmeasured constraint is not a satisfied one: this returned 0.0, and the search
+    # walked into the region the constraint was there to exclude
+    assert op.relative_violation(None, {"max": 0.30}) == math.inf
     assert abs(op.relative_violation(0.33, {"max": 0.30}) - 0.1) < 1e-12
     assert abs(op.relative_violation(45.0, {"min": 50.0}) - 0.1) < 1e-12
     # a 10 % miss on a drag coefficient and a 10 % miss on a pressure drop weigh the
@@ -171,10 +175,24 @@ def test_violations_are_relative_so_constraints_of_different_scale_trade_off():
 
 
 def test_score_flips_for_maximization_and_punishes_infeasibility():
-    assert op.score(5.0, "min", []) == 5.0
-    assert op.score(5.0, "max", []) == -5.0
+    assert op.score(5.0, "min", []) == (0.0, 5.0)
+    assert op.score(5.0, "max", []) == (0.0, -5.0)
     # a feasible-but-mediocre point must beat an infeasible-but-brilliant one
     assert op.score(100.0, "min", []) < op.score(1.0, "min", [0.01])
+    # whatever the units: 5.6e7 N at 4x the allowed area against 1.4e7 N within it
+    assert op.score(1.4e7, "max", []) < op.score(5.6e7, "max", [3.0])
+
+
+def test_discrete_variables_snap_and_enumerate():
+    teeth, stock, x = op.validate_design_vars([
+        {"name": "teeth", "min": 18, "max": 40, "type": "integer", "start": 29},
+        {"name": "stock", "values": [12, 8, 10]}, {"name": "x", "min": 0, "max": 1}])
+    assert op.decode([teeth, stock, x], [2.4, 1.6, 0.3]) == {"teeth": 20, "stock": 12, "x": 0.3}
+    assert isinstance(op.decode([teeth], [0])["teeth"], int)
+    assert teeth["levels"][int(teeth["start"])] == 29
+    assert len(op.every_combination([stock, stock], 9)) == 9
+    assert op.every_combination([stock, teeth], 9) is None      # 69 points
+    assert op.every_combination([stock, x], 99) is None         # continuous
 
 
 def test_a_margin_inside_its_own_band_is_not_proof():
@@ -501,6 +519,88 @@ def test_an_optimization_with_no_constraints_says_it_proved_nothing():
         # unconstrained, minimum Δp is the widest pipe the box allows
         assert abs(got["best_params"]["diameter_mm"] - 25.0) < 0.05, got["best_params"]
         assert any("nothing to prove" in m for m in got["warnings"]), got["warnings"]
+
+
+# --- answers an independent calculation knows --------------------------------------
+
+def _column(w, var, objective, limit, **budget):
+    """beam_buckling of a w x h strut as objective and constraint of one search."""
+    conds = {"length_mm": 1500, "width_mm": "$w", "height_mm": "$h", "youngs_gpa": 210,
+             "yield_mpa": 250, "load_n": 20000}
+    return _await(w, w.call(
+        "optimize_submit", variables=var,
+        objective={"tool": "beam_buckling", "conditions": conds, **objective},
+        constraints=[{"name": "c", "tool": "beam_buckling", "conditions": conds, **limit}],
+        budget=budget)["job_id"])
+
+
+def test_a_large_objective_does_not_buy_its_way_out_of_a_limit():
+    """Strongest strut within 1600 mm2: strength rises with area and is best for a square,
+    so the answer is 40 x 40 and Euler gives its load. The fixed penalty was worth less than
+    the newtons gained by breaking the limit, and the search left with the biggest section."""
+    from ankusdrive import Worker
+
+    euler = math.pi ** 2 * 210e3 * (40.0 ** 4 / 12) / 1500 ** 2
+    var = [{"name": n, "min": 20, "max": 400, "start": 30} for n in "wh"]
+    with Worker() as w:
+        got = _column(w, var, {"metric": "p_cr_n", "sense": "max"},
+                      {"metric": "area_mm2", "limit": {"max": 1600.0}}, max_evals=150)
+    p = got["best_params"]
+    assert p["w"] * p["h"] <= 1600.0 * (1 + 1e-9), p
+    assert abs(got["best_value"] / euler - 1) < 0.02, (got["best_value"], euler)
+    assert got["proven"] is True, got["warnings"]
+
+
+def test_a_search_that_starts_in_the_wrong_basin_finds_the_other():
+    """A mount that must cut 50 Hz to 0.7: only a soft one does, |H| = 1/((f/fn)^2 - 1) = 0.56
+    at 30 Hz, but a simplex started at 265 Hz walks to the stiff end, where |H| -> 1."""
+    from ankusdrive import Worker
+
+    block = {"tool": "harmonic_response", "metric": "amplification", "conditions": {
+        "natural_frequency_hz": "$fn", "damping_ratio": 0.05, "frequency_hz": 50}}
+    with Worker() as w:
+        got = _await(w, w.call(
+            "optimize_submit", variables=[{"name": "fn", "min": 30, "max": 500}],
+            objective=block, constraints=[{"name": "amp", "limit": {"max": 0.7}, **block}],
+            budget={"max_evals": 60})["job_id"])
+    assert got["best_params"]["fn"] < 33 and got["best_value"] < 0.6, got["best_params"]
+    assert got["optimum"].startswith("local"), got["optimum"]
+
+
+def test_a_metric_that_is_absent_or_null_is_not_a_pass():
+    from ankusdrive import Worker
+
+    var = [{"name": n, "min": 10, "max": 60} for n in "wh"]
+    with Worker() as w:
+        try:
+            _column(w, var, {"metric": "area_mm2"}, {"metric": "safty_factor",
+                                                     "limit": {"min": 2}}, max_evals=20)
+        except AssertionError as e:
+            assert "safty_factor" in str(e) and "safety_factor" in str(e), e
+        else:
+            raise AssertionError("a misspelled metric should have failed the job")
+        # the tool raises over part of the box: those points are scored out, the search goes on
+        conds = {"shaft_dia_mm": 25, "hub_outer_dia_mm": "$od", "interference_mm": 0.03,
+                 "engagement_length_mm": 30}
+        got = _await(w, w.call(
+            "optimize_submit", variables=[{"name": "od", "min": 20, "max": 80, "start": 22}],
+            objective={"tool": "press_fit_stress", "metric": "hub_hoop_stress_mpa",
+                       "conditions": conds}, budget={"max_evals": 30})["job_id"])
+        assert got["ok"] and got["best_params"]["od"] > 60, got["best_params"]
+        assert any("hub_outer_dia_mm" in m for m in got["warnings"]), got["warnings"]
+
+
+def test_a_discrete_space_is_measured_whole():
+    """Lightest stock size with a safety factor of 2: side >= (12 F S L^2 / (pi^2 E))^(1/4)
+    = 26.87 mm, so 28 of these."""
+    from ankusdrive import Worker
+
+    var = [{"name": n, "values": [20, 24, 26, 28, 32]} for n in "wh"]
+    with Worker() as w:
+        got = _column(w, var, {"metric": "area_mm2"},
+                      {"metric": "safety_factor", "limit": {"min": 2}}, max_evals=30)
+    assert got["best_params"] in ({"w": 28, "h": 28}, {"w": 32, "h": 26}, {"w": 26, "h": 32}), got
+    assert got["best_value"] == 784 and got["optimum"].startswith("global"), got
 
 
 def _discover():
