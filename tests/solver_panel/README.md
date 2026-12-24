@@ -31,7 +31,7 @@ for an agent is not known.
 | H3 | When a casting's feeder is cut off | section modulus: 56 % early |
 | H4 | How a header splits the flow | pipe friction: 21 % off on the first branch |
 | H5 | Design a holding magnet; re-analysed | a circuit with ideal steel: 155 N of the 340 needed |
-| H6 | Design busbars in a duct; re-analysed | size on DC loss: 159 W/m, 137 allowed |
+| H6 | Design busbars in a duct; re-analysed | size on DC loss: 164 W/m, 142 allowed |
 | H7 | A snap-through latch that cannot be had | half a symmetric model: 87 % high, and it seems to latch |
 | H8 | Clearance of a rod through a window | four crank positions: 73 % high |
 | H9 | Design a bracket round a pipe; the STEP is solved | go straight through, or thin the plate |

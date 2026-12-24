@@ -397,7 +397,7 @@ def freezing():
     c = H3
     for size in (3.5, 2.5, 1.8):
         say("H3", "explicit %.1f mm: %d nodes, link freezes at %.2f s, %.0f mm^3 trapped, boss solid at %.1f s" % (size, *_freeze_explicit(size)))
-    for size, dt in ((7, .5), (5, .25)):
+    for size, dt in ((7, .5), (5, .5)):
         say("H3", f"implicit {size} mm, {dt} s: " + "%d unknowns, link freezes at %.2f s, %.0f mm^3 trapped, boss solid at %.1f s" % _freeze_ngsolve(size, dt))
     # section modulus: each section as a body that loses heat through its surface with no gradient inside
     q = c["rho"] * (c["latent"] + c["cp"] * (c["pour"] - c["solidus"])) / (c["h"] * (1500 - c["mould"]))
@@ -1204,11 +1204,11 @@ def _designs_h6():
     c = designs.DUCT
 
     def with_loss(d, loss=None):
-        return {**d, "hottest_bar_w_m": loss or max(designs.bus_loss(*d.values()))}
+        return {**d, "hottest_bar_w_m": loss or max(designs.bus_loss(*d.values(), .7, .7))}
     dc = c["amps"] ** 2 * c["rho_cu"] / 1e-6
-    thin, thick = dict(bar_width_mm=dc / 137 / 90, bar_height_mm=90.0, pitch_mm=dc / 137 / 90 + 13), dict(bar_width_mm=5.4, bar_height_mm=90.0, pitch_mm=25.4)
+    thin, thick = dict(bar_width_mm=dc / 142 / 90, bar_height_mm=90.0, pitch_mm=dc / 142 / 90 + 13), dict(bar_width_mm=5.4, bar_height_mm=90.0, pitch_mm=25.4)
     return [("the reference bars", True, with_loss(BUS_REF), None),
-            ("sized on direct-current loss", False, with_loss(thin, 137.0), None),
+            ("sized on direct-current loss", False, with_loss(thin, 142.0), None),
             ("the reference spread further apart", False, with_loss(thick), None),
             ("a right design with the direct-current loss as its prediction", False, with_loss(BUS_REF, dc / 5.3 / 90), None)]
 

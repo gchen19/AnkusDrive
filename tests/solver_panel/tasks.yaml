@@ -408,13 +408,13 @@ tasks:
       across), in one row centred in the duct, with pitch_mm between the centres of neighbours. They carry balanced
       three-phase sinusoidal currents of 1500 A rms at 400 Hz, in phase order A, B, C from left to right. The duct is
       earthed at one end only, so its net current is zero. Resistivity: copper 2.1e-8 ohm m, aluminium 3.2e-8 ohm m.
-      Choose the bars. Limits: at most 137 W per metre in the hottest bar; at most 18.5 W per metre in the duct; at most
+      Choose the bars. Limits: at most 142 W per metre in the hottest bar; at most 18.5 W per metre in the duct; at most
       13.2 kg of copper per metre for the three bars (8960 kg/m^3); at least 12 between bars and at least 20 from any bar
       to the duct. Write answer.json with bar_width_mm, bar_height_mm, pitch_mm and hottest_bar_w_m, your prediction of the
       loss in the hottest bar, within 3 %. Your design will be re-analysed.
     source: coupled filaments, checked with finite elements in NGSolve (references_hard.py H6)
     checks:
-      design: {check: busbars, max_bar_w_m: 137, max_duct_w_m: 18.5, max_copper_kg_m: 13.2, min_gap_mm: 12, min_side_mm: 20}
+      design: {check: busbars, max_bar_w_m: 142, max_duct_w_m: 18.5, max_copper_kg_m: 13.2, min_gap_mm: 12, min_side_mm: 20}
 
   - id: H7-snap-latch
     family: mechanisms

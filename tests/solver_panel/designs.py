@@ -268,7 +268,7 @@ def busbars(answer, ws, spec):
     over(fails, "copper, kg/m:", kg, spec["max_copper_kg_m"], 0.002)
     if fails:
         return fails, {"copper_kg_m": kg}
-    *bars, duct = bus_loss(w, h, pitch)
+    *bars, duct = bus_loss(w, h, pitch, .7, .7)
     over(fails, "hottest bar, W/m:", max(bars), spec["max_bar_w_m"], 0.01)
     over(fails, "duct, W/m:", duct, spec["max_duct_w_m"], 0.02)
     claim(fails, answer, "hottest_bar_w_m", max(bars), 0.03)
