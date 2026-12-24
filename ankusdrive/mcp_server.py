@@ -409,9 +409,8 @@ def session_transcript(workspace: str | None = None, include_read_only: bool = F
     computed each number. Read-only, writes nothing: returns the script.
 
     One workspace (default: the current). Handles become variables, job polls one
-    s.wait(job); inspection calls are dropped unless a later call used them; paths
-    are WORKDIR-relative. The header lists failed calls, run_script use, input files
-    and lost-worker GAPs.
+    s.wait(job); inspection calls no later call used are dropped; paths are
+    WORKDIR-relative. The header lists failed calls, run_script use and input files.
 
     THE AUDIT SURFACE. Analysis calls are never dropped: each number becomes an s.check()
     and each verdict field (fidelity, correlation, solver, gate) an s.expect(), so a replay
@@ -3894,8 +3893,7 @@ def fem_cantilever_demo(
     mesh_size: float = 500.0,
     workdir: str | None = None,
 ) -> dict:
-    """Run a built-in cantilever FEM demo end-to-end, in a new document that becomes
-    active. Dimensions in mm, force in N. Returns {nodes, tets, max_displacement_mm,
+    """Run a built-in cantilever FEM demo in a new document that becomes active. mm, N. Returns {nodes, tets, max_displacement_mm,
     max_vonmises_mpa, workdir}.
     """
     return _call(
