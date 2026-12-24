@@ -25,6 +25,7 @@ C0 = 299_792_458.0
 MU_0 = 4.0e-7 * math.pi
 EPS_0 = 1.0 / (MU_0 * C0 * C0)
 _MAX_DOF = 350_000
+_SHAPE = 0.2            # flattest element allowed; at 0.13 a can's Q was 5 % off
 
 
 def _eigen(mesh, order, pec, eps, inv_mu, n_want, scale):
@@ -213,7 +214,9 @@ def run(spec: dict) -> dict:
             s.maxh = base[s.name] / factor
         return shape, h / factor, 0.5, []
 
-    mesher = _geo.Mesher(sized, 1.5)    # wall loss is read off the curved wall itself
+    # Wall loss is read off the curved wall itself, so that must get finer too: left alone, two
+    # meshes agreed to 0.02 % on a coax's Q that was 1.6 % off.
+    mesher = _geo.Mesher(sized, _SHAPE, 1.5, walls_follow=True)
     f, elements = 1.0, 0
     for _level in range(4):
         mesh, f, form = mesher.mesh(order + 1, f, elements)
@@ -254,5 +257,5 @@ def run(spec: dict) -> dict:
                              "limit_pct": 100 * max(20 * tol, 0.02)},
              "curved_geometry": {"pass": bool(vol <= max(0.3 * tol, 1e-6)), "volume_error_pct": 100 * vol,
                                  "limit_pct": 100 * max(0.3 * tol, 1e-6)},
-             "element_shape": {"pass": bool(form >= _geo.SHAPE_LIMIT), "worst": form, "limit": _geo.SHAPE_LIMIT}}
+             "element_shape": {"pass": bool(form >= _SHAPE), "worst": form, "limit": _SHAPE}}
     return {"modes": out, "gates": gates, "meshes": history}

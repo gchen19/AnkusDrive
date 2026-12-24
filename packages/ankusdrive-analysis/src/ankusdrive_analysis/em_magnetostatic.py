@@ -27,6 +27,8 @@ from . import ngs_geometry as _geo
 NU_0 = 1.0 / (4.0e-7 * math.pi * 1e3)       # A/(mm T)
 _MAX_DOF = 600_000
 _FINE = 9000            # elements up to which third order is affordable; beyond, second
+_SHAPE = 0.05           # flattest element allowed; the poor ones get refined anyway
+_FEW = 1200             # a first mesh has more than this: it costs a second
 
 
 def _dx(order, where=None):
@@ -154,7 +156,7 @@ def _world(shape, spec, base, factor, radius):
     skin[0].name = "skin"
     skin[0].Identify(outer.faces[0], "kelvin", IdentificationType.PERIODIC, gp_Trsf.Translation(gp_Vec(3 * radius, 0, 0)))
     # coarser than this Netgen often fails to pair the two spheres ("unused hash-value")
-    return Compound([inner, outer]), radius / 3.0 / factor, 0.4, [(p, h / factor) for p, h in spec["_gaps"]]
+    return Compound([inner, outer]), radius / 3.0 / math.sqrt(factor), 0.4, [(p, h / factor) for p, h in spec["_gaps"]]
 
 
 def _solve(mesh, spec, radius, order):
@@ -264,6 +266,12 @@ def _solve(mesh, spec, radius, order):
         w = ng.Integrate(density * dx, mesh)
         hb = ng.Integrate(ng.InnerProduct(h_all, b_all) * dx, mesh)
         out.update(energy_j=1e-6 * w, coenergy_j=1e-6 * (hb - w), hb_j=1e-6 * hb)
+    # where the field is poor: H as it comes against H made tangentially continuous
+    smooth = ng.GridFunction(ng.HCurl(mesh, order=order - 1))
+    smooth.Set(h_all)
+    miss = h_all - smooth
+    info["_poor"] = _geo.worst_elements(mesh, ng.Integrate(
+        ng.InnerProduct(miss, miss) / across, mesh, order=2 * order, element_wise=True).NumPy())
     a_all = gf + 0.5 * ng.CF((b0[1] * (z - c[2]) - b0[2] * (y - c[1]), b0[2] * (x - c[0]) - b0[0] * (z - c[2]),
                               b0[0] * (y - c[1]) - b0[1] * (x - c[0])))
     linkage, matrix = {}, {}
@@ -405,29 +413,33 @@ def run(spec: dict) -> dict:
 
     r1 = 1.4 * spec["radius"]
 
-    mesher = _geo.Mesher(lambda factor, radius: _world(shape, spec, base, factor, radius))
+    mesher = _geo.Mesher(lambda factor, radius: _world(shape, spec, base, factor, radius), _SHAPE)
+
+    poor = []
 
     def solve(radius, mesh, f, form):
         with ng.TaskManager():
             out, info = _solve(mesh, spec, radius, order)
         info.update(element_shape=form, refinement=f)
+        poor[:] = info.pop("_poor", [])
         return out, info
     order = 3
-    mesh, f, form = mesher.mesh(order + 1, 1.0, 0, r1)
+    mesh, f, form = mesher.mesh(order + 1, 1.0, _FEW, r1)
     if mesh.ne > _FINE:
         order = 2
         mesh.Curve(order + 1)
-        form = _geo.element_shape(mesh)[0]
-        if form < _geo.SHAPE_LIMIT:
+        form = _geo.element_shape(mesh, _SHAPE)[0]
+        if form < _SHAPE:
             mesh, f, form = mesher.mesh(order + 1, f, 0, r1)
+    wide, info_w = solve(1.5 * r1, *mesher.mesh(order + 1, f, 0, 1.5 * r1))
     first, info = solve(r1, mesh, f, form)
     if first is None:
         raise ValueError(f"the coarsest mesh already needs {info['dof']} unknowns; give a larger mesh_mm or leave out "
                          "thin solids and small features that carry no flux")
-    wide, info_w = solve(1.5 * r1, *mesher.mesh(order + 1, f, 0, 1.5 * r1))
     history, now, changes = [info], first, None
-    for _level in range(3):
-        mesh, f, form = mesher.mesh(order + 1, 1.35 * f, history[-1]["elements"], r1)
+    for _level in range(3):             # each mesh is finer where the one before did badly
+        mesher.focus += [q for q in poor if math.dist(q[0], spec["center"]) < r1]
+        mesh, f, form = mesher.mesh(order + 1, 1.1 * f, history[-1]["elements"], r1)
         nxt, info = solve(r1, mesh, f, form)
         if nxt is None:
             break
@@ -457,8 +469,8 @@ def _report(spec, now, last, changes, boundary, coarse, history, info_w):
                            "worst": worst, "limit_pct": 100 * tol},
         "open_boundary": {"pass": not edge or boundary[edge] <= edge_limit, "change_pct": 100 * boundary[edge] if edge else 0.0,
                           "worst": edge, "limit_pct": 100 * edge_limit, "air_radii_mm": [history[0]["air_radius_mm"], info_w["air_radius_mm"]]},
-        "element_shape": {"pass": history[-1]["element_shape"] >= _geo.SHAPE_LIMIT, "worst": history[-1]["element_shape"],
-                          "limit": _geo.SHAPE_LIMIT}}
+        "element_shape": {"pass": history[-1]["element_shape"] >= _SHAPE, "worst": history[-1]["element_shape"],
+                          "limit": _SHAPE}}
     if "hb_j" in now:
         work = sum(b["current_a"] * now["coils"][b["name"]]["flux_linkage_wb"] for b in spec["bodies"] if b["kind"] == "coil")
         scale = max(abs(work), abs(now["energy_j"]), abs(now["coenergy_j"]), 1e-300)

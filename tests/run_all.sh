@@ -486,6 +486,10 @@ echo "== Mechanism dynamics (MuJoCo; skip if the mbd extra is absent) =="
 $VENV_PY tests/test_mbd.py
 
 echo
+echo "== Cavities and magnetostatics on CAD (NGSolve; solves skip if the em extra is absent) =="
+$VENV_PY tests/test_em_ngsolve.py
+
+echo
 echo "== Wheel solvers through the worker (host interpreter; a missing wheel skips its leg) =="
 $VENV_PY tests/test_worker_wheels.py
 

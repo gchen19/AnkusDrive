@@ -68,11 +68,8 @@ def change(old: float, new: float) -> float:
     return abs(new - old) / max(abs(new), abs(old), 1e-300)
 
 
-SHAPE_LIMIT = 0.2
-
-
-def element_shape(mesh):
-    """(worst element's smallest over largest Jacobian, [(point, element size)] of the bad ones).
+def element_shape(mesh, limit):
+    """(worst element's smallest over largest Jacobian, [(point, element size)] of those near ``limit``).
     1 is undistorted, 0 folded flat, below 0 turned inside out.
 
     A coarse mesh of a round body has tetrahedra with several faces on one curved wall. Curving
@@ -83,10 +80,25 @@ def element_shape(mesh):
     det = ng.Det(ng.specialcf.JacobianMatrix(3))(points).reshape(mesh.ne, -1)
     ratio = det.min(axis=1) / np.abs(det).max(axis=1)
     bad = []
-    for i in np.nonzero(ratio < 2 * SHAPE_LIMIT)[0]:
+    for i in np.nonzero(ratio < 2 * limit)[0]:
         v = np.array([mesh[k].point for k in mesh[ng.ElementId(ng.VOL, int(i))].vertices])
         bad.append((v.mean(axis=0), max(np.linalg.norm(p - q) for p in v for q in v)))
     return float(ratio.min()), bad
+
+
+def worst_elements(mesh, eta2, share=0.6):
+    """[(centre, half its size)] of the elements that hold ``share`` of the squared error ``eta2``."""
+    import ngsolve as ng
+    import numpy as np
+    eta2 = np.asarray(eta2)
+    order = np.argsort(eta2)[::-1]
+    count = int(np.searchsorted(np.cumsum(eta2[order]), share * eta2.sum())) + 1
+    out = []
+    for i in order[:count]:
+        v = np.array([mesh[k].point for k in mesh[ng.ElementId(ng.VOL, int(i))].vertices])
+        edge = [np.linalg.norm(v[a] - v[b]) for a in range(4) for b in range(a)]
+        out.append((v.mean(axis=0), 0.5 * float(np.mean(edge))))
+    return out
 
 
 class Mesher:
@@ -96,45 +108,47 @@ class Mesher:
     its overall element size and grading, and [(point, size)] where it must be finer.
 
     A smaller size cap alone may return nearly the same mesh, and then two answers agree because
-    they are the same answer: the cap shrinks until there are twice as many elements. Where
-    curving pressed an element flat the mesh is made finer there, then at every curved wall."""
+    they are the same answer: the cap shrinks until there are 1.7 times as many elements. Where
+    curving pressed an element flat the mesh is made finer there, or if that fails at every curved wall."""
 
-    def __init__(self, shape_of, safety=1.0):
-        self.shape_of, self.safety = shape_of, safety   # elements per radius of curvature
+    def __init__(self, shape_of, shape_limit, safety=1.0, walls_follow=False):
+        """``shape_limit``: the worst element_shape let through. ``safety``: elements per radius of curvature. ``walls_follow``: times the factor too."""
+        self.shape_of, self.shape_limit = shape_of, shape_limit
+        self.safety, self.walls_follow = safety, walls_follow
+        self.focus = []                                 # [(point, size)] where the last solution was poor
 
     def _one(self, order, factor, small, *args):
         import ngsolve as ng
         from netgen.meshing import MeshingParameters
         from netgen.occ import OCCGeometry
         shape, maxh, grading, points = self.shape_of(factor, *args)
-        # the size on a curved wall follows the factor too: left alone it is the same on every mesh,
-        # and a coax's rod gave a Q 1.6 % off that two meshes agreed on to 0.02 %
-        mp = MeshingParameters(maxh=maxh, grading=grading, curvaturesafety=self.safety * factor)
-        for p, h in [*points, *small]:
+        mp = MeshingParameters(maxh=maxh, grading=grading,
+                               curvaturesafety=self.safety * (factor if self.walls_follow else 1.0))
+        for p, h in [*points, *self.focus, *small]:
             mp.RestrictH(float(p[0]), float(p[1]), float(p[2]), float(h))
         mesh = ng.Mesh(OCCGeometry(shape).GenerateMesh(mp=mp))
         mesh.Curve(order)
         return mesh
 
     def mesh(self, order, factor, before, *args):
-        """(mesh, factor used, worst element shape) with at least twice ``before`` elements."""
+        """(mesh, factor used, worst element shape) with at least 1.7 times ``before`` elements."""
         from netgen.meshing import NgException
-        small, why, turn = [], "", 0
+        small, why, last = [], "", math.inf
         for _ in range(24):
             try:
                 mesh = self._one(order, factor, small, *args)
             except NgException as e:    # coarse facets of close walls can cut through each other
                 factor, small, why = factor * 1.1, [], f"Netgen says {str(e).strip()!r}"
                 continue
-            if mesh.ne < 2 * before:
+            if mesh.ne < 1.7 * before:
                 factor, small = factor * 1.15, []
                 continue
-            shape, bad = element_shape(mesh)
-            if shape >= SHAPE_LIMIT:
+            shape, bad = element_shape(mesh, self.shape_limit)
+            if shape >= self.shape_limit:
                 return mesh, factor, shape
-            why, turn = "elements at a curved wall come out folded", turn + 1
-            if turn % 6:
-                small += [(p, 0.5 * h) for p, h in bad]
-            else:
-                self.safety, factor, small = 1.5 * self.safety, 1.1 * factor, []
+            why = "elements at a curved wall come out folded"
+            if len(bad) < 0.7 * last:
+                small, last = small + [(p, 0.5 * h) for p, h in bad], len(bad)
+            else:                       # finer there does not help: finer on every curved wall
+                self.safety, small, last = 1.5 * self.safety, [], math.inf
         raise RuntimeError(f"no usable mesh of these solids: {why}. Very thin gaps, walls or slivers may need to go")

@@ -203,18 +203,20 @@ def test_torque_on_a_magnet_in_a_uniform_field():
 
 
 def test_force_is_the_slope_of_the_coenergy():
-    """Virtual displacement, solved again: magnet and saturating iron, 4 mm apart, moved by 0.5 mm.
-    With fixed magnets the force along the gap is dW'/dg, whatever the stress integral says."""
+    """Virtual displacement, solved again: a steel rod half out of a 6000 ampere-turn coil, moved
+    2 mm at constant current. The pull is dW'/dz, whatever the field between them says."""
     _need()
 
-    def at(gap):
-        m, i = _prim("cylinder", r=8, h=8), _prim("cylinder", (0, 0, 8 + gap), r=8, h=4)
-        return _solve("em_magnetostatic_submit", magnets=[{"handle": m, "br_t": 1.2, "direction": "z"}],
-                      iron=[{"handle": i, "steel": "ss400"}], tolerance_pct=2), i
-    (mid, iron), (near, _a), (far, _b) = at(4.0), at(3.5), at(4.5)
-    pull = next(f for f in mid["forces"] if f["bodies"] == [iron])["force_n"][2]
-    assert pull < 0, mid["forces"]                       # towards the magnet below it
-    _close(pull, (far["coenergy_j"] - near["coenergy_j"]) / 1e-3, 0.05, "force against coenergy")
+    def at(z):
+        coil, rod = _ring(10, 16, 20), _prim("cylinder", (0, 0, z), r=6, h=20)
+        r = _solve("em_magnetostatic_submit", coils=[{"handle": coil, "current_a": 60, "turns": 100, "axis": "z"}],
+                   iron=[{"handle": rod, "steel": "ss400"}])
+        return r, next(f["force_n"][2] for f in r["forces"] if f["bodies"] == [rod])
+    (low, a), (high, b) = at(13), at(15)
+    slope = (high["coenergy_j"] - low["coenergy_j"]) / 2e-3
+    assert slope < -5, (slope, a, b)                      # drawn into the coil
+    _close(0.5 * (a + b), slope, 0.03, "force against coenergy")
+    assert low["gated"] and math.hypot(*low["gates"]["forces_balance"]["sum_n"]) < 0.01 * abs(a), low["gates"]
 
 
 def test_flux_and_inductance_of_one_coil_agree():
