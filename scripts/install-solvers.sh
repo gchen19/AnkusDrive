@@ -397,7 +397,8 @@ build_bempp() {
   # PyPI publishes NO Linux aarch64 gmsh wheel (#363), so on those hosts use a gmsh
   # binary already on PATH (Ubuntu/Debian: apt install gmsh). bempp_runner.py only
   # prepends the venv's bin/, so a system gmsh is found just the same.
-  if ! "$venv/bin/pip" install --quiet gmsh; then
+  # gmsh 5 writes a mesh file that meshio 5.3 cannot read ("Python int too large").
+  if ! "$venv/bin/pip" install --quiet "gmsh<5"; then
     command -v gmsh >/dev/null 2>&1 \
       || die "no gmsh wheel for $(uname -s)/$(uname -m) and no gmsh on PATH — install the CLI (apt install gmsh), then re-run"
     warn "no pip gmsh wheel for this platform — using the gmsh CLI on PATH: $(command -v gmsh)"

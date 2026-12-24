@@ -318,6 +318,7 @@ python3 tests/test_impact.py
 # under RUN_HEAVY_SOLVES=1.
 python3 tests/test_impact_case.py
 python3 tests/test_impact_elastic.py
+python3 tests/test_hull.py
 
 echo
 echo "== Design-for-X toys (DfM/DfA/packaging; pure-Python; no FreeCAD) =="

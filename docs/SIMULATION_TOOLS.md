@@ -540,7 +540,7 @@ process. Several reuse existing AnkusDrive tools directly.
   — the meshed part flown into a fixed rigid floor. `direction` is the way the part
   travels; any 3-vector works, so an edge or corner drop turns the floor instead of
   re-meshing. By default an elastic part goes to the built-in solver
-  (`analysis/impact_elastic.py`, numpy + scipy): one stiffness factorisation in a frame
+  (`analysis/impact_elastic.py`; without scipy the drop goes to CalculiX): one stiffness factorisation in a frame
   that turns with the part, generalised-α steps, contact solved with the motion, run on
   until the part has left the floor. Seconds where CalculiX takes minutes: a 1,600-node
   ball is 4 s against 480 s. Held to Hertz, the St-Venant bar and the momentum of a

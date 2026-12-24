@@ -103,6 +103,11 @@ def test_ball_from_cad_is_hertz():
         w.call("new_document", name="Ball")
         body = w.call("add_primitive", kind="sphere", r=20)["handle"]
         ask = dict(body=body, velocity_m_s=v, youngs_mpa=10, poisson=nu, density_kg_m3=rho)
+        if np is None:                               # conda-forge's FreeCAD brings no scipy
+            r = w.call("impact_dynamics_submit", method="elastic", **ask)
+            if "job_id" not in r:
+                assert r["ok"] is False and "scipy" in r["reason"] and "scipy" in r["install"], r
+                return
         job = w.call("impact_dynamics_submit", char_length_mm=8, **ask)
         r = _wait(w, job)["result"]
         assert r["ok"] and r["method"] == "elastic" and r["gate"]["pass"], r

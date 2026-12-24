@@ -87,8 +87,8 @@ End
 """
 
 
-def solve(w, **p):
-    r = w.call("solve_deck_submit", **p)
+def solve(w, tool="solve_deck_submit", **p):
+    r = w.call(tool, **p)
     if "job_id" not in r:
         return r
     end = time.monotonic() + 120
@@ -152,6 +152,38 @@ def test_openfoam():
         assert r["ok"] and "log.blockMesh" in r["written"] and "log.simpleFoam" in r["written"], r
         for bad in (["simpleFoam; id"], ["simpleFoam -case $(id)"], ["/bin/sh"], [""]):
             refused(w, "plain", solver="openfoam", case_dir=d, commands=bad)
+
+        # a program that is not OpenFOAM's does not run, whatever its arguments look like
+        mark = Path(d, "ran")
+        Path(d, "s.sh").write_text(f"touch {mark}\n", encoding="utf-8")
+        for bad in (["touch", str(mark)], ["sh", "s.sh"], ["bash", "s.sh"], ["foamExec", "touch", str(mark)]):
+            r = solve(w, solver="openfoam", case_dir=d, commands=[["blockMesh"], bad])
+            assert r["ok"] is False and "not an OpenFOAM program" in str(r) and not mark.exists(), r
+            r = solve(w, "cfd_internal_flow_submit", case_dir=d, application=" ".join(bad))
+            assert r["ok"] is False and "not an OpenFOAM program" in str(r) and not mark.exists(), r
+
+        # nor does a command or C++ written into the case, unless the install allows code
+        control = Path(d, "system", "controlDict")
+        plain = control.read_text(encoding="utf-8")
+        for code in (f'x #calc "system(\\"touch {mark}\\")";',
+                     f'functions {{ a {{ type coded; libs (utilityFunctionObjects); name q; '
+                     f'codeEnd #{{ if (system("touch {mark}")) {{}} #}}; }} }}'):
+            control.write_text(plain + code + "\nInfoSwitches { allowSystemOperations 1; }\n", encoding="utf-8")
+            r = solve(w, solver="openfoam", case_dir=d, commands=["simpleFoam"])
+            assert r["ok"] is False and not mark.exists(), r
+            log = Path(d, "log.simpleFoam").read_text(encoding="utf-8", errors="replace")
+            assert "Disallowing user-supplied system call" in log, log[:2000]
+
+
+def test_elmer_decks_hold_no_code():
+    with Worker() as w, tempfile.TemporaryDirectory() as d:
+        Path(d, "own.so").write_bytes(b"")
+        Path(d, "more.sif").write_text('# os.execute("id")\n', encoding="utf-8")
+        for bad in ('# os.execute("id")', '!---LUA BEGIN\nos.execute("id")\n!---LUA END', 'x = Real LUA "1"',
+                    'Procedure = "/tmp/x.so" "f"', 'Procedure = File "own" "f"', 'Procedure = \\\n "./own" "f"',
+                    'include more.sif', '$ source("more.sif")', 'include /etc/passwd'):
+            Path(d, "c.sif").write_text(SIF + bad + "\n", encoding="utf-8")
+            refused(w, "holds code", solver="elmer", case_dir=d, input="c.sif")
 
 
 def refused(w, why, **p):

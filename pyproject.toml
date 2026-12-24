@@ -156,7 +156,7 @@ optics_gpl = [
 # ANKUSDRIVE_BEMPP_PYTHON at that venv's python.
 acoustics_bem = [
     "bempp-cl",
-    "gmsh",                 # AGPL-3.0-or-later (GPL-2 before 5.0). bempp's shape generators run its CLI
+    "gmsh<5",               # GPL-2. bempp's shape generators run its CLI; meshio cannot read gmsh 5's files
     "meshio>=5",            # bempp needs cells_dict (>=4); KEEP OUT of the shared venv
 ]
 # Full-wave FDTD EM runs on openEMS/CSXCAD, which is GPL-3.0 AND is not a pip wheel

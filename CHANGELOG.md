@@ -45,7 +45,9 @@ refusals changed; read the "Changed" list before upgrading.
   time step.
 - `impact_dynamics_submit` solves an elastic drop itself, in seconds rather than
   minutes, and follows the part until it leaves the floor.
-- `solve_deck_submit` runs a CalculiX, Elmer or OpenFOAM deck the caller wrote.
+- `solve_deck_submit` runs a CalculiX, Elmer or OpenFOAM deck the caller wrote. It starts
+  only the solver's own programs, and refuses code inside a deck unless
+  `ANKUSDRIVE_ALLOW_RUN_SCRIPT` is on.
 - `body_conduction_submit`: heat, DC current and electrostatics on one or more CAD
   solids, each with its own material, steady or transient.
 - `acoustic_fem_submit kind='body'`: eigenfrequencies of a CAD air volume.
@@ -80,6 +82,9 @@ refusals changed; read the "Changed" list before upgrading.
   second one, which `fem_run` then refused.
 - `fem_cantilever_demo` moved from the `fem` toolset to `simulation`.
 - FEM temperatures are in Celsius. A bare number used to be read as kelvin.
+- `cfd_*_flow_submit` with a `case_dir` runs only OpenFOAM's or SU2's own programs, and
+  OpenFOAM's `#calc`, `coded` and `systemCall` are off unless `ANKUSDRIVE_ALLOW_RUN_SCRIPT`
+  is on. `application` used to run any program.
 - PyBullet is gone; the `mbd` extra installs MuJoCo, which has wheels for every platform.
 - `drop_impact` counts the part's own weight: G = 1 + h/d.
 - `em_conduction_submit` is replaced by `body_conduction_submit physics='current'`.

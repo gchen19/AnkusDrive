@@ -19095,6 +19095,7 @@ def _mbd_cad_part(handle, item):
         inertia[3] += a.A12 * rho - m * r.x * r.y
         inertia[4] += a.A13 * rho - m * r.x * r.z
         inertia[5] += a.A23 * rho - m * r.y * r.z
+    from ankusdrive.analysis.hull import convex_hull
     hulls, hull_vol = [], 0.0
     for s in solids:
         tol = max(s.BoundBox.DiagonalLength / 1000, 0.01)
@@ -19105,9 +19106,8 @@ def _mbd_cad_part(handle, item):
             tol *= 4
         hulls.append(pts)
         try:
-            from scipy.spatial import ConvexHull
-            hull_vol += ConvexHull(pts).volume
-        except Exception:
+            hull_vol += convex_hull(pts)[2]
+        except ValueError:
             hull_vol = float("nan")
     return {"mass_kg": vol * rho / 1000, "com_mm": [com.x, com.y, com.z],
             "inertia_kg_m2": [v * 1e-9 for v in inertia], "hulls_mm": hulls,
@@ -19695,21 +19695,18 @@ def _open_area(shape, faces):
     """The part of ``faces``' convex envelope through which they see the room, mm2. Not open:
     the envelope inside or against the solid (the covered base of a sink) and that along a
     face radiating the other way (the wall of a pocket or bore)."""
+    from ankusdrive.analysis.hull import convex_hull
     area = sum(f.Area for f in faces)
-    try:
-        from scipy.spatial import ConvexHull, QhullError
-    except ImportError:
-        return area
     pts = []
     for f in faces:
         flat = f.Surface.TypeId == "Part::GeomPlane"
         pts += [tuple(v) for v in f.tessellate(max(f.Area ** 0.5 / (20.0 if flat else 200.0), 0.01))[0]]
     try:
-        hull = ConvexHull(pts)
-    except (QhullError, ValueError):       # one flat face: nothing to see of itself
+        triangles, normals, _volume = convex_hull(pts)
+    except ValueError:                     # one flat face: nothing to see of itself
         return area
     skin, sides, open_area = Part.makeCompound(faces), {}, 0.0
-    for tri, plane in zip(hull.simplices, hull.equations):
+    for tri, plane in zip(triangles, normals):
         a, b, c = (App.Vector(*pts[i]) for i in tri)
         mid = Part.Vertex((a + b + c) * (1.0 / 3.0))
         gap, _points, info = skin.distToShape(mid)
@@ -19718,7 +19715,7 @@ def _open_area(shape, faces):
         elif info[0][0] == "Face":
             n = info[0][1]
             face = sides.setdefault(n, skin.Faces[n])
-            covered = face.normalAt(*info[0][2]).dot(App.Vector(*plane[:3])) < -0.5
+            covered = face.normalAt(*info[0][2]).dot(App.Vector(*plane)) < -0.5
         else:
             covered = gap > 1e-3 and shape.isInside(mid.Point, 1e-4, True)
         open_area += 0.0 if covered else (b - a).cross(c - a).Length / 2.0
@@ -20459,6 +20456,16 @@ def _impact_method(p):
     return method
 
 
+def _missing_scipy():
+    """The refusal for a solve that needs scipy in this interpreter, or None. FreeCAD's own
+    builds carry it; conda-forge's does not."""
+    import importlib.util
+    if importlib.util.find_spec("scipy"):
+        return None
+    return {"ok": False, "reason": "this solve needs scipy in FreeCAD's Python, and it is not there",
+            "install": f"install scipy for the Python in {sys.prefix} (conda install scipy, or pip)"}
+
+
 def _impact_dynamics_submit(p):
     """Transient drop/impact solve (#311). Gmsh-meshes the FreeCAD solid on the MAIN
     thread (the jobs.py contract keeps all FreeCAD work out of the background fn), then
@@ -20473,6 +20480,12 @@ def _impact_dynamics_submit(p):
     from ankusdrive.analysis import impact_case as _imp
 
     method = _impact_method(p)
+    if method == "elastic":
+        missing = _missing_scipy()
+        if missing and p.get("method", "auto") != "auto":
+            return missing
+        if missing:                                  # slower, but the same question answered
+            method = "implicit"
     if method != "elastic":
         info = _require_solver("calculix")
         if not info["ok"]:                           # graceful degradation
@@ -21103,6 +21116,9 @@ def _h_cht_graetz_submit(p):
 
 def _acoustic_body_modes_submit(p):
     """Eigenfrequencies of a CAD air volume (rigid walls, `open_faces` at p = 0)."""
+    missing = _missing_scipy()
+    if missing:
+        return missing
     from ankusdrive import jobs
     from ankusdrive.analysis import acoustics as _ac
     _, shape = _shape_of(p["body"])
@@ -21621,7 +21637,54 @@ def _h_em_induction_submit(p):
 
 # --- CFD (family 6 P2; OpenFOAM/SU2-backed) -----------------------------------
 
-def _run_foam(case_dir, argv_list, env_bashrc, unset_sigfpe=False, timeout=None):
+def _case_code_allowed():
+    """A solver case can hold code. It runs only where the install lets an agent run code at all."""
+    from ankusdrive import script_policy
+    try:
+        return script_policy.current()
+    except ValueError:
+        return False
+
+
+def _elmer_code(case_dir, deck):
+    """What in an Elmer deck would run code, or None: Lua, or a library that is not Elmer's own."""
+    todo, seen = [deck], set()
+    while todo:
+        name = todo.pop()
+        full = os.path.join(case_dir, name)
+        if name in seen or not os.path.isfile(full):
+            continue
+        seen.add(name)
+        with open(full, encoding="utf-8", errors="replace") as fh:
+            text = re.sub(r"\\[ \t]*\n", " ", fh.read())
+        for line in text.splitlines():
+            if re.search(r"\blua\b", line, re.I):                    # "!---LUA BEGIN" is a comment that runs
+                return f"Lua in {name}"
+            line = line.split("!")[0].strip()
+            if "#" in line:                                          # "# os.execute(...)" is Lua too
+                return f"Lua ('#') in {name}"
+            lib = re.search(r"""\bprocedure\b[^"']*["']([^"']+)["']""", line, re.I)
+            if lib and (re.search(r"[/\\]", lib[1]) or any(
+                    os.path.exists(os.path.join(case_dir, lib[1] + ext)) for ext in ("", ".so", ".dll", ".dylib"))):
+                return f"the library {lib[1]!r} in {name}"
+            inc = re.match(r"""(?:include\s+|.*\bsource\s*\(\s*)["']?([^"')\s]+)""", line, re.I)
+            if inc:
+                if re.search(r"[/\\]", inc[1]):
+                    return f"an include from elsewhere ({inc[1]}) in {name}"
+                todo.append(inc[1])
+    return None
+
+
+# OpenFOAM's own switch against cases that run commands or compile code (systemCall, #calc, coded
+# conditions), set where a case cannot set it back: a site directory in front of the install's.
+_FOAM_NO_CODE = """site=$(mktemp -d) && trap 'rm -rf "$site"' EXIT && mkdir "$site/etc" || exit 1
+cp -r "${WM_PROJECT_SITE:-$WM_PROJECT_DIR/site}/etc/." "$site/etc/" 2>/dev/null
+echo 'InfoSwitches { allowSystemOperations 0; }' >> "$site/etc/controlDict" || exit 1
+export WM_PROJECT_SITE="$site"
+"""
+
+
+def _run_foam(case_dir, argv_list, env_bashrc, unset_sigfpe=False, timeout=None, untrusted=False):
     """Run a sequence of OpenFOAM apps (each an argv list) in ``case_dir``, sourcing
     ``env_bashrc`` first so WM_PROJECT_DIR/FOAM_ETC are exported — without that the
     foam apps abort with "Could not find mandatory etc entry 'controlDict'". Apps run
@@ -21669,6 +21732,13 @@ def _run_foam(case_dir, argv_list, env_bashrc, unset_sigfpe=False, timeout=None)
     script += (f"source '{env_bashrc}' >/dev/null 2>&1\n" if env_bashrc else "")
     if unset_sigfpe:
         script += "unset FOAM_SIGFPE\n"
+    if untrusted:
+        # the case and its commands came from the caller: OpenFOAM's own programs only
+        script += "".join(
+            f'[ -x "$FOAM_APPBIN/{app}" ] || [ -x "$FOAM_USER_APPBIN/{app}" ] || '
+            f'{{ echo "{app} is not an OpenFOAM program"; exit 126; }}\n'
+            for app in dict.fromkeys(str(a[0]) for a in argv_list))
+        script += "" if _case_code_allowed() else _FOAM_NO_CODE
     script += chain
     # case_dir lets the macOS branch cd into the VM-mounted case (issue #193); Linux/
     # Windows ignore it and use the subprocess cwd (WSL auto-maps it to /mnt/<drive>).
@@ -21790,7 +21860,6 @@ def _openfoam_submit(p, kind):
         if not info_su2["ok"]:
             return info                               # report the primary solver's hint
         info = info_su2
-    import shutil
 
     from ankusdrive import jobs, solvers
     case_dir = p.get("case_dir")
@@ -21814,20 +21883,24 @@ def _openfoam_submit(p, kind):
                     "step with solve_deck_submit(solver='openfoam', commands=[...])")
             if has("system", "blockMeshDict") and app != "blockMesh":
                 steps.insert(0, ["blockMesh"])
+    su2_argv = None
+    if not is_openfoam and p.get("application"):
+        import shlex
+        su2_argv = shlex.split(str(p["application"]), posix=(os.name == "posix"))
+        if not su2_argv or not re.fullmatch(r"SU2_\w+(\.exe)?", su2_argv[0]):
+            raise ValueError("application must be one of SU2's own programs, such as 'SU2_CFD flow.cfg'")
     key = _solve_key(p, f"cfd_{kind}_flow",
                            {"case_dir": os.path.abspath(case_dir), "app": app})
 
     def _work():
         if is_openfoam:
-            rc, tail = _run_foam(case_dir, steps, env_bashrc)
+            rc, tail = _run_foam(case_dir, steps, env_bashrc, untrusted=True)
         else:
             # SU2: direct subprocess, no bash. SU2_CFD wants its .cfg as an
             # argument; an `application` may carry it inline ("SU2_CFD flow.cfg"),
             # otherwise resolve the case's config file.
-            import shlex
-            if p.get("application"):
-                argv = shlex.split(str(p["application"]), posix=(os.name == "posix"))
-                argv[0] = shutil.which(argv[0]) or argv[0]
+            if su2_argv:
+                argv = [_sibling_bin(info["path"], su2_argv[0], "su2"), *su2_argv[1:]]
             else:
                 argv = [info["path"]]
                 cfg = solvers.su2_case_config(case_dir)
@@ -21908,6 +21981,11 @@ def _h_solve_deck_submit(p):
             raise ValueError("mesh= converts a .unv or .msh file for elmer only")
         inside(mesh)
         grid = [_sibling_bin(info["path"], "ElmerGrid", "elmer"), kind, "2", mesh, "-autoclean", "-out", "mesh"]
+    code = _elmer_code(case_dir, deck) if solver == "elmer" and not _case_code_allowed() else None
+    if code:
+        from ankusdrive import script_policy
+        raise ValueError(f"the deck holds code: {code}. This install does not run code an agent supplies. "
+                         + script_policy.enable_hint())
     steps = _deck_foam_steps(case_dir, p.get("commands")) if solver == "openfoam" else None
     bashrc = solvers.openfoam_bashrc() if solver == "openfoam" else None
     threads, timeout = _fem_omp_threads(), float(p.get("timeout_s", 3600))
@@ -21920,7 +21998,7 @@ def _h_solve_deck_submit(p):
         env = _ccx_deck.environment(threads)
         try:
             if solver == "openfoam":
-                rc, log = _run_foam(case_dir, steps, bashrc, timeout=timeout)
+                rc, log = _run_foam(case_dir, steps, bashrc, timeout=timeout, untrusted=True)
             elif solver == "su2":
                 _cases.snapshot(case_dir)
                 rc, log = solvers.run_argvs(case_dir, [[info["path"], deck]])
@@ -21940,6 +22018,8 @@ def _h_solve_deck_submit(p):
         if solver == "openfoam":                         # _run_foam returns a tail; the logs are on disk
             full = "".join(open(os.path.join(case_dir, n), encoding="utf-8", errors="replace").read()
                            for n in sorted(os.listdir(case_dir)) if n.startswith("log.")) or log
+        if solver == "openfoam" and rc and not full.strip():
+            full = log
         errors = [ln.strip()[:300] for ln in full.splitlines()
                   if re.search(r"\*ERROR|ERROR:|FOAM FATAL|^Error |diverg", ln)][:12]
         text = {}
