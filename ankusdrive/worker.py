@@ -21776,8 +21776,11 @@ def _run_foam(case_dir, argv_list, env_bashrc, unset_sigfpe=False, timeout=None,
     and a file in the case dir is also the first thing anyone debugging a failed solve
     asks for. ``set -o pipefail`` keeps the tee from masking a solver failure: without
     it the pipeline's status is tee's, so a crashed app would report success and the
-    chain would keep going."""
+    chain would keep going.
+
+    ``timeout`` seconds stop the whole chain and raise ``subprocess.TimeoutExpired``."""
     _cases.snapshot(case_dir)              # the deck, before the first app writes into it
+    import shlex
     import subprocess
 
     from ankusdrive import solvers
@@ -21808,6 +21811,10 @@ def _run_foam(case_dir, argv_list, env_bashrc, unset_sigfpe=False, timeout=None,
             f'{{ echo "{app} is not an OpenFOAM program"; exit 126; }}\n'
             for app in dict.fromkeys(str(a[0]) for a in argv_list))
         script += "" if _case_code_allowed() else _FOAM_NO_CODE
+    if timeout is not None:
+        # Killing the bash started here leaves its pipeline running, and in WSL or a VM only the
+        # launcher is ours to kill. coreutils' timeout ends the whole group from the inside.
+        chain = f"timeout -k 5 {timeout:.3f} bash -o pipefail -c {shlex.quote(chain)}"
     script += chain
     # case_dir lets the macOS branch cd into the VM-mounted case (issue #193); Linux/
     # Windows ignore it and use the subprocess cwd (WSL auto-maps it to /mnt/<drive>).
@@ -21818,8 +21825,11 @@ def _run_foam(case_dir, argv_list, env_bashrc, unset_sigfpe=False, timeout=None,
     # that — the solve then silently swallows the caller's next request and every
     # subsequent job_status times out while the solve itself completes fine. Verified
     # live on macOS (bash -c on Linux never reads stdin, which is why it hid there).
-    proc = subprocess.run(solvers.bash_argv(script, case_dir), cwd=case_dir,
-                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    t0 = time.monotonic()
+    proc = subprocess.run(solvers.bash_argv(script, case_dir), cwd=case_dir, stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, timeout=None if timeout is None else timeout + 60)
+    if timeout is not None and proc.returncode in (124, 137) and time.monotonic() - t0 >= timeout:
+        raise subprocess.TimeoutExpired(chain, timeout)
     tail = solvers.clean_wsl_text((proc.stdout or "") + (proc.stderr or ""))
     return proc.returncode, tail[-2000:]
 

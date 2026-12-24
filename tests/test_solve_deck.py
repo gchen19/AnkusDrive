@@ -2,6 +2,7 @@
 
 Each solver's leg SKIPs where that solver is not installed.
 """
+import contextlib
 import os
 import sys
 import tempfile
@@ -101,6 +102,19 @@ def solve(w, tool="solve_deck_submit", **p):
     raise AssertionError("still running")
 
 
+@contextlib.contextmanager
+def changed_env(**new):
+    saved = {k: os.environ.get(k) for k in new}
+    os.environ.update(new)
+    try:
+        yield
+    finally:
+        for k, v in saved.items():
+            os.environ.pop(k)
+            if v is not None:
+                os.environ[k] = v
+
+
 def absent(r, solver):
     if "install" in r:
         print(f"    SKIP: no {solver}")
@@ -185,6 +199,27 @@ def test_openfoam():
             assert solve(w, solver="openfoam", case_dir=d, commands=["simpleFoam"])["ok"], fine
 
 
+def test_openfoam_stops_at_the_timeout():
+    """The program itself, not only the shell that started it. The stand-in prints nothing:
+    one that does dies by itself when its output has nowhere to go. Needs no OpenFOAM."""
+    if sys.platform != "linux":
+        print("SKIP openfoam timeout: the stand-in is a Linux script")
+        return
+    with tempfile.TemporaryDirectory() as d:
+        mark, quiet, bashrc = Path(d, "ran_on"), Path(d, "bin", "quietFoam"), Path(d, "etc", "bashrc")
+        quiet.parent.mkdir()
+        bashrc.parent.mkdir()
+        quiet.write_text(f"#!/bin/sh\nsleep 4\ntouch {mark}\n", encoding="utf-8")
+        quiet.chmod(0o755)
+        bashrc.write_text(f'export FOAM_APPBIN={d}/bin WM_PROJECT_DIR={d} PATH="{d}/bin:$PATH"\n', encoding="utf-8")
+        with changed_env(ANKUSDRIVE_OPENFOAM_PATH=str(quiet), ANKUSDRIVE_OPENFOAM_BASHRC=str(bashrc)), \
+                Worker() as w:
+            r = solve(w, solver="openfoam", case_dir=d, commands=["quietFoam"], timeout_s=1.5)
+            assert r["ok"] is False and "timeout_s=1.5" in r["stdout_tail"] and r["wall_s"] < 4, r
+            time.sleep(4)
+            assert not mark.exists(), "the program ran on after its timeout"
+
+
 def test_elmer_decks_hold_no_code():
     with Worker() as w, tempfile.TemporaryDirectory() as d:
         Path(d, "own.so").write_bytes(b"")
@@ -215,15 +250,8 @@ def test_su2_stops_at_the_timeout():
         fake.write_text("#!/bin/sh\nexec sleep 30\n", encoding="utf-8")
         fake.chmod(0o755)
         Path(d, "flow.cfg").write_text("ITER= 1000000\n", encoding="utf-8")
-        saved = os.environ.get("ANKUSDRIVE_SU2_PATH")
-        os.environ["ANKUSDRIVE_SU2_PATH"] = str(fake)
-        try:
-            with Worker() as w:
-                r = solve(w, solver="su2", case_dir=d, timeout_s=1.5)
-        finally:
-            os.environ.pop("ANKUSDRIVE_SU2_PATH")
-            if saved is not None:
-                os.environ["ANKUSDRIVE_SU2_PATH"] = saved
+        with changed_env(ANKUSDRIVE_SU2_PATH=str(fake)), Worker() as w:
+            r = solve(w, solver="su2", case_dir=d, timeout_s=1.5)
         assert r["ok"] is False and r["wall_s"] < 10 and "timeout_s=1.5" in r["stdout_tail"], r
 
 
