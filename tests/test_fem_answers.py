@@ -276,6 +276,9 @@ def test_two_bodies_in_contact_and_bonded():
         push = max(f[2] for f in r["reactions_n"].values())
         _near(push, 400 * 0.02 / (10 / E + 10 / 70000), 1e-3)
 
+        p.material(p.up)                            # a second card on the same part
+        _raises("has 2 materials", p.do, "fem_run")
+
 
 def test_new_loads_and_signed_stress():
     if not _live():

@@ -338,7 +338,8 @@ EXEMPT = {
     "_run_dem_gpl": "YADE: a JSON problem on stdin",
     "_yade_exec": "resolves and ping-probes the yade executable; not a solve",
 }
-_LAUNCH = {("subprocess", "run"), ("subprocess", "Popen"), ("solvers", "run_argvs")}
+_LAUNCH = {("subprocess", "run"), ("subprocess", "Popen"), ("solvers", "run_argvs"),
+           ("_ccx_deck", "run")}
 
 
 def _own_calls(fn):

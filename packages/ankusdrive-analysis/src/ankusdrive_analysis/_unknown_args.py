@@ -27,6 +27,8 @@ def refuse(tool, name: str, arguments) -> None:
     for k in extra:
         near = difflib.get_close_matches(k, known, n=2, cutoff=0.6)
         parts.append(f"'{k}'" + (f" (did you mean {' or '.join(near)}?)" if near else ""))
+    missing = [k for k in schema.get("required") or [] if k not in arguments]
     raise UnknownArgument(
         f"{name} has no argument {', '.join(parts)}. Nothing was run, because the result would "
-        f"have left it out. It takes: {', '.join(known) or 'no arguments'}.")
+        f"have left it out. It takes: {', '.join(known) or 'no arguments'}."
+        + (f" Required and missing: {', '.join(missing)}." if missing else ""))

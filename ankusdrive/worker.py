@@ -14494,9 +14494,10 @@ def _create_fem_mesh(mesh_obj):
         raise
 
 
-def _fem_parts(doc, shapes, bonded):
-    """Several bodies as the one shape a mesh takes."""
-    solids = [s for shape in shapes for s in shape.Solids]
+def _fem_parts(doc, bodies, bonded):
+    """Several bodies as the one shape a mesh takes. It remembers their names, since each
+    part's material stays on the part (see _check_solid_materials)."""
+    solids = [s for b in bodies for s in b.Shape.Solids]
     if bonded:
         # split where parts touch, so that both sides mesh the same faces
         shape, _ = solids[0].generalFuse(solids[1:])
@@ -14507,6 +14508,8 @@ def _fem_parts(doc, shapes, bonded):
         shape = Part.makeCompound(solids)     # an overlap is an interference fit
     obj = doc.addObject("Part::Feature", "FemParts")
     obj.Shape = shape
+    obj.addProperty("App::PropertyStringList", "MeshedParts", "Ankus")
+    obj.MeshedParts = [b.Name for b in bodies]
     return obj
 
 
@@ -14530,7 +14533,7 @@ def _h_fem_mesh(p):
     parts = p["body"] if isinstance(p["body"], list) else [p["body"]]
     body_obj = _shape_handle_to_obj(parts[0])
     if len(parts) > 1:
-        body_obj = _fem_parts(doc, [_shape_handle_to_obj(h).Shape for h in parts], bonded)
+        body_obj = _fem_parts(doc, [_shape_handle_to_obj(h) for h in parts], bonded)
     char_length = float(p.get("char_length", 0.0))
     min_length = p.get("min_length")
     min_length = float(min_length) if min_length is not None else char_length / 10.0
@@ -14858,24 +14861,30 @@ def _check_solid_materials(analysis):
                  and getattr(o, "Shape", None)), None)
     if not mats or mesh is None:
         return
-    n_solids = len(mesh.Shape.Shape.Solids)
-    if len(mats) == 1 and (n_solids < 2 or all(o != mesh.Shape for o, _ in mats[0].References)):
+    names = getattr(mesh.Shape, "MeshedParts", None)
+    parts = [mesh.Shape.Document.getObject(n) for n in names] if names else [mesh.Shape]
+    parts = [b for b in parts if b is not None]
+    n_solids = sum(len(b.Shape.Solids) for b in parts)
+    if len(mats) == 1 and (n_solids < 2 or not names
+                           and all(o != mesh.Shape for o, _ in mats[0].References)):
         return
     owner = {}
     for m in mats:
         for obj, subs in m.References:
-            if obj != mesh.Shape:
+            if obj not in parts:
                 raise ValueError(f"material {m.Label!r} is on {obj.Name!r}, but the mesh is of "
-                                 f"{mesh.Shape.Name!r}; set each material on the meshed body with "
-                                 "`solids` (join parts with boolean_op op='fragments')")
+                                 f"{', '.join(b.Name for b in parts)}; set each material on a meshed "
+                                 "body, with `solids` for one with several (join parts with "
+                                 "boolean_op op='fragments', or give fem_mesh a list of bodies)")
             for sub in subs or [""]:
-                for name in [sub] if sub else [f"Solid{i}" for i in range(1, n_solids + 1)]:
-                    owner.setdefault(name, []).append(m.Label)
-    for i in range(1, n_solids + 1):
-        got = owner.get(f"Solid{i}", [])
-        if len(got) != 1:
-            raise ValueError(f"solid {i} of {mesh.Shape.Name!r} has {len(got)} materials {got}; "
-                             "give every solid exactly one with fem_set_material(solids=[...])")
+                for name in [sub] if sub else [f"Solid{i}" for i in range(1, len(obj.Shape.Solids) + 1)]:
+                    owner.setdefault((obj.Name, name), []).append(m.Label)
+    for b in parts:
+        for i in range(1, len(b.Shape.Solids) + 1):
+            got = owner.get((b.Name, f"Solid{i}"), [])
+            if len(got) != 1:
+                raise ValueError(f"solid {i} of {b.Name!r} has {len(got)} materials {got}; "
+                                 "give every solid exactly one with fem_set_material(solids=[...])")
 
 
 def _fem_edit_deck(fea, analysis, kind, loads_deck, supports):
@@ -14934,8 +14943,10 @@ def _fem_ccx_exec(state):
     # which are not this run's deck (#437)
     _cases.snapshot(os.path.dirname(inp), only=[os.path.basename(inp)])
     buckling = state["analysis_type"] == "buckling"
-    solve = _ccx_deck.run_buckling if buckling else _ccx_deck.run
-    run = solve(state["ccx"], inp, state["omp_threads"])
+    if buckling:
+        run = _ccx_deck.run_buckling(state["ccx"], inp, state["omp_threads"])
+    else:
+        run = _ccx_deck.run(state["ccx"], inp, state["omp_threads"])
     if run["returncode"] == 0:
         dat = _ccx_deck.read_dat(inp)
         if state["analysis_type"] == "frequency":

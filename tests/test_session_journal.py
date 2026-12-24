@@ -410,22 +410,25 @@ def server_test_every_tool_journaled_and_results_unchanged():
     assert not entries[1]["ok"] and entries[1]["args"] == {"name": ""} and "non-empty" in entries[1]["error"]
     assert "rejected" not in entries[1], "a call that reached its tool is not a rejection"
 
-    # #457: arguments that fail FastMCP's validation never reach fn, and are still here
-    journal.clear()
-    bad = {"geometry": "vertical_plate", "length_m": 0.1, "delta_t_k": 175.0}
-    try:
-        asyncio.run(mcp_server.mcp._tool_manager.call_tool("h_estimate", bad))
-    except Exception as e:
-        assert "characteristic_mm" in str(e), e
-    else:
-        raise AssertionError("h_estimate with missing arguments was not refused")
-    asyncio.run(mcp_server.mcp._tool_manager.call_tool("list_workspaces", {}))
-    entries = journal.snapshot()["entries"]
-    assert [(e["seq"], e["tool"], e["ok"]) for e in entries] == [
-        (1, "h_estimate", False), (2, "list_workspaces", True)], entries
-    rej = entries[0]
-    assert rej["rejected"] is True and rej["args"] == bad, rej
-    assert rej["error"].startswith("ValidationError: ") and "characteristic_mm" in rej["error"], rej
+    # #457: a call refused before it reaches fn is still here, whether FastMCP's validation
+    # refused it (an argument missing) or we did (one the tool does not have)
+    for bad, kind in (({"geometry": "vertical_plate"}, "ValidationError"),
+                      ({"geometry": "vertical_plate", "length_m": 0.1, "delta_t_k": 175.0}, "UnknownArgument")):
+        journal.clear()
+        try:
+            asyncio.run(mcp_server.mcp._tool_manager.call_tool("h_estimate", bad))
+        except Exception as e:
+            assert "characteristic_mm" in str(e), e
+        else:
+            raise AssertionError("h_estimate with missing arguments was not refused")
+        asyncio.run(mcp_server.mcp._tool_manager.call_tool("list_workspaces", {}))
+        entries = journal.snapshot()["entries"]
+        assert [(e["seq"], e["tool"], e["ok"]) for e in entries] == [
+            (1, "h_estimate", False), (2, "list_workspaces", True)], entries
+        rej = entries[0]
+        assert rej["rejected"] is True and rej["args"] == bad, rej
+        assert rej["error"].startswith(kind + ": "), rej
+        assert "characteristic_mm" in rej["error"].split("missing" if kind[0] == "U" else ":", 1)[1], rej
 
 
 # --- worker (needs FreeCAD) ---------------------------------------------------------
