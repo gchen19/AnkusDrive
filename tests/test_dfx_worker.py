@@ -189,8 +189,7 @@ def test_inputs_are_used_or_refused(w):
     sheet = {"thickness_mm": 2, "material": "AL6061-T6", "bends": [bend]}
     _ok("a sheet block alone is graded", not w.call("dfm_check", sheet=sheet)["pass"])
     _ok("and beside a handle", w.call("dfm_check", handle=bores, sheet=sheet)["process"] == "sheet")
-    for kw in ({}, {"handle": bores, "faces": [{"name": "a", "draft_deg": 2}]},
-               {"handle": bores, "process": "cnc", "sheet": sheet}):
+    for kw in ({}, {"handle": bores, "process": "cnc", "sheet": sheet}):
         try:
             w.call("dfm_check", **kw)
             _ok(f"refused: {sorted(kw)}", False)

@@ -16716,12 +16716,9 @@ def _h_dfm_check(p):
     from ankusdrive.analysis import dfx
     p = dict(p)
     handle = p.pop("model", None) or p.pop("handle", None)
-    if handle and p.get("faces"):
-        raise ValueError("pass `faces` or a `handle`, not both: a handle's faces are "
-                         "read off the solid")
     if not (handle or p.get("faces") or p.get("sheet")):
         raise ValueError("dfm_check needs a `handle`, `faces`, or a `sheet` block")
-    if handle:
+    if handle and not p.get("faces"):
         if p.get("process") is None and (handle in _sheet_models or p.get("sheet")):
             p["process"] = "sheet"
         if p.get("sheet") and p["process"] != "sheet":

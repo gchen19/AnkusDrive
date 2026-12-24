@@ -5397,7 +5397,7 @@ def dfm_check(
     sheet: dict | None = None,
 ) -> dict:
     """Screen one part for how it is made. Give a live `handle`, or hand-built
-    `faces` [{name, draft_deg, wall_mm?}]. `process` picks the rules:
+    `faces` [{name, draft_deg, wall_mm?}], which win if both are given. `process` picks the rules:
 
     - injection (default), casting: draft and undercut against `pull_axis`, wall
       thickness. casting needs min_wall_mm.
