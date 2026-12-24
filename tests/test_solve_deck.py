@@ -173,6 +173,15 @@ def test_openfoam():
             assert r["ok"] is False and not mark.exists(), r
             log = Path(d, "log.simpleFoam").read_text(encoding="utf-8", errors="replace")
             assert "Disallowing user-supplied system call" in log, log[:2000]
+        Path(d, "more").write_text('libs ("./own.so");\n', encoding="utf-8")
+        for code in ('libs ("./own.so");', 'libs (forces "/tmp/own");', 'a "./own.so"; libs ($a);', '#include "../more"',
+                     'functions { f { type forces; libs ( "../own.so" ); } }', '#include "$HOME/more"'):
+            control.write_text(plain + code + "\n", encoding="utf-8")
+            refused(w, "holds code: ", solver="openfoam", case_dir=d, commands=["simpleFoam"])
+        Path(d, "more").unlink()
+        for fine in ('// libs ("./own.so");', 'functions { f { type yPlus; libs (fieldFunctionObjects); } }'):
+            control.write_text(plain + fine + "\n", encoding="utf-8")
+            assert solve(w, solver="openfoam", case_dir=d, commands=["simpleFoam"])["ok"], fine
 
 
 def test_elmer_decks_hold_no_code():
@@ -183,7 +192,7 @@ def test_elmer_decks_hold_no_code():
                     'Procedure = "/tmp/x.so" "f"', 'Procedure = File "own" "f"', 'Procedure = \\\n "./own" "f"',
                     'include more.sif', '$ source("more.sif")', 'include /etc/passwd'):
             Path(d, "c.sif").write_text(SIF + bad + "\n", encoding="utf-8")
-            refused(w, "holds code", solver="elmer", case_dir=d, input="c.sif")
+            refused(w, "holds code: ", solver="elmer", case_dir=d, input="c.sif")
 
 
 def refused(w, why, **p):

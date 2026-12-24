@@ -226,6 +226,17 @@ def balance(deck, dat, supports):
             "noise_n": 1e-3 * float(sum(np.abs(f).sum() for f in own.values())) + 1e-9}
 
 
+def in_equilibrium(b):
+    return b["unbalanced_n"] <= 0.01 * b["scale_n"] + b["noise_n"]
+
+
+def node_contact(text):
+    """The deck with its contact solved node to surface, or None when it has no face contact.
+    ccx crashes when asked to print the forces of such a contact, so that goes too."""
+    out, n = re.subn(r"(?im)^(\*CONTACT PAIR.*TYPE\s*=\s*)SURFACE TO SURFACE", r"\1NODE TO SURFACE", text)
+    return re.sub(r"(?im)^\*CONTACT PRINT.*\n(?:[^*\n].*\n)*", "", out) if n else None
+
+
 def _with_material(text):
     """The cards of a deck, each naming the material it belongs to."""
     name = ""

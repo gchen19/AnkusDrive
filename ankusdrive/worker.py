@@ -15077,6 +15077,26 @@ def _fem_ccx_exec(state):
     # ccx's whole input is the .inp; the workdir also holds the last run's .frd/.dat,
     # which are not this run's deck (#437)
     _cases.snapshot(os.path.dirname(inp), only=[os.path.basename(inp)])
+    run = _fem_ccx_once(state, inp)
+    if state["contact"] and not _fem_run_adds_up(run):
+        # The ccx 2.23 that FreeCAD 1.1 bundles pushes one face of a face-to-face contact and not
+        # the other. Its node-to-surface contact is right.
+        with open(inp, encoding="utf-8") as f:
+            text = _ccx_deck.node_contact(f.read())
+        if text:
+            with open(inp, "w", encoding="utf-8") as f:
+                f.write(text)
+            again = _fem_ccx_once(state, inp)
+            if again.get("balance") and _fem_run_adds_up(again):
+                return {**again, "node_contact": True}
+    return run
+
+
+def _fem_run_adds_up(run):
+    return run["returncode"] == 0 and (not run.get("balance") or _ccx_deck.in_equilibrium(run["balance"]))
+
+
+def _fem_ccx_once(state, inp):
     buckling = state["analysis_type"] == "buckling"
     if buckling:
         run = _ccx_deck.run_buckling(state["ccx"], inp, state["omp_threads"])
@@ -15101,7 +15121,7 @@ def _fem_check_balance(state, b):
     2.23 that FreeCAD 1.1 bundles pushed one contact face with 37 kN and the other with 128."""
     advice = (" No results were kept. If the model has contact, use another CalculiX build (2.21 "
               "is right; set ANKUSDRIVE_CALCULIX_PATH)" if state["contact"] else " No results were kept")
-    if b["unbalanced_n"] > 0.01 * b["scale_n"] + b["noise_n"]:
+    if not _ccx_deck.in_equilibrium(b):
         raise RuntimeError(
             f"the solve is not in equilibrium: internal forces are off by {b['unbalanced_n']:.4g} N "
             f"where the largest support force is {b['scale_n']:.4g} N.{advice}")
@@ -15147,6 +15167,10 @@ def _fem_finish(state, run):
         out["warnings"] = [
             f"The supports leave {state['loose']} of the part's 6 rigid motions free. The stress holds if the "
             "loads balance, but the displacements include a drift that means nothing: hold the part fully"]
+    if run.get("node_contact"):
+        out.setdefault("warnings", []).append(
+            "Face-to-face contact did not balance in this CalculiX build, so the contact was solved node to "
+            "surface. Forces balance; stress within an element of the contact is rough")
     record = dict(out, supports=sorted(state["supports"]),
                   **{k: run[k] for k in ("modes", "factors", "mass_t") if k in run})
     with _unique_result_steps():
@@ -21675,6 +21699,45 @@ def _elmer_code(case_dir, deck):
     return None
 
 
+def _foam_library(case_dir):
+    """A library an OpenFOAM case would load that is not OpenFOAM's own, or None. The switch below
+    does not cover `libs (...)`, but a library from elsewhere needs a path there."""
+    case_dir = os.path.realpath(case_dir)
+    todo, seen = [os.path.join(root, n) for root, _dirs, names in os.walk(case_dir) for n in names], set()
+    while todo:
+        full = os.path.realpath(todo.pop())
+        if full in seen or not os.path.isfile(full) or os.path.getsize(full) > 64_000_000:
+            continue
+        seen.add(full)
+        with open(full, "rb") as fh:
+            raw = fh.read()
+        if b"lib" not in raw and b"#include" not in raw:
+            continue
+        text = re.sub(r"/\*.*?\*/|//[^\n]*", " ", raw.decode("utf-8", "replace"), flags=re.S)
+        name = os.path.relpath(full, case_dir)
+        for libs in re.findall(r"\blibs?\s+([^;]*);|\blibs?\s*(\([^)]*\))", text):
+            if re.search(r"[/\\$]", "".join(libs)):
+                return f"{''.join(libs).strip()} in {name}"
+        for inc in re.findall(r"""#include(?:IfPresent)?\s+["<]([^">]+)[">]""", text):
+            inc = re.sub(r"\$\{?FOAM_CASE\}?|<case>", lambda _m: case_dir, inc)
+            if "$" in inc:
+                return f"#include {inc} in {name}, which cannot be checked"
+            todo.append(os.path.join(os.path.dirname(full), inc))
+    return None
+
+
+def _refuse_case_code(solver, case_dir, deck=None):
+    """ValueError when a caller's case would run code of its own and the install does not allow it."""
+    if _case_code_allowed():
+        return
+    code = _elmer_code(case_dir, deck) if solver == "elmer" else \
+        _foam_library(case_dir) if solver == "openfoam" else None
+    if code:
+        from ankusdrive import script_policy
+        raise ValueError(f"the case holds code: {code}. This install does not run code an agent supplies. "
+                         + script_policy.enable_hint())
+
+
 # OpenFOAM's own switch against cases that run commands or compile code (systemCall, #calc, coded
 # conditions), set where a case cannot set it back: a site directory in front of the install's.
 _FOAM_NO_CODE = """site=$(mktemp -d) && trap 'rm -rf "$site"' EXIT && mkdir "$site/etc" || exit 1
@@ -21872,6 +21935,7 @@ def _openfoam_submit(p, kind):
     if is_openfoam:
         steps = _deck_foam_steps(case_dir, [app] if p.get("application") else None)[-1:]
         app = steps[0][0]
+        _refuse_case_code("openfoam", case_dir)
 
         def has(*rel):
             return os.path.exists(os.path.join(case_dir, *rel))
@@ -21981,11 +22045,7 @@ def _h_solve_deck_submit(p):
             raise ValueError("mesh= converts a .unv or .msh file for elmer only")
         inside(mesh)
         grid = [_sibling_bin(info["path"], "ElmerGrid", "elmer"), kind, "2", mesh, "-autoclean", "-out", "mesh"]
-    code = _elmer_code(case_dir, deck) if solver == "elmer" and not _case_code_allowed() else None
-    if code:
-        from ankusdrive import script_policy
-        raise ValueError(f"the deck holds code: {code}. This install does not run code an agent supplies. "
-                         + script_policy.enable_hint())
+    _refuse_case_code(solver, case_dir, deck)
     steps = _deck_foam_steps(case_dir, p.get("commands")) if solver == "openfoam" else None
     bashrc = solvers.openfoam_bashrc() if solver == "openfoam" else None
     threads, timeout = _fem_omp_threads(), float(p.get("timeout_s", 3600))

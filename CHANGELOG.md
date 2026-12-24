@@ -100,7 +100,8 @@ refusals changed; read the "Changed" list before upgrading.
   the contents of a case file had changed. The key now covers everything a solve reads.
 - **Structural.** Buckling factors were wrong above about 1.4 times the critical load;
   thermal loads were left out of static runs, and tension out of modal ones; contact broke
-  equilibrium on some CalculiX builds; mode shapes were reported as stress.
+  equilibrium on the CalculiX 2.23 that FreeCAD 1.1 bundles, and is solved another way there
+  now; mode shapes were reported as stress.
 - **CalculiX's threads.** Its multi-threaded equation solver gave a wrong stress field in 9 of
   700 identical runs, with exit code 0. It now runs on one thread. Set
   `CCX_NPROC_EQUATION_SOLVER` if your build uses another solver.

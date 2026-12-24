@@ -132,6 +132,14 @@ def test_balance_sees_a_one_sided_contact():
         assert b["reactions_n"]["Fixed"] == [0.0, 0.0, 24.0], b
 
 
+def test_face_contact_can_be_rewritten_node_to_surface():
+    text = ("*CONTACT PAIR, INTERACTION=I1, TYPE=SURFACE TO SURFACE\nD, M\n*STEP\n*CONTACT PRINT, MASTER=M, SLAVE=D\n"
+            "CF, CFN, CFS\n\n*OUTPUT, FREQUENCY=1\n*END STEP\n")
+    assert ccx_deck.node_contact(text) == ("*CONTACT PAIR, INTERACTION=I1, TYPE=NODE TO SURFACE\nD, M\n*STEP\n"
+                                           "\n*OUTPUT, FREQUENCY=1\n*END STEP\n")
+    assert ccx_deck.node_contact("*STEP\n*END STEP\n") is None
+
+
 def test_dat_tables_keep_sign_and_missing_modes():
     dat = ("     B U C K L I N G   F A C T O R   O U T P U T\n\n MODE NO       BUCKLING\n                FACTOR\n\n"
            "      1  -0.2167037E+05\n      2   0.1445411E+01\n\n                    E I G E N V A L U E    N U M B E R     1\n")
