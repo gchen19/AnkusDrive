@@ -488,6 +488,15 @@ def test_a_support_or_a_remote_load_shares_a_face_with_a_tie():
                              K("force", F(b, 6), force=100, direction=[0, 0, -1])], 8)
         _near(r["result"]["reactions_n"]["Fixed"][2], 100, 1e-3)
         assert "0.5 mm apart" in str(r["warnings"]), r["warnings"]
+        # a small held face on a coarse plate: glued on by whole mesh nodes only, the plate sank 3 times as far
+        s = Study(w)
+        plate, pad = s.box(80, 80, 20), s.box(8, 8, 8, (36, 36, 20))
+        load = [K("fixed", F(pad, 5)), K("force", F(plate, 5), force=1000, direction=[0, 0, -1])]
+        tied = s.solve([plate, pad], [*load, K("tie", F(plate, 6), F(pad, 5))], 8)
+        assert "too stiff there" in str(tied["warnings"]), tied["warnings"]
+        tied = tied["result"]
+        _near(tied["reaction_force_n"][2], 1000, 1e-3)
+        _near(tied["max_displacement_mm"], 0.00094, 0.15)       # joined in one mesh, 3 mm elements
         s = Study(w)
         sleeve, core = s.cut(s.rod(20, 30), s.rod(10, 30)), s.rod(10, 30)
         load = [K("fixed", s.face(sleeve, r=20)), K("remote", s.face(core, 30), moment=[0, 0, 50000], point=[0, 0, 30])]

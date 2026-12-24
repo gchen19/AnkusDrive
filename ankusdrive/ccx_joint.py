@@ -123,6 +123,62 @@ def tie_nodes(deck, slave, master, reach):
     return out, s_ids
 
 
+def _border_rows(deck, found, free, driven):
+    """[(node, [(node, weight)])] that make one face follow the other face's nodes in `driven`, which
+    move together: held, or as a rigid body. `found` is {such a node: [(node of the other face,
+    weight)]}, of which only those that are free(node) can follow; those lie at the border, in elements that
+    the driven face covers in part."""
+    rows = {n: on for n, on in found.items() if any(free(m) for m, _ in on)}
+    if not rows:
+        return []
+    # every motion of the driven nodes is that of up to four of them
+    ids = sorted(found)
+    at = np.array([deck["nodes"][n] for n in ids], float)
+    size, pick = np.ptp(at, axis=0).max() or 1.0, [0]
+    off = at - at[0]
+    while len(pick) < 4:
+        far = np.linalg.norm(off, axis=1)
+        if far.max() < 1e-3 * size:
+            break
+        pick.append(int(far.argmax()))
+        way = off[pick[-1]] / far.max()
+        off = off - np.outer(off @ way, way)
+    frame = np.linalg.pinv(np.vstack([at[pick].T / size, np.ones(len(pick))]))
+
+    def share(n):
+        return frame @ [*(np.array(deck["nodes"][n]) / size), 1.0]
+    cols = sorted({m for on in rows.values() for m, _ in on if free(m)})
+    where = {m: i for i, m in enumerate(cols)}
+    left, right = np.zeros((len(rows), len(cols))), np.zeros((len(rows), len(pick)))
+    for k, (n, on) in enumerate(rows.items()):
+        right[k] = share(n)
+        for m, w in on:
+            if m in where:
+                left[k, where[m]] = w
+            elif m in driven:
+                right[k] -= w * share(m)
+            else:
+                left[k] = 0.0                      # something else has this one
+                break
+    order = []
+    for _ in range(min(left.shape)):
+        rest = np.abs(left)
+        rest[[k for k, _ in order]] = 0.0
+        k, i = np.unravel_index(rest.argmax(), rest.shape)
+        # what is left of an element that is hardly covered says nothing about its far nodes
+        if rest[k, i] < 0.1:
+            break
+        right[k] /= left[k, i]
+        left[k] = left[k] / left[k, i]
+        for j in np.flatnonzero(left[:, i]):
+            if j != k:
+                right[j] -= left[j, i] * right[k]
+                left[j] = left[j] - left[j, i] * left[k]
+        order.append((k, i))
+    return [(cols[i], [(cols[j], float(-left[k, j])) for j in np.flatnonzero(np.abs(left[k]) > 1e-9) if j != i]
+             + [(ids[p], float(w)) for p, w in zip(pick, right[k]) if abs(w) > 1e-9]) for k, i in order]
+
+
 class _Mesh:
     """Which tets are neighbours, to cut a bolt and to see what still holds together."""
 
@@ -356,7 +412,7 @@ def edit(text, deck, items, held, loads, thermal=False, grounded=True):
     of = {"bolt_preload": [], "bearing": [], "spring": [], "tie": []}
     for item in items:
         of[item["kind"]].append(item)
-    info = {"bolts": [], "springs": [], "ties": [], "warnings": [], "friction": {},
+    info = {"bolts": [], "springs": [], "ties": {}, "warnings": [], "friction": {},
             "loose": 0, "contacts": {k[3:].upper(): k[3:] for k in deck["surfaces"] if k.startswith("DEP")}}
     name = ""
     for key, par, data in _cards(text):
@@ -405,35 +461,48 @@ def edit(text, deck, items, held, loads, thermal=False, grounded=True):
             driven.setdefault(n, set()).update(dofs)
     fixed = set().union(*(deck["nsets"].get(name.upper(), ()) for name in held))
 
-    depends = {}                                  # tied node -> [(node, weight)]
+    depends = info["ties"]                        # {(tied node, dof): [(node, weight)]}
 
-    def rests_on(n, goal):
-        return n == goal or any(rests_on(m, goal) for m, _ in depends.get(n, ()))
+    def rests_on(n, goal, d):
+        return n == goal or any(rests_on(m, goal, d) for m, _ in depends.get((n, d), ()))
+
+    def follow(n, d, on):
+        """Tie one motion of n, unless that closes a circle of ties."""
+        if any(rests_on(m, n, d) for m, _ in on):
+            return
+        depends[n, d] = on
+        model.append(_equation([(n, d, 1.0)] + [(m, d, -w) for m, w in on]))
+    wanted = [1, 2, 3] + [11] * thermal
     for tie, found, face, back in pairs_of:
-        done = held_there = 0
-        for n, on in found.items():
-            if n in depends or any(rests_on(m, n) for m, _ in on):
-                done += 1                          # another tie has it
-                continue
-            depends[n] = on
-            done += 1
-            free = {1, 2, 3} - driven.get(n, set())
-            held_there += not free
-            info["ties"].append((n, on, np.array([float(i in free) for i in (1, 2, 3)])))
-            dofs = sorted(free) + [11] * (thermal and 11 not in driven.get(n, ()))
-            model += [_equation([(n, d, 1.0)] + [(m, d, -w) for m, w in on]) for d in dofs]
-        if done < 3:
+        if len(found) < 3:
             raise ValueError(f"{tie['name']}: the two faces do not touch where the mesh has nodes: "
-                             f"{done} of the {len(face)} on the smaller one lie on the other")
-        if done - held_there + sum({1, 2, 3} <= driven.get(m, set()) for m in back) < 3:
-            raise ValueError(f"{tie['name']}: a support or remote load holds the smaller face, and too few mesh "
-                             "nodes of the other face lie on it to follow. Put that support on the other face "
-                             "too, or refine the mesh there")
-        if done < 0.4 * len(face):
-            info["warnings"].append(f"{tie['name']}: only {done} of the {len(face)} mesh nodes on the smaller "
+                             f"{len(found)} of the {len(face)} on the smaller one lie on the other")
+        if len(found) < 0.4 * len(face):
+            info["warnings"].append(f"{tie['name']}: only {len(found)} of the {len(face)} mesh nodes on the smaller "
                                     "face lie on the other one; the rest is not joined")
-    if depends and fixed:
-        model.append("*NSET, NSET=ADTIED\n" + _lines(sorted(depends)))
+        used = {m for on in found.values() for m, _ in on}
+        small, large = (np.linalg.norm(sum(p for _, p in _push(deck, tie[side])[1]), axis=1) for side in ("slave", "master"))
+        under = large[[used.issuperset(row[:3]) for row in _face_nodes(deck, tie["master"])]]
+        if len(under) and small.sum() < 0.9 * large.sum() and small.sum() < 20 * under.mean():
+            # each element at its edge follows it as a whole: 8 mm on 4 mm elements turned 40% too little
+            info["warnings"].append(f"{tie['name']}: the smaller face covers only {small.sum() / under.mean():.0f} mesh "
+                                    "faces of the other one, so the joint is too stiff there and displacements can "
+                                    "read low: use smaller elements on the larger face (fem_mesh_refinement)")
+        for name, dofs in drives.items():
+            # where the edge of what is driven runs through elements of the other face
+            ns = deck["nsets"][name]
+            for d in dofs & set(wanted):
+                def free(m, d=d):
+                    return d not in driven.get(m, ()) and (m, d) not in depends
+                for m, on in _border_rows(deck, {n: on for n, on in found.items() if n in ns}, free, ns):
+                    follow(m, d, on)
+        for n, on in found.items():
+            for d in wanted:
+                if d not in driven.get(n, ()) and (n, d) not in depends:
+                    follow(n, d, on)
+    tied = {n for n, _ in depends}
+    if tied and fixed:
+        model.append("*NSET, NSET=ADTIED\n" + _lines(sorted(tied)))
         prints.append("*NODE PRINT, NSET=ADTIED\nRF\n")
 
     new_nodes, twins = [], []
@@ -480,7 +549,7 @@ def edit(text, deck, items, held, loads, thermal=False, grounded=True):
 
     def ties_of(piece):
         return [list(t) for t in {(int(piece[where[n][0]]), int(piece[where[on[0][0]][0]]))
-                                  for n, on in depends.items()}]
+                                  for (n, _d), on in depends.items()}]
 
     def links_of(piece):
         return ([sorted(of_pieces(piece, faces[a] | faces[b])) for a, b in pairs] + ties_of(piece)
@@ -488,7 +557,7 @@ def edit(text, deck, items, held, loads, thermal=False, grounded=True):
     # `told`: the nodes a contact or a tie speaks for
     info.update(mesh=mesh, body=body, told=set().union(*faces.values(), *(
         row for tie in of["tie"] for side in ("slave", "master") for row in _face_nodes(deck, tie[side]))))
-    taken = at_rest | set(depends) | {m for on in depends.values() for m, _ in on}
+    taken = at_rest | tied | {m for on in depends.values() for m, _ in on}
     taken |= set().union(*faces.values(), *(ns for k, ns in deck["nsets"].items() if k != "NALL"))
 
     swap, tighten, lock = {}, "", ""
@@ -705,19 +774,16 @@ def other_forces(info, seen, own, load):
     """{supported node: force its springs and ties put on it}, from ccx's nodal forces `own`, the
     applied ones and what read_back found. ccx leaves equations out of its nodal forces, so without this a support that
     shares a node with a tie or a spring would claim their force as its own."""
-    ties = {n: (row, mask) for n, row, mask in info["ties"]}
-    users = {}
-    for n, (row, _) in ties.items():
+    ties, users = info["ties"], {}
+    for (n, d), row in ties.items():
         for m, w in row:
-            users.setdefault(m, []).append((n, w))
+            users.setdefault((m, d), []).append((n, w))
     zero, at, every = np.zeros(3), seen["at"], {**seen["tied"], **own}
 
-    def given(n):
+    def given(n, d):
         """What hangs on n, and its springs."""
-        return sum((-w * taken(s) for s, w in users.get(n, ())), zero) + at.get(n, zero)
+        return sum(-w * taken(s, d) for s, w in users.get((n, d), ())) + at.get(n, zero)[d - 1]
 
-    def taken(n):
-        if n not in ties:
-            return zero
-        return ties[n][1] * (every.get(n, zero) - load.get(n, 0.0) - given(n))
-    return {n: given(n) + taken(n) for n in own if n in users or n in ties or n in at}
+    def taken(n, d):
+        return every.get(n, zero)[d - 1] - load.get(n, zero)[d - 1] - given(n, d) if (n, d) in ties else 0.0
+    return {n: np.array([given(n, d) + taken(n, d) for d in (1, 2, 3)]) for n in own}

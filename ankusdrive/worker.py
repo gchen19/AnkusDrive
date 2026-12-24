@@ -15455,6 +15455,9 @@ def _fem_finish(state, run):
         if "nonpositive jacobian" in detail:
             detail += (". The mesh has elements turned inside out: fem_mesh again with a char_length a little "
                        "smaller, below the wall thickness or the fillet radius")
+        if "dependent side of a MPC and a SPC" in detail:
+            detail += (". A support holds mesh nodes that a remote load or a tie moves, as on an edge between "
+                       "their faces: put the support or the load on a face that does not touch the other")
         raise RuntimeError(
             f"CalculiX exited with code {rc} ({state['analysis_type']} analysis, "
             f"workdir {state['workdir']!r}): {detail}")
