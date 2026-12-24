@@ -7,7 +7,7 @@ isobaric specific heat cₚ and thermal conductivity k — and the derived Prand
 number Pr = μ·cₚ/k — for air, water, refrigerants, gases and oils as functions of
 temperature and pressure.
 
-License: CoolProp is BSD-3-Clause and a pure wheel, so it is imported **in-process**
+License: CoolProp is MIT and a pure wheel, so it is imported **in-process**
 (an opt-in ``fluids`` pip extra — see ``pyproject.toml``), exactly like the optiland
 optics extra; there is no copyleft subprocess boundary. CoolProp is cited as the
 data ``source`` on every return.
@@ -30,7 +30,7 @@ from . import _hints
 
 # The plain-venv form; _install_hint() rewrites it for pipx / uv / the Claude
 # Desktop extension, where a shell `pip install` lands in another Python (#347).
-_INSTALL_HINT = "pip install 'ankusdrive[fluids]'  (CoolProp, BSD-3, in-process)"
+_INSTALL_HINT = "pip install 'ankusdrive[fluids]'  (CoolProp, MIT, in-process)"
 
 
 def _install_hint() -> str:
@@ -249,7 +249,7 @@ def fluid_props(name: str, T_K: float, P_Pa: float = 101325.0) -> dict:
         "kinematic_viscosity": mu / rho if rho > 0 else float("inf"),
         "fidelity": "equation_of_state",
         "valid_range_ok": valid_range_ok,
-        "source": f"CoolProp {_COOLPROP_VERSION} (Helmholtz EOS, BSD-3, in-process)",
+        "source": f"CoolProp {_COOLPROP_VERSION} (Helmholtz EOS, MIT, in-process)",
         "warnings": warnings,
         "coolprop_available": True,
     }

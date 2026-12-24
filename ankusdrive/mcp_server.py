@@ -3978,7 +3978,7 @@ def fluid_props(name: str, T_K: float, P_Pa: float = 101325.0) -> dict:
     fluid-property source behind the convection/CFD screens; explicit caller props
     still override. Degrades cleanly when the (opt-in) CoolProp extra is absent:
     air/water return ≈20 °C constants (fidelity='constant_fallback'); other fluids
-    return {ok:false, reason, install}. CoolProp (BSD-3) is cited as the source."""
+    return {ok:false, reason, install}. CoolProp (MIT) is cited as the source."""
     return _call("fluid_props", name=name, T_K=T_K, P_Pa=P_Pa)
 
 
