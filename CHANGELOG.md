@@ -21,6 +21,83 @@ Only the latest release is patched; there are no maintenance branches. See
 GitHub release notes are generated from the sections below rather than written
 separately, so this file is the source and the release page is the copy.
 
+## [Unreleased]
+
+This release is about whether the solver tools give the right answer. An audit put
+off-design engineering questions to every solver family through the MCP server and
+checked the replies against independent references. Many tools with green tests gave
+confident wrong answers: they had only ever been asked the textbook case their deck was
+written for. The faults are fixed, mechanism dynamics has a new engine, and two
+evaluations now guard the result. Some defaults and refusals changed; read the
+"Changed" list before upgrading.
+
+### Added
+
+- `tests/solver_bench/`: engineering questions with independent references, asked
+  through the real MCP server. Free. Runs on the heavy CI lane, where a missing solver
+  fails it.
+- `tests/solver_panel/`: 18 analysis tasks for the same agent with the solvers and a
+  shell, with those plus AnkusDrive, and with AnkusDrive alone. Reports pass rate, cost,
+  time, tokens and which solvers each run used.
+- `mechanism_simulate_submit` runs on MuJoCo: closed loops, real CAD masses and
+  inertias, springs, stops, friction, time-varying and saturating drives, gears, contact
+  between links, joint and pin reactions. Its gates check loop closure, energy and the
+  time step.
+- `impact_dynamics_submit` solves an elastic drop itself, in seconds rather than
+  minutes, and follows the part until it leaves the floor.
+- `solve_deck_submit` runs a CalculiX, Elmer or OpenFOAM deck the caller wrote.
+- `body_conduction_submit`: heat, DC current and electrostatics on one or more CAD
+  solids, each with its own material, steady or transient.
+- `acoustic_fem_submit kind='body'`: eigenfrequencies of a CAD air volume.
+- FEM: several bodies and materials in one mesh, bonded or in contact; gravity,
+  centrifugal and remote loads; reactions; principal and component stresses;
+  prestressed modes.
+- Topology optimisation of a real part (`body`, `fixed_faces`, loads in newtons, load
+  cases). Integer, step and list variables in `optimize_submit`.
+- `dfm_check` screens a part for FDM, SLA and SLS: overhangs, bridges, supports, sealed
+  voids and the best way up.
+- `mechanism_kinematics` returns how far a four-bar's crank can turn.
+
+### Changed
+
+- An argument a tool does not take is an error that names the nearest one. It used to be
+  dropped, and the answer looked complete.
+- FEM meshes use quadratic tetrahedra by default. Linear ones made a column buckle at
+  2.7 times its real load.
+- FEM temperatures are in Celsius. A bare number used to be read as kelvin.
+- PyBullet is gone; the `mbd` extra installs MuJoCo, which has wheels for every platform.
+- `drop_impact` counts the part's own weight: G = 1 + h/d.
+- `em_conduction_submit` is replaced by `body_conduction_submit physics='current'`.
+- `molding_warpage_submit` refuses a part with walls in several directions unless told
+  which faces are hot.
+- `molding_fill_submit` answers from a lubrication-front equation in under a second. The
+  two-phase solve runs on request.
+- A performance contract refuses keys it does not know.
+
+### Fixed
+
+- **Stale answers.** A solve was reused when only the position of a hole, the mesh order or
+  the contents of a case file had changed. The key now covers everything a solve reads.
+- **Structural.** Buckling factors were wrong above about 1.4 times the critical load;
+  thermal loads were left out of static runs, and tension out of modal ones; contact broke
+  equilibrium on some CalculiX builds; mode shapes were reported as stress.
+- **CFD.** Internal pressure drop was twice the mean pressure instead of the difference
+  between the openings; an elbow could be meshed outside the pipe; a laminar solve at a
+  turbulent Reynolds number was trusted.
+- **Heat and electromagnetics.** The first time step was reported as the last; radiation
+  ignored the gap between plates, and the dielectric in a waveguide was ignored.
+- **Optimisation.** The optimiser returned designs that broke the limit, and claimed
+  proof without an error band; topology lost its volume constraint at real loads.
+- **Granular.** Hopper flow was less than half the measured correlation.
+- **Manufacturing.** Holes were lost from sheet-metal flat patterns; wall thickness added up
+  every wall a ray crossed; every process was judged by moulding rules; the CNC verdict
+  changed when the part was turned.
+- **Acoustics, optics and moulding.** Radiated power came from a 12-triangle mesh; light in
+  a pipe was lost after its first reflections; warpage used the whole part's height as
+  its wall.
+- Pip-installed solvers were not found by the FreeCAD worker, so the tools that need them
+  refused on machines that had them.
+
 ## [0.7.0] — 2026-12-22
 
 0.7.0 splits AnkusDrive in two. The engineering math that never needed FreeCAD (the
