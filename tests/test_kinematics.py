@@ -1,6 +1,6 @@
 """Planar-kinematics toys — exact oracles for ankusdrive.analysis.kinematics.
 
-Pure-Python, no FreeCAD, no PyBullet. These are the hard-edged closed-form anchors
+Pure-Python, no FreeCAD, no dynamics engine. These are the hard-edged closed-form anchors
 the MBD family (docs/SIMULATION_EXAMPLES.md §8) is gated against: four-bar Grübler
 DOF=1, Grashof classification, slider-crank stroke = 2R (independent of conrod), and
 the vector-loop four-bar position/sweep (full rotation vs limit, self-collision).

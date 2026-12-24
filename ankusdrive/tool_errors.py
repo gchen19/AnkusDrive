@@ -187,6 +187,8 @@ def _classify(exc: BaseException, tool: str | None) -> dict:
         code, kind, message = "journal_unrecorded", "JournalWriteError", str(origin)
     elif _is_validation_error(origin):
         code, kind, message = "invalid_arguments", "ValidationError", str(origin)
+    elif "UnknownArgument" in names:
+        code, kind, message = "invalid_arguments", "UnknownArgument", str(origin)
     elif _is_worker_error(origin):
         kind = str(origin.type)
         message = _clean(str(origin.remote_message), kind)

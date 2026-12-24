@@ -31,6 +31,7 @@ import os
 import sys
 
 ENV = "ANKUSDRIVE_ANALYSIS_PATH"
+HOST_PYTHON_ENV = "ANKUSDRIVE_HOST_PYTHON"
 PACKAGE = "ankusdrive_analysis"
 MEMBER_SRC = os.path.join("packages", "ankusdrive-analysis", "src")
 
@@ -48,13 +49,18 @@ def host_analysis_parent() -> str | None:
 
 
 def worker_env_additions(environ=None) -> dict:
-    """What the host adds to the worker's environment: the analysis package's
-    location, unless the caller already set one."""
+    """What the host adds to the worker's environment, each unless the caller already
+    set it: the analysis package's location, and the interpreter this host runs under.
+    The worker runs the pip-installed solvers in that interpreter
+    (``solvers.host_python``), because FreeCAD's own Python is often another version and
+    cannot load their compiled wheels."""
     env = os.environ if environ is None else environ
-    if env.get(ENV):
-        return {}
-    parent = host_analysis_parent()
-    return {ENV: parent} if parent else {}
+    out = {}
+    if not env.get(ENV) and (parent := host_analysis_parent()):
+        out[ENV] = parent
+    if not env.get(HOST_PYTHON_ENV) and sys.executable:
+        out[HOST_PYTHON_ENV] = sys.executable
+    return out
 
 
 def analysis_search_paths(pkg_parent: str, environ=None) -> list:

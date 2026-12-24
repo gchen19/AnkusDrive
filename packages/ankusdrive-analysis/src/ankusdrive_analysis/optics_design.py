@@ -203,3 +203,42 @@ def optimize(system: dict, variables: list, targets: list,
         "after": {"efl_mm": round(float(lens.paraxial.f2()), 6), "rss": round(rss1, 9)},
         "surfaces": out_surfaces,
     }
+
+
+def rayoptics_flat_trace(n1, n2, angles_deg) -> dict:
+    """Trace each incidence angle (deg) through a single flat n1→n2 interface with
+    rayoptics: {angles_deg: refraction angles, version}. n1 is air-side (the object
+    space); rayoptics owns the geometry so this validates Snell against the analytic
+    oracle. Imported lazily, once the solver is known to be there."""
+    import math as _math
+
+    import numpy as np
+    from rayoptics.environment import OpticalModel
+    from rayoptics.raytr import raytrace
+    from rayoptics.raytr.opticalspec import FieldSpec, PupilSpec, WvlSpec
+
+    opm = OpticalModel(radius_mode=True)
+    sm, osp = opm["seq_model"], opm["optical_spec"]
+    osp["pupil"] = PupilSpec(osp, key=["object", "epd"], value=2.0)
+    osp["fov"] = FieldSpec(osp, key=["object", "angle"], value=[0.0], is_relative=False)
+    osp["wvls"] = WvlSpec([("d", 1.0)], ref_wl=0)
+    sm.gaps[0].thi = 100.0
+    sm.add_surface([1e10, 10.0, n2 / n1, 57.4])      # flat interface, relative index
+    sm.add_surface([1e10, 0.0])
+    sm.gaps[-1].thi = 10.0
+    sm.set_stop()
+    opm.update_model()
+    wvl = sm.central_wavelength()
+    path = list(sm.path(wl=wvl))
+
+    out = []
+    for th in angles_deg:
+        t = _math.radians(th)
+        dir0 = np.array([0.0, _math.sin(t), _math.cos(t)])
+        pt0 = np.array([0.0, 0.0, 0.0])
+        ray, _opd, _w = raytrace.trace_raw(iter(path), pt0, dir0, wvl)
+        after = ray[1][1]
+        nrm = float(np.linalg.norm(after))
+        out.append(_math.degrees(_math.acos(min(1.0, abs(after[2] / nrm)))))
+    import rayoptics
+    return {"angles_deg": out, "version": dist_version("rayoptics", rayoptics)}

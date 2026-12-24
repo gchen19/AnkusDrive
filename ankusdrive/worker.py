@@ -62,10 +62,21 @@ import Sketcher  # noqa: E402
 # scope rather than per-handler because the generator handlers stamp a designation
 # on every part they build, so it is on the hot path, not an occasional escape.
 from ankusdrive import orderable as _orderable  # noqa: E402
+from ankusdrive.analysis import fluids as _fluids  # noqa: E402
 # Solver case directories: one managed root with a stated retention, so a session's
 # decks outlive their job (a result names them, and a second tool is handed them)
 # without accumulating forever (issue #437).
 from ankusdrive import cases as _cases  # noqa: E402
+
+
+def _host_fluid_props(name, T_K, P_Pa):
+    """CoolProp in the host's interpreter, for a worker whose Python cannot load the wheel
+    (ankusdrive_analysis.fluids.set_provider). None when the host has no CoolProp either."""
+    from ankusdrive import solvers
+    host = solvers.host_python()
+    if host is None or not solvers._interpreter_imports(host, ("CoolProp",)):
+        return None
+    return solvers.run_wheel("fluids:fluid_props", {"name": name, "T_K": T_K, "P_Pa": P_Pa}, timeout_s=60)
 
 
 def _respond(obj):
@@ -94,6 +105,7 @@ def _gmsh_serial_meshing():
             param.RemInt("NumOfThreads")
 
 
+_fluids.set_provider(_host_fluid_props)
 _handles = {}
 _counters = {}
 
@@ -17012,44 +17024,6 @@ def _h_moldability_check(p):
     return res
 
 
-def _rayoptics_flat_trace(n1, n2, angles_deg):
-    """Trace each incidence angle (deg) through a single flat n1→n2 interface with
-    rayoptics, returning the list of refraction angles (deg). n1 is air-side (the
-    object space); rayoptics owns the geometry so this validates Snell against the
-    analytic oracle. Imported lazily — only after _require_solver('rayoptics')."""
-    import math as _math
-
-    import numpy as np
-    from rayoptics.environment import OpticalModel
-    from rayoptics.raytr import raytrace
-    from rayoptics.raytr.opticalspec import FieldSpec, PupilSpec, WvlSpec
-
-    opm = OpticalModel(radius_mode=True)
-    sm, osp = opm["seq_model"], opm["optical_spec"]
-    osp["pupil"] = PupilSpec(osp, key=["object", "epd"], value=2.0)
-    osp["fov"] = FieldSpec(osp, key=["object", "angle"], value=[0.0], is_relative=False)
-    osp["wvls"] = WvlSpec([("d", 1.0)], ref_wl=0)
-    sm.gaps[0].thi = 100.0
-    sm.add_surface([1e10, 10.0, n2 / n1, 57.4])      # flat interface, relative index
-    sm.add_surface([1e10, 0.0])
-    sm.gaps[-1].thi = 10.0
-    sm.set_stop()
-    opm.update_model()
-    wvl = sm.central_wavelength()
-    path = list(sm.path(wl=wvl))
-
-    out = []
-    for th in angles_deg:
-        t = _math.radians(th)
-        dir0 = np.array([0.0, _math.sin(t), _math.cos(t)])
-        pt0 = np.array([0.0, 0.0, 0.0])
-        ray, _opd, _w = raytrace.trace_raw(iter(path), pt0, dir0, wvl)
-        after = ray[1][1]
-        nrm = float(np.linalg.norm(after))
-        out.append(_math.degrees(_math.acos(min(1.0, abs(after[2] / nrm)))))
-    return out
-
-
 @handler("optics_raytrace")
 def _h_optics_raytrace(p):
     """Ray-trace a bundle through an optical model with rayoptics, OFF no FreeCAD
@@ -17086,7 +17060,10 @@ def _h_optics_raytrace(p):
         raise ValueError(
             "optics_raytrace's rayoptics flat-interface trace expects an air-incident "
             "model (n1=1.0); set model.n1=1.0 (use the analytic core for n1>1 TIR cases)")
-    ro_exit = _rayoptics_flat_trace(n1, n2, angles)
+    from ankusdrive import solvers
+    traced = solvers.run_wheel("optics_design:rayoptics_flat_trace",
+                               {"n1": n1, "n2": n2, "angles_deg": list(angles)})
+    ro_exit = traced["angles_deg"]
 
     # Energy partition from the exact Fresnel/TIR core; geometry from rayoptics.
     efficiency = leakage = absorbed = tir = 0.0
@@ -17115,12 +17092,10 @@ def _h_optics_raytrace(p):
     hot = sorted((b for b in dist if b["intensity"] > 0),
                  key=lambda b: b["intensity"], reverse=True)[:3]
     theta_c = optics.critical_angle(n1, n2)
-    import rayoptics as _ro
-    from ankusdrive.analysis import optics_design as _optics_design
     return {
         "ok": True,
         "backend": "rayoptics",
-        "rayoptics_version": _optics_design.dist_version("rayoptics", _ro),
+        "rayoptics_version": traced["version"],
         "n_rays": n_rays,
         "n1": n1,
         "n2": n2,
@@ -17153,11 +17128,12 @@ def _h_optics_lens_design(p):
     info = _require_solver("optiland")
     if not info["ok"]:
         return info
-    from ankusdrive.analysis import optics_design
+    from ankusdrive import solvers
     system = {k: p[k] for k in (
         "surfaces", "epd", "fno", "wavelengths_um", "field_angles_deg", "image_solve")
         if k in p}
-    return optics_design.analyze(system, want_spot=bool(p.get("want_spot", True)))
+    return solvers.run_wheel("optics_design:analyze",
+                             {"system": system, "want_spot": bool(p.get("want_spot", True))})
 
 
 @handler("optics_lens_optimize")
@@ -17177,7 +17153,7 @@ def _h_optics_lens_optimize(p):
     info = _require_solver("optiland")
     if not info["ok"]:
         return info
-    from ankusdrive.analysis import optics_design
+    from ankusdrive import solvers
     system = {k: p[k] for k in (
         "surfaces", "epd", "fno", "wavelengths_um", "field_angles_deg", "image_solve")
         if k in p}
@@ -17185,8 +17161,9 @@ def _h_optics_lens_optimize(p):
     targets = p.get("targets") or []
     if not variables or not targets:
         raise ValueError("optics_lens_optimize needs non-empty `variables` and `targets`")
-    return optics_design.optimize(system, variables, targets,
-                                  maxiter=int(p.get("maxiter", 200)))
+    return solvers.run_wheel("optics_design:optimize", {
+        "system": system, "variables": variables, "targets": targets,
+        "maxiter": int(p.get("maxiter", 200))})
 
 
 _OPTICS_GPL_PY = None  # cache: None=unprobed, False=absent, str=python exe that imports KrakenOS
@@ -17943,8 +17920,8 @@ def _h_acoustic_radiation_submit(p):
 # --- multibody dynamics / kinematics (family 8) -------------------------------
 # Two surfaces: mechanism_kinematics is the closed-form, solver-free gate (Grübler
 # DOF, Grashof, slider-crank stroke = 2R, four-bar sweep) in analysis/kinematics.py;
-# mechanism_simulate_submit runs the PyBullet dynamics (analysis/mbd.py) off the MCP
-# channel via jobs.py, degrading through _require_solver when the wheel is absent.
+# mechanism_simulate_submit runs MuJoCo (analysis/mbd_mujoco.py) off the MCP channel via
+# jobs.py, degrading through _require_solver when the wheel is absent.
 
 @handler("mechanism_kinematics")
 def _h_mechanism_kinematics(p):
@@ -17978,115 +17955,247 @@ def _h_mechanism_kinematics(p):
         f"unknown mechanism {mech!r}; use 'fourbar', 'slider_crank', or 'gruebler'")
 
 
-def _mbd_to_si_spec(links, drivers, obstacles=None, base=None, gears=None):
-    """Convert a physical-unit (mm / g / deg·s⁻¹) link/driver/obstacle description to
-    the SI spec ankusdrive.analysis.mbd.run_mbd expects. Pure unit math, FreeCAD-free —
-    runs on the main thread to build the background job's payload."""
+_MBD_KEYS = {
+    "links": {"name", "box_mm", "handle", "mass_g", "density_g_cm3", "material", "parent", "joint_type",
+              "joint_axis", "joint_at_mm", "com_mm", "initial_deg", "initial_mm", "initial_rate_dps",
+              "initial_rate_mm_s", "limits_deg", "limits_mm", "damping", "dry_friction", "stiffness",
+              "spring_rest_deg", "spring_rest_mm"},
+    "drivers": {"link", "rate_dps", "rate_mm_s", "angle_deg", "position_mm", "torque_nm", "force_n", "max_force"},
+    "obstacles": {"name", "box_mm", "at_mm", "handle"},
+    "loop_closures": {"link_a", "link_b", "at_a_mm", "at_b_mm", "at_mm", "axis", "type"},
+    "gears": {"link_a", "link_b", "ratio"},
+    "springs": {"link_a", "link_b", "at_a_mm", "at_b_mm", "stiffness_n_mm", "free_length_mm",
+                "damping_n_s_mm", "tension_only"},
+    "loads": {"link", "at_mm", "force_n", "torque_nm", "t_start_s", "t_end_s", "follower"},
+}
+
+
+def _mbd_check_keys(p):
+    """A misspelt or unsupported key used to be dropped in silence. Now it is an error."""
+    for group, known in _MBD_KEYS.items():
+        for i, item in enumerate(p.get(group) or []):
+            extra = sorted(set(item) - known)
+            if extra:
+                raise ValueError(f"{group}[{i}]: unknown {', '.join(extra)}; use {', '.join(sorted(known))}")
+
+
+def _mbd_cad_part(handle, item):
+    """Mass, centre, inertia (kg, m, about the centre) and contact hulls of a real part."""
+    from ankusdrive.analysis import materials
+    _, shape = _shape_of(handle)
+    solids = shape.Solids
+    if not solids:
+        raise ValueError(f"{handle} has no solid body")
+    vol = sum(s.Volume for s in solids)
+    if item.get("mass_g") is not None:
+        rho = float(item["mass_g"]) / vol                                  # g/mm^3
+    elif item.get("density_g_cm3") is not None:
+        rho = float(item["density_g_cm3"]) / 1000.0
+    elif item.get("material"):
+        rho = materials.numeric(materials.get(item["material"]), "density_g_cc") / 1000.0
+    else:
+        raise ValueError(f"{handle}: give mass_g, density_g_cm3 or material")
+    com = App.Vector(0, 0, 0)
+    for s in solids:
+        com += s.CenterOfMass * (s.Volume / vol)
+    inertia = [0.0] * 6                                                     # xx yy zz xy xz yz, g*mm^2
+    for s in solids:
+        m, r, a = s.Volume * rho, s.CenterOfMass - com, s.MatrixOfInertia
+        inertia[0] += a.A11 * rho + m * (r.y ** 2 + r.z ** 2)
+        inertia[1] += a.A22 * rho + m * (r.x ** 2 + r.z ** 2)
+        inertia[2] += a.A33 * rho + m * (r.x ** 2 + r.y ** 2)
+        inertia[3] += a.A12 * rho - m * r.x * r.y
+        inertia[4] += a.A13 * rho - m * r.x * r.z
+        inertia[5] += a.A23 * rho - m * r.y * r.z
+    hulls, hull_vol = [], 0.0
+    for s in solids:
+        tol = max(s.BoundBox.DiagonalLength / 1000, 0.01)
+        for _ in range(4):
+            pts = sorted({(round(v.x, 5), round(v.y, 5), round(v.z, 5)) for v in s.tessellate(tol)[0]})
+            if len(pts) <= 1500:
+                break
+            tol *= 4
+        hulls.append(pts)
+        try:
+            from scipy.spatial import ConvexHull
+            hull_vol += ConvexHull(pts).volume
+        except Exception:
+            hull_vol = float("nan")
+    return {"mass_kg": vol * rho / 1000, "com_mm": [com.x, com.y, com.z],
+            "inertia_kg_m2": [v * 1e-9 for v in inertia], "hulls_mm": hulls,
+            "hull_excess": None if hull_vol != hull_vol else hull_vol / vol - 1}
+
+
+def _mbd_spec(p):
+    """The mm / g / degree description, with CAD parts read, as the SI spec
+    ankusdrive_analysis.mbd_mujoco.run takes. Main thread (it reads FreeCAD shapes).
+    Returns (spec, warnings)."""
     import math as _m
+    _mbd_check_keys(p)
+    links = p["links"]
+    has_cad = any(lk.get("handle") for lk in links)
+    frame = p.get("coordinates") or ("world" if has_cad else "parent")
+    if frame not in ("world", "parent"):
+        raise ValueError("coordinates is 'world' or 'parent'")
+    if has_cad and frame == "parent":
+        raise ValueError("a CAD handle is where it was modelled, so its joints are given in world "
+                         "coordinates: leave out coordinates='parent'")
+    world = frame == "world"
+    warnings = []
 
-    def hx(box_mm):                                  # full box dims (mm) -> half extents (m)
-        return [float(b) / 2.0 / 1000.0 for b in box_mm]
-
-    def mm2m(v):
+    def mm(v):
         return [float(x) / 1000.0 for x in v]
 
-    si_links = [{
-        "name": lk.get("name"),
-        "half_extents_m": hx(lk["box_mm"]),
-        "mass_kg": float(lk.get("mass_g", 0.0)) / 1000.0,
-        "parent": int(lk.get("parent", -1)),
-        "joint_type": lk.get("joint_type", "revolute"),
-        "joint_axis": lk.get("joint_axis", [0, 0, 1]),
-        "joint_pos_m": mm2m(lk.get("joint_at_mm", [0, 0, 0])),
-        "com_m": mm2m(lk.get("com_mm", [0, 0, 0])),
-    } for lk in links]
+    def minus(a, b):
+        return [x - y for x, y in zip(a, b)]
+    anchor = [mm(lk.get("joint_at_mm", [0, 0, 0])) for lk in links]         # world, when world
 
-    si_drivers = []
-    for d in drivers or []:
-        if "rate_dps" in d:
-            vel = float(d["rate_dps"]) * _m.pi / 180.0      # revolute -> rad/s
-        elif "rate_mm_s" in d:
-            vel = float(d["rate_mm_s"]) / 1000.0            # prismatic -> m/s
+    def local(i, at_mm):
+        """A point of link i (-1 = ground) in that link's own frame."""
+        return minus(mm(at_mm), anchor[i]) if world and i >= 0 else mm(at_mm)
+
+    out = []
+    for i, lk in enumerate(links):
+        jt = lk.get("joint_type", "revolute")
+        ang = jt == "revolute"
+        f = _m.pi / 180 if ang else 1e-3
+        unit, other = ("deg", "mm") if ang else ("mm", "deg")
+        for k in ("initial", "limits", "spring_rest"):
+            if lk.get(f"{k}_{other}") is not None and jt in ("revolute", "prismatic"):
+                raise ValueError(f"links[{i}]: a {jt} joint takes {k}_{unit}, not {k}_{other}")
+        rate = lk.get("initial_rate_dps" if ang else "initial_rate_mm_s")
+        parent = int(lk.get("parent", -1))
+        si = {"name": lk.get("name"), "parent": parent, "joint_type": jt,
+              "joint_axis": lk.get("joint_axis", [0, 0, 1]),
+              "joint_pos_m": minus(anchor[i], anchor[parent]) if world and parent >= 0 else anchor[i],
+              "initial": f * float(lk.get(f"initial_{unit}") or 0.0), "initial_rate": f * float(rate or 0.0),
+              "damping": float(lk.get("damping") or 0), "dry_friction": float(lk.get("dry_friction") or 0),
+              "stiffness": float(lk.get("stiffness") or 0),
+              "spring_rest": f * float(lk.get(f"spring_rest_{unit}") or 0.0)}
+        if lk.get(f"limits_{unit}") is not None:
+            si["limits"] = [f * float(x) for x in lk[f"limits_{unit}"]]
+        if lk.get("handle"):
+            part = _mbd_cad_part(lk["handle"], lk)
+            si.update(mass_kg=part["mass_kg"], inertia_kg_m2=part["inertia_kg_m2"], com_m=local(i, part["com_mm"]),
+                      hulls_m=[[local(i, q) for q in h] for h in part["hulls_mm"]])
+            if (part["hull_excess"] or 0) > 0.05 and (p.get("self_collision") or p.get("obstacles")):
+                warnings.append(f"{lk.get('name') or lk['handle']} is concave: contact uses its convex hull, "
+                                f"{100 * part['hull_excess']:.0f} % larger. Pass a compound of convex solids "
+                                "(each gets its own hull) if the hollow side makes contact")
         else:
-            vel = float(d.get("target_velocity", 0.0))
-        si_drivers.append({"link": int(d["link"]), "target_velocity": vel,
-                           "max_force": float(d.get("max_force", 1e3))})
+            if not lk.get("box_mm"):
+                raise ValueError(f"links[{i}]: give a CAD handle, or box_mm and mass_g")
+            si.update(mass_kg=float(lk.get("mass_g", 0.0)) / 1000.0, com_m=local(i, lk.get("com_mm", [0, 0, 0])),
+                      half_extents_m=[x / 2 for x in mm(lk["box_mm"])])
+        out.append(si)
 
-    si_obstacles = [{"half_extents_m": hx(o["box_mm"]),
-                     "pos_m": mm2m(o.get("at_mm", [0, 0, 0]))}
-                    for o in (obstacles or [])]
-    spec = {"links": si_links, "drivers": si_drivers, "obstacles": si_obstacles}
-    if base is not None:
-        spec["base"] = {"half_extents_m": hx(base.get("box_mm", [10, 10, 10])),
-                        "mass_kg": float(base.get("mass_g", 0.0)) / 1000.0,
-                        "pos_m": mm2m(base.get("at_mm", [0, 0, 0]))}
-    # gears couple two revolute links by ratio (dimensionless) — link indices, ratio,
-    # axis and forces are already unit-free/SI, so they pass straight through.
-    if gears:
-        spec["gears"] = [{
-            "link_a": int(g["link_a"]), "link_b": int(g["link_b"]),
-            "ratio": float(g["ratio"]), "axis": g.get("axis", [0, 0, 1]),
-            "max_force": float(g.get("max_force", 1e4)), "erp": float(g.get("erp", 0.8)),
-        } for g in gears]
-    return spec
+    def law(v, f):
+        if isinstance(v, (int, float)):
+            return float(v) * f
+        if isinstance(v, list):
+            return {"table": [[float(t), float(y) * f] for t, y in v]}
+        v = dict(v)
+        if "table" in v:
+            v["table"] = [[float(t), float(y) * f] for t, y in v["table"]]
+        for k in ("amplitude", "offset"):
+            if k in v:
+                v[k] = float(v[k]) * f
+        return v
+    drivers = []
+    modes = {"rate_dps": ("velocity", _m.pi / 180), "rate_mm_s": ("velocity", 1e-3),
+             "angle_deg": ("position", _m.pi / 180), "position_mm": ("position", 1e-3),
+             "torque_nm": ("torque", 1.0), "force_n": ("torque", 1.0)}
+    for i, d in enumerate(p.get("drivers") or []):
+        given = [k for k in modes if d.get(k) is not None]
+        if "link" not in d or len(given) != 1:
+            raise ValueError(f"drivers[{i}]: give link and exactly one of {', '.join(modes)}")
+        rev = links[int(d["link"])].get("joint_type", "revolute") == "revolute"
+        if rev != (given[0] in ("rate_dps", "angle_deg", "torque_nm")):
+            raise ValueError(f"drivers[{i}]: {given[0]} does not fit a "
+                             f"{links[int(d['link'])].get('joint_type', 'revolute')} joint")
+        mode, f = modes[given[0]]
+        entry = {"link": int(d["link"]), "mode": mode, "law": law(d[given[0]], f),
+                 "max_force": None if d.get("max_force") is None else float(d["max_force"])}
+        if mode == "position" and isinstance(entry["law"], dict) and "table" in entry["law"]:
+            entry["law"].setdefault("smooth", True)
+        drivers.append(entry)
+
+    def ends(k, it):
+        a, b = int(it.get("link_a", -1)), int(it.get("link_b", -1))
+        if it.get("at_mm") is not None:
+            if not world:
+                raise ValueError(f"{k}: at_mm is a world point; with coordinates='parent' give at_a_mm and "
+                                 "at_b_mm in each link's own frame")
+            pa = pb = it["at_mm"]
+        elif it.get("at_a_mm") is None or it.get("at_b_mm") is None:
+            raise ValueError(f"{k}: give at_a_mm and at_b_mm, the pin's position on each link")
+        else:
+            pa, pb = it["at_a_mm"], it["at_b_mm"]
+        return {"link_a": a, "link_b": b, "at_a_m": local(a, pa), "at_b_m": local(b, pb)}
+    closures = []
+    for i, lc in enumerate(p.get("loop_closures") or []):
+        if lc.get("type", "revolute") not in ("revolute", "spherical"):
+            raise ValueError(f"loop_closures[{i}]: type is 'revolute' or 'spherical'")
+        closures.append({**ends(f"loop_closures[{i}]", lc), "axis": lc.get("axis")})
+    springs = [{**ends(f"springs[{i}]", s), "stiffness_n_m": 1000.0 * float(s["stiffness_n_mm"]),
+                "free_length_m": float(s["free_length_mm"]) / 1000.0,
+                "damping_n_s_m": 1000.0 * float(s.get("damping_n_s_mm", 0)),
+                "tension_only": bool(s.get("tension_only"))} for i, s in enumerate(p.get("springs") or [])]
+    loads = [{**{k: v for k, v in ld.items() if k != "at_mm"}, "link": int(ld["link"]),
+              "at_m": local(int(ld["link"]), ld["at_mm"]) if ld.get("at_mm") is not None
+              else out[int(ld["link"])]["com_m"]} for ld in p.get("loads") or []]
+    obstacles = []
+    for o in p.get("obstacles") or []:
+        if o.get("handle"):
+            part = _mbd_cad_part(o["handle"], {"mass_g": 1.0})
+            obstacles.append({"name": o.get("name") or o["handle"], "hulls_m": [[mm(q) for q in h] for h in part["hulls_mm"]]})
+        else:
+            obstacles.append({"name": o.get("name"), "half_extents_m": [x / 2 for x in mm(o["box_mm"])],
+                              "pos_m": mm(o.get("at_mm", [0, 0, 0]))})
+    spec = {"links": out, "drivers": drivers, "loop_closures": closures, "springs": springs, "loads": loads,
+            "obstacles": obstacles, "self_collision": bool(p.get("self_collision")),
+            "friction": float(p.get("friction", 0.3)), "contact_time_s": float(p.get("contact_time_s", 0.002)),
+            "gears": [{"link_a": int(g["link_a"]), "link_b": int(g["link_b"]), "ratio": float(g["ratio"])}
+                      for g in p.get("gears") or []]}
+    if p.get("base") is not None:
+        b = p["base"]
+        spec["base"] = {"half_extents_m": [x / 2 for x in mm(b.get("box_mm", [10, 10, 10]))],
+                        "mass_kg": float(b.get("mass_g", 0.0)) / 1000.0, "pos_m": mm(b.get("at_mm", [0, 0, 0]))}
+    return spec, warnings
 
 
 @handler("mechanism_simulate_submit")
 def _h_mechanism_simulate_submit(p):
-    """Simulate a rigid-link mechanism's dynamics with PyBullet, OFF the MCP channel.
+    """Simulate a mechanism's rigid-body dynamics with MuJoCo, off the MCP channel. The
+    arguments and the result are documented on the MCP tool; the physics and its checks in
+    ankusdrive_analysis/mbd_mujoco.py.
 
-    `links` is a tree of {name, box_mm, mass_g, parent (index, −1 = fixed base),
-    joint_type ('revolute'|'prismatic'|'fixed'), joint_axis, joint_at_mm (in the
-    parent frame), com_mm}; `drivers` drive a link's joint (rate_dps for revolute,
-    rate_mm_s for prismatic); optional `obstacles`, `base`, and `gears`
-    ([{link_a, link_b, ratio, axis?, max_force?}], coupling two revolute links by
-    ω_b = −ω_a/ratio — pass ratio = Nb/Na for an Na/Nb external mesh). The closed-form
-    `mobility_dof` (Grübler) is computed on the main thread and always returned.
+    The model is checked and its CAD parts are read here, on the main thread; the solve
+    runs in the host's interpreter (solvers.run_wheel), where the wheel is. When MuJoCo is
+    absent: {ok:false, reason, install, n_links}."""
+    from ankusdrive import jobs, solvers
+    from ankusdrive.analysis import mbd_mujoco
 
-    Degrades when PyBullet is absent: returns {ok:false, reason, install, mobility_dof,
-    n_links} instead of submitting. Otherwise exports the SI spec on the main thread
-    and runs the solve in a background job (FreeCAD-free), returning {job_id, status,
-    cache_hit, mobility_dof}; poll job_result for {trajectories, orientations,
-    max_torques, collisions_through_motion, reachable_envelope, mobility_dof}.
-    `orientations` is each link's world quaternion sampled in lockstep with
-    `trajectories` — what a review video needs to place the real mesh of a link
-    whose COM sits on its own spin axis (see docs/archive/KICKOFF_simulation_video_capture.md)."""
-    from ankusdrive import jobs
-    from ankusdrive.analysis import kinematics as kin
-    from ankusdrive.analysis import mbd
-
-    links = p["links"]
-    drivers = p.get("drivers", [])
-    duration_s = float(p.get("duration_s", 1.0))
-    dt_s = float(p.get("dt_s", 1.0 / 240.0))
-    gravity = list(p.get("gravity", [0.0, 0.0, -9.81]))
-
-    # closed-form mobility (Grübler) — main thread, no solver. Count each link's
-    # parent joint plus any loop-closure joints.
-    joints = [{"type": lk.get("joint_type", "revolute")} for lk in links]
-    joints += [{"type": lc.get("type", "revolute")} for lc in (p.get("loop_closures") or [])]
-    n_links = len(links) + 1                          # + ground/base
-    mobility = kin.gruebler_dof(n_links, joints)
-
-    info = _require_solver("pybullet")
+    spec, warnings = _mbd_spec(p)
+    mbd_mujoco.validate(spec)
+    info = _require_solver("mujoco")
     if not info["ok"]:                                # graceful degradation
-        return {**info, "mobility_dof": mobility, "n_links": n_links}
-
-    spec = _mbd_to_si_spec(links, drivers, p.get("obstacles"), p.get("base"),
-                           p.get("gears"))
-    key = jobs.content_key("mechanism_simulate",
-                           {"spec": spec, "duration_s": duration_s,
-                            "dt_s": dt_s, "gravity": gravity})
+        return {**info, "n_links": len(spec["links"]) + 1}
+    kwargs = {"spec": spec, "duration_s": float(p.get("duration_s", 1.0)),
+              "dt_s": None if p.get("dt_s") is None else float(p["dt_s"]),
+              "gravity": list(p.get("gravity", [0.0, 0.0, -9.81])),
+              "samples": int(p.get("samples", 60)), "check_dt": bool(p.get("check_dt", True)),
+              "poses": bool(p.get("poses", False))}
+    if not kwargs["duration_s"] > 0:
+        raise ValueError("duration_s must be > 0")
 
     def _work():
-        out = mbd.run_mbd(spec, duration_s=duration_s, dt_s=dt_s, gravity=tuple(gravity))
-        out["mobility_dof"] = mobility
+        out = solvers.run_wheel("mbd_mujoco:run", kwargs)
+        out["warnings"] = warnings + out["warnings"]
         return out
 
-    res = jobs.submit("mechanism_simulate", _work, key=key,
-                      meta={"n_links": n_links, "duration_s": duration_s})
-    res["mobility_dof"] = mobility
-    return res
+    return jobs.submit("mechanism_simulate", _work, key=jobs.content_key("mechanism_simulate", kwargs),
+                       meta={"n_links": len(spec["links"]) + 1, "duration_s": kwargs["duration_s"]})
 
 
 # --- topology optimization (family 5; in-house SIMP, no external solver) ------

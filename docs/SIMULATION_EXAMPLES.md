@@ -475,28 +475,36 @@ moldability scorer that passes a known undercut is broken).
 
 ### Example — drive a four-bar through a full rotation
 
+Crank 40 mm, coupler 100 mm, rocker 80 mm, ground pins 100 mm apart, turned at 60 rpm.
+The boxes stand in for parts; pass `handle` instead to read mass, inertia and shape from
+the CAD solid. `initial_deg` only has to be near: the loop is closed exactly before the
+run starts, and it picks which way the linkage folds.
+
 ```text
-# Sketch of the intent. Shipped as two tools with a different shape:
-#   mechanism_kinematics(...)          — closed-form, synchronous
-#   mechanism_simulate_submit(links, drivers, duration_s, dt_s, gravity,
-#                             obstacles, base, loop_closures, gears)
-# takes `links` rather than assembly+joints; see SIMULATION_TOOLS.md §8 for the
-# authoritative signature.
 mechanism_simulate_submit(
-  links=[...four-bar link definitions...],
-  drivers=[{"joint":0,"rate_dps":360}],
+  links=[
+    {"name":"crank",  "box_mm":[40,10,10], "mass_g":50,"parent":-1,"joint_axis":[0,0,1],
+     "joint_at_mm":[0,0,0],  "com_mm":[20,0,0]},
+    {"name":"coupler","box_mm":[100,10,10],"mass_g":50,"parent":0, "joint_axis":[0,0,1],
+     "joint_at_mm":[40,0,0], "com_mm":[50,0,0],"initial_deg":30},
+    {"name":"rocker", "box_mm":[80,10,10], "mass_g":50,"parent":-1,"joint_axis":[0,0,1],
+     "joint_at_mm":[100,0,0],"com_mm":[40,0,0],"initial_deg":90}],
+  loop_closures=[{"link_a":1,"link_b":2,"at_a_mm":[100,0,0],"at_b_mm":[80,0,0]}],
+  drivers=[{"link":0,"rate_dps":360}],
   duration_s=1.0)
 ```
 
-### Expected result
+### Result (from a run, shortened)
 
 ```json
 {
-  "trajectories": {"coupler_point": [[x,y], ...]},
-  "max_torques": {"joint_0_nm": 4.2},
-  "collisions_through_motion": [],
-  "reachable_envelope": {"bbox_mm": [120, 80, 5]},
-  "mobility_dof": 1
+  "mobility_dof": 1,
+  "gates": {"loops_closed": true, "energy_balance": true, "time_step": true, "not_locked": true},
+  "drives": [{"link": "crank", "unit": "N*m", "peak": 0.005937, "rms": 0.002002}],
+  "joints": [{"link": "rocker", "min_deg": 78.4721, "max_deg": 143.1275, "peak_reaction_n": 0.5152}],
+  "closures": [{"between": ["coupler", "rocker"], "peak_force_n": 0.1771}],
+  "max_closure_gap_mm": 0.01076,
+  "collisions_through_motion": []
 }
 ```
 

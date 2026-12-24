@@ -91,7 +91,7 @@ def test_no_unrouted_hint_strings():
 def test_the_sweep_actually_swept():
     """Guard the guard: the registries must still be seen, or every check above is vacuous."""
     found = _hint_constants()
-    assert len(found.get("ankusdrive/solvers.py", [])) >= 6, found.get("ankusdrive/solvers.py")
+    assert len(found.get("ankusdrive/solvers.py", [])) >= 5, found.get("ankusdrive/solvers.py")
     assert found.get("packages/ankusdrive-analysis/src/ankusdrive_analysis/fluids.py"), \
         "fluids hint not seen"
     assert BARE_EXTRA.search("pip install 'ankusdrive[mbd]'")

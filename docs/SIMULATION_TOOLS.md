@@ -433,25 +433,32 @@ Each family lists: the agent question it answers · backend · new-dependency we
 ### 8. Multibody dynamics / kinematics
 
 - **Answers:** "Does the linkage reach? Does it collide *through its motion*, not just at rest?"
-- **Backend:** MuJoCo / PyBullet / pinocchio. **Weight: medium-heavy.**
+- **Backend:** MuJoCo (Apache-2.0 wheel, the `mbd` extra). **Weight: medium.**
 - **Signatures:**
   ```
   mechanism_kinematics(...)                     # closed-form planar, synchronous
-  mechanism_simulate_submit(links, drivers, duration_s, dt_s, gravity,
-                            obstacles, base, loop_closures, gears)
-    -> job; job_result -> {trajectories, max_torques,
-                           collisions_through_motion, reachable_envelope}
+  mechanism_simulate_submit(links, drivers, duration_s, loop_closures, gears, springs,
+                            loads, obstacles, self_collision, ...)
+    -> job; job_result -> {drives, joints, closures, springs, limits_hit,
+                           collisions_through_motion, series, gates, gated, warnings}
   ```
-  *(The original scoping sketched this as one `mechanism_simulate(assembly, joints,
-  …)` call; it shipped split in two, and takes `links` rather than assembly+joints.)*
-- Assembly carries constraints but no dynamics today — this is the only family that
-  reasons about *time-varying* geometry.
-- **Status: shipped.** `mechanism_kinematics` (exact closed-form planar gates —
-  four-bar Grashof class + coupler path, slider-crank stroke ≡ 2·R, Grübler DOF;
-  `analysis/kinematics.py`, toys in `tests/test_kinematics.py`) +
-  `mechanism_simulate_submit` (PyBullet rigid-link dynamics behind the `mbd`
-  extra, async with through-motion contact; `analysis/mbd.py`, gates in
-  `tests/test_mbd.py` — kinematics gates the dynamics).
+- **What it takes.** A link is a CAD handle (mass, centre, inertia and contact hulls are
+  read from the solid) or a box. Loops close with `loop_closures`; drives take a constant,
+  a `[t, value]` table or a sine, for speed, position or torque, with an optional
+  `max_force` that makes the motor real. Springs, dampers, stops, dry friction, gears,
+  timed loads and contact between moving parts are part of the same model.
+- **What it returns.** Each drive's peak and RMS torque, each joint's peak reaction (the
+  load for `bearing_life` or `fem_static`), the closure gap, contacts with their times, and
+  a time series.
+- **How it checks itself.** `gates` holds the loop gap, the energy balance and a second
+  run at half the time step. A loop that cannot close is refused with the distance left.
+- **Status: shipped.** `mechanism_kinematics` (exact closed-form planar gates: four-bar
+  Grashof class and coupler path, slider-crank stroke = 2R, Grübler DOF;
+  `analysis/kinematics.py`, `tests/test_kinematics.py`) and `mechanism_simulate_submit`
+  (`analysis/mbd_mujoco.py`). `tests/test_mbd.py` holds the dynamics to exact mechanics:
+  slider-crank crank torque within 0.1 % of the Lagrangian, pendulum pin reaction 2.5 mg.
+- **Not in it:** flexible links, lubricated or rolling-element bearing models, and stress
+  from an impact (contact there is a rigid-body penalty; use `impact_dynamics_submit`).
 
 ### 9. Design for X (DfX)
 

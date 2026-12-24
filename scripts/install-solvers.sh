@@ -6,7 +6,7 @@
 #
 # WHAT IT DOES
 #   Two solver shapes, two install paths:
-#     * pip-wheel solvers (MBD: PyBullet/MuJoCo; topology: solidspy/topopt; optics:
+#     * pip-wheel solvers (MBD: MuJoCo; topology: solidspy/topopt; optics:
 #       rayoptics + optiland for sequential lens design/optimize; fluids: CoolProp
 #       for thermophysical f(T,P) props — the DEFAULT source behind the convection/
 #       CFD screens, issue #100) — a thin `pip install '.[<extra>]'` into the worker's
@@ -53,7 +53,7 @@
 #   scripts/install-solvers.sh freecad          # Linux: FreeCAD ITSELF from the official AppImage
 #                                               # (Ubuntu 24.04 dropped the package — issue #280);
 #                                               # delegates to scripts/install-freecad-appimage.sh
-#   scripts/install-solvers.sh mbd              # just the MBD wheels (PyBullet)
+#   scripts/install-solvers.sh mbd              # just the mechanism-dynamics wheel (MuJoCo)
 #   scripts/install-solvers.sh topology optics  # several extras
 #   scripts/install-solvers.sh optics_gpl       # opt-in GPL-3.0 non-sequential engine (KrakenOS)
 #   scripts/install-solvers.sh acoustics_bem    # opt-in exterior-acoustics BEM (bempp-cl, dedicated venv)
@@ -69,8 +69,7 @@
 #   scripts/install-solvers.sh prusaslicer      # macOS: brew cask (auto-discovered); Linux: guidance
 #   scripts/install-solvers.sh --list           # show what resolves right now (per solve_capabilities)
 #
-# macOS (issue #194): the pip-wheel extras install the same way (mbd resolves to
-# mujoco there — PyBullet has no macOS wheels). `su2` and `prusaslicer` are the two
+# macOS (issue #194): the pip-wheel extras install the same way. `su2` and `prusaslicer` are the two
 # native binaries with a turnkey path; both land where ankusdrive/solvers.py discovers
 # them with NO env vars (~/Library/Application Support/AnkusDrive/solvers and
 # /Applications). The apt/source-build recipes (dem_gpl, em_gpl, fsi) and the
@@ -644,7 +643,7 @@ main() {
 
   if [ "$do_all" = "1" ]; then
     # Best-effort, independently (subshell so a die inside doesn't abort the run):
-    # one missing wheel (e.g. PyBullet on a Python without wheels) must not stop
+    # one missing wheel (e.g. rayoptics on a Python without wheels) must not stop
     # the other extras — the corresponding family just degrades cleanly. Mirrors
     # install-solvers.ps1's per-extra loop (issue #194).
     for e in $WHEEL_EXTRAS; do

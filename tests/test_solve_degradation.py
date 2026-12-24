@@ -41,7 +41,7 @@ _EXPECTED_FAMILIES = {"mbd", "topology", "cfd", "thermal_transient", "optics"}
 # test_helpers_patch_every_resolution_primitive derives the real set from
 # find_solver's AST and fails when this tuple falls behind.
 _RESOLUTION_PRIMITIVES = ("_module_available", "_binary_path", "_vm_binary_path",
-                          "_interpreter_python", "_unwired_found",
+                          "_interpreter_python", "_interpreter_imports", "_unwired_found",
                           "_container_routed")
 
 
@@ -98,6 +98,8 @@ class _force(_patched_resolution):
             # dedicated-interpreter solvers (#351) resolve in their own interpreter
             "_interpreter_python": (lambda name, spec: "/fake/venv/bin/python3")
                                    if self.available else (lambda name, spec: None),
+            # in the worker, a wheel is looked for in the host's interpreter
+            "_interpreter_imports": lambda exe, modules: self.available,
         }
 
 
@@ -155,7 +157,7 @@ def test_capabilities_never_raises_either_way():
             assert fi["available"] == [], (fam, fi)
             assert fi["unwired"] == [], (fam, fi)
         # extras map names a pip extra to its wheel solvers
-        assert "mbd" in caps["extras"] and "pybullet" in caps["extras"]["mbd"]
+        assert "mbd" in caps["extras"] and "mujoco" in caps["extras"]["mbd"]
 
     with _force(available=True):
         caps = solvers.capabilities()
@@ -184,6 +186,32 @@ def test_module_probe_uses_find_spec():
     # not guaranteed to carry ankusdrive's wheel deps (numpy etc.)
     assert solvers._module_available("json") is True
     assert solvers._module_available("nope_not_a_real_module_xyz") is False
+
+
+def test_worker_looks_for_wheels_in_the_host_interpreter():
+    """FreeCAD's Python (3.11) cannot load a wheel built for the host's (3.12+), so in the
+    worker the host decides. Finding the module on the worker's own path must not count: a
+    wheel install shares its site-packages with the worker."""
+    saved = os.environ.get("ANKUSDRIVE_HOST_PYTHON")
+    fake = os.path.join(tempfile.mkdtemp(prefix="hostpy_"), "python3")
+    open(fake, "w", encoding="utf-8").close()
+    asked = []
+    imports, module = solvers._interpreter_imports, solvers._module_available
+    try:
+        os.environ["ANKUSDRIVE_HOST_PYTHON"] = fake
+        solvers._module_available = lambda m: True
+        for answer in (False, True):
+            solvers._interpreter_imports = lambda exe, mods: asked.append(exe) or answer
+            info = solvers.find_solver("mujoco")
+            assert info["available"] is answer, info
+        assert info["via"] == "host_python" and info["path"] == fake and set(asked) == {fake}, info
+        os.environ["ANKUSDRIVE_HOST_PYTHON"] = sys.executable      # in the host itself
+        assert solvers.host_python() is None and "via" not in solvers.find_solver("mujoco")
+    finally:
+        solvers._interpreter_imports, solvers._module_available = imports, module
+        os.environ.pop("ANKUSDRIVE_HOST_PYTHON", None)
+        if saved is not None:
+            os.environ["ANKUSDRIVE_HOST_PYTHON"] = saved
 
 
 def test_doctor_ready_via_names_the_resolved_package():
@@ -611,6 +639,7 @@ class _only_available(_patched_resolution):
             # discovery and ignore the forced _binary_path answer (#361, #419)
             "_container_routed": lambda spec: False,
             "_interpreter_python": lambda name, spec: None,
+            "_interpreter_imports": lambda exe, modules: False,
         }
 
 

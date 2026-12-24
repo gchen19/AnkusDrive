@@ -471,8 +471,12 @@ echo "== Low-frequency EM (skin/DC oracles always; Elmer gates when present) =="
 python3 tests/test_em.py
 
 echo
-echo "== MBD dynamics (PyBullet; skip if the mbd extra is absent) =="
+echo "== Mechanism dynamics (MuJoCo; skip if the mbd extra is absent) =="
 $VENV_PY tests/test_mbd.py
+
+echo
+echo "== Wheel solvers through the worker (host interpreter; a missing wheel skips its leg) =="
+$VENV_PY tests/test_worker_wheels.py
 
 echo
 echo "== Topology-optimization toys (SIMP 2-D + 3-D; needs numpy) =="

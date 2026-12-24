@@ -229,7 +229,7 @@ def test_doctor_offers_the_container_route_on_windows_only():
         _windows(p)
         assert doctor._container_route_hint(["yade"]) == [
             f"        or:    {doctor.CONTAINER_SETUP_HINT}"]
-        assert doctor._container_route_hint(["pybullet"]) == []    # not in the image
+        assert doctor._container_route_hint(["mujoco"]) == []    # not in the image
         os.environ["ANKUSDRIVE_SUBSTRATE"] = "container"
         assert doctor._container_route_hint(["yade"]) == []        # already chosen
     with _Patch() as p:

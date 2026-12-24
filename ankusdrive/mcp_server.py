@@ -6215,35 +6215,74 @@ def mechanism_simulate_submit(
     links: list,
     drivers: list | None = None,
     duration_s: float = 1.0,
-    dt_s: float = 1.0 / 240.0,
+    dt_s: float | None = None,
     gravity: list | None = None,
     obstacles: list | None = None,
     base: dict | None = None,
     loop_closures: list | None = None,
     gears: list | None = None,
+    springs: list | None = None,
+    loads: list | None = None,
+    coordinates: str | None = None,
+    self_collision: bool = False,
+    friction: float = 0.3,
+    contact_time_s: float = 0.002,
+    samples: int = 60,
+    poses: bool = False,
+    check_dt: bool = True,
 ) -> dict:
-    """Simulate a rigid-link mechanism's DYNAMICS with PyBullet, asynchronously (the
-    MBD family; requires the `mbd` extra — `pip install 'ankusdrive[mbd]'`). Use
-    mechanism_kinematics first for the exact closed-form gates (DOF, Grashof, stroke).
+    """Simulate how a mechanism MOVES and what loads that puts on it: motor torque or force,
+    bearing and pin reactions, speeds, range, and what touches what when. Rigid bodies in
+    MuJoCo, from boxes or real CAD parts, with closed loops, springs, stops, friction and
+    time-varying drives. Asynchronous. Needs the `mbd` extra. For geometry alone
+    (Grashof, stroke, DOF) mechanism_kinematics is exact and instant.
 
-    `links` is a tree: [{name, box_mm:[lx,ly,lz], mass_g, parent (link index, −1 =
-    fixed base), joint_type ('revolute'|'prismatic'|'fixed'), joint_axis:[x,y,z],
-    joint_at_mm:[x,y,z] (in the parent frame), com_mm:[x,y,z]}]. `drivers`:
-    [{link, rate_dps}] (revolute) or [{link, rate_mm_s}] (prismatic). Optional
-    `obstacles` ([{box_mm, at_mm}]) for through-motion contact, `base`, `gravity`
-    (m/s², default [0,0,−9.81]), `dt_s`, `duration_s`. `gears`
-    ([{link_a, link_b, ratio, axis?, max_force?}]) couples two revolute links by
-    ω_b = −ω_a/ratio (ratio = Nb/Na for an Na/Nb external mesh) — the moving image of
-    the gear-train ratio gate.
+    `links` is a tree; close loops with `loop_closures`. Each link:
+    {name, handle + (material | density_g_cm3 | mass_g)  OR  box_mm + mass_g + com_mm,
+    parent (link index, -1 = ground), joint_type 'revolute'|'prismatic'|'ball'|'free'|'fixed',
+    joint_axis, joint_at_mm; optional initial_deg|initial_mm, limits_deg|limits_mm [lo, hi],
+    damping (N*m*s/rad | N*s/m), dry_friction (N*m | N), stiffness (N*m/rad | N/m),
+    spring_rest_deg|_mm, initial_rate_dps|_mm_s}. A handle brings its true mass, centre and
+    inertia tensor; model the parts in their assembled positions.
 
-    Returns immediately. If PyBullet is absent: {ok:false, reason, install,
-    mobility_dof, n_links}. Otherwise {job_id, status, cache_hit, mobility_dof}; poll
-    job_result(job_id) for {trajectories, orientations (per-link world quaternion,
-    sampled with trajectories), max_torques, collisions_through_motion (with the sim
-    time of each contact), reachable_envelope {bbox_mm}, mobility_dof}."""
-    params = {"links": links, "duration_s": duration_s, "dt_s": dt_s}
-    for k, v in (("drivers", drivers), ("gravity", gravity), ("obstacles", obstacles),
-                 ("base", base), ("loop_closures", loop_closures), ("gears", gears)):
+    `coordinates`: 'world' (default with handles): every point is where it is in the model.
+    'parent' (default with boxes): joint_at_mm is in the parent's frame, com_mm and closure
+    points in the link's own, whose origin is its joint. Link angles start at `initial`.
+
+    `loop_closures`: [{link_a, link_b (-1 = ground), at_mm (world)  OR  at_a_mm + at_b_mm,
+    axis?}] pins two links together; a pair of points that don't yet meet is brought
+    together before the run, from the `initial` pose, which therefore picks the branch.
+    Add `axis` only for a spatial hinge. Slider-crank: crank -> conrod, a prismatic slider
+    on ground, and a closure conrod-slider.
+
+    `drivers`: [{link, one of rate_dps|rate_mm_s|angle_deg|position_mm|torque_nm|force_n,
+    max_force?}]. The value is a number, a [[t_s, value], ...] table (angles and positions
+    are splined) or {amplitude, freq_hz, phase_deg, offset}. Drives are ideal and start at
+    speed, so the peak is the running load: use a table from 0 to size the start-up, and
+    max_force (N*m | N) for a motor that can stall.
+
+    `gears` [{link_a, link_b, ratio}]: w_b = -w_a/ratio. `springs` [{link_a, link_b, at_a_mm,
+    at_b_mm, stiffness_n_mm, free_length_mm, damping_n_s_mm?, tension_only?}]. `loads` [{link,
+    at_mm, force_n, torque_nm, t_start_s?, t_end_s?, follower?}] (world axes, or the link's
+    with follower). `obstacles` [{box_mm, at_mm | handle, name}] and `self_collision` turn on
+    contact, on each solid's convex hull. `gravity` m/s^2, default [0,0,-9.81]. `dt_s`: chosen
+    for you. An unknown key is an error, never ignored.
+
+    Returns {job_id, status, cache_hit}, or {ok:false, reason, install} without MuJoCo.
+    job_result: {drives [{peak, peak_at_s, rms, unit, saturated_pct}], joints [{link,
+    peak_reaction_n, peak_bending_moment_nm, start/min/max_deg|mm, peak_rate}], closures
+    [{peak_force_n}], springs, limits_hit, collisions_through_motion [{between, t_s, t_end_s,
+    max_depth_m, peak_force_n}], reachable_envelope, mobility_dof (from the constraint rank),
+    series {columns, rows} (`samples` rows; angles, speeds, drive loads over time), max_torques,
+    gates {loops_closed, energy_balance, time_step, not_locked}, gated, warnings}. `gated` true
+    means the loops stayed shut, energy balanced within 1 % and halving the step moved the
+    answer under 2 %. `poses` adds per-link trajectories and quaternions for animation."""
+    params = {"links": links, "duration_s": duration_s, "self_collision": self_collision,
+              "friction": friction, "contact_time_s": contact_time_s, "samples": samples,
+              "poses": poses, "check_dt": check_dt}
+    for k, v in (("drivers", drivers), ("gravity", gravity), ("obstacles", obstacles), ("dt_s", dt_s),
+                 ("base", base), ("loop_closures", loop_closures), ("gears", gears),
+                 ("springs", springs), ("loads", loads), ("coordinates", coordinates)):
         if v is not None:
             params[k] = v
     return _call("mechanism_simulate_submit", **params)
@@ -7299,6 +7338,25 @@ def _worker_freecad(name: str):
                                   getattr(w, "worker_python", None))
 
 
+def _refuse_unknown_arguments(manager) -> None:
+    """An argument the tool does not have is an error, not something to drop: the SDK
+    ignores it and the caller gets a clean answer to another problem. Installed before
+    the journal, which then records the refusal."""
+    from .analysis import _unknown_args
+    original = manager.call_tool
+
+    @functools.wraps(original)
+    async def call_tool(name, arguments, *a, **kw):
+        try:
+            _unknown_args.refuse(manager._tools.get(name), name, arguments)
+        except _unknown_args.UnknownArgument as e:
+            raise _ToolError(f"Error executing tool {name}: {e}") from e
+        return await original(name, arguments, *a, **kw)
+
+    manager.call_tool = call_tool
+
+
+_refuse_unknown_arguments(mcp._tool_manager)
 JOURNAL = _journal.apply(mcp, workspace_of=_active_workspace,
                          worker_pid_of=_worker_pid, freecad_of=_worker_freecad)
 

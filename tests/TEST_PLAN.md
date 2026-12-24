@@ -485,7 +485,6 @@ it from a log.
 |---|---|---|---|
 | `blender` / the studio photoreal tests | Linux **arm64** image | Blender publishes no arm64 Linux build; recorded in the image's `/etc/ankusdrive-heavy/exclusions`, which `scripts/ci-linux-preflight.sh` reports and fails if it ever resolves | the amd64 image lane |
 | `su2` | Linux lanes | not installed in the heavy image; deliberately outside the preflight's `REQUIRED` | macOS lane C (official binary under Rosetta 2) and the Windows lane (native) |
-| `mujoco` | everywhere | the Darwin alternative for the `mbd` family; never installed in CI | `pybullet` on Linux and Windows |
 
 **Recorded decisions** (prose — check them when the surrounding code changes):
 

@@ -104,7 +104,7 @@ extensions with it.
 ```bash
 FCPY="/Applications/FreeCAD.app/Contents/Resources/bin/python"
 
-# mbd (mujoco — PyBullet ships no macOS wheels), topology, optics
+# mbd (mujoco), topology, optics
 $FCPY -m pip install "numpy<2" mujoco solidspy optiland
 
 # optics_nonseq (GPL-3.0; AnkusDrive only ever runs it in a subprocess)

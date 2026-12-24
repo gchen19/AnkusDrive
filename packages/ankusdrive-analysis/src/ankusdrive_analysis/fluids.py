@@ -103,6 +103,20 @@ def _canonical(name: str) -> str:
     return _ALIASES.get(key, str(name).strip())
 
 
+_provider = None
+_provided: dict = {}
+
+
+def set_provider(fn) -> None:
+    """Where to get properties when this interpreter cannot import CoolProp:
+    ``fn(name, T_K, P_Pa)`` returns a :func:`fluid_props` result, or None. The FreeCAD
+    worker points it at the host's interpreter; without that, a worker on another Python
+    version answered every temperature with the 20 degC constants."""
+    global _provider
+    _provider = fn
+    _provided.clear()
+
+
 def available() -> bool:
     """True when the CoolProp extra is importable in-process."""
     return _HAVE_COOLPROP
@@ -132,6 +146,12 @@ def fluid_props(name: str, T_K: float, P_Pa: float = 101325.0) -> dict:
         raise ValueError("P_Pa must be > 0")
     cp_name = _canonical(name)
 
+    if not _HAVE_COOLPROP and _provider is not None:
+        key = (name, float(T_K), float(P_Pa))
+        if key not in _provided:
+            _provided[key] = _provider(*key)
+        if _provided[key] is not None:
+            return dict(_provided[key], warnings=list(_provided[key]["warnings"]))
     if not _HAVE_COOLPROP:
         fb = _FALLBACK.get(cp_name)
         if fb is None:

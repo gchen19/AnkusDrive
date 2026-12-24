@@ -267,6 +267,8 @@ async def main():
     ms._MAX_WORKSPACES = 0
     out["pool_full"] = await call("ping", {})
     out["validation"] = await call("use_workspace", {"name": 5})
+    out["unknown_argument"] = await call("beam_modal", {"length_mm": 200, "width_mm": 20,
+                                                        "height_mm": 10, "tip_mass_kg": 5})
     out["unknown_tool"] = await call("no_such_tool", {})
     out["host_value"] = await call("use_workspace", {"name": ""})
     print("RESULT " + json.dumps(out, default=str))
@@ -296,6 +298,7 @@ def server_test_every_failure_carries_its_code():
             "no_freecad": ("ping", "worker_unavailable", "could not start"),
             "pool_full": ("ping", "workspace_pool_full", "workspace pool full (0/0)"),
             "validation": ("use_workspace", "invalid_arguments", "validation error"),
+            "unknown_argument": ("beam_modal", "invalid_arguments", "no argument 'tip_mass_kg'"),
             "unknown_tool": ("no_such_tool", "unknown_tool", "Unknown tool: no_such_tool"),
             "host_value": ("use_workspace", "invalid_value", "workspace name must be a non-empty string")}
     for case, (tool, code, words) in want.items():

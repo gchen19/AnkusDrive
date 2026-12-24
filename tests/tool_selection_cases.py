@@ -111,7 +111,7 @@ CLUSTERS = {
     },
     "mechanism": {
         "members": ["mechanism_kinematics", "mechanism_simulate_submit"],
-        "why": "closed-form four-bar/slider gates vs PyBullet dynamics",
+        "why": "closed-form four-bar/slider gates vs rigid-body dynamics",
     },
     "em": {
         "members": ["em_skin_depth", "em_induction_submit", "em_induction_heating_submit",

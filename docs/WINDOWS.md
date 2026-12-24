@@ -34,7 +34,7 @@ py -m venv .venv
   A cantilever solve returns the expected displacement/stress. ✅
 - **Pure-Python families** (materials, tolerance/GD&T, gears, bearings, thermal-lumped,
   fits, standards) — platform-agnostic. ✅
-- **pip-wheel solvers** (PyBullet, MuJoCo, topopt/solidspy, rayoptics, optiland,
+- **pip-wheel solvers** (MuJoCo, topopt/solidspy, rayoptics, optiland,
   CoolProp) — Windows wheels exist; `pip install 'ankusdrive[...]'` works. ✅
 - **Molding warpage** (CalculiX thermo-elastic) — the bundled `ccx.exe` is auto-discovered,
   so `molding_warpage_submit` solves natively (verified: `rc=0`, real bow). ✅
@@ -207,7 +207,7 @@ pwsh tests\run_all.ps1       # the Windows suite (single interpreter)
 - **One interpreter.** A single `.venv` from `pip install -e .` has `mcp` + `numpy` +
   `Pillow` and drives `freecadcmd.exe` — no symlink or bundled-python dance.
 - **Extras install best-effort, independently.** `setup_local.ps1` installs `mbd`,
-  `topology`, `optics`, `fluids` one at a time so one missing wheel (e.g. PyBullet on
+  `topology`, `optics`, `fluids` one at a time so one missing wheel (e.g. rayoptics on
   3.13) doesn't abort the rest — the corresponding test just skips.
 - **`run_all.ps1` skips the Linux-only solver families** outright (OpenFOAM, YADE,
   openEMS, bempp, preCICE) and prints what it skipped and why. CalculiX (`ccx.exe`) and
@@ -257,7 +257,7 @@ Every result below is a real solve/run on the machine, not a dry check:
 |---|---|---|---|
 | **warpage** | CalculiX (bundled `ccx.exe` 2.22) | auto-discovered — no install | thin-plate thermo-elastic solve: `rc=0`, 4981 nodes / 2424 tets, warp 7.0 mm vs 3.5 mm analytic, gate computed |
 | **FEM modal** | CalculiX (bundled) | auto-discovered | `test_merge_modal_gate` live modal solve: FEM f₁=304.6 Hz vs 308.5 Hz oracle (ratio 0.99), 17/17 |
-| **mbd** | PyBullet 3.2.7 | `pip install '.[mbd]'` | wheel installs on 3.13, `test_mbd` runs |
+| **mbd** | MuJoCo | `pip install '.[mbd]'` | wheel (Windows x64) |
 | **slicing** | PrusaSlicer 2.9.6 | portable zip + `ANKUSDRIVE_PRUSASLICER_PATH` | live slice: 20 mm cube → 8.06 cm³ @100% infill (exact 8.0, ratio 1.008), 99 layers, 10/10 |
 | **cfd** | SU2 8.5.0 | portable zip + `ANKUSDRIVE_SU2_PATH` | `SU2_CFD.exe` runs; end-to-end `cfd_*_flow_submit` solve verified native — no bash (#203) |
 | **thermal_transient** | Elmer 26.2 | portable no-GUI zip + `ANKUSDRIVE_ELMER_PATH` | ElmerSolver/ElmerGrid/ViewFactors verified live: thermal, radiation, CHT, EM, acoustic + harmonic FEM, geometry bridge (#205) |
@@ -394,7 +394,7 @@ the `wsl -d Ubuntu -e docker exec` relay:
 | Family | Solver | Windows status |
 |---|---|---|
 | Core FEM / warpage | CalculiX `ccx` | ✅ **bundled** in FreeCAD's `bin\ccx.exe` (v2.22 in FreeCAD 1.1) — **nothing to install**. `ankusdrive/solvers.py` auto-discovers it in FreeCAD's bin, so the `warpage` family and the live-ccx tests resolve it with no PATH entry or env var |
-| MBD | PyBullet / MuJoCo | ✅ `pip install 'ankusdrive[mbd]'` — PyBullet now ships a **Python 3.13 wheel** (3.2.7, verified installing on 3.13.14). `pip install mujoco` is the registry's alternative if a future Python lacks a PyBullet wheel |
+| MBD | MuJoCo | ✅ `pip install 'ankusdrive[mbd]'` |
 | Topology | topopt / solidspy | ✅ `pip install 'ankusdrive[topology]'` |
 | Optics (sequential) | optiland / rayoptics | ✅ `pip install 'ankusdrive[optics]'` |
 | Optics (non-seq) | KrakenOS (GPL) | ✅ `pip install 'ankusdrive[optics_gpl]'`, run out-of-process |

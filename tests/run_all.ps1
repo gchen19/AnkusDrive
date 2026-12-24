@@ -222,7 +222,8 @@ Test-Module 'Conjugate heat transfer (oracle; Elmer gated)'         'test_cht.py
 Test-Module 'Low-frequency EM (oracles; Elmer gated)'               'test_em.py'
 
 # --- numpy-backed toys ----------------------------------------------------------
-Test-Module 'MBD dynamics (PyBullet; skips if the mbd extra has no Windows wheel)' 'test_mbd.py'
+Test-Module 'Mechanism dynamics (MuJoCo; skips if the mbd extra is absent)' 'test_mbd.py'
+Test-Module 'Wheel solvers through the worker (host interpreter)' 'test_worker_wheels.py'
 Test-Module 'Topology-optimization toys (SIMP; numpy)'   'test_topology.py'
 Test-Module 'Advanced cross-family toys (numpy)'         'test_toys_advanced.py'
 

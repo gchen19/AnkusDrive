@@ -2,7 +2,7 @@
 
 Pure-Python, FreeCAD-free. These are the *exact* anchors the multibody-dynamics
 family (``docs/SIMULATION_TOOLS.md`` §8) is gated against — the closed-form truths
-that a PyBullet/MuJoCo dynamics run must reproduce (``ankusdrive_analysis/mbd.py``):
+that a MuJoCo dynamics run must reproduce (``ankusdrive_analysis/mbd_mujoco.py``):
 
   * **Grübler/Kutzbach mobility** — DOF = 3·(n−1) − 2·j₁ − j₂ for a planar linkage;
     a four-bar is exactly 1.
@@ -17,7 +17,7 @@ that a PyBullet/MuJoCo dynamics run must reproduce (``ankusdrive_analysis/mbd.py
 Physical collision *through* the motion (the time-varying interference a static
 ``interference_check`` misses) is NOT done here — 2D link-segment crossing is a
 poor proxy (a coupler routinely sweeps over the fixed ground frame). That check
-belongs to the dynamics engine in ``ankusdrive_analysis/mbd.py``, which sees real
+belongs to the dynamics engine in ``ankusdrive_analysis/mbd_mujoco.py``, which sees real
 3D geometry contacts at each timestep.
 
 Units: lengths mm, angles degrees at the API boundary (radians internally). See
