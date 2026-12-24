@@ -26,6 +26,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -271,7 +272,38 @@ def cmd_run(opts):
 
 
 def load_results(name):
-    return [json.loads(p.read_text(encoding="utf-8")) for p in sorted((RUNS / name).glob("*/*/*/*/result.json"))]
+    return [{**json.loads(p.read_text(encoding="utf-8")), "run": name} for p in sorted((RUNS / name).glob("*/*/*/*/result.json"))]
+
+
+# What counts as running a solver, in a shell command or a script the agent wrote.
+SOLVERS = {"CalculiX": r"\bccx\b", "Elmer": r"ElmerSolver", "OpenFOAM": r"(simple|pimple|ico|piso|buoyant\w*)Foam|chtMultiRegion|openfoam2512",
+           "MuJoCo": r"import mujoco|mj_step", "openEMS": r"openEMS", "YADE": r"\byade\b",
+           "FreeCAD": r"freecadcmd", "scipy": r"scipy\.(sparse|integrate|optimize|linalg)|eigsh|spsolve"}
+NOT_SOLVING = re.compile(r"(add|boolean|bounding|check|delete|describe|export|face|fillet|import|job|list|mass|measure|new|open|render|run_script|"
+                         r"save|section|set|solve_cap|transform|undo)_|solve_capabilities|bounding_box|fem_(new|set|add|mesh|\w*result)")
+
+
+def effort(r):
+    """Which solvers a trial ran, and its tokens, from its trace."""
+    path = RUNS / r["run"] / r["model"] / r["arm"] / r["task"] / str(r["trial"]) / "trace.jsonl"
+    ran, tokens = set(), 0
+    for line in path.read_text(encoding="utf-8").splitlines() if path.exists() else []:
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if d.get("type") == "result":
+            u = d.get("usage") or {}
+            tokens = sum(u.get(k) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens"))
+        for c in (d.get("message") or {}).get("content") or [] if d.get("type") == "assistant" else []:
+            if c.get("type") != "tool_use":
+                continue
+            if c["name"].startswith(f"mcp__{SERVER}__"):
+                tool = c["name"].split("__")[-1]
+                ran |= set() if NOT_SOLVING.match(tool) else {tool}
+            else:
+                ran |= {k for k, v in SOLVERS.items() if re.search(v, json.dumps(c["input"]))}
+    return {"ran": sorted(ran), "tokens": tokens}
 
 
 def cmd_report(opts):
@@ -290,6 +322,12 @@ def cmd_report(opts):
             print(f"| {a} | {sum(r['pass'] for r in ok)}/{len(ok)} | ${ab.mean([r['charged_usd'] for r in ok]):.2f} | "
                   f"{ab.mean([r['turns'] for r in ok]):.0f} | {ab.mean([r['wall_s'] for r in ok]):.0f} s | {used} | "
                   f"{sum(r['stop'] != 'done' for r in ok)} |")
+        used = {a: [effort(r) for r in rs if r["arm"] == a] for a in arms}
+        print("\n| Arm | Tokens read and written, mean | Runs that ran a solver | What was run, in how many runs |\n|---|---|---|---|")
+        for a, es in used.items():
+            tally = Counter(x for e in es for x in e["ran"])
+            print(f"| {a} | {ab.mean([e['tokens'] for e in es]) / 1000:.0f}k | {sum(bool(e['ran']) for e in es)}/{len(es)} | "
+                  f"{', '.join(f'{k} {n}' for k, n in tally.most_common(12))} |")
         rates = {a: ab.task_rates(rs, a) for a in arms}
         for a in arms[1:]:
             if g := ab.paired_gap(rates[arms[0]], rates[a]):
