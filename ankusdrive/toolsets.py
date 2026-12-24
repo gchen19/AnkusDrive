@@ -100,6 +100,7 @@ FAMILIES: dict = {
         thermal_transient_submit thermal_radiation_submit cht_channel_submit cht_graetz_submit
         acoustic_fem_submit acoustic_radiation_submit harmonic_response_submit
         body_conduction_submit em_induction_submit em_induction_heating_submit
+        em_cavity_modes_submit em_magnetostatic_submit
         em_fullwave_submit cfd_internal_flow_submit cfd_external_flow_submit
         cfd_mesh_independence_submit solve_deck_submit fsi_pressure_plate_submit molding_fill_submit
         molding_warpage_submit impact_dynamics_submit dem_pack_submit dem_flow_submit mechanism_simulate_submit
