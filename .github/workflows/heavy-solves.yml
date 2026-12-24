@@ -57,6 +57,7 @@ on:
       - "tests/test_granular.py"
       - "tests/test_warpage.py"
       - "tests/test_impact_case.py"
+      - "tests/test_impact_elastic.py"
       - "tests/test_molding_fill.py"
       - "tests/test_molding_relay.py"
       - "scripts/ci-linux-preflight.sh"
@@ -385,7 +386,7 @@ jobs:
         run: >-
           bash tests/run_macos_heavy.sh
           tests/test_wsl_routing.py tests/test_su2_native.py tests/test_su2_case.py
-          tests/test_macos_relay_shim.py tests/test_impact_case.py
+          tests/test_macos_relay_shim.py tests/test_impact_case.py tests/test_impact_elastic.py
 
   heavy-vmdisk:
     name: arm64 solver image -> VM disk (for lane D)

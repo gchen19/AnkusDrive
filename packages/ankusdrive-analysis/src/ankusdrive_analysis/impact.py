@@ -4,15 +4,16 @@ Pure-Python, FreeCAD-free. A Tier-A screening estimator from
 ``docs/SIMULATION_NEXT.md``: the first question of every drop spec ("1 m onto
 concrete — what does the board see?") answered without a dynamics run.
 
-Energy method, exact: a drop from height h arrested over crush distance d
-means the average deceleration satisfies m·g·h = F̄·d, so
+Energy method, exact: a part that falls h and is stopped over a further crush d has
+fallen h + d, so m·g·(h + d) = F̄·d. G here is that force over the weight, which is what
+an accelerometer on the part reads:
 
-    G_avg  = h / d                      (in g's — mass cancels)
+    G_avg  = 1 + h / d                  (mass cancels)
     G_peak = pulse_factor · G_avg       (constant-force crush 1.0,
                                          linear spring 2.0, half-sine π/2)
     v_impact = √(2·g·h)                 (exact)
 
-Inverted, a deceleration limit G_lim needs crush d ≥ pulse_factor·h/G_lim —
+Inverted, a deceleration limit G_lim needs crush d ≥ h/(G_lim/pulse_factor − 1) —
 the cushion-sizing form. The pulse factor IS the design choice (an ideal
 crumple is twice as gentle as a spring for the same stroke); beyond these
 bounding shapes, real cushion-curve data or the transient contact solve
@@ -52,7 +53,7 @@ def drop_impact(
     'constant' (ideal crush) | 'linear_spring' (elastic cushion) | 'half_sine'.
     Mass cancels from every G; ``mass_g`` only adds peak_force_n and energy_j.
 
-    G_avg = h/d and v = √(2gh) are exact (fidelity="exact"); the pulse factor is
+    G_avg = 1 + h/d (force over weight) and v = √(2gh) are exact (fidelity="exact"); the pulse factor is
     a stated idealization, not scatter, so band_pct is None. The stroke-mode
     pulse duration is the constant-force value t = 2d/v (other pulses are
     within ~25 % of it). Where the part is stressed, and what an edge or corner
@@ -82,17 +83,21 @@ def drop_impact(
     if crush_distance_mm is not None:
         if crush_distance_mm <= 0:
             raise ValueError("crush_distance_mm must be > 0")
-        g_avg = h / crush_distance_mm
+        g_avg = 1.0 + h / crush_distance_mm      # it goes on falling while it crushes
         g_peak = factor * g_avg
         duration_ms = 2.0 * (crush_distance_mm / 1e3) / v * 1e3  # t = 2d/v
         if crush_distance_mm > h:
             warnings.append(
-                "crush stroke exceeds the drop height — sub-1g deceleration; "
-                "check the inputs")
+                "crush stroke exceeds the drop height — a landing this soft is a spring "
+                "bounce; check the inputs")
     else:
         if deceleration_limit_g <= 0:
             raise ValueError("deceleration_limit_g must be > 0")
-        required_crush = factor * h / deceleration_limit_g
+        if deceleration_limit_g <= factor:
+            raise ValueError(
+                f"deceleration_limit_g must be above {factor:.3g} for a {pulse} pulse: even a "
+                "part set down without falling reads that")
+        required_crush = h / (deceleration_limit_g / factor - 1.0)
         g_avg = deceleration_limit_g / factor
         g_peak = deceleration_limit_g
 

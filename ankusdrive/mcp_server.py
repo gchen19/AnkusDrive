@@ -4229,7 +4229,7 @@ def impact_dynamics_submit(
     yield_mpa: float | None = None,
     plastic: bool = False,
     tangent_mpa: float | None = None,
-    method: str = "implicit",
+    method: str = "auto",
     duration_s: float | None = None,
     gap_mm: float | None = None,
     char_length_mm: float | None = None,
@@ -4239,55 +4239,37 @@ def impact_dynamics_submit(
     samples: int | None = None,
     gravity: bool = True,
     deceleration_limit_g: float | None = None,
-    contact: str = "auto",
+    contact: str | None = None,
 ) -> dict:
-    """Transient DROP / IMPACT dynamics — the solve `drop_impact` escalates to. Meshes
-    `body`, flies it at `velocity_m_s` (or the free-fall speed of `drop_height_mm` —
-    exactly one) along `direction` into a fixed rigid floor through penalty contact,
-    and integrates the motion with CalculiX `*DYNAMIC`. Async: returns a job — poll
-    job_result. Degrades to {ok:false, reason, install} when ccx is absent.
+    """DROP / IMPACT of a real part on a rigid floor: peak force and g, contact time, rebound,
+    and where the stress peaks. Async: poll job_result.
 
-    `direction` is the way the part TRAVELS: '-z' (default), '+x', … or any 3-vector —
-    [-1,-1,-1] is a corner drop (the floor turns, the part is not re-meshed).
-    Material from `material` or explicit `youngs_mpa`/`poisson`/`density_kg_m3`
-    (required, no defaults — the answer scales with √(E·ρ)). `yield_mpa` arms the
-    stress criterion; `plastic=True` (+ `tangent_mpa`, bilinear) lets it yield
-    instead. `deceleration_limit_g` arms the fragility criterion.
-    `method`: 'implicit' (default; HHT-α, ccx steps adaptively — right for ms-scale
-    drops) | 'explicit' (central difference at the stable step — for stress-wave
-    events ≲ 100 µs; first-order tets). `time_step_s` on an implicit run switches to a
-    FIXED step: several times faster where contact comes on smoothly, but ccx stops
-    if an increment diverges (a flat face landing all at once does). `duration_s`
-    defaults to free flight + 10 wave round trips along the drop — enough for a stiff
-    body; a compliant one needs more, and the gate says so. `samples` is the single
-    output cadence ccx allows (force history AND stress frames; default sized to the
-    mesh). `contact`: 'auto' (default) | 'face' | 'node' — measured: ccx's face-to-face
-    penalty never engages a corner strike (the part falls through) and its
-    node-to-face one locks up on a broad flat landing, so 'auto' uses face contact
-    down to a 45° edge and node contact for anything sharper. `engagement_lag_mm`
-    reports how far the strike point sank before the contact pushed back.
+    `body` is meshed and flown at `velocity_m_s`, or the free-fall speed of `drop_height_mm`
+    (exactly one), along `direction`: '-z' (default), '+x', or any 3-vector; [-1,-1,-1] is a
+    corner drop. Material from `material` or `youngs_mpa` + `poisson` + `density_kg_m3`.
+    `yield_mpa` arms the stress check, `deceleration_limit_g` the fragility check.
 
-    Validated against the exact St-Venant bar (`bar_impact`): face force ρ·c₀·v₀·A,
-    contact duration 2L/c₀, restitution 1 and the plastic-wave cap all within ~1–3 %.
-    A real part is banded (~20 %): peak force depends on the penalty stiffness and
-    mesh, a stress peak AT the strike point is mesh-dependent, and a sharp wave front
-    rings ~20 % high. No friction, failure or erosion.
+    `method`: 'auto' (default) solves an elastic part with the built-in implicit solver, seconds
+    to a minute, and follows it until it leaves the floor. `plastic=True` (+ `tangent_mpa`) lets
+    it yield, in CalculiX; so does 'implicit' (large bending) or 'explicit' (stress waves under
+    100 us), and expect many minutes. `duration_s`, `char_length_mm` (mesh) and `gravity` apply
+    to all; `gap_mm`, `contact_stiffness_mpa_mm`, `time_step_s`, `max_time_step_s`, `samples`
+    and `contact` ('face' | 'node') tune the CalculiX deck and select it.
 
-    Returns the degradation dict, or {job_id, status, cache_hit}; poll job_result for
-    {ok, returncode, solver, case_dir, nodes, tets, method, direction, velocity_m_s,
-    drop_height_mm, duration_s, time_step_s, mass_g, strike_node, contact_faces,
-    contact, strike_alignment,
-    plastic, bar_stress_mpa, peak_force_n, peak_force_median3_n,
-    peak_force_time_s, peak_g, impulse_n_s,
-    contact_start_s, contact_duration_s, separated, arrested, rebound_velocity_m_s,
-    restitution, energy_end_ratio, energy_min_ratio, mass_check, samples,
-    contact_samples, engagement_lag_mm, peak_von_mises_mpa, peak_stress_node, peak_stress_time_s,
-    peak_stress_location_mm, force_history, gate} where gate is {pass, score,
-    fidelity:"solve", band_pct, checks, utilisation, warnings} — a run that ends
-    before the fall is arrested, or whose energy grows, FAILS."""
+    Matches Hertz for a ball (force 10 %, contact time 10 %) and the St-Venant bar. Peak force
+    at first touch and stress at the strike point depend on the mesh, so `peak_g` is filtered
+    over 5 % of the contact and `peak_von_mises_off_contact_mpa` is given beside the overall
+    peak. No friction, no breaking.
+
+    Returns {job_id, status}; job_result: {ok, method, nodes, peak_force_n, peak_g, impulse_n_s, contact_duration_s, separated,
+    arrested, restitution, spin_rad_s, second_hit_expected, energy_end_ratio,
+    peak_von_mises_mpa, peak_stress_location_mm, bar_stress_mpa, force_history,
+    gate: {pass, score, band_pct, checks, utilisation, warnings}}. A run that ends before the
+    fall is stopped, or that gains energy, fails its gate."""
     params: dict = {"body": body, "direction": direction, "method": method,
-                    "plastic": plastic, "gravity": gravity, "contact": contact}
-    for k, v in (("drop_height_mm", drop_height_mm), ("velocity_m_s", velocity_m_s),
+                    "plastic": plastic, "gravity": gravity}
+    for k, v in (("contact", contact),
+                 ("drop_height_mm", drop_height_mm), ("velocity_m_s", velocity_m_s),
                  ("material", material), ("youngs_mpa", youngs_mpa),
                  ("poisson", poisson), ("density_kg_m3", density_kg_m3),
                  ("yield_mpa", yield_mpa), ("tangent_mpa", tangent_mpa),
@@ -6217,16 +6199,20 @@ def mechanism_kinematics(
     config: str = "open",
     n_steps: int | None = None,
     planar: bool = True,
+    coupler_point: list | None = None,
 ) -> dict:
     """Closed-form planar mechanism kinematics — exact, NO external solver (the static
     pre-check / gate for mechanism_simulate_submit). Pick `mechanism`:
 
     - 'fourbar': link lengths crank/coupler/rocker/ground -> {mobility_dof (=1),
       grashof: {condition, type, input_crank_fully_rotates, shortest}, reachable,
-      n_reached, coupler_path [[x,y]...], reachable_bbox_mm}. `config` 'open'|'crossed'.
+      crank_range_deg [min, max angle to ground; [0, 180] = turns fully], n_reached,
+      coupler_path [[x,y]...], reachable_bbox_mm}. `config` 'open'|'crossed'. `coupler_point`
+      [along, across] in coupler lengths picks the traced point, default [0.5, 0].
     - 'slider_crank': crank_mm/conrod_mm (+ wrist_offset_mm) -> {stroke_mm (exactly 2·R
-      in-line, independent of conrod), x_tdc_mm, x_bdc_mm, inline_stroke_exact}.
-    - 'gruebler': n_links (incl. ground) + joints ([{type}...]) -> {mobility_dof}.
+      in-line), x_tdc_mm, x_bdc_mm, inline_stroke_exact}.
+    - 'gruebler': n_links (incl. ground) + joints ([{type}...], planar=False for
+      spatial ones) -> {mobility_dof}.
 
     Returns the per-mechanism dict above. Raises on an unknown mechanism or a link set
     that cannot close."""
@@ -6234,7 +6220,8 @@ def mechanism_kinematics(
               "wrist_offset_mm": wrist_offset_mm}
     for k, v in (("crank", crank), ("coupler", coupler), ("rocker", rocker),
                  ("ground", ground), ("crank_mm", crank_mm), ("conrod_mm", conrod_mm),
-                 ("n_links", n_links), ("joints", joints), ("n_steps", n_steps)):
+                 ("n_links", n_links), ("joints", joints), ("n_steps", n_steps),
+                 ("coupler_point", coupler_point)):
         if v is not None:
             params[k] = v
     return _call("mechanism_kinematics", **params)

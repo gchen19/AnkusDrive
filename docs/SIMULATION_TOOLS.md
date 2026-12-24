@@ -518,14 +518,21 @@ process. Several reuse existing AnkusDrive tools directly.
   (`analysis/molding.py` — exact one-term cooling time t ∝ s² + the ±30 %
   spiral-flow fill check, per-polymer defaults, feeding dfm/cost; escalates to
   `molding_fill_submit` — see [`MOLDING_FILL_SOLVER.md`](MOLDING_FILL_SOLVER.md)) and
-  `drop_impact` (`analysis/impact.py` — exact energy-balance G = h/d with
+  `drop_impact` (`analysis/impact.py` — exact energy-balance G = 1 + h/d (force over weight) with
   pulse-shape bounds, fragility ↔ crush-stroke inversion for packaging). Toys in
   `tests/test_molding.py` / `tests/test_impact.py`.
 - **Impact dynamics (#311):** `drop_impact` escalates to `impact_dynamics_submit`
-  (`analysis/impact_case.py`) — the meshed part flown into a fixed rigid floor through
-  CalculiX `*DYNAMIC` penalty contact. `direction` is the way the part travels; any
-  3-vector works, so an edge or corner drop turns the floor instead of re-meshing.
-  Implicit HHT-α with ccx-adaptive stepping by default (ms-scale drops; `time_step_s`
+  — the meshed part flown into a fixed rigid floor. `direction` is the way the part
+  travels; any 3-vector works, so an edge or corner drop turns the floor instead of
+  re-meshing. By default an elastic part goes to the built-in solver
+  (`analysis/impact_elastic.py`, numpy + scipy): one stiffness factorisation in a frame
+  that turns with the part, generalised-α steps, contact solved with the motion, run on
+  until the part has left the floor. Seconds where CalculiX takes minutes: a 1,600-node
+  ball is 4 s against 480 s. Held to Hertz, the St-Venant bar and the momentum of a
+  corner drop in `tests/test_impact_elastic.py`. It is linear in the turned frame, so a
+  part that yields or bends far goes to CalculiX (`plastic=True`, `method='implicit'`),
+  through `analysis/impact_case.py`'s `*DYNAMIC` penalty contact:
+  implicit HHT-α with ccx-adaptive stepping (ms-scale drops; `time_step_s`
   opts in to a faster fixed step where contact comes on smoothly), explicit central
   difference at the computed stable step for stress-wave events; optional bilinear
   plasticity. Peak G, impulse, contact duration and restitution are reduced from the

@@ -16082,7 +16082,7 @@ def _h_moldability_screen(p):
 
 @handler("drop_impact")
 def _h_drop_impact(p):
-    """Drop/impact screen by exact energy balance: G_avg = h/d, pulse-shape peak
+    """Drop/impact screen by exact energy balance: G_avg = 1 + h/d, pulse-shape peak
     factors, v = sqrt(2gh), fragility-to-crush inversion. See
     ankusdrive.analysis.impact. Returns {drop_height_mm, impact_velocity_m_s, pulse,
     pulse_factor, crush_distance_mm, g_avg, g_peak, pulse_duration_ms,
@@ -17965,7 +17965,7 @@ def _h_acoustic_radiation_submit(p):
 def _h_mechanism_kinematics(p):
     """Closed-form planar mechanism kinematics — exact, no external solver. Dispatches
     on `mechanism`: 'fourbar' (ground/crank/coupler/rocker) -> {mobility_dof, grashof,
-    reachable, coupler_path, reachable_bbox_mm, n_reached}; 'slider_crank'
+    crank_range_deg, reachable, coupler_path, reachable_bbox_mm, n_reached}; 'slider_crank'
     (crank_mm/conrod_mm[/wrist_offset_mm]) -> {stroke_mm (=2R inline), x_tdc_mm,
     x_bdc_mm, inline_stroke_exact}; 'gruebler' (n_links + joints) -> {mobility_dof}.
     See ankusdrive.analysis.kinematics."""
@@ -17974,7 +17974,6 @@ def _h_mechanism_kinematics(p):
     if mech == "slider_crank":
         return kin.slider_crank(
             crank_mm=p["crank_mm"], conrod_mm=p["conrod_mm"],
-            n_steps=int(p.get("n_steps", 360)),
             wrist_offset_mm=float(p.get("wrist_offset_mm", 0.0)))
     if mech == "fourbar":
         grashof = kin.grashof_classify(crank=p["crank"], coupler=p["coupler"],
@@ -17985,7 +17984,8 @@ def _h_mechanism_kinematics(p):
             n_steps=int(p.get("n_steps", 72)),
             coupler_point=tuple(p.get("coupler_point", (0.5, 0.0))))
         return {"mobility_dof": kin.gruebler_dof(4, [{"type": "revolute"}] * 4),
-                "grashof": grashof, **sweep}
+                "grashof": grashof, "crank_range_deg": kin.crank_range(
+                    p["crank"], p["coupler"], p["rocker"], p["ground"]), **sweep}
     if mech == "gruebler":
         return {"mobility_dof": kin.gruebler_dof(
             int(p["n_links"]), p.get("joints", []), planar=bool(p.get("planar", True)))}
@@ -18907,12 +18907,35 @@ def _resolve_impact_props(p):
     return E, nu, rho, (float(sy) if sy is not None else None)
 
 
-def _impact_dynamics_submit(p, info):
+# options that only mean something to the CalculiX deck; giving one selects it
+_IMPACT_CCX_ONLY = ("gap_mm", "contact_stiffness_mpa_mm", "time_step_s", "max_time_step_s",
+                    "samples", "contact", "tangent_mpa")
+_IMPACT_MAX_NODES = 25000
+
+
+def _impact_method(p):
+    """'elastic' (built in) unless the caller asks for something only CalculiX does."""
+    method = p.get("method", "auto")
+    if method not in ("auto", "elastic", "implicit", "explicit"):
+        raise ValueError("method must be 'auto', 'elastic', 'implicit' or 'explicit'")
+    ccx_only = [k for k in _IMPACT_CCX_ONLY if p.get(k) is not None]
+    if p.get("plastic"):
+        ccx_only.insert(0, "plastic")
+    elif "tangent_mpa" in ccx_only:
+        raise ValueError("tangent_mpa only applies with plastic=True")
+    if method == "elastic" and ccx_only:
+        raise ValueError(f"{', '.join(ccx_only)}: only the CalculiX methods take this; "
+                         "use method='implicit'")
+    if method == "auto":
+        return "implicit" if ccx_only else "elastic"
+    return method
+
+
+def _impact_dynamics_submit(p):
     """Transient drop/impact solve (#311). Gmsh-meshes the FreeCAD solid on the MAIN
-    thread (the jobs.py contract keeps all FreeCAD work out of the background fn) —
-    second-order tets for the implicit integrator, first-order for the explicit one,
-    whose lumped mass needs them — then writes the ``*DYNAMIC`` contact deck and runs
-    ``ccx`` in the background. Degrades upstream when ccx is absent."""
+    thread (the jobs.py contract keeps all FreeCAD work out of the background fn), then
+    solves in the background: an elastic part with ``analysis.impact_elastic``, anything
+    with yielding or a stress wave with a CalculiX ``*DYNAMIC`` contact deck."""
     import math
 
     from femmesh.gmshtools import GmshTools
@@ -18921,7 +18944,12 @@ def _impact_dynamics_submit(p, info):
     from ankusdrive.analysis import impact as _screen
     from ankusdrive.analysis import impact_case as _imp
 
-    ccx_bin = info["path"]
+    method = _impact_method(p)
+    if method != "elastic":
+        info = _require_solver("calculix")
+        if not info["ok"]:                           # graceful degradation
+            return info
+        ccx_bin = info["path"]
     doc = _active_doc()
     obj = _shape_handle_to_obj(p["body"])
     h_drop, v = p.get("drop_height_mm"), p.get("velocity_m_s")
@@ -18932,9 +18960,8 @@ def _impact_dynamics_submit(p, info):
             raise ValueError("drop_height_mm must be > 0")
         v = math.sqrt(2.0 * _imp.G0_MM_S2 * float(h_drop)) / 1e3
     v = float(v)
-    method = p.get("method", "implicit")
-    if method not in ("implicit", "explicit"):
-        raise ValueError("method must be 'implicit' or 'explicit'")
+    if v <= 0:
+        raise ValueError("velocity_m_s must be > 0")
     E, nu, rho, sy = _resolve_impact_props(p)
     plastic = bool(p.get("plastic", False))
     if plastic and sy is None:
@@ -18961,6 +18988,8 @@ def _impact_dynamics_submit(p, info):
         finally:
             doc.removeObject(mesh.Name)
             doc.recompute()
+    if method == "elastic":
+        return _impact_elastic_job(p, case_dir, E, nu, rho, sy, v, nodes_n, tets)
 
     built = _imp.write_impact_case(
         case_dir, mesh=_imp.parse_mesh_inp(os.path.join(case_dir, "mesh.inp")),
@@ -19050,45 +19079,65 @@ def _impact_dynamics_submit(p, info):
                              "direction": built["direction"], "tets": tets})
 
 
+def _impact_elastic_job(p, case_dir, E, nu, rho, sy, v, nodes_n, tets):
+    """The built-in elastic drop on an already meshed part, as a background job."""
+    from ankusdrive import jobs
+    from ankusdrive.analysis import impact as _screen
+    from ankusdrive.analysis import impact_case as _imp
+    from ankusdrive.analysis import impact_elastic as _el
+    if nodes_n > _IMPACT_MAX_NODES:
+        raise ValueError(f"the mesh has {nodes_n} nodes, more than {_IMPACT_MAX_NODES}: "
+                         "raise char_length_mm (4000 nodes resolve most drops)")
+    direction, g_limit = _imp.drop_direction(p.get("direction", "-z")), p.get("deceleration_limit_g")
+    twin = {"youngs_mpa": E, "poisson": nu, "density_kg_m3": rho}
+
+    def _work():
+        mesh = _imp.parse_mesh_inp(os.path.join(case_dir, "mesh.inp"))
+        r = _el.drop_mesh(mesh, velocity_m_s=v, direction=direction,
+                          duration_s=p.get("duration_s"), gravity=bool(p.get("gravity", True)),
+                          **twin)
+        hist = r.pop("force_history")
+        out = {"ok": r["stopped"] in ("left the floor", "duration_s reached"),
+               "solver": "built-in elastic", "method": "elastic", "case_dir": case_dir,
+               "nodes": nodes_n, "tets": tets, "direction": list(direction),
+               "velocity_m_s": round(v, 6), "drop_height_mm": p.get("drop_height_mm")}
+        out.update({k: float(f"{x:.6g}") if isinstance(x, float) else x for k, x in r.items()})
+        bar = _screen.bar_impact(v, r["extent_mm"], youngs_gpa=E / 1e3, density_kg_m3=rho)
+        out["bar_stress_mpa"] = bar["elastic_stress_mpa"]
+        out["force_history"] = hist
+        out["gate"] = _imp.impact_gate(
+            dict(r, contact_samples=r["steps"]),
+            {"peak_von_mises_mpa": r["peak_von_mises_mpa"],
+             "location_mm": r["peak_stress_location_mm"]},
+            yield_mpa=sy, deceleration_limit_g=g_limit, extent_mm=r["extent_mm"])
+        warn = out["gate"]["warnings"]
+        if r["stopped"] == "step limit":
+            out["reason"] = "the part was still on the floor at the step limit; give duration_s"
+        if r["second_hit_expected"]:
+            warn.append(f"the part leaves turning at {r['spin_rad_s']:.0f} rad/s and will land "
+                        "again on another corner, sometimes harder; that hit is not in this "
+                        "result unless duration_s covers it")
+        if r["local_turn_rad"] > 0.2:
+            warn.append(f"parts of it bend by {r['local_turn_rad']:.2f} rad relative to the "
+                        "whole; the elastic method takes strains as small. Check with "
+                        "method='implicit'")
+        return out
+
+    return jobs.submit("impact_dynamics", _work, key=_solve_key(p, "impact_dynamics", twin),
+                       meta={"velocity_m_s": round(v, 6), "method": "elastic",
+                             "direction": list(direction), "tets": tets})
+
+
 @handler("impact_dynamics_submit")
 def _h_impact_dynamics_submit(p):
-    """Transient **drop / impact dynamics** via CalculiX ``*DYNAMIC`` with penalty
-    contact (issue #311), OFF the MCP channel — the solve `drop_impact` escalates to.
-    Degrades to ``{ok:false, reason, install}`` when ``ccx`` is absent (never raises on
-    a miss).
-
-    Flies the meshed `body` at `velocity_m_s` (or the free-fall speed of
-    `drop_height_mm` — exactly one) along `direction` ('-z' default, '+x' …, or any
-    3-vector: (-1,-1,-1) is a corner drop) into a fixed rigid floor normal to it.
-    Material from `material` or explicit `youngs_mpa`/`poisson`/`density_kg_m3`
-    (required — no defaults), `yield_mpa` for the stress criterion;
-    `plastic=True` (+ `tangent_mpa`) switches on bilinear plasticity.
-    `method='implicit'` (default, HHT-α, ccx-adaptive stepping, ms-scale drops,
-    2nd-order tets) or 'explicit' (central difference at the stable step, stress-wave
-    events, 1st-order tets). Optional: `duration_s` (default free flight + 10 wave
-    round trips along the drop), `gap_mm`, `char_length_mm`,
-    `contact_stiffness_mpa_mm`, `time_step_s` (implicit: run a FIXED step instead —
-    several times faster where contact comes on smoothly, but ccx stops if an
-    increment diverges), `max_time_step_s`, `samples`, `gravity`,
-    `deceleration_limit_g`, `contact` ('auto' default | 'face' | 'node' — ccx's
-    face-to-face penalty never engages a corner strike and its node-to-face one locks
-    up on a broad flat landing, so 'auto' picks by how squarely the strike point faces
-    the floor).
-
-    Poll job_result for `{ok, returncode, solver, case_dir, nodes, tets, method,
-    direction, velocity_m_s, mass_g, peak_force_n, peak_g, impulse_n_s,
-    contact_duration_s, separated, arrested, restitution, energy_end_ratio,
-    mass_check, peak_von_mises_mpa, peak_stress_location_mm, bar_stress_mpa,
-    force_history, gate}` — everything kinematic is reduced from the floor reaction by
-    Newton's second law. `gate` is the house verdict `{pass, score, fidelity:'solve',
-    band_pct, checks, utilisation, warnings}`: a run that ends before the fall is
-    arrested, or whose energy grows, FAILS rather than reporting a gentle drop."""
-    info = _require_solver("calculix")
-    if not info["ok"]:                               # graceful degradation
-        return info
+    """Transient **drop / impact dynamics** (issue #311), OFF the MCP channel — the solve
+    `drop_impact` escalates to. An elastic part goes to the built-in solver
+    (``analysis.impact_elastic``); yielding, stress waves, or any CalculiX deck option go to
+    ``ccx`` ``*DYNAMIC`` with penalty contact, which degrades to ``{ok:false, reason, install}``
+    when absent. Arguments and result: the MCP tool's docstring."""
     if not p.get("body"):
         raise ValueError("body (a shape handle) is required for the impact solve")
-    return _impact_dynamics_submit(p, info)
+    return _impact_dynamics_submit(p)
 
 
 @handler("thermal_transient_submit")

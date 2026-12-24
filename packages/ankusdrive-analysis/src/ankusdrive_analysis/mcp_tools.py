@@ -681,7 +681,7 @@ def drop_impact(
     """Drop/impact screen by exact energy balance (NO solver). Give
     crush_distance_mm (available cushion/crumple stroke) -> deceleration, OR
     deceleration_limit_g (fragility spec) -> required stroke — exactly one.
-    G_avg = h/d exactly (mass cancels); g_peak = pulse_factor·G_avg with `pulse`
+    G_avg = 1 + h/d (force over weight, as an accelerometer reads; mass cancels); g_peak = pulse_factor·G_avg with `pulse`
     bounding the shape: 'constant' (ideal crush, 1×) | 'linear_spring' (elastic,
     2×) | 'half_sine' (π/2×). v = √(2gh). mass_g only adds peak_force_n and
     energy_j. fidelity='exact'; where the part is stressed, or what an edge/corner
