@@ -95,10 +95,11 @@ def test_bend_is_meshed_inside_and_splits_by_length():
         r = _solve(w, base_cell_mm=2.5, **ports)
         ref = 56.908 / 2 * 2.9 * 0.05 * 0.110 / 0.01 ** 2
         assert r["ok"] and abs(r["pressure_drop_pa"] / ref - 1) < 0.08, (r, ref)
-        # one cell across the passage does not fill it: refused, not solved
+        # a mesh too coarse to find the passage is refused, one of a cell or two disowned
+        lost = _solve(w, base_cell_mm=40, **ports)
+        assert lost["ok"] is False and lost["reason"] and "pressure_drop_pa" not in lost, lost
         coarse = _solve(w, base_cell_mm=14, **ports)
-        assert coarse["ok"] is False and "base_cell_mm" in coarse["reason"], coarse
-        assert "pressure_drop_pa" not in coarse, coarse
+        assert "base_cell_mm" in " ".join(coarse["trust"]["reasons"]), coarse
         for bad in (dict(location_in_mesh_mm=[20, 40, 5]), dict(velocity_m_s=-1.0),
                     dict(outlet_face=[ports["inlet_face"]])):
             try:

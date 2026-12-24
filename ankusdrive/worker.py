@@ -20579,6 +20579,7 @@ def _cfd_body_submit(p):
             else min(bb.XLength * 1e-3, bb.YLength * 1e-3, bb.ZLength * 1e-3,
                      *port_dh.values()) / 8.0)
     loc = p.get("location_in_mesh_mm")
+    across = min(port_dh.values()) / (0.5 * cell)    # interior cells are one level finer
     # 0.61 cells in, so that the seed cannot sit on a face of the background grid
     seed, inward = _into_body(shape, faces[inlet_i - 1], 610.0 * cell)
     if loc:
@@ -20633,8 +20634,8 @@ def _cfd_body_submit(p):
             "case_dir": case_dir,
             "stdout_tail": tail,
         }
-        if problem:
-            return {**out, "reason": problem}
+        if rc or problem:
+            return {**out, "reason": problem or "meshing or the solve failed: see stdout_tail"}
         ports = _of.parse_ports(case_dir, rho_kg_m3=rho, inlet="inlet",
                                 outlets=list(outlet_names.values()))
         off = ports and abs(ports["imbalance_pct"]) > 1.0
@@ -20642,6 +20643,8 @@ def _cfd_body_submit(p):
             case_dir, env_bashrc, want_yplus=turbulence != "laminar",
             wall_treatment="wall_function", settled_pct=ports and ports["settled_pct"],
             reasons=[_regime_reason(reynolds, turbulence),
+                     f"only {across:.2g} cells across the narrowest opening: lower base_cell_mm"
+                     if across < 4.0 else None,
                      f"outflow differs from inflow by {ports['imbalance_pct']:.2g} %" if off else None])
         if not ports:
             out["ok"] = False
