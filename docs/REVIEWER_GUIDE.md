@@ -85,10 +85,11 @@ configuration.
 **Expected result:**
 - **maximum displacement ≈ 0.19 mm** (theory: FL³/3EI = 0.1905 mm)
 - **maximum von Mises stress ≈ 60 MPa** (theory: Mc/I = 60 MPa)
-- both within a few percent of theory. The automated test measures 0.1907 mm and 59.7 MPa.
+- both within a few percent of theory. The automated test measures 0.1911 mm and 59.4 MPa
+  with 3 mm elements.
 
 **Tools typically used:** `new_document`, `add_primitive`, `query_faces` / `list_edges`
-(to pick the fixed face, loaded face and load direction), `fem_new_analysis`,
+(to pick the fixed face, loaded face and load direction), then `fem_solve`, or step by step `fem_new_analysis`,
 `fem_set_solver`, `fem_set_material`, `fem_add_constraint` (fixed and force),
 `fem_mesh` (second order), `fem_run`, `fem_results`.
 

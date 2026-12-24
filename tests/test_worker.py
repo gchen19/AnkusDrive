@@ -1605,8 +1605,9 @@ def test_failed_meshing_is_an_error():
 
 def test_fem_peak_stress_at_a_hole():
     """A plate with a hole in tension: Kt is 2.51 on the net section (Peterson, d/w = 0.2),
-    so the peak is 125.5 MPa. A coarse mesh must say its peak is not to be trusted; after
-    fem_mesh_refinement it must be right, without the warning. And the hole's own maximum
+    so the peak is 125.5 MPa. A coarse mesh must give it within 4 % or say it is not to be
+    trusted, and linear tets always say so; after fem_mesh_refinement it must be right,
+    without the warning. And the hole's own maximum
     must be the plate's: most nodes on a curved face used to be left out of it."""
     with Worker() as w:
         w.call("new_document", name="kt")
@@ -1640,10 +1641,13 @@ def test_fem_peak_stress_at_a_hole():
             peak = whole["max_vonmises_mpa"]
             print(f"    {order} order, hole at {refine or 8} mm: {peak:.1f} MPa, "
                   f"{face['node_count']} nodes on the hole, warned: {'warnings' in whole}")
-            for reply in (whole, face):
-                assert ("warnings" in reply) != trusted, (order, refine, reply)
-            if not trusted:
+            warned = "warnings" in whole
+            assert warned == ("warnings" in face), (order, refine, whole, face)
+            assert not (trusted and warned) and (order != "1st" or warned), (order, refine, whole)
+            if warned:
                 assert "fem_mesh_refinement" in whole["warnings"][0], whole
+            else:
+                assert abs(peak - 125.5) < 0.04 * 125.5, peak
             if order == "2nd":
                 assert abs(face["vonmises_mpa"]["max"] - peak) < 1e-9, (face, peak)
             if trusted:

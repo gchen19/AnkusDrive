@@ -125,7 +125,7 @@ def test_2_cantilever_matches_beam_theory():
         await c.call("fem_add_constraint", analysis=an, kind="fixed", refs=[{"handle": beam, "tag": root["tag"]}])
         await c.call("fem_add_constraint", analysis=an, kind="force", refs=[{"handle": beam, "tag": tip["tag"]}],
                      force=F_N, direction={"handle": beam, "edge": vertical[0]["tag"]})
-        await c.call("fem_mesh", analysis=an, body=beam, char_length=5, element_order="2nd")
+        await c.call("fem_mesh", analysis=an, body=beam, char_length=3, element_order="2nd")
         run = await c.call("fem_run", analysis=an)
         assert run["status"] == "ok", run
         res = await c.call("fem_results", analysis=an)
