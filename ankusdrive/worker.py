@@ -18515,6 +18515,15 @@ def _h_mechanism_kinematics(p):
     See ankusdrive.analysis.kinematics."""
     from ankusdrive.analysis import kinematics as kin
     mech = p.get("mechanism", "fourbar")
+    needs = {"slider_crank": ("crank_mm", "conrod_mm"), "fourbar": ("ground", "crank", "coupler", "rocker"),
+             "gruebler": ("n_links", "joints")}
+    lost = [k for k in needs.get(mech, ()) if p.get(k) is None]
+    if lost:
+        raise ValueError(f"{mech} needs {', '.join(lost)}")
+    if mech == "fourbar" and p.get("config", "open") not in ("open", "crossed"):
+        raise ValueError("config is 'open' or 'crossed'")
+    if mech == "fourbar" and (int(p.get("n_steps", 72)) < 1 or len(p.get("coupler_point", (0, 0))) != 2):
+        raise ValueError("n_steps must be at least 1, and coupler_point is [along, across]")
     if mech == "slider_crank":
         return kin.slider_crank(
             crank_mm=p["crank_mm"], conrod_mm=p["conrod_mm"],
@@ -18549,34 +18558,94 @@ _MBD_KEYS = {
     "springs": {"link_a", "link_b", "at_a_mm", "at_b_mm", "stiffness_n_mm", "free_length_mm",
                 "damping_n_s_mm", "tension_only"},
     "loads": {"link", "at_mm", "force_n", "torque_nm", "t_start_s", "t_end_s", "follower"},
+    "base": {"box_mm", "mass_g", "at_mm"},
 }
+_MBD_NEEDS = {"springs": ("stiffness_n_mm", "free_length_mm"), "gears": ("link_a", "link_b", "ratio"),
+              "loads": ("link",), "loop_closures": ("link_a", "link_b")}
+# what each joint can be given beyond its axis; anything else would do nothing
+_MBD_JOINT_KEYS = {
+    "revolute": {"initial_deg", "initial_rate_dps", "limits_deg", "spring_rest_deg", "damping", "dry_friction", "stiffness"},
+    "prismatic": {"initial_mm", "initial_rate_mm_s", "limits_mm", "spring_rest_mm", "damping", "dry_friction", "stiffness"},
+    "ball": {"initial_rate_dps", "damping", "dry_friction"}, "free": {"initial_rate_dps", "initial_rate_mm_s"},
+    "fixed": set()}
 
 
 def _mbd_check_keys(p):
     """A misspelt or unsupported key used to be dropped in silence. Now it is an error."""
     for group, known in _MBD_KEYS.items():
-        for i, item in enumerate(p.get(group) or []):
+        items = p.get(group) or []
+        for i, item in enumerate([items] if isinstance(items, dict) else items):
             extra = sorted(set(item) - known)
             if extra:
                 raise ValueError(f"{group}[{i}]: unknown {', '.join(extra)}; use {', '.join(sorted(known))}")
+            lost = [k for k in _MBD_NEEDS.get(group, ()) if item.get(k) is None]
+            if lost:
+                raise ValueError(f"{group}[{i}]: give {', '.join(lost)}")
+    joint_keys = set().union(*_MBD_JOINT_KEYS.values())
+    for i, lk in enumerate(p["links"]):
+        jt = lk.get("joint_type", "revolute")
+        if jt not in _MBD_JOINT_KEYS:
+            raise ValueError(f"links[{i}]: unknown joint_type {jt!r}; use {', '.join(_MBD_JOINT_KEYS)}")
+        idle = sorted(k for k in joint_keys - _MBD_JOINT_KEYS[jt] if lk.get(k))
+        if idle:
+            raise ValueError(f"links[{i}]: {', '.join(idle)} does nothing on a {jt} joint, which takes "
+                             f"{', '.join(sorted(_MBD_JOINT_KEYS[jt])) or 'none of these'}")
+        both = [k for k in ("box_mm", "com_mm") if lk.get("handle") and lk.get(k) is not None]
+        if both:
+            raise ValueError(f"links[{i}]: the handle already gives the shape and its centre; leave out {', '.join(both)}")
+
+
+def _mbd_vec(v, what):
+    try:
+        out = [float(x) for x in v]
+    except (TypeError, ValueError):
+        out = []
+    if isinstance(v, str) or len(out) != 3:
+        raise ValueError(f"{what} is three numbers [x, y, z], not {v!r}")
+    return out
+
+
+def _mbd_law(v, f, what):
+    """A drive law in the caller's units, scaled by ``f`` to SI."""
+    def table(rows):
+        try:
+            return [[float(t), float(y) * f] for t, y in rows]
+        except (TypeError, ValueError):
+            raise ValueError(f"{what}: a table is [[t_s, value], ...]") from None
+    if isinstance(v, (int, float)):
+        return float(v) * f
+    if isinstance(v, list):
+        return {"table": table(v)}
+    sine = {"amplitude", "freq_hz", "phase_deg", "offset"}
+    if not isinstance(v, dict) or not (set(v) <= sine and "freq_hz" in v and "amplitude" in v
+                                       or set(v) <= {"table", "smooth"} and "table" in v):
+        raise ValueError(f"{what} is a number, a [[t_s, value], ...] table, or {{amplitude, freq_hz, phase_deg?, "
+                         f"offset?}}, not {v!r}")
+    if "table" in v:
+        return {**v, "table": table(v["table"])}
+    return {**v, **{k: float(v[k]) * f for k in ("amplitude", "offset") if k in v}}
+
+
+def _mbd_density(item, vol_mm3, what):
+    """g/mm^3, from whichever of mass, density and material was given."""
+    from ankusdrive.analysis import materials
+    if item.get("mass_g") is not None:
+        return float(item["mass_g"]) / vol_mm3
+    if item.get("density_g_cm3") is not None:
+        return float(item["density_g_cm3"]) / 1000.0
+    if item.get("material"):
+        return materials.numeric(materials.get(item["material"]), "density_g_cc") / 1000.0
+    raise ValueError(f"{what}: give mass_g, density_g_cm3 or material")
 
 
 def _mbd_cad_part(handle, item):
     """Mass, centre, inertia (kg, m, about the centre) and contact hulls of a real part."""
-    from ankusdrive.analysis import materials
     _, shape = _shape_of(handle)
     solids = shape.Solids
     if not solids:
         raise ValueError(f"{handle} has no solid body")
     vol = sum(s.Volume for s in solids)
-    if item.get("mass_g") is not None:
-        rho = float(item["mass_g"]) / vol                                  # g/mm^3
-    elif item.get("density_g_cm3") is not None:
-        rho = float(item["density_g_cm3"]) / 1000.0
-    elif item.get("material"):
-        rho = materials.numeric(materials.get(item["material"]), "density_g_cc") / 1000.0
-    else:
-        raise ValueError(f"{handle}: give mass_g, density_g_cm3 or material")
+    rho = _mbd_density(item, vol, handle)
     com = App.Vector(0, 0, 0)
     for s in solids:
         com += s.CenterOfMass * (s.Volume / vol)
@@ -18625,35 +18694,40 @@ def _mbd_spec(p):
     world = frame == "world"
     warnings = []
 
-    def mm(v):
-        return [float(x) / 1000.0 for x in v]
+    def mm(v, what="a point or box in mm"):
+        return [x / 1000.0 for x in _mbd_vec(v, what)]
 
     def minus(a, b):
         return [x - y for x, y in zip(a, b)]
+    base_at = mm((p.get("base") or {}).get("at_mm", [0, 0, 0]))
     anchor = [mm(lk.get("joint_at_mm", [0, 0, 0])) for lk in links]         # world, when world
 
     def local(i, at_mm):
         """A point of link i (-1 = ground) in that link's own frame."""
-        return minus(mm(at_mm), anchor[i]) if world and i >= 0 else mm(at_mm)
+        return minus(mm(at_mm), anchor[i] if i >= 0 else base_at) if world else mm(at_mm)
 
     out = []
     for i, lk in enumerate(links):
         jt = lk.get("joint_type", "revolute")
         ang = jt == "revolute"
         f = _m.pi / 180 if ang else 1e-3
-        unit, other = ("deg", "mm") if ang else ("mm", "deg")
-        for k in ("initial", "limits", "spring_rest"):
-            if lk.get(f"{k}_{other}") is not None and jt in ("revolute", "prismatic"):
-                raise ValueError(f"links[{i}]: a {jt} joint takes {k}_{unit}, not {k}_{other}")
-        rate = lk.get("initial_rate_dps" if ang else "initial_rate_mm_s")
+        unit = "deg" if ang else "mm"
         parent = int(lk.get("parent", -1))
-        si = {"name": lk.get("name"), "parent": parent, "joint_type": jt,
-              "joint_axis": lk.get("joint_axis", [0, 0, 1]),
-              "joint_pos_m": minus(anchor[i], anchor[parent]) if world and parent >= 0 else anchor[i],
-              "initial": f * float(lk.get(f"initial_{unit}") or 0.0), "initial_rate": f * float(rate or 0.0),
+        axis = _mbd_vec(lk.get("joint_axis", [0, 0, 1]), f"links[{i}]: joint_axis")
+        if not any(axis):
+            raise ValueError(f"links[{i}]: joint_axis has no length")
+        si = {"name": lk.get("name"), "parent": parent, "joint_type": jt, "joint_axis": axis,
+              "joint_pos_m": minus(anchor[i], anchor[parent] if parent >= 0 else base_at) if world else anchor[i],
+              "initial": f * float(lk.get(f"initial_{unit}") or 0.0),
               "damping": float(lk.get("damping") or 0), "dry_friction": float(lk.get("dry_friction") or 0),
               "stiffness": float(lk.get("stiffness") or 0),
               "spring_rest": f * float(lk.get(f"spring_rest_{unit}") or 0.0)}
+        if jt in ("ball", "free"):
+            for k, to, g in (("initial_rate_dps", "initial_spin", _m.pi / 180), ("initial_rate_mm_s", "initial_velocity", 1e-3)):
+                if lk.get(k):
+                    si[to] = [g * x for x in _mbd_vec(lk[k], f"links[{i}]: on a {jt} joint {k}")]
+        else:
+            si["initial_rate"] = f * float(lk.get("initial_rate_dps" if ang else "initial_rate_mm_s") or 0.0)
         if lk.get(f"limits_{unit}") is not None:
             si["limits"] = [f * float(x) for x in lk[f"limits_{unit}"]]
         if lk.get("handle"):
@@ -18667,22 +18741,14 @@ def _mbd_spec(p):
         else:
             if not lk.get("box_mm"):
                 raise ValueError(f"links[{i}]: give a CAD handle, or box_mm and mass_g")
-            si.update(mass_kg=float(lk.get("mass_g", 0.0)) / 1000.0, com_m=local(i, lk.get("com_mm", [0, 0, 0])),
+            vol = _m.prod(_mbd_vec(lk["box_mm"], f"links[{i}]: box_mm"))
+            if not vol > 0:
+                raise ValueError(f"links[{i}]: the sides of box_mm must be > 0")
+            si.update(mass_kg=_mbd_density(lk, vol, f"links[{i}]") * vol / 1000.0,
+                      com_m=local(i, lk["com_mm"]) if lk.get("com_mm") is not None else [0.0, 0.0, 0.0],
                       half_extents_m=[x / 2 for x in mm(lk["box_mm"])])
         out.append(si)
 
-    def law(v, f):
-        if isinstance(v, (int, float)):
-            return float(v) * f
-        if isinstance(v, list):
-            return {"table": [[float(t), float(y) * f] for t, y in v]}
-        v = dict(v)
-        if "table" in v:
-            v["table"] = [[float(t), float(y) * f] for t, y in v["table"]]
-        for k in ("amplitude", "offset"):
-            if k in v:
-                v[k] = float(v[k]) * f
-        return v
     drivers = []
     modes = {"rate_dps": ("velocity", _m.pi / 180), "rate_mm_s": ("velocity", 1e-3),
              "angle_deg": ("position", _m.pi / 180), "position_mm": ("position", 1e-3),
@@ -18696,7 +18762,7 @@ def _mbd_spec(p):
             raise ValueError(f"drivers[{i}]: {given[0]} does not fit a "
                              f"{links[int(d['link'])].get('joint_type', 'revolute')} joint")
         mode, f = modes[given[0]]
-        entry = {"link": int(d["link"]), "mode": mode, "law": law(d[given[0]], f),
+        entry = {"link": int(d["link"]), "mode": mode, "law": _mbd_law(d[given[0]], f, f"drivers[{i}].{given[0]}"),
                  "max_force": None if d.get("max_force") is None else float(d["max_force"])}
         if mode == "position" and isinstance(entry["law"], dict) and "table" in entry["law"]:
             entry["law"].setdefault("smooth", True)
@@ -18723,11 +18789,22 @@ def _mbd_spec(p):
                 "free_length_m": float(s["free_length_mm"]) / 1000.0,
                 "damping_n_s_m": 1000.0 * float(s.get("damping_n_s_mm", 0)),
                 "tension_only": bool(s.get("tension_only"))} for i, s in enumerate(p.get("springs") or [])]
-    loads = [{**{k: v for k, v in ld.items() if k != "at_mm"}, "link": int(ld["link"]),
+    for i, ld in enumerate(p.get("loads") or []):
+        if not 0 <= int(ld["link"]) < len(out) or not (ld.get("force_n") or ld.get("torque_nm")):
+            raise ValueError(f"loads[{i}]: give the index of a link, and force_n or torque_nm")
+        for k in ("force_n", "torque_nm"):
+            if ld.get(k) is not None:
+                _mbd_vec(ld[k], f"loads[{i}]: {k}")
+    loads = [{**{k: v for k, v in ld.items() if k != "at_mm" and v is not None}, "link": int(ld["link"]),
               "at_m": local(int(ld["link"]), ld["at_mm"]) if ld.get("at_mm") is not None
               else out[int(ld["link"])]["com_m"]} for ld in p.get("loads") or []]
+
+    def per_m(i):          # a gear ratio is rad to rad, or rad to mm on a rack
+        return 1000.0 if 0 <= int(i) < len(out) and out[int(i)]["joint_type"] == "prismatic" else 1.0
     obstacles = []
-    for o in p.get("obstacles") or []:
+    for i, o in enumerate(p.get("obstacles") or []):
+        if bool(o.get("handle")) == bool(o.get("box_mm")) or (o.get("handle") and o.get("at_mm")):
+            raise ValueError(f"obstacles[{i}]: give box_mm and at_mm, or a handle, which stays where it was modelled")
         if o.get("handle"):
             part = _mbd_cad_part(o["handle"], {"mass_g": 1.0})
             obstacles.append({"name": o.get("name") or o["handle"], "hulls_m": [[mm(q) for q in h] for h in part["hulls_mm"]]})
@@ -18737,12 +18814,13 @@ def _mbd_spec(p):
     spec = {"links": out, "drivers": drivers, "loop_closures": closures, "springs": springs, "loads": loads,
             "obstacles": obstacles, "self_collision": bool(p.get("self_collision")),
             "friction": float(p.get("friction", 0.3)), "contact_time_s": float(p.get("contact_time_s", 0.002)),
-            "gears": [{"link_a": int(g["link_a"]), "link_b": int(g["link_b"]), "ratio": float(g["ratio"])}
+            "gears": [{"link_a": int(g["link_a"]), "link_b": int(g["link_b"]),
+                       "ratio": float(g["ratio"]) * per_m(g["link_b"]) / per_m(g["link_a"])}
                       for g in p.get("gears") or []]}
     if p.get("base") is not None:
         b = p["base"]
         spec["base"] = {"half_extents_m": [x / 2 for x in mm(b.get("box_mm", [10, 10, 10]))],
-                        "mass_kg": float(b.get("mass_g", 0.0)) / 1000.0, "pos_m": mm(b.get("at_mm", [0, 0, 0]))}
+                        "mass_kg": float(b.get("mass_g", 0.0)) / 1000.0, "pos_m": base_at}
     return spec, warnings
 
 
@@ -18765,11 +18843,11 @@ def _h_mechanism_simulate_submit(p):
         return {**info, "n_links": len(spec["links"]) + 1}
     kwargs = {"spec": spec, "duration_s": float(p.get("duration_s", 1.0)),
               "dt_s": None if p.get("dt_s") is None else float(p["dt_s"]),
-              "gravity": list(p.get("gravity", [0.0, 0.0, -9.81])),
+              "gravity": _mbd_vec(p.get("gravity", [0.0, 0.0, -9.81]), "gravity"),
               "samples": int(p.get("samples", 60)), "check_dt": bool(p.get("check_dt", True)),
               "poses": bool(p.get("poses", False))}
-    if not kwargs["duration_s"] > 0:
-        raise ValueError("duration_s must be > 0")
+    if not kwargs["duration_s"] > 0 or (kwargs["dt_s"] is not None and not kwargs["dt_s"] > 0):
+        raise ValueError("duration_s and dt_s must be > 0")
 
     def _work():
         out = solvers.run_wheel("mbd_mujoco:run", kwargs)
@@ -19906,6 +19984,13 @@ def _resolve_impact_props(p):
     sy = p.get("yield_mpa")
     if sy is None and card:
         sy = _materials.numeric(card, "yield_mpa")
+    if not E > 0 or not 0 <= nu < 0.5:
+        raise ValueError("youngs_mpa must be > 0 and poisson from 0 to below 0.5 (0.49 for rubber)")
+    if not rho >= 5:
+        raise ValueError(f"density_kg_m3 = {rho:g} is lighter than any solid: steel is 7850, a plastic about 1100")
+    for k, v in (("yield_mpa", sy), *((k, p.get(k)) for k in ("duration_s", "deceleration_limit_g"))):
+        if v is not None and not float(v) > 0:
+            raise ValueError(f"{k} must be > 0")
     return E, nu, rho, (float(sy) if sy is not None else None)
 
 
@@ -19971,6 +20056,8 @@ def _impact_dynamics_submit(p):
     direction = p.get("direction", "-z")
     _imp.drop_direction(direction)                   # fail fast, before meshing
     char_length = float(p.get("char_length_mm", 0.0))
+    if char_length < 0:
+        raise ValueError("char_length_mm must be > 0")
 
     # mesh + export on the MAIN thread; the temp FemMesh never outlives this call
     mesh = ObjectsFem.makeMeshGmsh(doc, "ImpactMesh")
@@ -20108,11 +20195,14 @@ def _impact_elastic_job(p, case_dir, E, nu, rho, sy, v, nodes_n, tets):
         out["bar_stress_mpa"] = bar["elastic_stress_mpa"]
         out["force_history"] = hist
         out["gate"] = _imp.impact_gate(
-            dict(r, contact_samples=r["steps"]),
+            dict(r, contact_samples=None),
             {"peak_von_mises_mpa": r["peak_von_mises_mpa"],
              "location_mm": r["peak_stress_location_mm"]},
             yield_mpa=sy, deceleration_limit_g=g_limit, extent_mm=r["extent_mm"])
         warn = out["gate"]["warnings"]
+        if 0 < r["contact_samples"] < 10:
+            warn.append(f"the contact lasts only {r['contact_samples']} steps: the part is a few elements thick "
+                        "along the fall, so force and contact time are rough (30 %). Lower char_length_mm")
         if r["stopped"] == "step limit":
             out["reason"] = "the part was still on the floor at the step limit; give duration_s"
         if r["second_hit_expected"]:
