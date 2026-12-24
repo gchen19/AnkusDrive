@@ -876,7 +876,7 @@ def monopole_sphere(
     c: float = 343.0,
 ) -> dict:
     """Exact pulsating (monopole) sphere radiated power + far-field pressure (NO
-    solver) — the closed-form twin the Bempp exterior-acoustics BEM radiation solve
+    solver) — the closed-form twin the boundary-element radiation solve
     (`acoustic_radiation_submit`) is gated against. A sphere of radius `a_m`
     vibrating with uniform surface normal velocity `u_amp` at `freq_hz` radiates
     W = (ρc/2)|U|²(4πa²)(ka)²/(1+(ka)²) and, at range `r_m`, |p(r)| =
@@ -901,7 +901,7 @@ def rigid_sphere_scattering(
     a_m: float | None = None,
 ) -> dict:
     """Exact rigid-sphere plane-wave scattering far-field form function via the Mie
-    series (NO solver) — the closed-form twin the Bempp exterior-acoustics BEM
+    series (NO solver) — the closed-form twin the boundary-element
     scattering solve (`acoustic_radiation_submit`, problem='scattering') is gated
     against. For compactness `ka` and scattering angle `theta_deg` (from the forward
     direction; 180° is backscatter), f∞(θ) = (2/ika)·Σₙ(2n+1)[−j'ₙ(ka)/h'ₙ(ka)]·

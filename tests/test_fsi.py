@@ -124,6 +124,32 @@ def test_channel_pressure_oracle():
           f"laminar; Δp ∝ U,L,1/h²)")
 
 
+def test_force_balance_reads_the_run():
+    """A hand-made run: 10 N on a 300 kg flap, clamp 4 N, so 6 N accelerate it at 0.02 m/s2."""
+    import tempfile
+    from ankusdrive.analysis import fsi_case
+    with tempfile.TemporaryDirectory() as d:
+        solid = Path(d, "solid-calculix")
+        forces = Path(d, "fluid-openfoam", "postProcessing", "flapForce", "0")
+        solid.mkdir()
+        forces.mkdir(parents=True)
+        t = [0.01 * i for i in range(101)]
+        (solid / "flap.inp").write_text("*DENSITY\n 3000\n", encoding="utf-8")
+        (solid / "interface_beam.nam").write_text("*NSET\n" + "".join(f"{i}, \n" for i in range(1, 21)), encoding="utf-8")
+        load = "Time D0 D1 Force0 Force1\n" + "".join(f"{x} {10 * 0.01 * x * x} 0 {10.0 if x else 0.0} 0\n" for x in t)
+        (solid / "precice-Solid-watchintegral-Flap-Load.log").write_text(load, encoding="utf-8")
+
+        def write(force, clamp):
+            (forces / "force.dat").write_text("# Time\n" + "".join(f"{x} ({force} 0 0)\n" for x in t), encoding="utf-8")
+            (solid / "flap.dat").write_text("".join(
+                f" total force (fx,fy,fz) for set NFIX1 and time  {x}\n\n  {-clamp} 0 0\n" for x in t), encoding="utf-8")
+            return fsi_case.force_balance(d)
+        good = write(10.0, 4.0)
+        assert good["balanced"] and abs(good["flap_momentum_ns"] - 300 * 0.02 * 0.99) < 1e-3, good
+        assert write(12.0, 4.0)["balanced"] is False  # the load did not arrive whole
+        assert write(10.0, 6.0)["balanced"] is False  # the clamp carries too much
+
+
 # --- live coupled solve (skip when the preCICE FSI stack is absent) -----------
 
 def test_fsi_coupled_plate_deflects():

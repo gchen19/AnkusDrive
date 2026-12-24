@@ -334,10 +334,8 @@ def test_session_deck_reports_and_only_raises_when_asked():
 
 # Functions that launch a solver but hand it no case directory, and why each is exempt.
 EXEMPT = {
-    "_run_optics_gpl": "KrakenOS: the input is a JSON problem on stdin, built from recorded args",
     "_run_em_fullwave_gpl": "openEMS: a JSON problem on stdin; the runner makes its own sim dir",
     "_run_dem_gpl": "YADE: a JSON problem on stdin",
-    "_run_bempp": "Bempp: a JSON problem on stdin",
     "_yade_exec": "resolves and ping-probes the yade executable; not a solve",
 }
 _LAUNCH = {("subprocess", "run"), ("subprocess", "Popen"), ("solvers", "run_argvs")}

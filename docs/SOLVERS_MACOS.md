@@ -257,10 +257,9 @@ reporting bug, not a broken install:
 
 - the availability probe is `find_spec("bempp_cl")` **in the worker interpreter**, which
   by design does not have it;
-- the *execution* gate is `_bempp_python()` (`worker.py:15972`), which does read
-  `ANKUSDRIVE_BEMPP_PYTHON`.
+- the runner's interpreter comes from `ANKUSDRIVE_BEMPP_PYTHON`.
 
-So `acoustic_radiation_submit` works while `acoustics_bem.any_available` reads `false`.
+`acoustic_radiation_submit` does not need bempp; only the test cross-checks do.
 Verify the real state directly:
 
 ```bash

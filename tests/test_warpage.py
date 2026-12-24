@@ -175,10 +175,29 @@ def test_gate_faithfulness_against_analytic():
     # solved ~ analytic ⇒ faithful, no warning
     ok = W.warpage_gate({"max_warp_mm": 1.45}, span_mm=40, analytic_bow_mm=1.40)
     assert ok["warp_faithful"] is True
-    # an order-of-magnitude miss ⇒ unfaithful warning (does NOT change pass/fail)
+    # an order-of-magnitude miss ⇒ not a plate, so neither pass nor fail
     bad = W.warpage_gate({"max_warp_mm": 14.0}, span_mm=40, analytic_bow_mm=1.40)
-    assert bad["warp_faithful"] is False
+    assert bad["warp_faithful"] is False and bad["pass"] is None
     assert any("analytic" in w for w in bad["warnings"])
+
+
+def test_free_plate_warp_of_a_disk_and_a_rectangle():
+    """A free plate under a linear gradient takes w = kappa r^2 / 2: a disk's rim rises
+    kappa R^2/2 above its centre, a rectangle's corners kappa (Lx^2 + Ly^2)/8."""
+    k = 4e-4
+    disk = {1: (40.0, 0.0, 0.0), 2: (-20.0, 34.641016, 0.0), 3: (-20.0, -34.641016, 0.0), 4: (0.0, 0.0, 0.0)}
+    pins = {"a": 1, "b": 2, "c": 3, "in_plane": (0, 1)}
+    assert abs(W.free_plate_warp(disk, pins, k) - k * 40 ** 2 / 2) < 1e-6
+    rect = {1: (0.0, 0.0, 0.0), 2: (100.0, 0.0, 0.0), 3: (0.0, 60.0, 0.0), 4: (50.0, 30.0, 0.0), 5: (100.0, 60.0, 0.0)}
+    assert abs(W.free_plate_warp(rect, pins, k) - k * (100 ** 2 + 60 ** 2) / 8) < 1e-6
+
+
+def test_beyond_rigid_ignores_motion_and_shrink():
+    pts = [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (0.0, 10.0, 0.0), (0.0, 0.0, 10.0), (10.0, 10.0, 0.0), (7.0, 3.0, 9.0)]
+    moved = [(0.1 - 0.02 * y + 0.01 * x, -0.2 + 0.02 * x + 0.01 * y, 0.3 + 0.01 * z) for x, y, z in pts]
+    assert W.beyond_rigid(pts, moved) < 1e-9
+    moved[5] = (moved[5][0], moved[5][1], moved[5][2] + 0.5)
+    assert W.beyond_rigid(pts, moved) > 0.05
 
 
 # --- solver-backed: ccx thermo-elastic (skips when ccx is absent) ------------

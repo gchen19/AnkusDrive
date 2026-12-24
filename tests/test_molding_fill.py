@@ -105,6 +105,40 @@ def test_screen_escalates_to_fill_when_fill_check_runs():
     assert with_fill["escalate_to"] == "molding_fill_submit"
 
 
+def test_lubrication_fill():
+    """A Newtonian melt under constant pressure fills in 6 eta (L^2 - x0^2)/(h^2 p). A shear-thinning
+    one under a ramp: the front equation integrated here step by step with its own quadrature."""
+    cw = {"n": 0.25, "Tau": 1e15, "D1": 4.76e10, "D2": 373.15, "A1": 25.7, "A2": 61.06}
+    eta = 4.76e10 * math.exp(-25.7 * 120.0 / (61.06 + 120.0))
+    got = mf.lubrication_fill(cross_wlf=cw, melt_temp_k=493.15, ramp_time_s=0.0)["fill_time_s"]
+    assert abs(got / (6 * eta * (0.02 ** 2 - 0.0008 ** 2) / (1e-6 * 2e6)) - 1) < 0.002, got
+
+    cw["Tau"] = 30800.0
+
+    def rate(tau):                                    # tau = eta0 g / (1 + (eta0 g/Tau)^(1-n)), solved for g
+        lo, hi = 0.0, 1e7
+        for _ in range(60):
+            g = (lo + hi) / 2
+            lo, hi = (g, hi) if eta * g / (1 + (eta * g / 30800.0) ** 0.75) < tau else (lo, g)
+        return lo
+    x, t, dt = 0.0008, 0.0, 0.002
+    while x < 0.02:
+        wall = 2e6 * min(1.0, (t + dt / 2) / 0.12) * 1e-3 / (2 * x)
+        m = 40                                        # mean velocity = 2/h * integral of z g(tau z) dz
+        x += dt * 1e-3 / 2 * sum((i + 0.5) / m * rate(wall * (i + 0.5) / m) for i in range(m)) / m
+        t += dt
+    got = mf.lubrication_fill(cross_wlf=cw, melt_temp_k=493.15)["fill_time_s"]
+    assert abs(got / t - 1) < 0.03, (got, t)
+    short = mf.lubrication_fill(length_m=0.2, end_time_s=1.0)
+    assert short["fill_time_s"] is None and short["filled_fraction"] < 0.5, short
+    try:
+        mf.lubrication_fill(resin="PC")
+    except ValueError as e:
+        assert "PS" in str(e)
+    else:
+        raise AssertionError("a resin without a viscosity was answered with another's")
+
+
 # --- solver-backed (skips when OpenFOAM is absent) ---------------------------
 
 # The solver-backed fill/pack/cool solves below are CPU-intensive — the
@@ -218,8 +252,8 @@ def test_openinjmoldsim_case_files_structure():
 
 def test_openinjmoldsim_corpus_drives_cross_wlf_and_tait():
     """The Cross-WLF + 2-domain Tait coefficients come from the #106 corpus: PS and
-    HDPE produce DIFFERENT viscosity/PVT cards, and an unknown resin falls back to
-    the tutorial-proven PS coefficients (never empty/broken)."""
+    HDPE produce DIFFERENT viscosity/PVT cards, and a resin without
+    a viscosity on file is refused, not filled with PS's."""
     ps = mf.openinjmoldsim_case_files(resin="PS")["constant/thermophysicalProperties.poly"]
     hd = mf.openinjmoldsim_case_files(resin="HDPE")["constant/thermophysicalProperties.poly"]
     assert ps != hd                                   # corpus actually consulted
@@ -227,9 +261,12 @@ def test_openinjmoldsim_corpus_drives_cross_wlf_and_tait():
     # PS corpus n=0.250, HDPE n=0.330 — the cards reflect the corpus
     assert "n          0.25" in ps
     assert "n          0.33" in hd
-    unknown = mf.openinjmoldsim_case_files(resin="not-a-resin-xyz")
-    poly = unknown["constant/thermophysicalProperties.poly"]
-    assert "D1" in poly and "b1m" in poly             # fell back, still complete
+    for resin in ("not-a-resin-xyz", "PC"):           # another resin's flow curve is not an answer
+        try:
+            mf.openinjmoldsim_case_files(resin=resin)
+        except (ValueError, materials.MaterialNotFound):
+            continue
+        raise AssertionError(f"{resin} was filled with another resin's viscosity")
 
 
 def test_openinjmoldsim_blockmesh_patches_and_2d():

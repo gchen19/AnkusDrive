@@ -16531,7 +16531,7 @@ def _h_dipole_resonance(p):
 @handler("monopole_sphere")
 def _h_monopole_sphere(p):
     """Exact pulsating (monopole) sphere radiated power + far-field pressure — the
-    closed-form twin the Bempp exterior-Helmholtz BEM radiation solve
+    closed-form twin the boundary-element radiation solve
     (acoustic_radiation_submit) is gated against. W = (ρc/2)|U|²(4πa²)(ka)²/(1+(ka)²)
     and |p(r)| = ρc|U|·ka/√(1+(ka)²)·(a/r), both EXACT. See
     ankusdrive.analysis.acoustics_bem. Returns {a_m, freq_hz, k_per_m, ka, u_amp, rho,
@@ -16545,7 +16545,7 @@ def _h_monopole_sphere(p):
 @handler("rigid_sphere_scattering")
 def _h_rigid_sphere_scattering(p):
     """Exact rigid-sphere plane-wave scattering far-field form function (Mie series)
-    — the closed-form twin the Bempp exterior-Helmholtz BEM scattering solve
+    — the closed-form twin the boundary-element scattering solve
     (acoustic_radiation_submit, problem='scattering') is gated against. f∞(θ) =
     (2/ika)Σₙ(2n+1)[−j'ₙ(ka)/h'ₙ(ka)]Pₙ(cosθ), an exact modal sum; θ=180° is
     backscatter. See ankusdrive.analysis.acoustics_bem. Returns {ka, theta_deg, a_m,
@@ -17755,7 +17755,7 @@ def _h_optics_lens_design(p):
     extra is absent, never raising. optiland is gated against the analytic
     thick-lens oracle for single lenses (`oracle_dev_pct`).
 
-    Args: surfaces ([{radius, thickness, material, stop?}], object->image; exactly
+    Args: surfaces ([{radius, thickness, material, stop?, conic?}], object->image; exactly
     one surface sets stop:true), epd OR fno, wavelengths_um (first is primary,
     default [0.5876]), field_angles_deg (default [0.0]), image_solve (default true).
 
@@ -17775,18 +17775,7 @@ def _h_optics_lens_design(p):
 
 @handler("optics_lens_optimize")
 def _h_optics_lens_optimize(p):
-    """Optimize a SEQUENTIAL optical system with optiland's optimizer (MIT,
-    in-process) — the capability that makes optiland the chosen sequential engine
-    (rayoptics has none). Degrades to {ok:false, reason, install} when the optics
-    extra is absent.
-
-    Args: surfaces (as in optics_lens_design), variables ([{type:'radius'|
-    'thickness', surface:<1-based int>}]), targets ([{operand:'f2'|
-    'rms_spot_size'|…, target, weight?, surface?}]), maxiter (default 200), plus
-    the same epd/wavelengths_um/field_angles_deg knobs.
-
-    Returns the degradation dict, or {ok, backend:'optiland', converged, n_fev,
-    before:{efl_mm,rss}, after:{efl_mm,rss}, surfaces:[optimized]}."""
+    """Least-squares optimization of a sequential system; see optics_design.optimize."""
     info = _require_solver("optiland")
     if not info["ok"]:
         return info
@@ -17803,124 +17792,102 @@ def _h_optics_lens_optimize(p):
         "maxiter": int(p.get("maxiter", 200))})
 
 
-_OPTICS_GPL_PY = None  # cache: None=unprobed, False=absent, str=python exe that imports KrakenOS
+def _face_hit(shape):
+    """(hit, size) for optics.trace_solid on the part's own surfaces, not a tessellation."""
+    faces = []
+    for f in shape.Faces:
+        bb = f.BoundBox
+        bb.enlarge(1e-4)
+        faces.append((f, f.Surface, bb))
+    flip = -1.0 if shape.Volume < 0 else 1.0
+
+    def hit(x, d, t_min):
+        x, d = App.Vector(*x), App.Vector(*d)
+        line, best = Part.Line(x, x + d), None
+        for f, surface, bb in faces:
+            if not bb.intersect(x, d):
+                continue
+            for q in line.intersectCS(surface)[0]:
+                q = App.Vector(q.X, q.Y, q.Z)
+                t = (q - x).dot(d)
+                if t > t_min and (best is None or t < best[0]) and bb.isInside(q):
+                    u, v = surface.parameter(q)
+                    if f.isPartOfDomain(u, v):
+                        best = (t, f, u, v)
+        if best is None:
+            return None
+        nrm = best[1].normalAt(*best[2:]) * flip
+        return best[0], [nrm.x, nrm.y, nrm.z]
+
+    return hit, shape.BoundBox.DiagonalLength
 
 
-def _optics_gpl_python():
-    """The Python interpreter to run the GPL non-sequential engine under — the one
-    whose environment can import KrakenOS, NOT this worker's interpreter (which is
-    freecadcmd); override ANKUSDRIVE_OPTICS_GPL_PYTHON.
-    Resolved by solvers.solver_python("kraken") — the same resolver discovery
-    (solve_capabilities / doctor) reports from, so the two cannot disagree (issue
-    #351): the override, then the venv owning the module, then the dedicated venv
-    beside the repo, each probed with find_spec IN that interpreter (never an
-    import, so the copyleft boundary holds), then this interpreter. Cached.
-    Returns the exe path, or None."""
-    global _OPTICS_GPL_PY
-    if _OPTICS_GPL_PY is not None:
-        return _OPTICS_GPL_PY or None
-    from ankusdrive import solvers as _solvers
-    _OPTICS_GPL_PY = _solvers.solver_python("kraken") or False
-    return _OPTICS_GPL_PY or None
-
-
-def _run_optics_gpl(problem, python_exe, timeout=120):
-    """Invoke the GPL-3.0 non-sequential engine (KrakenOS) OUT-OF-PROCESS via
-    ankusdrive/optics_gpl_runner.py (a standalone script that imports no ankusdrive code)
-    and return its JSON result. AnkusDrive never imports KrakenOS in-process; this
-    fork/exec + pipe-IPC keeps the copyleft boundary clean — the same isolation used
-    for the GPL Elmer/OpenFOAM binaries. Raises RuntimeError if the subprocess emits
-    no sentinel-delimited JSON."""
-    import json as _json
-    import subprocess
-    runner = os.path.join(os.path.dirname(os.path.abspath(__file__)), "optics_gpl_runner.py")
-    proc = subprocess.run(
-        [python_exe, runner],
-        input=_json.dumps(problem), capture_output=True, text=True, timeout=timeout)
-    _, _, rest = proc.stdout.partition("@@JSON@@")
-    body, _, _ = rest.partition("@@END@@")
-    if not body:
-        raise RuntimeError(
-            f"optics_gpl_runner produced no JSON (rc={proc.returncode}); "
-            f"stderr tail: {proc.stderr[-400:]}")
-    return _json.loads(body)
+def _refractive_index(p):
+    if p.get("n_refractive") is not None:
+        return float(p["n_refractive"])
+    if not p.get("glass"):
+        raise ValueError("give n_refractive, or a glass name such as 'N-BK7'")
+    info = _require_solver("optiland")
+    if not info["ok"]:
+        raise ValueError(f"no glass catalogue here ({info['install']}): give n_refractive instead")
+    from ankusdrive import solvers
+    return solvers.run_wheel("optics_design:glass_index",
+                             {"glass": str(p["glass"]), "wavelength_um": float(p.get("wavelength_um", 0.55))})
 
 
 @handler("optics_solid_trace")
 def _h_optics_solid_trace(p):
-    """NON-SEQUENTIAL ray trace through a real solid (STL mesh) with a refractive
-    index — the lane for molded optical parts (light-pipes, prisms, lenses). Backed
-    by KrakenOS, which is GPL-3.0 and therefore run ONLY in a subprocess via
-    optics_gpl_runner; degrades to {ok:false, reason, install} when the `optics_gpl`
-    extra is absent, never raising.
-
-    Geometry source: pass a `model` handle (exported to STL here) or a ready
-    `stl_path`. Material: `glass` (KrakenOS catalog name) or `n_refractive` (constant
-    index). Rays: `rays` ([{origin:[x,y,z], dir:[l,m,n]}]); turn_deg is each ray's
-    input->exit bend (~90 for a TIR corner prism, ~0 for a straight pass). Solid
-    placement knobs: solid:{diameter, thickness, axis_move}, wavelength_um.
-
-    Set want_paths=True to also return `paths` — each valid ray's polyline of
-    per-surface hit points; the last point is the ray's exit location on the solid.
-
-    Returns the degradation dict, or {ok, backend:'KrakenOS' (subprocess),
-    n_launched, n_valid, valid_fraction, mean_turn_deg, max_turn_deg, rays:[{valid,
-    exit_dir, turn_deg}], stl_path, paths?}."""
-    # Gate on a Python that can actually import KrakenOS (a .venv subprocess), NOT this
-    # freecadcmd worker — KrakenOS is GPL-3.0 and is only ever run out-of-process.
-    python_exe = _optics_gpl_python()
-    if python_exe is None:
-        from ankusdrive import solvers
-        info = solvers.find_solver("kraken")
-        return {"ok": False, "solver": "kraken", "reason": "solver not installed",
-                "install": info.get("install_hint") or solvers.install_hint("kraken")}
-
-    stl_path = p.get("stl_path")
-    tmp = None
-    if not stl_path:
-        handle = p.get("model") or p.get("handle")
-        if not handle:
-            raise ValueError("optics_solid_trace needs a `model` handle or an `stl_path`")
-        _, shape = _shape_of(handle)
-        import tempfile
-        tmp = tempfile.NamedTemporaryFile(suffix=".stl", delete=False)
-        tmp.close()
-        shape.exportStl(tmp.name)               # real CAD geometry -> mesh the GPL engine reads
-        stl_path = tmp.name
-
+    """Rays through a solid of one refractive index in air, in the model's own coordinates
+    (mm): Snell and total internal reflection on the part's exact faces (`model`), or on an
+    STL with interpolated normals (`stl_path`). The maths is analysis/optics.trace_solid."""
+    from ankusdrive.analysis import optics
     rays = p.get("rays")
     if not rays:
         raise ValueError("optics_solid_trace needs a non-empty `rays` list "
                          "([{origin:[x,y,z], dir:[l,m,n]}])")
-    problem = {
-        "problem": "solid_trace",
-        "stl_path": stl_path,
-        "wavelength_um": float(p.get("wavelength_um", 0.55)),
-        "rays": rays,
-        "solid": p.get("solid") or {},
+    handle = p.get("model") or p.get("handle")
+    if handle:
+        _, shape = _shape_of(handle)
+        if not shape.Solids:
+            raise ValueError(f"{handle} has no solid body to trace through")
+        hit, size = _face_hit(shape)
+        box = shape.BoundBox
+    elif p.get("stl_path"):
+        import Mesh
+        mesh = Mesh.Mesh(p["stl_path"])
+        hit, size = optics.triangle_hit([f.Points for f in mesh.Facets])
+        box = mesh.BoundBox
+    else:
+        raise ValueError("optics_solid_trace needs a `model` handle or an `stl_path`")
+    n = _refractive_index(p)
+    t0 = time.time()
+    traced = optics.trace_solid(hit, rays, n, size)
+    count = {k: sum(r["status"] == k for r in traced) for k in ("exited", "missed", "trapped")}
+    turns = [r["turn_deg"] for r in traced if r["status"] == "exited"]
+    out = {
+        "ok": count["missed"] < len(traced),
+        "n_refractive": round(n, 6),
+        "n_launched": len(traced),
+        **{f"n_{k}": v for k, v in count.items()},
+        "n_valid": count["exited"],
+        "valid_fraction": round(count["exited"] / len(traced), 6),
+        "mean_turn_deg": round(sum(turns) / len(turns), 4) if turns else None,
+        "max_turn_deg": round(max(turns), 4) if turns else None,
+        "rays": [{"status": r["status"], "valid": r["status"] == "exited",
+                  **({"exit_point": [round(v, 5) for v in r["exit_point"]],
+                      "exit_dir": [round(v, 6) for v in r["exit_dir"]],
+                      "turn_deg": round(r["turn_deg"], 4), "n_tir": r["n_tir"],
+                      "transmission": round(r["transmission"], 5)} if r["status"] == "exited" else {})}
+                 for r in traced],
+        "wall_s": round(time.time() - t0, 3),
     }
-    if p.get("glass") is not None:
-        problem["glass"] = p["glass"]
-    if p.get("n_refractive") is not None:
-        problem["n_refractive"] = float(p["n_refractive"])
-    if "obj_thickness" in p:
-        problem["obj_thickness"] = float(p["obj_thickness"])
-    if "ima_diameter" in p:
-        problem["ima_diameter"] = float(p["ima_diameter"])
+    if not out["ok"]:
+        out["reason"] = ("every ray missed the part, which spans "
+                         f"[{box.XMin:.4g}, {box.YMin:.4g}, {box.ZMin:.4g}] to "
+                         f"[{box.XMax:.4g}, {box.YMax:.4g}, {box.ZMax:.4g}] mm: move the origins or directions")
     if p.get("want_paths"):
-        problem["want_paths"] = True            # per-surface hit points -> exit locations
-
-    try:
-        result = _run_optics_gpl(problem, python_exe, timeout=int(p.get("timeout", 120)))
-    finally:
-        if tmp is not None:
-            try:
-                os.unlink(tmp.name)
-            except OSError:
-                pass
-    result["backend"] = "KrakenOS (subprocess-isolated, GPL-3.0)"
-    result["stl_path"] = (None if tmp is not None else stl_path)
-    return result
+        out["paths"] = [[[round(v, 5) for v in q] for q in r["path"]] for r in traced]
+    return out
 
 
 # --- full-wave EM: openEMS FDTD (GPL-3.0, subprocess-isolated) -----------------
@@ -18415,174 +18382,110 @@ def _h_granular_oracle(p):
 
 
 
-# --- exterior acoustics: Bempp boundary-element method (MIT, dep-isolated) -----
-# Bempp is MIT — the SAME permissive footing as AnkusDrive — so the subprocess here
-# is NOT a license boundary. It is a DEPENDENCY-CLASH boundary: Bempp needs
-# meshio>=4 (cells_dict), but AnkusDrive's shared venv pins meshio==3.0 for solidspy
-# (ankusdrive_analysis/topology.py). Rather than break topology optimisation, Bempp
-# lives in a DEDICATED venv (.venv-bempp) and is invoked OUT-OF-PROCESS via
-# ankusdrive/bempp_runner.py (sentinel-delimited JSON over a pipe), resolved exactly
-# like _optics_gpl_python resolves KrakenOS. The two analytic oracles
-# (monopole_sphere / rigid_sphere_scattering) are FreeCAD-free and run in-process
-# above; the BEM solve runs out-of-process.
+# --- exterior acoustics: boundary elements (analysis/acoustics_bem.py) ----------
 
-_BEMPP_PY = None  # cache: None=unprobed, False=absent, str=python exe that imports bempp_cl
-
-
-def _bempp_python():
-    """The Python interpreter to run the Bempp BEM engine under — the one whose
-    environment can import bempp_cl (a dedicated .venv-bempp with meshio>=5), NOT
-    this worker's interpreter (which pins meshio==3 for solidspy); override
-    ANKUSDRIVE_BEMPP_PYTHON.
-    Resolved by solvers.solver_python("bempp") — the same resolver discovery
-    (solve_capabilities / doctor) reports from, so the two cannot disagree (issue
-    #351): the override, then the venv owning the module, then the dedicated venv
-    beside the repo, each probed with find_spec IN that interpreter (never an
-    import, so the copyleft boundary holds), then this interpreter. Cached.
-    Returns the exe path, or None."""
-    global _BEMPP_PY
-    if _BEMPP_PY is not None:
-        return _BEMPP_PY or None
-    from ankusdrive import solvers as _solvers
-    _BEMPP_PY = _solvers.solver_python("bempp") or False
-    return _BEMPP_PY or None
-
-
-def _run_bempp(problem, python_exe, timeout=900):
-    """Invoke the Bempp BEM engine OUT-OF-PROCESS via ankusdrive/bempp_runner.py (a
-    standalone script that imports no ankusdrive code) and return its JSON result.
-    AnkusDrive never imports bempp_cl in-process; this fork/exec + pipe-IPC keeps the
-    meshio dependency clash off the shared venv. Raises RuntimeError if the
-    subprocess emits no sentinel-delimited JSON."""
-    import json as _json
-    import subprocess
-
-    from ankusdrive import solvers
-    runner = solvers.stage_runner("bempp", os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "bempp_runner.py"))
-    proc = subprocess.run(
-        solvers.solver_argv("bempp", [python_exe, runner], stdin=True),
-        input=_json.dumps(problem), capture_output=True, text=True, timeout=timeout)
-    _, _, rest = proc.stdout.partition("@@JSON@@")
-    body, _, _ = rest.partition("@@END@@")
-    if not body:
-        raise RuntimeError(
-            f"bempp_runner produced no JSON (rc={proc.returncode}); "
-            f"stderr tail: {proc.stderr[-400:]}")
-    return _json.loads(body)
-
-
-def _surface_mesh_arrays(shape, linear_deflection=0.0):
-    """Tessellate a FreeCAD shape to a triangular surface mesh and return
-    (vertices 3×nv, elements 3×ne, 0-based) — the arrays bempp_runner builds a Grid
-    from. Runs on the worker thread (FreeCAD lives here); the BEM solve consumes the
-    arrays out-of-process so no FreeCAD type crosses the pipe."""
-    tol = linear_deflection or 0.0
-    if tol <= 0:
-        # default deflection: a fraction of the bounding-box diagonal
-        bb = shape.BoundBox
-        tol = 0.02 * (bb.DiagonalLength or 1.0)
-    tri = shape.tessellate(tol)
-    verts = [[v.x, v.y, v.z] for v in tri[0]]
-    faces = list(tri[1])
-    vx = [[v[0] for v in verts], [v[1] for v in verts], [v[2] for v in verts]]
-    ex = [[f[0] for f in faces], [f[1] for f in faces], [f[2] for f in faces]]
-    return vx, ex
+def _skin_triangles(shape, edge_mm):
+    """The outer skin of a solid as an even triangle mesh (n x 3 x 3, mm), Gmsh, main thread.
+    A tessellation will not do: a box is 12 triangles however short the wavelength."""
+    import numpy as np
+    doc = _active_doc()
+    skin = doc.addObject("Part::Feature", "SkinShape")
+    mesh = ObjectsFem.makeMeshGmsh(doc, "SkinMesh")
+    try:
+        skin.Shape = Part.makeCompound([s.OuterShell for s in shape.Solids])
+        mesh.Shape = skin
+        mesh.ElementDimension = "2D"
+        mesh.ElementOrder = "1st"
+        mesh.CharacteristicLengthMax = edge_mm
+        mesh.CharacteristicLengthMin = edge_mm / 10
+        doc.recompute()
+        _create_fem_mesh(mesh)
+        fm = mesh.FemMesh
+        at = {i: tuple(v) for i, v in fm.Nodes.items()}
+        return np.array([[at[i] for i in fm.getElementNodes(f)] for f in fm.Faces])
+    finally:
+        doc.removeObject(mesh.Name)
+        doc.removeObject(skin.Name)
+        doc.recompute()
 
 
 @handler("acoustic_radiation_submit")
 def _h_acoustic_radiation_submit(p):
-    """Exterior-acoustics boundary-element solve on Bempp, OFF the MCP channel
-    (asynchronous) — the real-field twin of the analytic monopole_sphere /
-    rigid_sphere_scattering oracles. Bempp is MIT but needs meshio>=4 (clashing with
-    solidspy's meshio==3 in the shared venv), so it is run ONLY in a subprocess via
-    bempp_runner under a dedicated .venv-bempp; degrades to {ok:false, reason,
-    install} when no bempp venv resolves, never raising.
+    """Exterior acoustics by boundary elements, off the MCP channel (asynchronous).
 
-    Problems (`problem`):
-      'radiation' (default): a pulsating (monopole) sphere of radius `a_m` vibrating
-        with uniform surface normal velocity `u_amp` at `freq_hz` radiates into air
-        (`rho`, `c`). Solve the exterior Neumann problem for the surface pressure,
-        recover the radiated power W and the far-field |p(r_m)|. Knobs: a_m, freq_hz,
-        u_amp, r_m, h (mesh size, fraction of a). The result's radiated_power_w and
-        farfield_pressure_x_r vs the monopole_sphere oracle (ratio≈1) is the gate.
-      'scattering': a rigid (sound-hard) sphere of radius `a_m` insonified by a unit
-        plane wave; sweep `ka_list`, report the far-field form function at `theta_deg`
-        angles. Gated against the rigid_sphere_scattering Mie oracle.
-      'mesh_solve': a 'radiation' solve on a REAL FreeCAD model (`model`/`handle`),
-        tessellated to a surface mesh here on the worker thread and fed to the BEM
-        engine — the path that consumes the actual exported geometry.
-
-    Returns the degradation dict, or {job_id, status, cache_hit}; poll job_result for
-    {ok, ka, radiated_power_w, farfield_pressure_x_r, surface_pressure_abs_mean,
-    n_elements, wall_s} (radiation/mesh_solve) or {results:[{ka, form_function_abs{},
-    backscatter_abs}]} (scattering)."""
-    python_exe = _bempp_python()
-    if python_exe is None:
-        from ankusdrive import solvers
-        info = solvers.find_solver("bempp")
-        return {"ok": False, "solver": "bempp", "reason": "solver not installed",
-                "install": info.get("install_hint") or solvers.install_hint("bempp")}
-
+    `problem`: 'radiation' a pulsating sphere (a_m, h) or, with 'mesh_solve', the outer skin
+    of a CAD `model`, at `freq_hz` with normal velocity `u_amp`; 'scattering' a rigid sphere
+    in a plane wave over `ka_list` and `theta_deg`. See analysis/acoustics_bem.py."""
     from ankusdrive import jobs
+    from ankusdrive.analysis import acoustics_bem as _bem
     kind = p.get("problem", "radiation")
-    if kind == "radiation":
-        problem = {
-            "problem": "radiation",
-            "a_m": float(p.get("a_m", 0.1)),
-            "freq_hz": float(p.get("freq_hz", 2000.0)),
-            "u_amp": float(p.get("u_amp", 1.0)),
-            "r_m": float(p.get("r_m", p.get("a_m", 0.1) * 10.0)),
-            "rho": float(p.get("rho", 1.204)),
-            "c": float(p.get("c", 343.0)),
-            "h": float(p.get("h", 0.25)),
-        }
-        meta = {"problem": kind}
-    elif kind == "scattering":
-        problem = {
-            "problem": "scattering",
-            "a_m": float(p.get("a_m", 1.0)),
-            "ka_list": [float(x) for x in p.get("ka_list", [1.0, 2.0, 3.0, 4.0])],
-            "theta_deg": [float(t) for t in p.get("theta_deg", [180.0])],
-            "h_per_wl": float(p.get("h_per_wl", 10.0)),
-        }
-        meta = {"problem": kind}
-    elif kind == "mesh_solve":
-        handle = p.get("model") or p.get("handle")
-        if not handle:
-            raise ValueError("acoustic_radiation_submit mesh_solve needs a `model` handle")
-        _, shape = _shape_of(handle)
-        # tessellate on the worker thread (FreeCAD lives here); units mm → m
-        verts, elems = _surface_mesh_arrays(
-            shape, linear_deflection=float(p.get("linear_deflection", 0.0)))
-        scale = float(p.get("scale_to_m", 1e-3))      # FreeCAD mm → SI metres
-        verts = [[x * scale for x in row] for row in verts]
-        problem = {
-            "problem": "mesh_solve",
-            "vertices": verts, "elements": elems,
-            "a_m": float(p.get("a_m", 0.1)),
-            "freq_hz": float(p.get("freq_hz", 2000.0)),
-            "u_amp": float(p.get("u_amp", 1.0)),
-            "r_m": float(p.get("r_m", p.get("a_m", 0.1) * 10.0)),
-            "rho": float(p.get("rho", 1.204)),
-            "c": float(p.get("c", 343.0)),
-        }
-        meta = {"problem": kind, "n_vertices": len(verts[0]), "n_faces": len(elems[0])}
+    if p.get("model") and kind != "mesh_solve":
+        raise ValueError("`model` is solved by problem='mesh_solve'")
+    if kind == "scattering":
+        a = float(p.get("a_m") or 1.0)
+        ka_list = [float(x) for x in p.get("ka_list") or [1.0, 2.0, 3.0, 4.0]]
+        theta = [float(t) for t in p.get("theta_deg") or [180.0]]
+        per_wl = float(p.get("h_per_wl", 10.0))
+
+        def _solve():
+            return {"a_m": a, "h_per_wl": per_wl,
+                    "results": [_bem.scattering(a, ka, theta, per_wl) for ka in ka_list]}
+        meta = {}
+    elif kind in ("radiation", "mesh_solve"):
+        rho, c = float(p.get("rho", 1.204)), float(p.get("c", 343.0))
+        freq, u_amp = float(p.get("freq_hz", 2000.0)), float(p.get("u_amp", 1.0))
+        if min(rho, c, freq) <= 0:
+            raise ValueError("rho, c and freq_hz must be > 0")
+        wl = c / freq
+        if kind == "radiation":
+            a = float(p.get("a_m") or 0.1)
+            edge = min(float(p.get("h") or 0.2) * a, wl / 6)
+            area, centre, half = 4 * math.pi * a * a, (0.0, 0.0, 0.0), a
+        else:
+            handle = p.get("model") or p.get("handle")
+            if not handle:
+                raise ValueError("acoustic_radiation_submit mesh_solve needs a `model` handle")
+            _, shape = _shape_of(handle)
+            if not shape.Solids:
+                raise ValueError(f"{handle} has no solid body")
+            scale = float(p.get("scale_to_m", 1e-3))          # FreeCAD mm to SI metres
+            bb = shape.BoundBox
+            a = max(bb.XLength, bb.YLength, bb.ZLength) / 2 * scale
+            area = sum(s.OuterShell.Area for s in shape.Solids) * scale ** 2
+            centre, half = [v * scale for v in bb.Center], bb.ZLength / 2 * scale
+            edge = min(float(p["h"]) * a if p.get("h") else math.sqrt(area / 350), wl / 6)
+        r_m = float(p.get("r_m") or 10.0 * a)
+        if r_m <= half:
+            raise ValueError(f"r_m = {r_m:g} m is inside the body: it is measured from its centre along +z")
+
+        def too_big(n):
+            fits = c / 6 / math.sqrt(area / 0.38 / _bem.MAX_ELEMENTS)
+            return ValueError(
+                f"{freq:g} Hz on this body needs about {n:.0f} surface elements; the limit is {_bem.MAX_ELEMENTS}, "
+                f"which reaches about {fits:.3g} Hz (small faces and fillets lower that: remove them)")
+        if area / (0.43 * edge * edge) > 1.3 * _bem.MAX_ELEMENTS:
+            raise too_big(area / (0.43 * edge * edge))
+        tri = _bem.geodesic_sphere(a, edge) if kind == "radiation" else _skin_triangles(shape, edge / scale) * scale
+        if len(tri) > _bem.MAX_ELEMENTS:
+            raise too_big(len(tri))
+        meta = {"n_faces": len(tri)}
+
+        def _solve():
+            out = _bem.radiation(tri, freq, u_amp, [centre[0], centre[1], centre[2] + r_m], rho, c)
+            return {"a_m": a, "freq_hz": freq, "ka": round(2 * math.pi * a / wl, 6), "rho": rho, "c": c,
+                    "u_amp": u_amp, "r_m": r_m, "elements_per_wavelength": round(wl / edge, 1),
+                    "farfield_pressure_x_r": out["farfield_pressure_abs"] * r_m, **out}
     else:
         raise ValueError(f"unknown acoustic_radiation problem {kind!r} "
                          "(want 'radiation', 'scattering' or 'mesh_solve')")
 
-    timeout = int(p.get("timeout", 900))
-    # mesh_solve carries the (large) vertex arrays in the cache key only by a hash
-    key = _solve_key(p, "acoustic_bem", problem)
-
     def _work():
-        out = _run_bempp(problem, python_exe, timeout=timeout)
-        out["backend"] = "bempp-cl (subprocess-isolated, MIT; meshio>=5 venv)"
-        return out
+        t0 = time.time()
+        out = _solve()
+        return {"ok": True, "problem": kind, "backend": "boundary elements (numpy)", **out,
+                "wall_s": round(time.time() - t0, 2)}
 
-    return jobs.submit("acoustic_bem", _work, key=key, meta=meta)
-
+    return jobs.submit("acoustic_bem", _work, key=_solve_key(p, "acoustic_bem", {}), meta={"problem": kind, **meta})
 
 
 # --- multibody dynamics / kinematics (family 8) -------------------------------
@@ -19740,17 +19643,83 @@ def _warp_dT_from_cooling(p):
         nz=int(p.get("cooling_nz", 1)), time_dir=p.get("cooling_time"))
 
 
+def _wall_temperatures(shape, nodes, axis, hot_faces, dT):
+    """Nodal temperatures (about 0) that put ``dT`` across the local wall, hot side first.
+
+    ``hot_faces`` (1-based) are the skins on the hotter mould half; by default those facing
+    down the thickness ``axis``. A point is as far through as its distance from that skin over
+    the wall's thickness there; what stands behind the wall (a rib) is at the cold side's
+    temperature. Spreading dT over the part's whole height instead gave a ribbed or L-shaped
+    part almost no warp. Returns (temps, wall_mm, fraction of the volume behind the walls,
+    the hot skins' normals)."""
+    faces = shape.Faces
+    if hot_faces:
+        ids = [int(str(f).replace("Face", "")) for f in hot_faces]
+        if not all(1 <= i <= len(faces) for i in ids):
+            raise ValueError(f"hot_faces out of range 1..{len(faces)}")
+        hot = [faces[i - 1] for i in ids]
+    else:
+        down = App.Vector(*[-1.0 if k == axis else 0.0 for k in range(3)])
+        hot = [f for f in faces if _outward_normal(f).dot(down) > 0.7]
+    if not hot:
+        raise ValueError("no skin faces down the thickness axis: name the hotter side's faces in hot_faces")
+    hit, size = _face_hit(shape)
+
+    def chord(point, into):
+        h = hit(tuple(point), tuple(into), 1e-6 * size)
+        return h[0] if h else 0.0
+
+    walls, normals = [], []
+    for f in hot:
+        pts, tris = f.tessellate(size / 50)
+        n = _outward_normal(f)
+        normals.append(n)
+        for t in tris:
+            a, b, c = (pts[k] for k in t)
+            cr = (b - a).cross(c - a)
+            if cr.Length > 0:
+                into = cr.normalize() * (-1.0 if cr.dot(n) > 0 else 1.0)
+                walls.append((chord((a + b + c) / 3.0, into), 0.5 * (b - a).cross(c - a).Length))
+    walls.sort()
+    total, seen = sum(w[1] for w in walls), 0.0
+    for wall, area in walls:
+        seen += area
+        if seen >= 0.5 * total:
+            break
+    if wall <= 0:
+        raise ValueError("no wall was found behind the hot faces")
+    # through this much of its volume the part is thinner another way: not these walls
+    if wall > 3.5 * 2.0 * shape.Volume / shape.Area:
+        raise ValueError(
+            f"the part is {wall:.3g} mm thick across the chosen direction but its walls are about "
+            f"{2.0 * shape.Volume / shape.Area:.2g} mm: it is not a plate along that axis. Name the faces on "
+            "the hotter mould half in hot_faces (1-based), and dT_through_k is put across the walls behind them")
+    behind = max(0.0, 1.0 - sum(min(t, wall) * a for t, a in walls) / shape.Volume)
+    if behind > 0.4 and not hot_faces:
+        raise ValueError(
+            f"{behind:.0%} of the part stands off the {wall:.3g} mm wall that faces the thickness axis, so one "
+            "axis does not say which side of each wall is hotter. Name those faces in hot_faces (1-based)")
+    skin = hot[0] if len(hot) == 1 else Part.makeCompound(hot)
+    temps = {}
+    for i, q in nodes.items():
+        v = App.Vector(*q)
+        d, pairs, _ = Part.Vertex(v).distToShape(skin)
+        if d > 1e-9 * size:
+            t = chord(pairs[0][1], (v - pairs[0][1]) / d)
+            d /= t if 0 < t <= 1.5 * wall else wall
+        temps[i] = dT * (0.5 - min(1.0, d))
+    return temps, wall, behind, normals
+
+
 def _molding_warpage_submit(p, info):
     """Thermo-elastic warpage post-step (#113 Part B). Gmsh-meshes a FreeCAD solid on
     the MAIN thread (FemMesh + CalculiX ABAQUS export; the jobs.py contract keeps all
     FreeCAD work out of the background fn), then writes a thermo-elastic ccx deck and
     runs ``ccx`` in the background.
 
-    Drives the part's free distortion from the frozen-in differential cooling: a
-    linear through-thickness temperature differential ``dT_through_k`` (``T`` at the
-    thin-face minimum minus the maximum) imposed as a thermal eigenstrain, with a 3-2-1
-    rigid-body constraint, so a balanced field warps ~0 and an asymmetric one bows to
-    the analytic curvature. Degrades to ``{ok:false, reason, install}`` upstream when
+    Drives the part's free distortion from the frozen-in differential cooling:
+    ``dT_through_k`` across each local wall (:func:`_wall_temperatures`) as a thermal
+    eigenstrain, with a 3-2-1 rigid-body constraint. Degrades to ``{ok:false, reason, install}`` upstream when
     ccx is absent."""
 
     from femmesh.gmshtools import GmshTools
@@ -19786,11 +19755,13 @@ def _molding_warpage_submit(p, info):
         axis = {"x": 0, "y": 1, "z": 2}.get(axis, axis)
         axis = int(axis)
 
+    if char_length <= 0:                             # bending wants a few elements per rib and wall
+        solid = obj.Shape
+        char_length = max(5.0 * solid.Volume / solid.Area, (solid.Volume * 8.5 / 40000) ** (1 / 3))
     # mesh + export on the MAIN thread; the temp FemMesh never outlives this call
     mesh = ObjectsFem.makeMeshGmsh(doc, "WarpMesh")
     mesh.Shape = obj
-    if char_length > 0:
-        mesh.CharacteristicLengthMax = char_length
+    mesh.CharacteristicLengthMax = char_length
     mesh.ElementOrder = "2nd"          # C3D10 quadratic tets bend without locking
     doc.recompute()
     case_dir = _cases.new("warpage_ccx")
@@ -19808,23 +19779,21 @@ def _molding_warpage_submit(p, info):
             doc.removeObject(mesh.Name)
             doc.recompute()
 
+    if axis is None:
+        axis = _warp.thickness_axis(nodes)
+    temps, wall_mm, behind, normals = _wall_temperatures(obj.Shape, nodes, axis, p.get("hot_faces"), dT)
+    ref_c = float(ref_temp_c or 0.0)
     built = _warp.write_warpage_case(
         case_dir, nodes=nodes, youngs_mpa=E, poisson=nu, cte_per_k=cte,
-        dT_through_k=dT, ref_temp_c=ref_temp_c, axis=axis)
+        node_temps={i: t + ref_c for i, t in temps.items()}, ref_temp_c=ref_c, axis=axis)
     span_mm = built["span_mm"]
-    thick_mm = built["thickness_mm"]
     flatness_tol_mm = p.get("flatness_tol_mm")
     flatness_tol_frac = float(p.get("flatness_tol_frac", 0.002))
-    twin = _warp.free_plate_thermal_bow(
-        span_mm=span_mm, thickness_mm=thick_mm, dT_through_k=dT, cte_per_k=cte)
-
-    bb = obj.Shape.BoundBox
-    key = _solve_key(p, "molding_warpage", {"body": {
-        "volume": round(obj.Shape.Volume, 6), "area": round(obj.Shape.Area, 6),
-        "bbox": [round(v, 6) for v in (bb.XLength, bb.YLength, bb.ZLength)],
-        "char": char_length, "E": E, "nu": nu, "cte": cte, "dT": dT,
-        "ref": ref_temp_c, "axis": built["axis_index"],
-        "ftol": flatness_tol_mm, "ffrac": flatness_tol_frac}})
+    one_way = all(abs(n[axis]) > 0.99 for n in normals)
+    plate_mm = None
+    if one_way and behind < 0.02 and abs(wall_mm - built["thickness_mm"]) < 0.02 * wall_mm:
+        plate_mm = _warp.free_plate_warp(nodes, built["anchors_full"], cte * dT / wall_mm)
+    key = _solve_key(p, "molding_warpage", {"char": char_length, "E": E, "nu": nu, "cte": cte, "dT": dT})
 
     def _work():
         import subprocess
@@ -19833,7 +19802,7 @@ def _molding_warpage_submit(p, info):
         proc = subprocess.run(argv, cwd=case_dir, capture_output=True, text=True)
         parsed = _warp.parse_warp_frd(
             os.path.join(case_dir, built["job_name"] + ".frd"),
-            axis_index=built["axis_index"])
+            axis_index=built["axis_index"], nodes=None if one_way else nodes)
         out = {
             "ok": proc.returncode == 0 and parsed is not None,
             "returncode": proc.returncode,
@@ -19841,12 +19810,12 @@ def _molding_warpage_submit(p, info):
             "case_dir": case_dir,
             "nodes": nodes_n,
             "tets": tets,
-            "warp_axis": built["axis"],
+            "warp_axis": built["axis"] if one_way else None,
             "span_mm": span_mm,
-            "thickness_mm": thick_mm,
+            "thickness_mm": built["thickness_mm"],
+            "wall_mm": round(wall_mm, 4),
             "dT_through_k": dT,
             "dT_source": dT_source,
-            "analytic_bow_mm": round(twin["bow_mm"], 6),
             "stdout_tail": (proc.stdout or "")[-2000:],
         }
         if parsed is None:
@@ -19855,7 +19824,7 @@ def _molding_warpage_submit(p, info):
             return out
         gate = _warp.warpage_gate(
             parsed, span_mm=span_mm, flatness_tol_mm=flatness_tol_mm,
-            flatness_tol_frac=flatness_tol_frac, analytic_bow_mm=twin["bow_mm"])
+            flatness_tol_frac=flatness_tol_frac, analytic_bow_mm=plate_mm)
         if used_defaults:
             gate["warnings"].append(
                 "used solidified-resin default(s) for " + ", ".join(used_defaults) +
@@ -19875,9 +19844,8 @@ def _h_molding_warpage_submit(p):
     ``{ok:false, reason, install}`` when ``ccx`` is absent (never raises on a miss).
 
     Hand it the part (`body` handle) and the frozen-in differential cooling as a
-    through-thickness temperature differential `dT_through_k` (K, ``T`` at the
-    thin-face minimum minus the maximum — the asymmetric component that drives bow;
-    the higher-fidelity warp twin of the #104 CTE shrinkage screen). Or, for the
+    temperature differential `dT_through_k` (K) across the local wall, hotter on the
+    skins that face down the thickness axis, or on `hot_faces` (1-based). Or, for the
     coupled hand-off (issue #116), omit `dT_through_k` and pass `cooling_case_dir`
     (+ `cooling_nx`/`cooling_ny`) — a `molding_fill_submit(stages='fill_pack')` cooling
     case — and the worker auto-derives the antisymmetric differential from its cell-
@@ -19890,7 +19858,7 @@ def _h_molding_warpage_submit(p):
 
     Gmsh meshes the solid on the main thread (2nd-order tets); ccx runs in the
     background. Poll job_result for `{ok, returncode, solver, case_dir, nodes, tets,
-    warp_axis, span_mm, thickness_mm, analytic_bow_mm, gate}` where `gate` is the
+    warp_axis, span_mm, thickness_mm, wall_mm, gate}` where `gate` is the
     house verdict `{pass, score, fidelity:'solve', band_pct, max_warp_mm,
     flatness_tol_mm, warp_per_span, warp_faithful, warnings}`. The one-way linear-
     elastic loose coupling (no viscoelastic relaxation / flow anisotropy) is honest in
@@ -20591,6 +20559,60 @@ def _h_cht_graetz_submit(p):
 
 # --- acoustics + harmonic response (SIMULATION_NEXT B1/B2; Elmer-backed) --------
 
+def _acoustic_body_modes_submit(p):
+    """Eigenfrequencies of a CAD air volume (rigid walls, `open_faces` at p = 0)."""
+    from ankusdrive import jobs
+    from ankusdrive.analysis import acoustics as _ac
+    _, shape = _shape_of(p["body"])
+    if not shape.Solids:
+        raise ValueError(f"{p['body']} has no solid: model the air itself (the inside of the box), not its walls")
+    c, n_modes = float(p.get("c_m_s", 343.0)), int(p.get("n_modes", 6))
+    if not 1 <= n_modes <= 50 or c <= 0:
+        raise ValueError("n_modes must be 1..50 and c_m_s > 0")
+    open_faces = sorted({int(str(f).replace("Face", "")) for f in p.get("open_faces") or []})
+    if any(not 1 <= f <= len(shape.Faces) for f in open_faces):
+        raise ValueError(f"open_faces out of range 1..{len(shape.Faces)}")
+    # five quadratic elements to the shortest wavelength asked for, read off the mode count
+    bb = shape.BoundBox
+    longest = max(bb.XLength, bb.YLength, bb.ZLength)
+    k = max((6 * math.pi ** 2 * (n_modes + 1) / shape.Volume) ** (1 / 3), math.pi * (n_modes + 1) / longest / 3)
+    edge = min(2 * math.pi / k / 5, longest / 6)
+    if p.get("char_length_mm"):
+        edge = float(p["char_length_mm"])
+    if shape.Volume * 8.5 / edge ** 3 > 25000:
+        raise ValueError(f"{n_modes} modes of this volume need elements of {edge:.3g} mm, over 25000 of them; "
+                         "ask for fewer modes or give a larger char_length_mm")
+    doc = _active_doc()
+    mesh = ObjectsFem.makeMeshGmsh(doc, "AirMesh")
+    try:
+        mesh.Shape = _shape_handle_to_obj(p["body"])
+        mesh.ElementOrder = "2nd"
+        mesh.CharacteristicLengthMax = edge
+        doc.recompute()
+        _create_fem_mesh(mesh)
+        fm = mesh.FemMesh
+        ids = {i: n for n, i in enumerate(fm.Nodes)}
+        nodes = [(v.x / 1e3, v.y / 1e3, v.z / 1e3) for v in fm.Nodes.values()]
+        tets = [[ids[i] for i in fm.getElementNodes(v)] for v in fm.Volumes]
+        at_open = {ids[i] for f in open_faces for i in fm.getNodesByFace(shape.Faces[f - 1])}
+    finally:
+        doc.removeObject(mesh.Name)
+        doc.recompute()
+    if len(nodes) > 60000:
+        raise ValueError(f"small features took the mesh to {len(nodes)} nodes (limit 60000): remove them from the volume")
+    if open_faces and not at_open:
+        raise RuntimeError("no mesh nodes were found on open_faces")
+
+    def _work():
+        t0 = time.time()
+        return {"ok": True, "kind": "body", "f_hz": [round(f, 4) for f in
+                                                     _ac.body_modes(nodes, tets, c, n_modes, at_open)],
+                "c_m_s": c, "nodes": len(nodes), "tets": len(tets), "element_mm": round(edge, 3),
+                "wall_s": round(time.time() - t0, 2)}
+
+    return jobs.submit("acoustic_fem", _work, key=_solve_key(p, "acoustic_fem", {}), meta={"kind": "body"})
+
+
 @handler("acoustic_fem_submit")
 def _h_acoustic_fem_submit(p):
     """Acoustic FEM via Elmer HelmholtzSolve, OFF the MCP channel (SIMULATION_NEXT
@@ -20601,8 +20623,13 @@ def _h_acoustic_fem_submit(p):
     rectangular cavity swept around the exact (mode_nx, mode_ny) eigenfrequency
     by a Wave Flux corner source; the in-phase corner-probe response flips sign
     through resonance -> f_solved_hz / f_exact_hz ~ 1 (<0.1% in practice). Also
-    accepts a prepared case_dir. Returns the degradation dict or {job_id, status,
-    cache_hit}; poll job_result."""
+    accepts a prepared case_dir. kind='body': eigenfrequencies of a CAD air volume, solved
+    here (no Elmer). Returns the degradation dict or {job_id, status, cache_hit}; poll
+    job_result."""
+    if p.get("kind") == "body" and not p.get("case_dir"):
+        if not p.get("body"):
+            raise ValueError("kind='body' needs `body`, the handle of the air volume")
+        return _acoustic_body_modes_submit(p)
     info = _require_solver("elmer")
     if not info["ok"]:                               # graceful degradation (verified)
         return info
@@ -20664,6 +20691,10 @@ def _h_acoustic_fem_submit(p):
                 out["p_mean_re"] = round(parsed["p_mean_re"], 6)
                 out["p_end_ratio"] = round(parsed["p_end_re"] / built["p_end_exact"], 6)
                 out["p_mean_ratio"] = round(parsed["p_mean_re"] / built["p_mean_exact"], 6)
+                out["n_elements"] = built["n_elements"]
+                if abs(out["p_end_ratio"] - 1.0) > 0.02:
+                    out["ok"] = False
+                    out["reason"] = "the solved end pressure is over 2 % from the exact one"
             return out
 
         return jobs.submit("acoustic_fem", _work, key=key,
@@ -20698,16 +20729,19 @@ def _h_acoustic_fem_submit(p):
                 if f_est is not None:
                     out["f_solved_hz"] = round(f_est, 4)
                     out["mode_ratio"] = round(f_est / built["f_exact_hz"], 6)
+                    if abs(out["mode_ratio"] - 1.0) > 0.005:
+                        out["ok"] = False
+                        out["reason"] = "the resonance found is over 0.5 % from the mode asked for; raise nx and ny"
                 else:
                     out["ok"] = False
                     out["reason"] = ("no resonance sign-flip captured in the sweep "
-                                     "window — widen span_pct or check the mode")
+                                     "window: raise nx and ny")
             return out
 
         return jobs.submit("acoustic_fem", _work_cavity, key=key,
                            meta={"kind": "cavity"})
 
-    raise ValueError(f"unknown kind {kind!r}; choose 'duct' or 'cavity'")
+    raise ValueError(f"unknown kind {kind!r}; choose 'duct', 'cavity' or 'body'")
 
 
 @handler("harmonic_response")
@@ -22556,15 +22590,46 @@ def _molding_openinjmoldsim_submit(p, of_bin):
                "case_dir": case_dir, "stdout_tail": tail}
         parsed = _mf.parse_fill(case_dir, nx=nx, ny=ny, length_m=length_m)
         if parsed:
+            full = float(p.get("fill_fraction_pass", 0.97))
+            parsed["fill_time_s"] = _mf.solved_fill_time(case_dir, nx=nx, ny=ny, length_m=length_m, fraction=full)
             out["fill"] = parsed
             out["gate"] = _mf.fill_gate(
-                parsed, expected_fill_time_s=float(p.get("ramp_time_s", 0.12)),
-                machine_max_pressure_pa=float(p.get("machine_max_pressure_pa", 1.8e8)),
-                fill_fraction_pass=float(p.get("fill_fraction_pass", 0.97)))
+                parsed, fill_fraction_pass=full,
+                machine_max_pressure_pa=float(p.get("machine_max_pressure_pa", 1.8e8)))
         return out
 
     return jobs.submit("molding_fill", _work, key=key,
                        meta={"backend": "openInjMoldSim", "case_dir": case_dir})
+
+
+def _molding_lubrication_submit(p):
+    """The fill from the front equation of a thin plaque: milliseconds, against the better part
+    of an hour for the two-phase solve, and the same physics while the walls do not freeze it."""
+    from ankusdrive import jobs
+    from ankusdrive.analysis import molding_fill as _mf
+    length, wall = float(p.get("length_mm", 20.0)) / 1e3, float(p.get("wall_thickness_mm", 1.0)) / 1e3
+    melt_c, mold_c = float(p.get("melt_temp_c", 220.0)), float(p.get("mold_temp_c", 60.0))
+    peak = float(p.get("peak_pressure_mpa", 2.0)) * 1e6
+    resin, stop_c = p.get("resin", "PS"), 100.0               # no-flow temperature of the solve below
+    # the front must arrive before the wall's middle has cooled to the no-flow temperature
+    freeze = None
+    if mold_c < stop_c < melt_c:
+        freeze = wall ** 2 / (math.pi ** 2 * 0.18 / (1000 * 1900)) * math.log(
+            4 / math.pi * (melt_c - mold_c) / (stop_c - mold_c))
+    limit = min((v for v in (freeze, p.get("end_time_s") and float(p["end_time_s"])) if v), default=None)
+    fill = _mf.lubrication_fill(resin=resin, length_m=length, height_m=wall, melt_temp_k=melt_c + 273.15,
+                                peak_pressure_pa=peak, end_time_s=limit)
+    fill.update(front_x_frac=fill["filled_fraction"], last_to_fill_x_frac=1.0, max_pressure_pa=peak)
+    gate = _mf.fill_gate(fill, machine_max_pressure_pa=float(p.get("machine_max_pressure_pa", 1.8e8)),
+                         fill_fraction_pass=float(p.get("fill_fraction_pass", 0.97)))
+    gate["fidelity"] = "correlation"
+    out = {"ok": True, "backend": "lubrication front equation, Cross-WLF, isothermal",
+           "resin": resin, "length_mm": length * 1e3, "wall_thickness_mm": wall * 1e3,
+           "peak_pressure_mpa": peak / 1e6, "flow_length_ratio": round(length / wall, 2),
+           "freeze_time_s": freeze and round(freeze, 4), "fill": fill, "gate": gate,
+           "next": "application='openInjMoldSim' adds wall cooling and compression, 20 min or more"}
+    return jobs.submit("molding_fill", lambda: out, key=_solve_key(p, "molding_fill", {"quick": True}),
+                       meta={"backend": "lubrication"})
 
 
 def _molding_openinjmoldsim_build_and_run(p, of_bin):
@@ -22591,6 +22656,10 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
     machine_pmax = float(p.get("machine_max_pressure_pa", 1.8e8))
     fill_pass = float(p.get("fill_fraction_pass", 0.97))
     fill_end = float(p.get("fill_end", 0.98))
+    from ankusdrive.analysis import molding_fill as _mf1
+    expected = _mf1.lubrication_fill(resin=resin, length_m=length_m, height_m=height_m, melt_temp_k=melt_k,
+                                     peak_pressure_pa=peak_pa)["fill_time_s"]
+    end_time_s = float(p.get("end_time_s", max(0.6, 2.5 * expected)))   # 0.6 s cut a slow fill short
     # stages: "fill" (default — short-shot/fill gate only) or "fill_pack" (also run the
     # packing/cooling continuation for shrinkage / sink / cooling time — issue #113).
     stages = p.get("stages", "fill")
@@ -22642,7 +22711,7 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
         built = _mf.write_openinjmoldsim_case(
             cdir, resin=resin, length_m=length_m, height_m=height_m,
             depth_m=depth_m, nx=nx, ny=ny, peak_pressure_pa=peak_pa,
-            melt_temp_k=melt_k, mold_temp_k=mold_k, wall_h_w_m2k=wall_h,
+            melt_temp_k=melt_k, mold_temp_k=mold_k, wall_h_w_m2k=wall_h, end_time_s=end_time_s,
             split_walls=asym_cool)  # split y=0/y=H patches for asymmetric pack cooling
         rc, tail = _run_foam(
             cdir, [["blockMesh"], ["setFields"],
@@ -22659,9 +22728,10 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
         }
         parsed = _mf.parse_fill(cdir, nx=nx, ny=ny, length_m=length_m)
         if parsed:
+            parsed["fill_time_s"] = _mf.solved_fill_time(cdir, nx=nx, ny=ny, length_m=length_m, fraction=fill_pass)
             out["fill"] = parsed
             out["gate"] = _mf.fill_gate(
-                parsed, expected_fill_time_s=built["expected_fill_time_s"],
+                parsed, expected_fill_time_s=expected,
                 machine_max_pressure_pa=machine_pmax, fill_fraction_pass=fill_pass)
 
         # --- packing / cooling continuation (issue #113) ---------------------
@@ -22736,8 +22806,10 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
                     }
         return out
 
+    # 3 us steps at some 15 ms each on one core
     return jobs.submit("molding_fill", _work, key=key,
                        meta={"backend": "openInjMoldSim (generated)",
+                             "expected_fill_time_s": expected, "expected_run_min": round(expected / 3e-6 * 0.015 / 60),
                              "resin": resin, "length_mm": length_m * 1000.0,
                              "stages": stages})
 
@@ -22769,12 +22841,31 @@ def _h_molding_fill_submit(p):
     max_pressure_pa, pressure_ok, warnings}, expected_fill_time_s, stdout_tail}."""
     from ankusdrive import solvers
 
+    app = p.get("application")
+    vof_only = [k for k in ("inject_velocity_m_s", "flow_rate_cm3_s", "gate_height_mm", "melt_rho_kg_m3",
+                            "melt_nu_m2_s", "carreau") if p.get(k) is not None]
+    if vof_only and app is None and not p.get("case_dir"):
+        app = "interFoam"                                    # a velocity-driven fill was described
+    if app != "interFoam" and vof_only:
+        raise ValueError(f"{', '.join(vof_only)} only drive application='interFoam'; the resin solves are driven "
+                         "by peak_pressure_mpa")
+    if app == "interFoam":
+        unused = [k for k in ("resin", "peak_pressure_mpa", "melt_temp_c", "mold_temp_c", "wall_h_w_m2k", "stages")
+                  if p.get(k) is not None]
+        if unused:
+            raise ValueError(f"{', '.join(unused)} are not used by the velocity-driven interFoam fill: leave them "
+                             "out, or drop the velocity and melt_nu inputs to run the resin")
+    if (app is None and not p.get("case_dir") and p.get("stages", "fill") == "fill"
+            and p.get("wall_h_w_m2k") is None):
+        return _molding_lubrication_submit(p)
     oims = solvers.openinjmoldsim_bin()
-    if oims and not p.get("application"):
+    if not oims and (app == "openInjMoldSim" or (app is None and not p.get("case_dir"))):
+        return {"ok": False, "solver": "openInjMoldSim", "reason": "solver not installed",
+                "install": "tools/build_openinjmoldsim.sh"}
+    if oims and app in (None, "openInjMoldSim"):
         # Headline GPL solver is built and resolvable: run THAT (OF7-org). With a
         # prepared OF7 case_dir, run it directly; otherwise generate the case from
         # the cavity/process params and run blockMesh→setFields→openInjMoldSim.
-        # (An explicit `application` forces the interFoam-prepared path below.)
         if p.get("case_dir") and os.path.isdir(p["case_dir"]):
             return _molding_openinjmoldsim_submit(p, oims)
         if not p.get("case_dir"):
@@ -22814,16 +22905,13 @@ def _h_molding_fill_submit(p):
     depth_m = float(p.get("depth_mm", 1.0)) / 1000.0
     nx = int(p.get("nx", 120))
     ny = int(p.get("ny", 8))
+    gate_m = float(p.get("gate_height_mm", height_m * 500.0)) / 1000.0
     U = p.get("inject_velocity_m_s")
     if U is None:
         q = p.get("flow_rate_cm3_s")
-        if q is not None:
-            gate_area_m2 = (p.get("gate_height_mm", height_m * 1000.0) / 1000.0) * depth_m
-            U = (float(q) * 1e-6) / gate_area_m2 if gate_area_m2 > 0 else 0.5
-        else:
-            U = 0.5
+        U = 0.5 if q is None else float(q) * 1e-6 / (gate_m * depth_m)
     U = float(U)
-    end_time_s = float(p.get("end_time_s", max(4.0 * length_m / U, 0.05)))
+    end_time_s = float(p.get("end_time_s", max(2.0 * length_m * height_m / (gate_m * U), 0.05)))
     melt_rho = float(p.get("melt_rho_kg_m3", 900.0))
     melt_nu = float(p.get("melt_nu_m2_s", 1.0e-3))
     carreau = p.get("carreau")
@@ -22831,7 +22919,7 @@ def _h_molding_fill_submit(p):
     fill_pass = float(p.get("fill_fraction_pass", 0.97))
 
     key = _solve_key(p, "molding_fill", {"cavity": {
-        "L": length_m, "H": height_m, "D": depth_m, "nx": nx, "ny": ny, "U": U,
+        "L": length_m, "H": height_m, "D": depth_m, "nx": nx, "ny": ny, "U": U, "gate": gate_m,
         "et": end_time_s, "rho": melt_rho, "nu": melt_nu, "carreau": carreau}})
 
     def _work():
@@ -22839,8 +22927,8 @@ def _h_molding_fill_submit(p):
         cdir = _cases.new("foam_mold_fill")
         built = _mf.write_cavity_case(
             cdir, length_m=length_m, height_m=height_m, depth_m=depth_m,
-            nx=nx, ny=ny, inject_velocity_m_s=U, end_time_s=end_time_s,
-            melt_rho_kg_m3=melt_rho, melt_nu_m2_s=melt_nu, carreau=carreau)
+            nx=nx, ny=ny, inject_velocity_m_s=U, gate_height_m=gate_m, end_time_s=end_time_s,
+            write_interval_s=end_time_s / 40, melt_rho_kg_m3=melt_rho, melt_nu_m2_s=melt_nu, carreau=carreau)
         rc, tail = _run_foam(cdir, [["blockMesh"], ["interFoam"]], env_bashrc)
         out = {
             "ok": rc == 0,
@@ -22858,6 +22946,7 @@ def _h_molding_fill_submit(p):
         parsed = _mf.parse_fill(cdir, nx=nx, ny=ny, length_m=length_m,
                                 melt_rho_kg_m3=melt_rho)
         if parsed:
+            parsed["fill_time_s"] = _mf.solved_fill_time(cdir, nx=nx, ny=ny, length_m=length_m, fraction=fill_pass)
             out["fill"] = parsed
             out["gate"] = _mf.fill_gate(
                 parsed, expected_fill_time_s=built["expected_fill_time_s"],

@@ -16,6 +16,7 @@ TARGETS = frozenset((
     "fluids:fluid_props",
     "mbd_mujoco:run",
     "optics_design:analyze", "optics_design:optimize", "optics_design:rayoptics_flat_trace",
+    "optics_design:glass_index",
 ))
 
 

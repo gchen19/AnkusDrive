@@ -90,6 +90,24 @@ def free_plate_thermal_bow(
     }
 
 
+def free_plate_warp(nodes: dict, anchors: dict, curvature_per_mm: float) -> float:
+    """Peak out-of-plane displacement of a free flat plate of ANY outline: under a linear
+    through-thickness field it takes exactly w = κ/2·(x² + y²), here measured from the plane
+    through the three pinned nodes, as the solve reports it. On a rectangle that is
+    κ·(Lx² + Ly²)/8, more than the strip's κ·L²/8."""
+    i, j = anchors["in_plane"]
+    a, b, c = (nodes[anchors[k]] for k in "abc")
+
+    def w(p):
+        x, y = p[i] - a[i], p[j] - a[j]
+        return 0.5 * curvature_per_mm * (x * x + y * y)
+
+    bx, by, cx, cy = b[i] - a[i], b[j] - a[j], c[i] - a[i], c[j] - a[j]
+    det = bx * cy - by * cx
+    gx, gy = (w(b) * cy - w(c) * by) / det, (w(c) * bx - w(b) * cx) / det
+    return max(abs(w(p) - gx * (p[i] - a[i]) - gy * (p[j] - a[j])) for p in nodes.values())
+
+
 # --- mesh geometry: thickness axis + the 3-2-1 anchor nodes ------------------
 
 _AXES = ("x", "y", "z")
@@ -271,6 +289,7 @@ def write_warpage_case(
     return {
         "case_dir": case_dir, "inp": inp, "job_name": job_name,
         "anchors": {k: anchors[k] for k in ("a", "b", "c")},
+        "anchors_full": anchors,
         "axis": _AXES[ax], "axis_index": ax,
         "span_mm": round(anchors["span_mm"], 6),
         "thickness_mm": round(anchors["thickness_mm"], 6),
@@ -282,7 +301,24 @@ def write_warpage_case(
 
 # --- .frd displacement parser ------------------------------------------------
 
-def parse_warp_frd(frd_path: str, *, axis_index: int = 2) -> dict | None:
+def beyond_rigid(points, disp) -> float:
+    """Largest displacement left after the best rigid motion and uniform shrink are removed:
+    the warp of a part that has no single out-of-plane direction."""
+    import numpy as np
+    x, u = np.asarray(points, float), np.asarray(disp, float).ravel()
+    x = x - x.mean(axis=0)
+    m = np.zeros((3 * len(x), 7))
+    for k in range(3):
+        m[k::3, k] = 1.0
+        rot = np.zeros(3)
+        rot[k] = 1.0
+        m[:, 3 + k] = np.cross(rot, x).ravel()
+    m[:, 6] = x.ravel()
+    left = u - m @ np.linalg.lstsq(m, u, rcond=None)[0]
+    return float(np.linalg.norm(left.reshape(-1, 3), axis=1).max())
+
+
+def parse_warp_frd(frd_path: str, *, axis_index: int = 2, nodes: dict | None = None) -> dict | None:
     """Read the displacement (``DISP``) block of a CalculiX ``.frd`` and reduce it to
     the warp result.
 
@@ -293,7 +329,8 @@ def parse_warp_frd(frd_path: str, *, axis_index: int = 2) -> dict | None:
 
     Returns ``{max_warp_mm, max_disp_mm, warp_vector, n_nodes}`` — ``max_warp_mm`` is
     the peak |U along the thickness axis| (the out-of-plane bow, relative to the pinned
-    3-2-1 corner), ``max_disp_mm`` the peak total displacement magnitude. None if the
+    3-2-1 corner), or with ``nodes`` {id: (x, y, z)} :func:`beyond_rigid`'s;
+    ``max_disp_mm`` the peak total displacement magnitude. None if the
     file is absent or has no DISP block (the solve failed)."""
     if not os.path.isfile(frd_path):
         return None
@@ -303,6 +340,7 @@ def parse_warp_frd(frd_path: str, *, axis_index: int = 2) -> dict | None:
     max_mag = 0.0
     warp_vec = None
     n = 0
+    points, disp = [], []
     with open(frd_path, encoding="utf-8") as f:
         for ln in f:
             if not in_disp:
@@ -326,8 +364,13 @@ def parse_warp_frd(frd_path: str, *, axis_index: int = 2) -> dict | None:
                     warp_vec = [ux, uy, uz]
                 max_mag = max(max_mag, mag)
                 n += 1
+                if nodes:
+                    points.append(nodes[int(ln[3:13])])
+                    disp.append(comps)
     if n == 0:
         return None
+    if nodes:
+        max_warp = beyond_rigid(points, disp)
     return {
         "max_warp_mm": round(max_warp, 6),
         "max_disp_mm": round(max_mag, 6),
@@ -341,7 +384,7 @@ def parse_warp_frd(frd_path: str, *, axis_index: int = 2) -> dict | None:
 def warpage_gate(
     parsed: dict, *, span_mm: float, flatness_tol_mm: float | None = None,
     flatness_tol_frac: float = 0.002, analytic_bow_mm: float | None = None,
-    faithfulness_tol: float = 1.5, band_pct: float = 40.0,
+    faithfulness_tol: float = 1.1, band_pct: float = 40.0,
 ) -> dict:
     """Turn a :func:`parse_warp_frd` result into the house verdict shape.
 
@@ -351,11 +394,9 @@ def warpage_gate(
     part flatness call-out). ``score`` is ``1 − warp/tol`` clamped to ``[0, 1]`` (1.0 =
     dead flat).
 
-    When ``analytic_bow_mm`` (the :func:`free_plate_thermal_bow` twin) is supplied the
-    solved warp is also checked for **faithfulness** — a solved/analytic ratio outside
-    ``[1/faithfulness_tol, faithfulness_tol]`` raises a warning (it does NOT fail the
-    gate; the twin is a thin-plate idealisation, so a few-percent-to-~50 % spread is
-    expected, but an order-of-magnitude miss means the mesh or field is wrong).
+    When ``analytic_bow_mm`` (:func:`free_plate_warp`, exact for a flat plate) is supplied
+    a solved/analytic ratio outside ``[1/faithfulness_tol, faithfulness_tol]`` means the
+    solve is wrong: ``pass`` is then None, with a warning.
 
     ``fidelity="solve"`` with a conservative ``band_pct`` reflecting the one-way
     linear-elastic loose coupling (no viscoelastic relaxation / flow anisotropy /
@@ -378,16 +419,17 @@ def warpage_gate(
         ratio = warp / abs(analytic_bow_mm)
         faithful = (1.0 / faithfulness_tol) <= ratio <= faithfulness_tol
         if not faithful:
+            passed = None
             warnings.append(
-                f"solved warp {warp:.3f} mm is {ratio:.2f}x the thin-plate analytic "
-                f"bow {abs(analytic_bow_mm):.3f} mm — beyond the expected idealisation "
-                "spread; check the mesh resolution and the imposed temperature field")
+                f"solved warp {warp:.3f} mm is {ratio:.2f}x the plate's analytic "
+                f"{abs(analytic_bow_mm):.3f} mm, so there is no verdict; try a smaller "
+                "char_length_mm")
 
     score = 0.0
     if warp is not None and tol > 0:
         score = max(0.0, min(1.0, 1.0 - warp / tol))
     return {
-        "pass": bool(passed),
+        "pass": passed,
         "score": round(score, 4),
         "fidelity": "solve",
         "band_pct": band_pct,

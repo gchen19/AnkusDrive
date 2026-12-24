@@ -93,6 +93,51 @@ def test_resonance_locator_on_synthetic_pole():
 
 # --- live solver gates (skip when ElmerSolver absent) ----------------------------
 
+def test_duct_mesh_follows_the_wave():
+    """The end pressure of the discrete wave on linear elements, from its own dispersion
+    cos(qh) = (1 - (kh)^2/3)/(1 + (kh)^2/6), stays within the asked tolerance."""
+    for kl in (1.0, 5.0, 30.0, 100.0):
+        n = ac.duct_elements(kl)
+        kh = kl / n
+        q = math.acos((1 - kh * kh / 3) / (1 + kh * kh / 6)) * n
+        assert abs(math.cos(kl) / math.cos(q) - 1) < 0.004, (kl, n)
+
+
+def test_body_modes_of_a_box():
+    """f = c/2 sqrt((i/a)^2 + (j/b)^2 + (k/c)^2) with rigid walls; c/4L with one end open."""
+    try:
+        import numpy as np
+        import scipy  # noqa: F401
+    except ImportError:
+        print("    SKIP — scipy not installed")
+        return
+    size, n = (0.6, 0.4, 0.3), 4
+    ids, nodes, tets = {}, [], []
+
+    def node(p):                                         # p on the half grid
+        if p not in ids:
+            ids[p] = len(nodes)
+            nodes.append([s * q / (2 * n) for s, q in zip(size, p, strict=True)])
+        return ids[p]
+    for cell in np.ndindex(n, n, n):
+        for order in ((0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)):
+            c = [tuple(2 * v for v in cell)]
+            for axis in order:
+                c.append(tuple(v + 2 * (k == axis) for k, v in enumerate(c[-1])))
+            if order in ((0, 2, 1), (1, 0, 2), (2, 1, 0)):
+                c[1], c[2] = c[2], c[1]                  # keep the volume positive
+            mid = [tuple((a + b) // 2 for a, b in zip(c[i], c[j], strict=True))
+                   for i, j in ((0, 1), (1, 2), (2, 0), (0, 3), (1, 3), (2, 3))]
+            tets.append([node(p) for p in c + mid])
+    exact = sorted(171.5 * math.sqrt(sum((i / s) ** 2 for i, s in zip(m, size, strict=True)))
+                   for m in np.ndindex(4, 4, 4) if any(m))
+    got = ac.body_modes(nodes, tets, 343.0, 5)
+    for f, want in zip(got, exact, strict=False):
+        assert abs(f / want - 1) < 0.004, (got, exact[:5])
+    mouth = [i for p, i in ids.items() if p[0] == 0]
+    assert abs(ac.body_modes(nodes, tets, 343.0, 1, mouth)[0] / (343.0 / 4 / 0.6) - 1) < 1e-3
+
+
 def test_duct_standing_wave_matches_exact():
     if skip_heavy("Elmer acoustic FEM"):
         return

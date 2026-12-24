@@ -4061,49 +4061,39 @@ def fit_class(basic_size: float, fit: str = "H7/g6") -> dict:
 @mcp.tool()
 def acoustic_radiation_submit(
     problem: str = "radiation",
-    a_m: float = 0.1,
+    a_m: float | None = None,
     freq_hz: float = 2000.0,
     u_amp: float = 1.0,
     r_m: float | None = None,
     rho: float = 1.204,
     c: float = 343.0,
-    h: float = 0.25,
+    h: float | None = None,
     ka_list: list[float] | None = None,
     theta_deg: list[float] | None = None,
     h_per_wl: float = 10.0,
     model: str | None = None,
     scale_to_m: float = 1e-3,
-    linear_deflection: float = 0.0,
-    timeout: int = 900,
 ) -> dict:
-    """Exterior-acoustics boundary-element solve on Bempp, asynchronous (OFF the MCP
-    channel) — the real-field twin of the analytic `monopole_sphere` /
-    `rigid_sphere_scattering` oracles. Bempp is MIT but needs meshio>=4 (clashing
-    with solidspy's meshio==3 in the shared venv), so it is run ONLY out-of-process
-    via ankusdrive/bempp_runner.py under a dedicated .venv-bempp; degrades to
-    {ok:false, reason, install} when no bempp venv resolves.
+    """Exterior acoustics by boundary elements, asynchronous (seconds; no solver to
+    install). The mesh follows the wavelength, at least 6 elements each; past 4000
+    elements it is refused with the highest frequency that fits.
 
-    `problem`='radiation' (default): a pulsating (monopole) sphere of radius `a_m`,
-    uniform surface velocity `u_amp` at `freq_hz`, into air (`rho`,`c`), mesh size
-    `h` (fraction of a). The result's `radiated_power_w` / `farfield_pressure_x_r`
-    vs the monopole_sphere oracle (ratio≈1) IS the gate. `problem`='scattering': a
-    rigid sphere insonified by a unit plane wave; sweep `ka_list`, report the
-    far-field form function at `theta_deg` angles (`h_per_wl` elements/wavelength) —
-    gated against the rigid_sphere_scattering Mie oracle. `problem`='mesh_solve': a
-    radiation solve on a REAL FreeCAD `model` (handle), tessellated to a surface
-    mesh here and fed to the BEM engine (`scale_to_m` mm→m, `linear_deflection`
-    mesh tolerance).
+    `problem`='mesh_solve': sound radiated by a CAD `model` (handle) whose whole outer
+    skin moves with normal velocity amplitude `u_amp` at `freq_hz`, in a fluid of `rho`,
+    `c`. 'radiation' (default): the same for a sphere of radius `a_m` (0.1), the check
+    against monopole_sphere. 'scattering': a rigid sphere in a unit plane wave over
+    `ka_list` (to about 16), far-field form function at `theta_deg`, the check against
+    rigid_sphere_scattering. `h`: element edge as a fraction of the (half) size;
+    `r_m`: field point distance from the centre along +z (default 10 half sizes).
 
-    Returns the degradation dict, or {job_id, status, cache_hit}; poll job_result
-    for {ok, ka, radiated_power_w, farfield_pressure_x_r, surface_pressure_abs_mean,
-    n_elements, wall_s} (radiation/mesh_solve) or {results:[{ka, form_function_abs{},
-    backscatter_abs, n_elements}]} (scattering)."""
-    params = {"problem": problem, "a_m": a_m, "freq_hz": freq_hz, "u_amp": u_amp,
-              "rho": rho, "c": c, "h": h, "h_per_wl": h_per_wl,
-              "scale_to_m": scale_to_m, "linear_deflection": linear_deflection,
-              "timeout": timeout}
-    for k, v in (("r_m", r_m), ("ka_list", ka_list), ("theta_deg", theta_deg),
-                 ("model", model)):
+    Returns a job_id; job_result has {ok, ka, radiated_power_w, farfield_pressure_abs (at r_m),
+    farfield_pressure_x_r, surface_pressure_abs_mean, n_elements,
+    elements_per_wavelength, wall_s} or, for scattering, {results:[{ka,
+    form_function_abs:{angle: value}, backscatter_abs, n_elements}]}."""
+    params = {"problem": problem, "freq_hz": freq_hz, "u_amp": u_amp, "rho": rho, "c": c,
+              "h_per_wl": h_per_wl, "scale_to_m": scale_to_m}
+    for k, v in (("a_m", a_m), ("h", h), ("r_m", r_m), ("ka_list", ka_list),
+                 ("theta_deg", theta_deg), ("model", model)):
         if v is not None:
             params[k] = v
     return _call("acoustic_radiation_submit", **params)
@@ -4173,23 +4163,20 @@ def fsi_pressure_plate_submit(
     max_iterations: int = 50,
     timeout: int = 900,
 ) -> dict:
-    """Partitioned fluid-structure-interaction solve on the preCICE OpenFOAM↔
-    CalculiX stack, asynchronous (OFF the MCP channel) — the real coupled-field
-    twin of the analytic `fsi_plate_deflection` / `fsi_interface_balance` oracles.
-    A flexible flap clamped at a channel floor deflects under the flow: OpenFOAM
-    (pimpleFoam) writes the wet-interface Force, ccx_preCICE returns the
-    Displacement, and preCICE drives the implicit coupling to convergence each
-    time window. preCICE is LGPL-3.0 and the two heavy solvers run ONLY as
-    subprocesses; degrades to {ok:false, reason, install, stack} when the stack is
-    absent (build via scripts/install-solvers.sh fsi).
+    """A flexible flap in a channel flow, coupled both ways: OpenFOAM (pimpleFoam) and
+    CalculiX through preCICE, transient. Asynchronous. For a plate under a known pressure
+    use fsi_plate_deflection.
 
-    Physics knobs: `inlet_velocity_m_s`, `nu_m2_s`, `rho_kg_m3` (fluid),
-    `youngs_pa`/`poisson`/`density_kg_m3` (solid), `end_time_s`/`time_window_s`/
-    `max_iterations` (coupling). Geometry/mesh come from the validated vendored
-    template (no FreeCAD touch). Returns the degradation dict, or {job_id, status,
-    cache_hit}; poll `job_result` for {ok, time_windows, tip_disp_m, tip_history,
-    coupling_converged, case_dir} — the tip displacement is the field the
-    `fsi_plate_deflection` oracle gates."""
+    The geometry is fixed: a flap 1 m high, 0.1 m thick and 1 m deep, clamped to the floor
+    of a channel 6 m long and 4 m high (preCICE's perpendicular flap); no `model` is read.
+    `inlet_velocity_m_s`, `nu_m2_s`, `rho_kg_m3`: fluid, laminar. `youngs_pa`, `poisson`,
+    `density_kg_m3`: solid. `end_time_s`, `time_window_s`, `max_iterations`: coupling. The
+    flow starts at once, so the flap swings about its steady position.
+
+    Returns a job_id; job_result has {ok, time_windows, tip_disp_m (at the end), tip_peak_m,
+    tip_history: [[t, dx, dy]], coupling_converged, unconverged_windows, force_balance:
+    {fluid_force_n, solid_load_n, interface_error_pct, load_impulse_ns, clamp_impulse_ns,
+    flap_momentum_ns, momentum_error_pct, balanced}, case_dir}."""
     return _call("fsi_pressure_plate_submit",
                  inlet_velocity_m_s=inlet_velocity_m_s, nu_m2_s=nu_m2_s,
                  rho_kg_m3=rho_kg_m3, youngs_pa=youngs_pa, poisson=poisson,
@@ -4550,30 +4537,35 @@ def acoustic_fem_submit(
     c_m_s: float = 343.0,
     case_dir: str | None = None,
     sif: str = "case.sif",
+    body: str | None = None,
+    n_modes: int = 6,
+    open_faces: list | None = None,
+    char_length_mm: float | None = None,
 ) -> dict:
-    """Acoustic FEM via Elmer HelmholtzSolve (SIMULATION_NEXT Tier B1),
-    asynchronous — the higher-order twin of `acoustic_screen`, gated against its
-    exact closed forms. Requires ElmerSolver; when absent this returns {ok:false,
-    reason, install} rather than raising.
+    """Acoustic finite elements, asynchronous.
 
-    kind='duct': a closed duct driven p=1 at x=0, rigid at x=L, at f = kL·c/(2πL)
-    (keep `kl` off the quarter-wave resonances) — the rigid-end pressure has the
-    exact oracle 1/cos(kL), so `p_end_ratio` ≈ 1 machine-tight. kind='cavity': a
-    rigid lx_m × ly_m cavity excited by a corner Wave Flux source, swept ±span_pct%
-    around the exact (mode_nx, mode_ny) eigenfrequency in n_steps Scanning steps;
-    the in-phase corner-probe response flips sign through resonance, and the 1/A
-    zero-crossing gives `f_solved_hz` with `mode_ratio` ≈ 1 (<0.1%). Also accepts
-    a prepared `case_dir`.
+    kind='body': the first `n_modes` eigenfrequencies of a CAD air volume (`body`: a solid
+    of the AIR inside the enclosure, duct or room, not its walls). Walls are rigid;
+    `open_faces` (1-based) are held at p=0, an opening without end correction. Needs no
+    solver install. Returns {f_hz:[...], nodes, tets, element_mm}.
 
-    Returns the degradation dict or {job_id, status, cache_hit}; poll job_result
-    for duct {ok, p_end_re, p_end_exact, p_end_ratio (≈1), p_mean_ratio,
-    frequency_hz, case_dir} | cavity {ok, f_solved_hz, f_exact_hz, mode_ratio
-    (≈1), mode, case_dir}."""
+    The other kinds check Elmer (needs ElmerSolver) against closed forms. 'duct': a
+    closed duct driven p=1 at x=0 at f = kl·c/(2π·length_m): {p_end_re, p_end_exact
+    (1/cos kl), p_end_ratio, p_mean_ratio, frequency_hz, n_elements}. 'cavity': rigid
+    lx_m x ly_m rectangle swept up to ±span_pct% about mode (mode_nx, mode_ny), narrower
+    when another mode is near: {f_solved_hz, f_exact_hz, mode_ratio}. `n_elements`, `nx`,
+    `ny` are minimums, raised to resolve the wave. ok is false when a ratio is off by
+    over 2 % (duct) or 0.5 % (cavity). `case_dir`+`sif` runs a prepared Elmer case."""
     params = {"kind": kind, "c_m_s": c_m_s}
     if case_dir is not None:
         params.update({"case_dir": case_dir, "sif": sif})
     elif kind == "duct":
         params.update({"length_m": length_m, "kl": kl, "n_elements": n_elements})
+    elif kind == "body":
+        params["n_modes"] = n_modes
+        for k, v in (("body", body), ("open_faces", open_faces), ("char_length_mm", char_length_mm)):
+            if v is not None:
+                params[k] = v
     else:
         params.update({"lx_m": lx_m, "ly_m": ly_m, "nx": nx, "ny": ny,
                        "mode_nx": mode_nx, "mode_ny": mode_ny,
@@ -5251,82 +5243,31 @@ def molding_fill_submit(
     hold_pressure_pa: float | None = None,
     room_temp_c: float | None = None,
 ) -> dict:
-    """Injection-molding FILL (+ optional PACK/COOL) solve, asynchronous — the higher-
-    fidelity twin
-    `molding_screen` escalates to. Answers *can this geometry actually be molded*:
-    short-shot / fill ability (the strongest, most reliable gate), fill time, and a
-    peak injection-pressure proxy — a real two-phase (melt + air) flow solve, not the
-    spiral-flow correlation. Requires an OpenFOAM binary; when none resolves this
-    returns {ok:false, reason, install} rather than raising.
+    """Can this wall be filled: short shot, fill time and pressure of a plaque filled from
+    one edge, and optionally how it packs, cools and shrinks. Asynchronous.
 
-    Backend: when the **openInjMoldSim** binary resolves (GPL-3.0, a modified
-    compressibleInterFoam on OpenFOAM-7 .org — Cross-WLF + 2-domain Tait), the worker
-    **generates and runs an OF7-org case from the params below** (or runs a prepared
-    `case_dir` if given) — a pressure-driven, non-isothermal plaque fill with the
-    Cross-WLF/Tait coefficients pulled from the materials corpus for `resin`. Where
-    that build is absent it falls back to a 2-D plaque-cavity **interFoam** VOF case on
-    the existing OpenFOAM (.com/ESI) — same physics family, answers fill/short-shot but
-    not packing. The GPL solver is held at the subprocess boundary (never imported).
+    By default (`resin`, `length_mm` 20, `wall_thickness_mm` 1, `peak_pressure_mpa` 2,
+    `melt_temp_c` 220, `mold_temp_c` 60) the lubrication front equation with the resin's
+    Cross-WLF viscosity answers at once: isothermal, and a short shot when the front is
+    slower than `freeze_time_s`. Resins with a viscosity on file: ABS, HDPE, PP, PS.
 
-    openInjMoldSim (OF7) params: `resin` (corpus key, default "PS"), `length_mm`,
-    `wall_thickness_mm` (gap), `depth_mm`, `nx`/`ny`, `peak_pressure_mpa` (gate ramp,
-    default 2), `melt_temp_c` (220), `mold_temp_c` (60), `wall_h_w_m2k` (wall heat-
-    transfer coeff; default ~adiabatic for a clean fill — raise for freeze-off),
-    `fill_end` (terminate fraction, default 0.98). Pass `application` to force the
-    interFoam-prepared path.
+    `application`='openInjMoldSim' (OpenFOAM-7 build), or `wall_h_w_m2k` (wall heat
+    transfer) or stages='fill_pack', runs the non-isothermal two-phase solve instead:
+    20 min to hours, see expected_run_min in the submit reply. Mesh `nx`/`ny`, `fill_end`,
+    `end_time_s`. 'fill_pack' then seals the gate and cools: `pack_phases`,
+    `cool_window_s`, `eject_temp_c` (80), `pack_wall_h_w_m2k` (1250, or
+    `pack_wall_h_low_w_m2k`/`pack_wall_h_high_w_m2k` per face for uneven cooling),
+    `hold_pressure_pa`, `room_temp_c`. It adds pack, pack_gate, net_shrinkage,
+    shrinkage_gate and cooling_dT_through_k, the input of molding_warpage_submit.
 
-    **Packing/cooling** (openInjMoldSim only): set `stages="fill_pack"` to also run the
-    cooling continuation after fill (seal the gate, switch walls to cooling, hold). Knobs:
-    `pack_phases` (default 2), `cool_window_s` (cooling duration; default a few× the fill
-    time — note a 1 mm wall cools in ~seconds, so a short window gives partial cooling),
-    `eject_temp_c` (for cooling-time; default 80), `pack_wall_h_w_m2k` (cool-side wall
-    coeff; default 1250). The pack result adds `pack:{rho_mean_final, rho_min,
-    volumetric_shrinkage_pct, frozen_fraction, cooling_time_s, residual_pressure_pa}` and
-    `pack_gate:{pass (on sink risk), score, volumetric_shrinkage_pct,
-    expected_densification_pct (Tait-EOS), pvt_faithful, sink_risk, warnings}`.
+    A velocity-driven fill, `inject_velocity_m_s` or `flow_rate_cm3_s` (+`gate_height_mm`,
+    `depth_mm`), runs in interFoam with `melt_rho_kg_m3` and `melt_nu_m2_s` or `carreau`
+    {nu0,nuInf,k,n}, no resin. `case_dir` runs a prepared case.
 
-    **Net mold shrinkage** (the cavity-sizing number; issue #116) — distinct from
-    pack_gate's raw-PVT densification. The fill_pack result also models the packing-feed
-    make-up (melt fed at the hold pressure until the gate freezes at the Tait no-flow
-    transition; only the uncompensated post-gate-freeze densification is net shrinkage)
-    and gates it against the resin's published linear band. `hold_pressure_pa` (effective
-    cavity packing pressure; default = the ramp peak), `room_temp_c` (free-part relax
-    temperature; default 23). Adds `net_shrinkage:{net_linear_pct, net_vol_pct,
-    raw_vol_pct, compensated_vol_pct, gate_freeze_temp_k}` and `shrinkage_gate:{pass (in
-    corpus band), score, net_linear_pct, corpus_band_pct, in_band, warnings}`. Plus
-    `cooling_dT_through_k` — the antisymmetric through-thickness differential auto-derived
-    from the cooling field, ready to flow straight into `molding_warpage_submit` (pass it,
-    or pass this result's `case_dir`+`nx`/`ny` as `cooling_case_dir` etc.).
-
-    **Asymmetric per-wall cooling** (#134): set `pack_wall_h_low_w_m2k` and
-    `pack_wall_h_high_w_m2k` (the y=0 and y=H mold-face heat-transfer coeffs) to DIFFERENT
-    values to model an asymmetric cool — the case is meshed with split `wallLow`/`wallHigh`
-    patches and each face cools at its own rate, freezing a real through-thickness bending
-    differential. This is what makes the live `cooling_dT_through_k` nonzero (a symmetric
-    cool correctly gives ≈0 → no warp). The part bows toward the slower-cooled (lower-h,
-    hotter, last-to-freeze) face; the result adds `asymmetric_cooling:{pack_wall_h_low_w_m2k,
-    pack_wall_h_high_w_m2k, warps_toward}`. Leave both unset (or equal) for the default
-    symmetric cool. Feed the resulting `case_dir` into `molding_warpage_submit` to predict
-    the warp magnitude.
-
-    Drive the interFoam path with cavity + process params:
-    - `length_mm` (flow length, default 100), `wall_thickness_mm` (cavity height,
-      default 2), `depth_mm` (out-of-plane, default 1), mesh `nx`/`ny`.
-    - `inject_velocity_m_s` OR `flow_rate_cm3_s` (+ optional `gate_height_mm` for the
-      gate area) — the melt mean inlet speed.
-    - melt rheology: `melt_rho_kg_m3` (default 900), `melt_nu_m2_s` (kinematic, default
-      1e-3) for Newtonian, or a `carreau` {nu0,nuInf,k,n} BirdCarreau dict (the
-      shear-thinning Cross-WLF stand-in).
-    - `end_time_s` (run bound; default ≈4× the plug-flow fill time),
-      `machine_max_pressure_pa` (press limit, default 180 MPa), `fill_fraction_pass`
-      (full-fill threshold, default 0.97).
-    Or pass a prepared `case_dir` to run the resolved solver directly.
-
-    Returns the degradation dict, or {job_id, status, cache_hit}; poll job_result.
-    interFoam result: {ok, returncode, backend, case_dir, expected_fill_time_s,
-    flow_length_ratio, fill:{filled_fraction, filled_cell_fraction, front_x_frac,
-    last_to_fill_x_frac, max_pressure_pa}, gate:{pass, score, fidelity:"solve",
-    band_pct, short_shot, fill_time_s, max_pressure_pa, pressure_ok, warnings}}."""
+    `machine_max_pressure_pa` (180 MPa) and `fill_fraction_pass` (0.97) set the gate.
+    Returns a job_id; job_result has {ok, backend, fill:{filled_fraction, front_x_frac, max_pressure_pa,
+    ...}, gate:{pass, score, fidelity, short_shot, fill_time_s (null on a short shot),
+    expected_fill_time_s, max_pressure_pa, pressure_ok, warnings}, flow_length_ratio}."""
     params: dict = {}
     for k, v in (("length_mm", length_mm), ("wall_thickness_mm", wall_thickness_mm),
                  ("depth_mm", depth_mm), ("nx", nx), ("ny", ny),
@@ -5371,56 +5312,32 @@ def molding_warpage_submit(
     cooling_ny: int | None = None,
     cooling_nz: int | None = None,
     cooling_time: str | None = None,
+    hot_faces: list | None = None,
 ) -> dict:
-    """Injection-molding **WARPAGE / residual distortion**, asynchronous — the FEM
-    thermo-elastic post-step of the cooling solve (GitHub issue #113 Part B; the
-    higher-fidelity twin of the #104 CTE shrinkage screen). Answers *will the part bow
-    out of flat once it cools and is ejected*. Requires the `ccx` (CalculiX) binary;
-    when none resolves this returns {ok:false, reason, install} rather than raising.
+    """Will a moulded part bow out of flat as it cools: free thermo-elastic distortion
+    in CalculiX (`ccx`), asynchronous. Uniform shrinkage only makes a part smaller; what
+    warps it is one side of the wall freezing hotter than the other.
 
-    The physics: a moulding shrinks as it cools (CTE); **uniform** shrinkage just makes
-    it smaller, but **differential** shrinkage warps it. The dominant driver is the
-    asymmetric frozen-in through-thickness temperature field at ejection (an unbalanced
-    cooling layout, one mould half hotter, a rib on one face). Pass that as
-    `dT_through_k` (K, the through-thickness differential: T at the thin-face minimum
-    minus the maximum). The worker meshes `body`, imposes the field as a thermal
-    eigenstrain, pins a statically-determinate 3-2-1 constraint, and solves the free
-    linear-elastic distortion in ccx. A balanced field (`dT_through_k≈0`) warps ~0; an
-    asymmetric one bows to the analytic plate curvature (κ=α·ΔT/h), directionally
-    correct.
+    `dT_through_k` (K) is that difference across the LOCAL wall. The hotter side is the
+    skins facing down the thickness axis (the thinnest bounding-box axis, or
+    `thickness_axis` 'x'|'y'|'z'); ribs behind the wall take the cold side's temperature.
+    For a part that is not a plate (bracket, box) name the faces on the hotter mould half
+    in `hot_faces` (1-based); it is refused otherwise. Instead of dT_through_k,
+    `cooling_case_dir` (the case_dir of molding_fill_submit(stages='fill_pack'), with its
+    `cooling_nx`/`cooling_ny`) takes the difference from that solve.
 
-    Backend: CalculiX (`ccx`), driven by a deck the worker writes directly (the GPL
-    solver is held at the subprocess boundary, never imported). Units mm / MPa / 1/K /
-    °C, so warp comes back in **mm**.
+    Material: `material` or `youngs_mpa`/`poisson`/`cte_per_k`; generic resin values are
+    used with a warning otherwise. `ref_temp_c` only shifts the residual stress.
+    `char_length_mm` is the mesh size. Tolerance: `flatness_tol_mm`, or
+    `flatness_tol_frac` of the span (default 0.2 %). Linear elastic: no stress
+    relaxation, fibre orientation or packing stress; read `band_pct`.
 
-    **Coupled cooling hand-off** (issue #116): instead of hand-passing `dT_through_k`,
-    pass `cooling_case_dir` (a `molding_fill_submit(stages="fill_pack")` result's
-    `case_dir`) with `cooling_nx`/`cooling_ny` (the cooling case mesh; defaults 60/8) and
-    optional `cooling_nz`/`cooling_time` — the worker reads that cooling solve's cell-
-    centre temperature field and auto-derives the antisymmetric (bending) through-
-    thickness differential. The result reports `dT_through_k` and `dT_source`.
-
-    Params: `body` (a shape handle — the part), and **either** `dT_through_k` **or**
-    `cooling_case_dir` (one is required). Material
-    elastic props from `material` (corpus card) or explicit `youngs_mpa`/`poisson`/
-    `cte_per_k` — solidified-resin defaults are used with a warning otherwise (the
-    corpus rheology cards don't carry structural props). `ref_temp_c` is the stress-
-    free / solidification temperature (warp is invariant to it — it only scales the
-    reported residual stress). `char_length_mm` sets the mesh size; `thickness_axis`
-    ('x'|'y'|'z') overrides the auto-detected through-thickness axis; `flatness_tol_mm`
-    or `flatness_tol_frac` (default 0.2 % of span) set the gate tolerance.
-
-    Fidelity caveat: a one-way, linear-elastic, loose coupling — it ignores
-    viscoelastic stress relaxation, flow-induced anisotropy, and the packing-pressure
-    residual; it captures the dominant differential-shrinkage warp and its direction,
-    not a calibrated absolute. `fidelity="solve"` with a conservative `band_pct`; read
-    the band.
-
-    Returns the degradation dict, or {job_id, status, cache_hit}; poll job_result for
-    {ok, returncode, solver, case_dir, nodes, tets, warp_axis, span_mm, thickness_mm,
-    dT_through_k, dT_source, analytic_bow_mm, gate} where gate is {pass (on flatness),
-    score, fidelity:"solve", band_pct, max_warp_mm, flatness_tol_mm, warp_per_span,
-    max_disp_mm, warp_faithful, analytic_bow_mm, warnings}."""
+    Returns a job_id; job_result has {ok, case_dir, nodes, tets, warp_axis, span_mm, thickness_mm,
+    wall_mm, dT_through_k, dT_source, gate:{pass (null when a flat plate misses its exact
+    solution), score, band_pct, max_warp_mm (out of plane from the three pinned corners;
+    with walls facing several ways, what is left after the best rigid fit),
+    flatness_tol_mm, warp_per_span, max_disp_mm, warp_faithful, analytic_bow_mm (flat
+    plates), warnings}}."""
     params: dict = {"body": body}
     for k, v in (("dT_through_k", dT_through_k),
                  ("material", material), ("youngs_mpa", youngs_mpa),
@@ -5431,7 +5348,7 @@ def molding_warpage_submit(
                  ("flatness_tol_frac", flatness_tol_frac),
                  ("cooling_case_dir", cooling_case_dir), ("cooling_nx", cooling_nx),
                  ("cooling_ny", cooling_ny), ("cooling_nz", cooling_nz),
-                 ("cooling_time", cooling_time)):
+                 ("cooling_time", cooling_time), ("hot_faces", hot_faces)):
         if v is not None:
             params[k] = v
     return _call("molding_warpage_submit", **params)
@@ -5558,19 +5475,17 @@ def optics_lens_design(
     image_solve: bool = True,
     want_spot: bool = True,
 ) -> dict:
-    """First-order + spot analysis of a SEQUENTIAL optical system with optiland
-    (MIT, in-process). Requires the `optics` extra; degrades to {ok:false, reason,
-    install} otherwise. For a single lens optiland is gated against the analytic
-    thick-lens oracle (`oracle_dev_pct`).
+    """Focal length and RMS spot of a sequential lens system, object at infinity.
+    Needs the `optics` extra.
 
-    `surfaces`: list (object->image) of {radius, thickness, material, stop?} — exactly
-    one surface must set stop:true (the aperture stop). `epd` (entrance-pupil dia)
-    OR `fno`. `wavelengths_um` (first is primary, default [0.5876]). `field_angles_deg`
-    (default [0.0]). `image_solve` solves the last gap to paraxial focus.
+    `surfaces`: list, object to image, of {radius (left out: flat; > 0 when its centre lies
+    to the right), thickness (to the next surface), material (glass name, index or 'air'),
+    stop?, conic?}; exactly one has stop:true. `epd` (entrance pupil diameter, 10 mm) or
+    `fno`. `wavelengths_um` (first is primary, [0.5876]), `field_angles_deg` ([0]).
+    `image_solve` puts the image at the paraxial focus.
 
-    Returns the degradation dict, or {ok, backend:'optiland', optiland_version,
-    efl_mm, bfl_mm, fno, n_surfaces, rms_spot_um:[per field], oracle_efl_mm,
-    oracle_dev_pct}."""
+    Returns {ok, efl_mm, bfl_mm, fno, n_surfaces, rms_spot_um: [per field, all
+    wavelengths together], oracle_efl_mm and oracle_dev_pct (lensmaker, single lens)}."""
     params: dict = {"surfaces": surfaces, "image_solve": image_solve,
                     "want_spot": want_spot}
     for k, v in (("epd", epd), ("fno", fno), ("wavelengths_um", wavelengths_um),
@@ -5590,17 +5505,16 @@ def optics_lens_optimize(
     field_angles_deg: list | None = None,
     maxiter: int = 200,
 ) -> dict:
-    """Optimize a SEQUENTIAL optical system with optiland's optimizer (MIT,
-    in-process) — the capability rayoptics lacks. Requires the `optics` extra;
-    degrades to {ok:false, reason, install} otherwise.
+    """Optimize a sequential lens system by least squares. Needs the `optics` extra.
 
-    `surfaces`: as in optics_lens_design. `variables`: [{type:'radius'|'thickness',
-    surface:<1-based int>}] — the degrees of freedom. `targets`: [{operand:'f2'|
-    'rms_spot_size'|…, target, weight?, surface?}] — the merit function. `maxiter`
-    caps iterations.
+    `surfaces`, `epd`, `wavelengths_um`, `field_angles_deg`: as in optics_lens_design; the
+    image stays at the paraxial focus. `variables`: [{type: 'radius'|'thickness'|'conic',
+    surface: 1-based, min?, max?}]. `targets`: [{operand: 'f2' (EFL, mm)|'bfl'|'fno'|
+    'rms_spot_size' (mm)|an optiland operand with its arguments, target, weight?}].
 
-    Returns the degradation dict, or {ok, backend:'optiland', converged, n_fev,
-    before:{efl_mm,rss}, after:{efl_mm,rss}, surfaces:[optimized]}."""
+    Returns {ok, converged, n_fev, before:{efl_mm, rss}, after:{efl_mm, rss}, targets:
+    [{operand, target, value}], surfaces: [optimized]}; ok is false, with a reason, when a
+    target other than the spot is missed by more than 1 %."""
     params: dict = {"surfaces": surfaces, "variables": variables, "targets": targets,
                     "maxiter": maxiter}
     for k, v in (("epd", epd), ("wavelengths_um", wavelengths_um),
@@ -5618,31 +5532,24 @@ def optics_solid_trace(
     glass: str | None = None,
     n_refractive: float | None = None,
     wavelength_um: float = 0.55,
-    solid: dict | None = None,
     want_paths: bool = False,
 ) -> dict:
-    """NON-SEQUENTIAL ray trace through a real solid (STL mesh) with a refractive
-    index — the lane for molded optical parts (light-pipes, prisms, lenses). Backed
-    by KrakenOS, which is GPL-3.0 and is run ONLY in a subprocess (the parent never
-    imports it — same arm's-length isolation as the GPL Elmer/OpenFOAM binaries).
-    Requires the `optics_gpl` extra; degrades to {ok:false, reason, install} otherwise.
+    """Trace rays through a real solid in air (light pipe, prism, lens): Snell and
+    total internal reflection at every face, no split or scattered rays.
 
-    Geometry: pass a `model` handle (exported to STL here) OR a ready `stl_path`.
-    Material: `glass` (KrakenOS catalog name, e.g. 'BK7') or `n_refractive` (constant
-    index). `rays`: [{origin:[x,y,z], dir:[l,m,n]}]; each ray's turn_deg is its
-    input->exit bend (~90 for a TIR corner prism, ~0 for a straight pass). `solid`:
-    {diameter, thickness, axis_move} placement. `wavelength_um` default 0.55.
-    `want_paths` (default False): also return each valid ray's polyline as
-    `paths` — the per-surface hit points [[x,y,z], ...] in the traced frame.
-    The LAST point of each path is the ray's EXIT LOCATION on the solid, so the
-    spatial exit/leakage map a diffuser needs can be reconstructed from it.
+    Geometry: a `model` handle (traced on its exact faces) or an `stl_path`.
+    Material: `n_refractive`, or a catalogue `glass` ('N-BK7') at `wavelength_um`.
+    `rays`: [{origin:[x,y,z], dir:[l,m,n]}] in the model's coordinates (mm); an
+    origin may lie inside the part.
 
-    Returns the degradation dict, or {ok, backend:'KrakenOS (subprocess-isolated,
-    GPL-3.0)', n_launched, n_valid, valid_fraction, mean_turn_deg, max_turn_deg,
-    rays:[{valid, exit_dir, turn_deg}], stl_path, paths?:[[[x,y,z],...],...]}."""
+    Returns {ok, n_refractive, n_launched, n_exited, n_missed, n_trapped,
+    valid_fraction (exited/launched), mean_turn_deg, max_turn_deg, rays:[{status:
+    'exited'|'missed'|'trapped', exit_point, exit_dir, turn_deg (input to exit bend),
+    n_tir, transmission (1 minus the Fresnel losses)}]}; `want_paths` adds `paths`,
+    each ray's origin and surface hits. ok is false when every ray missed."""
     params: dict = {"rays": rays, "wavelength_um": wavelength_um}
     for k, v in (("model", model), ("stl_path", stl_path), ("glass", glass),
-                 ("n_refractive", n_refractive), ("solid", solid)):
+                 ("n_refractive", n_refractive)):
         if v is not None:
             params[k] = v
     if want_paths:

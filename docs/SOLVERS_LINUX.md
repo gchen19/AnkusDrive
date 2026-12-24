@@ -30,7 +30,7 @@ unwired:   openems
 | `optics_nonseq` | ✅ | KrakenOS | pip |
 | `dem` | ✅ | YADE → `~/opt/yade/bin/yade` | cmake source build |
 | `fsi` | ✅ | preCICE → `~/calculix-adapter/bin/ccx_preCICE` | source build |
-| `acoustics_bem` | ⚠️ reports ok, **will fail at runtime** | bempp-cl | pip, into the *shared* venv |
+| `acoustics_bem` | ⚠️ reports ok, **will fail at runtime** (optional: only the tests use it) | bempp-cl | pip, into the *shared* venv |
 | `em_fullwave` | ⚠️ works, reports "unwired" | openEMS → `~/.venv-openems` | source build |
 
 ## Which interpreter
@@ -155,6 +155,8 @@ Verified on the reference machine: config resolves the var correctly and
 still says unwired. Treat it as cosmetic.
 
 ## 4. bempp — the meshio trap
+
+Optional: `acoustic_radiation_submit` has its own elements; only the test cross-checks use bempp.
 
 bempp-cl needs `meshio>=4` for `cells_dict`; solidspy pins `meshio==3`. The design puts
 bempp in a **dedicated** `.venv-bempp` for exactly this reason.
