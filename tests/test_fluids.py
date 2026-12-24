@@ -72,6 +72,25 @@ def test_aliases_and_fallback_shape():
         assert miss["ok"] is False and "install" in miss and "reason" in miss, miss
 
 
+def test_fallback_disowns_other_temperatures_and_eos_names_the_phase():
+    have, provider = fluids._HAVE_COOLPROP, fluids._provider
+    fluids._HAVE_COOLPROP, fluids._provider = False, None
+    try:                                             # the 20 C constants, asked for at 80 C
+        hot = fluids.fluid_props("water", 353.15)
+        assert hot["valid_range_ok"] is False and "wrong at" in hot["warnings"][0], hot
+        assert fluids.fluid_props("water", 295.0)["valid_range_ok"] is True
+    finally:
+        fluids._HAVE_COOLPROP, fluids._provider = have, provider
+    if not have:
+        return _skip("CoolProp not installed (phase)")
+    # steam tables: water at 1 atm boils at 100 C; at 80 C mu = 3.54e-4 Pa.s
+    hot, steam = fluids.fluid_props("water", 353.15), fluids.fluid_props("water", 383.0)
+    assert hot["phase"] == "liquid" and abs(hot["viscosity"] / 3.54e-4 - 1) < 0.01, hot
+    assert steam["phase"] == "gas" and "steam" in steam["warnings"][0], steam
+    # an ideal gas expands by 1/T per kelvin
+    assert abs(fluids.fluid_props("air", 300.0)["expansion_per_k"] * 300.0 - 1) < 0.01
+
+
 def test_validation():
     """Non-physical inputs raise (independent of CoolProp)."""
     for bad in (lambda: fluids.fluid_props("water", 0.0),

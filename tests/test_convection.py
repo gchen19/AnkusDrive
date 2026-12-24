@@ -127,19 +127,50 @@ def test_fidelity_contract_fields():
         assert r["escalate_to"] == "cht_channel_submit", r
 
 
-def test_non_air_fluid_needs_explicit_properties():
-    # water must NOT silently get air properties...
+def test_non_air_fluid_never_gets_air_properties():
+    # an unknown fluid needs its properties given...
     try:
-        cv.h_estimate("flat_plate", 100, 60, 20, velocity_m_s=1.0, fluid="water")
+        cv.h_estimate("flat_plate", 100, 60, 20, velocity_m_s=1.0, fluid="unobtainium")
     except ValueError:
         pass
     else:
         raise AssertionError("expected ValueError for fluid without properties")
-    # ...but with explicit film properties (water ~40C: k=0.631, nu=6.58e-7,
+    # ...and with explicit film properties (water ~40C: k=0.631, nu=6.58e-7,
     # Pr=4.34) the laminar plate h lands in the handbook hundreds-of-W/m^2K range
     r = cv.h_estimate("flat_plate", 100, 60, 20, velocity_m_s=0.5, fluid="water",
                       k_w_mk=0.631, nu_m2_s=6.58e-7, pr=4.34)
     assert 500 < r["h_conv_w_m2k"] < 3000, r["h_conv_w_m2k"]
+    # water by name: those same steam-table properties, or a refusal without CoolProp
+    from ankusdrive.analysis import fluids
+    if fluids.available():
+        named = cv.h_estimate("flat_plate", 100, 60, 20, velocity_m_s=0.5, fluid="water")
+        assert abs(named["h_conv_w_m2k"] / r["h_conv_w_m2k"] - 1) < 0.02, (named, r)
+
+
+def test_duct_horizontal_plate_and_fin_channel():
+    """Three more everyday geometries, each against a published worked value."""
+    # water, Re = 1e5, Pr = 5, by hand from Petukhov's equation (Incropera Eq. 8.61):
+    # (f/8 Re Pr) / (1.07 + 12.7 (f/8)^0.5 (Pr^2/3 - 1)) = 505
+    r = cv.h_estimate("duct", 20, 60, 40, velocity_m_s=1.0, fluid="x",
+                      k_w_mk=0.6, nu_m2_s=2e-7, pr=5.0)
+    assert r["correlation"] == "duct_gnielinski" and abs(r["nusselt"] / 505.0 - 1) < 0.05, r
+    # developed laminar flow at constant wall temperature: Nu = 3.66 whatever the Re
+    slow = cv.h_estimate("duct", 10, 60, 40, velocity_m_s=0.001, fluid="x", length_mm=1e6,
+                         k_w_mk=0.6, nu_m2_s=6e-7, pr=4.0)
+    assert abs(slow["nusselt"] - 3.66) < 0.01 and slow["valid_range_ok"], slow
+    # hot side up sheds heat twice as well as hot side down (0.54 against 0.27), and a
+    # cold plate facing down is the mirror image of a hot one facing up
+    up = cv.h_estimate("horizontal_plate_up", 50, 60, 20)
+    down = cv.h_estimate("horizontal_plate_down", 50, 60, 20)
+    assert abs(up["nusselt"] / down["nusselt"] - 2.0) < 1e-3, (up, down)
+    cold = cv.h_estimate("horizontal_plate_down", 50, 20, 60)
+    assert abs(cold["nusselt"] - up["nusselt"]) < 1e-9, (cold, up)
+    # a wide gap is two isolated plates, a narrow one is choked: Nu -> Ra S/L / 24
+    wide = cv.h_estimate("fin_channel", 60, 60, 20, length_mm=100)
+    alone = cv.h_estimate("vertical_plate", 100, 60, 20)
+    assert abs(wide["h_conv_w_m2k"] / alone["h_conv_w_m2k"] - 1) < 0.15, (wide, alone)
+    tight = cv.h_estimate("fin_channel", 1.5, 60, 20, length_mm=100)
+    assert abs(tight["nusselt"] / (tight["rayleigh"] * 1.5 / 100 / 24) - 1) < 0.01, tight
 
 
 def test_geometry_velocity_mismatch_raises():
@@ -148,6 +179,7 @@ def test_geometry_velocity_mismatch_raises():
         lambda: cv.h_estimate("flat_plate", 100, 60, 20),          # forced, V=0
         lambda: cv.h_estimate("sphere", 100, 60, 20),              # unknown geometry
         lambda: cv.h_estimate("vertical_plate", 0, 60, 20),        # zero length
+        lambda: cv.h_estimate("vertical_plate", 100, -300, 20),    # below absolute zero
         lambda: cv.h_estimate("vertical_plate", 100, 60, 20, emissivity=1.5),
     ):
         try:

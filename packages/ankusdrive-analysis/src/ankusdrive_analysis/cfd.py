@@ -100,10 +100,10 @@ def pipe_pressure_drop(
     Give the flow as ``flow_rate_lpm`` (L/min) or ``velocity_m_s``. Re = ρ·V·D/μ sets
     the regime: laminar (Re<2300) uses f = 64/Re — which makes the Darcy drop
     f·(L/D)·(ρV²/2) identical to Hagen–Poiseuille Δp = 128·μ·L·Q/(π·D⁴); turbulent
-    (Re>4000) uses the smooth-pipe Blasius f = 0.316·Re^−0.25, or Colebrook–White
-    when a wall ``roughness_mm`` is given (the Colebrook value is always reported
-    as ``colebrook_friction_factor`` for turbulent flow); the transitional band is
-    flagged and screened with the laminar f.
+    (Re>4000) uses the smooth-pipe Blasius f = 0.316·Re^−0.25 up to Re = 1e5, and
+    Colebrook–White above it or when a wall ``roughness_mm`` is given; the transitional
+    band returns the laminar f and, as ``pressure_drop_turbulent_pa``, the Blasius bound.
+    ``warnings`` flags a gas whose drop or speed makes it compressible.
 
     Fidelity contract: laminar is exact; the turbulent branch is a correlation
     (fidelity='correlation', band_pct=10 — the Moody-chart scatter). Escalate to
@@ -112,7 +112,7 @@ def pipe_pressure_drop(
 
     Returns {reynolds, regime ('laminar'|'transitional'|'turbulent'), velocity_m_s,
     flow_rate_m3_s, friction_factor, colebrook_friction_factor, relative_roughness,
-    pressure_drop_pa, wall_shear_pa, hagen_poiseuille_pa (the exact laminar
+    pressure_drop_pa, pressure_drop_turbulent_pa, warnings, wall_shear_pa, hagen_poiseuille_pa (the exact laminar
     reference, always reported), laminar, fidelity, band_pct, escalate_to}.
     Raises ValueError on non-positive geometry, negative roughness, or no flow."""
     mu, rho = _fluid_props(fluid, mu_pa_s, rho_kg_m3)
@@ -133,11 +133,13 @@ def pipe_pressure_drop(
         Q = V * area
     else:
         raise ValueError("provide flow_rate_lpm or velocity_m_s")
+    if V <= 0 or mu <= 0 or rho <= 0:
+        raise ValueError("velocity (or flow rate), viscosity and density must be > 0")
 
-    Re = rho * V * D / mu if mu > 0 else float("inf")
+    Re = rho * V * D / mu
     f_colebrook = None
     if Re < 2300:
-        regime, f = "laminar", (64.0 / Re if Re > 0 else float("inf"))
+        regime, f = "laminar", 64.0 / Re
         fidelity, band = "exact", None
     elif Re < 4000:
         regime, f = "transitional", (64.0 / Re)       # screen with laminar f
@@ -145,14 +147,24 @@ def pipe_pressure_drop(
     else:
         regime = "turbulent"
         f_colebrook = colebrook_friction_factor(Re, rel_rough)
-        # smooth default stays Blasius (the historical gate); roughness switches
-        # the headline factor to Colebrook, which is the rough-wall correlation
-        f = f_colebrook if roughness_mm > 0 else 0.316 * Re ** -0.25
+        # Blasius reads 31% low at Re = 1e7
+        f = f_colebrook if roughness_mm > 0 or Re > 1e5 else 0.316 * Re ** -0.25
         fidelity, band = "correlation", 10.0
 
     dp = f * (L / D) * (rho * V * V / 2.0)
     tau_w = dp * D / (4.0 * L)                         # τ_w = Δp·D/(4L)
     dp_hp = 128.0 * mu * L * Q / (math.pi * D ** 4)    # exact laminar reference
+    dp_turbulent = (0.316 * Re ** -0.25 * (L / D) * (rho * V * V / 2.0)
+                    if regime == "transitional" else None)
+    warnings = []
+    if regime == "transitional":
+        warnings.append(
+            f"Re = {Re:.0f} is transitional: the drop lies between {dp:.4g} Pa (laminar) and "
+            f"{dp_turbulent:.4g} Pa (turbulent); design for the larger")
+    if rho < 50.0 and (dp > 1e4 or V > 100.0):
+        warnings.append(
+            f"a gas losing {dp:.3g} Pa at {V:.3g} m/s: this formula is incompressible, and "
+            "wrong once the drop passes a tenth of the absolute pressure or the speed Mach 0.3")
 
     return {
         "reynolds": round(Re, 3),
@@ -164,6 +176,9 @@ def pipe_pressure_drop(
                                       if f_colebrook is not None else None),
         "relative_roughness": round(rel_rough, 8),
         "pressure_drop_pa": round(dp, 4),
+        "pressure_drop_turbulent_pa": (round(dp_turbulent, 4)
+                                       if dp_turbulent is not None else None),
+        "warnings": warnings,
         "wall_shear_pa": round(tau_w, 5),
         "hagen_poiseuille_pa": round(dp_hp, 4),
         "laminar": regime == "laminar",
@@ -171,6 +186,14 @@ def pipe_pressure_drop(
         "band_pct": band,
         "escalate_to": "cfd_internal_flow_submit",
     }
+
+
+def _mach_warning(velocity_m_s: float, rho_kg_m3: float) -> list:
+    """[a warning] past Mach 0.3 in a gas. The speed of sound is air's at 20 degC: the fluid
+    table has no other gas."""
+    if rho_kg_m3 < 50.0 and velocity_m_s > 103.0:
+        return [f"Mach {velocity_m_s / 343.2:.2f}: the incompressible Cd does not hold above 0.3"]
+    return []
 
 
 def stokes_sphere_drag(
@@ -268,6 +291,7 @@ def sphere_drag(
 
     area = math.pi * (D / 2.0) ** 2
     q = 0.5 * rho * U * U
+    warnings += _mach_warning(U, rho)
     return {
         "reynolds": round(Re, 6),
         "cd": round(cd, 6),
@@ -346,6 +370,7 @@ def cylinder_crossflow_drag(
 
     area = D * L
     q = 0.5 * rho * U * U
+    warnings += _mach_warning(U, rho)
     return {
         "reynolds": round(Re, 6),
         "cd": round(cd, 6),
@@ -405,7 +430,8 @@ def bluff_body_drag(
     that genuinely matches the tabulated one. Escalate to the solve for anything else.
 
     Returns {shape, cd, cd_source ('table'|'override'), drag_force_n, frontal_area_m2,
-    dynamic_pressure_pa, velocity_m_s, fidelity, band_pct, escalate_to} — or, for
+    dynamic_pressure_pa, velocity_m_s, reynolds (on the square root of the frontal area),
+    fidelity, band_pct, valid_range_ok, warnings, escalate_to} — or, for
     ``shape='list'``, {shapes: {name: cd}}. Raises ValueError on an unknown shape (the
     message names the known ones) or a missing/non-positive area or velocity."""
     if shape == "list":
@@ -424,12 +450,19 @@ def bluff_body_drag(
         cd_value, source = float(cd), "override"
         if cd_value <= 0:
             raise ValueError("cd must be > 0")
-    _, rho = _fluid_props(fluid, mu_pa_s, rho_kg_m3)
+    mu, rho = _fluid_props(fluid, mu_pa_s, rho_kg_m3)
     area = float(frontal_area_mm2) / 1e6
     if area <= 0 or velocity_m_s <= 0:
         raise ValueError("frontal_area_mm2 and velocity_m_s must be > 0")
     U = float(velocity_m_s)
     q = 0.5 * rho * U * U
+    Re = rho * U * math.sqrt(area) / mu
+    warnings = _mach_warning(U, rho)
+    if source == "table" and not 1e4 <= Re <= 1e6:
+        warnings.append(
+            f"Re = {Re:.3g} is outside the 1e4-1e6 the shape table holds for"
+            + (": at low Re the real Cd is far higher (about 24/Re below Re = 1)"
+               if Re < 1e4 else ""))
     return {
         "shape": shape,
         "cd": round(cd_value, 6),
@@ -438,8 +471,11 @@ def bluff_body_drag(
         "frontal_area_m2": area,
         "dynamic_pressure_pa": round(q, 6),
         "velocity_m_s": U,
+        "reynolds": round(Re, 3),
         "fidelity": "correlation",
         "band_pct": 20.0,
+        "valid_range_ok": not warnings,
+        "warnings": warnings,
         "escalate_to": "cfd_external_flow_submit",
     }
 
@@ -579,7 +615,9 @@ _SOLVE_GATES = {
         "gated": True,
         "oracle": "sphere drag curve (Clift-Gauvin, +/-10%) — live 0.8% at Re=1 and "
                   "2.0% at Re=100 (tests/test_meshbridge.py, tests/test_wind_tunnel.py)",
-        "reynolds_range": None,
+        # below, the farfield confines the flow (9.5% high at Re = 0.01 in the default
+        # domain); above, a real wake sheds and steady laminar flow no longer exists
+        "reynolds_range": (0.5, 300.0),
     },
     ("kOmegaSST", "external_body"): {
         "gated": True,
@@ -634,7 +672,9 @@ _TURBULENCE_ALIASES = {"komegasst": "kOmegaSST", "k-omega-sst": "kOmegaSST",
                        "laminar": "laminar"}
 
 
-def solve_gate(turbulence: str, family: str, reynolds: float | None = None) -> dict:
+def solve_gate(turbulence: str, family: str, reynolds: float | None = None,
+               viscous_share: float | None = None,
+               lift_to_drag: float | None = None) -> dict:
     """Does THIS (turbulence model, case family) pair have a verified oracle behind
     it — the single source of truth for the ``gated`` flag on a CFD payload (#262).
 
@@ -657,6 +697,11 @@ def solve_gate(turbulence: str, family: str, reynolds: float | None = None) -> d
     Re = 500 comes back UNGATED — the oracle does not reach there and neither does the
     model. Passing no ``reynolds`` skips the envelope check.
 
+    ``viscous_share`` (of the drag) and ``lift_to_drag`` come from the solved force. The RANS
+    body gate rests on sharp-edged bluff bodies, so friction above a tenth of the drag, or
+    lift above half of it, is outside what was verified: a wing at 8 degrees solved to 0.6
+    of its lift and twice its drag.
+
     Returns {gated, turbulence, family, oracle (None when ungated), reynolds_range,
     reason (None when gated)}. Never raises."""
     turb = _TURBULENCE_ALIASES.get(str(turbulence).strip().lower(), str(turbulence))
@@ -677,6 +722,14 @@ def solve_gate(turbulence: str, family: str, reynolds: float | None = None) -> d
             f"Re = {float(reynolds):.3g} is outside the {span[0]:.3g}-{span[1]:.3g} "
             f"envelope the {turb} {family} gate was verified over ({entry['oracle']}) "
             "— the solve still runs, but nothing has checked it out there")
+        return out
+    if (turb, str(family)) == ("kOmegaSST", "external_body") and (
+            (viscous_share or 0.0) > 0.1 or abs(lift_to_drag or 0.0) > 0.5):
+        out["reason"] = (
+            "this is a lifting or streamlined body (friction "
+            f"{(viscous_share or 0.0) * 100:.0f}% of the drag, lift/drag {lift_to_drag or 0.0:.2g}): "
+            "the kOmegaSST gate covers bluff bodies only, and without boundary-layer cells "
+            "this mesh can miss a wing's lift and drag by a factor of two")
         return out
     out["gated"] = bool(entry["gated"])
     out["oracle"] = entry["oracle"]

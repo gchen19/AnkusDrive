@@ -39,6 +39,7 @@ def _install_hint() -> str:
 
 try:  # in-process import, like optiland — no GPL/copyleft boundary
     import CoolProp  # noqa: F401
+    from CoolProp.CoolProp import PhaseSI as _PhaseSI
     from CoolProp.CoolProp import PropsSI as _PropsSI
 
     _HAVE_COOLPROP = True
@@ -49,6 +50,8 @@ except Exception:  # pragma: no cover - exercised on hosts without the extra
 
     def _PropsSI(*_a, **_k):  # type: ignore
         raise RuntimeError("CoolProp not installed")
+
+    _PhaseSI = _PropsSI
 
 
 # Friendly aliases -> canonical CoolProp fluid names. CoolProp's own names also
@@ -87,11 +90,13 @@ _ALIASES = {
 _FALLBACK = {
     "Air": {
         "density": 1.204, "viscosity": 1.813e-5, "cp": 1006.0,
-        "conductivity": 0.0257, "prandtl": 0.71,
+        "conductivity": 0.0257, "prandtl": 0.71, "expansion_per_k": 3.41e-3,
+        "phase": "gas",
     },
     "Water": {
         "density": 998.2, "viscosity": 1.002e-3, "cp": 4182.0,
-        "conductivity": 0.598, "prandtl": 7.01,
+        "conductivity": 0.598, "prandtl": 7.01, "expansion_per_k": 2.07e-4,
+        "phase": "liquid",
     },
 }
 
@@ -127,10 +132,11 @@ def fluid_props(name: str, T_K: float, P_Pa: float = 101325.0) -> dict:
     ``P_Pa`` from CoolProp's equation of state.
 
     Returns ``{ok, fluid, coolprop_name, T_K, P_Pa, density, viscosity, cp,
-    conductivity, prandtl, kinematic_viscosity, fidelity, valid_range_ok, source,
-    warnings, coolprop_available}`` (SI units). ``fidelity`` is ``"equation_of_state"``
+    conductivity, prandtl, kinematic_viscosity, expansion_per_k, phase, fidelity,
+    valid_range_ok, source, warnings, coolprop_available}`` (SI units). ``fidelity`` is ``"equation_of_state"``
     when CoolProp resolved the state, ``"constant_fallback"`` when it served a
-    built-in ≈20 °C constant because CoolProp is absent. Outside the fluid's valid
+    built-in ≈20 °C constant because CoolProp is absent (``valid_range_ok`` False more
+    than 10 K away). Outside the fluid's valid
     (T, P) envelope the nearest in-range state is evaluated and ``valid_range_ok``
     is False with the reason in ``warnings``.
 
@@ -164,6 +170,7 @@ def fluid_props(name: str, T_K: float, P_Pa: float = 101325.0) -> dict:
                 "coolprop_available": False,
             }
         rho = fb["density"]
+        near = abs(float(T_K) - 293.15) <= 10.0 and 5e4 <= float(P_Pa) <= 2e5
         return {
             "ok": True,
             "fluid": name,
@@ -176,12 +183,15 @@ def fluid_props(name: str, T_K: float, P_Pa: float = 101325.0) -> dict:
             "conductivity": fb["conductivity"],
             "prandtl": fb["prandtl"],
             "kinematic_viscosity": fb["viscosity"] / rho,
+            "expansion_per_k": fb["expansion_per_k"],
+            "phase": fb["phase"],
             "fidelity": "constant_fallback",
-            "valid_range_ok": True,
+            "valid_range_ok": near,
             "source": "constant fallback (≈20 °C, 1 atm) — CoolProp not installed",
             "warnings": [
                 f"CoolProp absent: returning ≈20 °C constants for {cp_name}, "
-                "not f(T,P). " + _install_hint()
+                "not f(T,P)" + ("" if near else f", and wrong at {T_K:g} K, {P_Pa:g} Pa")
+                + ". " + _install_hint()
             ],
             "coolprop_available": False,
         }
@@ -234,6 +244,16 @@ def fluid_props(name: str, T_K: float, P_Pa: float = 101325.0) -> dict:
             }
 
     prandtl = mu * cp / k if k > 0 else float("inf")
+    phase = expansion = None
+    if valid_range_ok:
+        try:
+            phase = _PhaseSI("T", t_query, "P", float(P_Pa), cp_name)
+            expansion = _prop("ISOBARIC_EXPANSION_COEFFICIENT")
+        except ValueError:
+            pass
+        if phase == "gas" and str(name).strip().lower() in ("water", "h2o"):
+            warnings.append(f"water is steam at {T_K:g} K and {P_Pa:g} Pa: raise P_Pa for "
+                            "pressurised liquid")
 
     return {
         "ok": True,
@@ -247,6 +267,8 @@ def fluid_props(name: str, T_K: float, P_Pa: float = 101325.0) -> dict:
         "conductivity": k,
         "prandtl": prandtl,
         "kinematic_viscosity": mu / rho if rho > 0 else float("inf"),
+        "expansion_per_k": expansion,
+        "phase": phase,
         "fidelity": "equation_of_state",
         "valid_range_ok": valid_range_ok,
         "source": f"CoolProp {_COOLPROP_VERSION} (Helmholtz EOS, MIT, in-process)",

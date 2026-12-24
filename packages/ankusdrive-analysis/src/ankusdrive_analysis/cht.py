@@ -11,31 +11,30 @@ Two exact anchors, chosen so NO Nusselt correlation is needed:
   resistance of N solid layers plus optional convection films:
   U = 1/(1/h_in + Σ tᵢ/kᵢ + 1/h_out), q = U·ΔT, with every interface temperature
   exact. Closed-form, the fast-lane oracle (and a useful tool on its own).
-* **The plug-flow heated channel** (:func:`cht_channel_oracle`) — a fluid channel
-  with uniform (plug) velocity under a solid wall heated by a constant outer flux
+* **The heated channel** (:func:`cht_channel_oracle`) — a fluid channel (laminar
+  parabola or plug velocity) under a solid wall heated by a constant outer flux
   q″. Steady state makes both gates exact *independent of the convection
-  coefficient*: the outlet bulk temperature follows the energy balance
+  coefficient*: the outlet bulk (flow-weighted) temperature follows the energy balance
   T_out = T_in + q″·L/(ρ·U·H·c_p), and the mean temperature drop across the solid
-  layer is q″·t/k. Plug flow also makes the area mean equal the mixing-cup mean,
-  so the solved boundary mean is directly comparable.
+  layer is q″·t/k.
 
 The Elmer case (:func:`write_cht_channel_case`) is a native 2-D two-body mesh —
 fluid channel + solid wall sharing interface nodes — with ``Convection = Constant``
-(prescribed plug velocity) on the fluid equation only, inlet Dirichlet, constant
+(prescribed velocity) on the fluid equation only, inlet Dirichlet, constant
 ``Heat Flux`` on the outer solid face, everything else natural/adiabatic. A
 SaveScalars solver records the boundary-mean temperature of the outlet, the outer
 face and the (tagged, condition-free) internal interface via per-BC masks.
 
-Numerical envelope, measured live: the SUPG-stabilized advection keeps the energy
-balance within ~0.5 % at cell Péclet ρ·c_p·U·Δx/k ≈ 9 (the default parameters);
-the error grows with Pe_cell (~12 % at ≈ 90), while the solid-layer drop stays
-within 0.2 % regardless. Keep Pe_cell ≲ 25 — the writer rejects above that.
+Numerical envelope, measured live: with the fluid rows graded to the interface and an
+unheated inlet run, the energy balance holds within 1.6 % on the default mesh at cell
+Péclet numbers from 9 to 4000 and wall conductivities from 0.01 to 200 W/m·K.
 
 Units SI (m, m/s, W/m·K, kg/m³, J/kg·K), temperatures °C (the heat equation is
 linear, so °C offsets are consistent). See ``tests/test_cht.py``.
 """
 from __future__ import annotations
 
+import math
 import os
 
 from . import materials
@@ -181,19 +180,28 @@ def cht_channel_oracle(
 def cht_channel_mesh_files(
     nx: int, ny_fluid: int, ny_solid: int,
     length_m: float, fluid_height_m: float, solid_thickness_m: float,
+    inlet_run_m: float = 0.0,
 ) -> dict:
     """Native Elmer 2-D mesh: fluid channel (body 1, y ∈ [0, H]) under a solid wall
     (body 2, y ∈ [H, H+t]) sharing the interface nodes — the conjugate coupling is
     the mesh itself. Boundary tags: **1** inlet (fluid x=0), **2** outlet (fluid
     x=L), **3** outer solid face (y=H+t), **4** fluid bottom (y=0), **5** the
     internal fluid–solid interface (condition-free; tagged for SaveScalars).
-    Everything untagged (the solid's x ends) is natural/adiabatic. Returns the four
-    Elmer mesh files as ``{filename: text}``. Raises ValueError on degenerate
+    Everything untagged (the solid's x ends) is natural/adiabatic. The fluid rows shrink
+    toward the interface, where the thermal boundary layer is. ``inlet_run_m`` of fluid
+    ahead of the wall (columns ix < 0, growing upstream) keeps the wall off the
+    fixed-temperature inlet, into which a conductive one would drain its heat. Returns the
+    four Elmer mesh files as ``{filename: text}``. Raises ValueError on degenerate
     sizes."""
     if nx < 4 or ny_fluid < 2 or ny_solid < 1:
         raise ValueError("need nx >= 4, ny_fluid >= 2, ny_solid >= 1")
     if min(length_m, fluid_height_m, solid_thickness_m) <= 0:
         raise ValueError("length_m, fluid_height_m, solid_thickness_m must be > 0")
+
+    dx, runs = length_m / nx, [0.0]                  # distances ahead of the wall
+    while runs[-1] < inlet_run_m:
+        runs.append(min(inlet_run_m, runs[-1] + dx * 1.3 ** (len(runs) - 1)))
+    up = len(runs) - 1
 
     nodes: list = []
     nid: dict = {}
@@ -201,34 +209,35 @@ def cht_channel_mesh_files(
     def add(ix, iy):
         if (ix, iy) not in nid:
             if iy <= ny_fluid:
-                y = fluid_height_m * iy / ny_fluid
+                y = fluid_height_m * math.sin(0.5 * math.pi * iy / ny_fluid)
             else:
                 y = fluid_height_m + solid_thickness_m * (iy - ny_fluid) / ny_solid
             nid[(ix, iy)] = len(nodes) + 1
-            nodes.append((nid[(ix, iy)], length_m * ix / nx, y))
+            nodes.append((nid[(ix, iy)], length_m * ix / nx if ix >= 0 else -runs[-ix], y))
         return nid[(ix, iy)]
 
     elems: list = []
-    for body, j0, j1 in ((1, 0, ny_fluid), (2, ny_fluid, ny_fluid + ny_solid)):
+    at: dict = {}                                    # (ix, iy) -> element, for the parents
+    for body, j0, j1, i0 in ((1, 0, ny_fluid, -up), (2, ny_fluid, ny_fluid + ny_solid, 0)):
         for j in range(j0, j1):
-            for i in range(nx):
-                elems.append((len(elems) + 1, body, add(i, j), add(i + 1, j),
+            for i in range(i0, nx):
+                at[i, j] = len(elems) + 1
+                elems.append((at[i, j], body, add(i, j), add(i + 1, j),
                               add(i + 1, j + 1), add(i, j + 1)))
 
-    # true parent bulk elements (fluid rows first): fluid (i,j) -> j*nx+i+1,
-    # solid (i,j) -> nx*ny_fluid + (j-ny_fluid)*nx + i + 1
     bnd: list = []
+
+    def edge(tag, parent, a, b):
+        bnd.append((len(bnd) + 1, tag, parent, a, b))
+
     for j in range(ny_fluid):
-        bnd.append((len(bnd) + 1, 1, j * nx + 1, add(0, j), add(0, j + 1)))
-        bnd.append((len(bnd) + 1, 2, j * nx + nx, add(nx, j), add(nx, j + 1)))
-    top_row0 = nx * ny_fluid + (ny_solid - 1) * nx
-    iface_row0 = (ny_fluid - 1) * nx
+        edge(1, at[-up, j], add(-up, j), add(-up, j + 1))
+        edge(2, at[nx - 1, j], add(nx, j), add(nx, j + 1))
+    top = ny_fluid + ny_solid
     for i in range(nx):
-        bnd.append((len(bnd) + 1, 3, top_row0 + i + 1,
-                    add(i, ny_fluid + ny_solid), add(i + 1, ny_fluid + ny_solid)))
-        bnd.append((len(bnd) + 1, 4, i + 1, add(i, 0), add(i + 1, 0)))
-        bnd.append((len(bnd) + 1, 5, iface_row0 + i + 1,
-                    add(i, ny_fluid), add(i + 1, ny_fluid)))
+        edge(3, at[i, top - 1], add(i, top), add(i + 1, top))
+        edge(4, at[i, 0], add(i, 0), add(i + 1, 0))
+        edge(5, at[i, ny_fluid - 1], add(i, ny_fluid), add(i + 1, ny_fluid))
 
     header = f"{len(nodes)} {len(elems)} {len(bnd)}\n2\n202 {len(bnd)}\n404 {len(elems)}\n"
     return {
@@ -250,22 +259,28 @@ def cht_channel_sif(
     rho_fluid: float,
     cp_fluid: float,
     k_solid: float,
+    fluid_height_m: float | None = None,
     mesh_name: str = "chan",
     scalars: str = "cht.dat",
 ) -> str:
     """The ``.sif`` deck for the conjugate plug-flow channel.
 
     Steady HeatSolver over both bodies; the fluid equation carries
-    ``Convection = Constant`` with the plug ``velocity_m_s`` along +x (the solid
-    equation has none — that asymmetry IS the conjugate coupling). Inlet Dirichlet
+    ``Convection = Constant`` along +x: the plug ``velocity_m_s``, or with
+    ``fluid_height_m`` the laminar parabola of that mean velocity (the solid equation has none — that asymmetry IS the conjugate coupling). Inlet Dirichlet
     ``t_in_c``, outer face constant ``Heat Flux``, all else natural. SaveScalars
     writes the boundary-mean temperature of outlet / outer face / interface via
-    per-BC masks (columns in that order — see ``parse_cht_scalars``). Stabilized
+    per-BC masks (columns in that order — see ``parse_cht_scalars``), SaveLine the outlet's
+    nodal temperatures for its flow-weighted mean. Stabilized
     (SUPG): keep cell Péclet ≲ 25 for the energy balance to hold to a few %."""
     if min(velocity_m_s, k_fluid, rho_fluid, cp_fluid, k_solid) <= 0:
         raise ValueError("velocity and material properties must be > 0")
     if flux_w_m2 < 0:
         raise ValueError("flux_w_m2 must be >= 0")
+    speed = f"{velocity_m_s:.10g}"
+    if fluid_height_m:
+        speed = (f'Variable Coordinate 2; Real MATC "{6.0 * velocity_m_s / fluid_height_m ** 2:.10g}'
+                 f'*tx*({fluid_height_m:.10g}-tx)"')
     return f"""Header
   Mesh DB "." "{mesh_name}"
 End
@@ -287,7 +302,7 @@ Material 1
   Density = {rho_fluid:.10g}
   Heat Conductivity = {k_fluid:.10g}
   Heat Capacity = {cp_fluid:.10g}
-  Convection Velocity 1 = {velocity_m_s:.10g}
+  Convection Velocity 1 = {speed}
   Convection Velocity 2 = 0.0
 End
 Material 2
@@ -296,11 +311,11 @@ Material 2
   Heat Capacity = 1.0
 End
 Equation 1
-  Active Solvers(2) = 1 2
+  Active Solvers(3) = 1 2 3
   Convection = Constant
 End
 Equation 2
-  Active Solvers(2) = 1 2
+  Active Solvers(3) = 1 2 3
 End
 Solver 1
   Equation = Heat Equation
@@ -326,6 +341,12 @@ Solver 2
   Operator 3 = boundary mean
   Mask Name 3 = ifacemask
 End
+Solver 3
+  Equation = SaveLine
+  Procedure = "SaveData" "SaveLine"
+  Filename = "outlet_{scalars}"
+  Variable 1 = Temperature
+End
 Boundary Condition 1
   Target Boundaries(1) = 1
   Temperature = {t_in_c:.10g}
@@ -333,6 +354,7 @@ End
 Boundary Condition 2
   Target Boundaries(1) = 2
   outletmask = Logical True
+  Save Line = Logical True
 End
 Boundary Condition 3
   Target Boundaries(1) = 3
@@ -359,8 +381,9 @@ def write_cht_channel_case(
     rho_fluid: float = 1000.0,
     cp_fluid: float = 4180.0,
     k_solid: float = 1.0,
+    profile: str = "laminar",
     nx: int = 80,
-    ny_fluid: int = 10,
+    ny_fluid: int = 20,
     ny_solid: int = 4,
     mesh_name: str = "chan",
     scalars: str = "cht.dat",
@@ -368,28 +391,28 @@ def write_cht_channel_case(
     """Write a complete, runnable conjugate-channel Elmer case under ``case_dir``
     (mesh + ``case.sif`` + STARTINFO) and return it next to its exact oracle.
 
-    Defaults are the live-validated water channel: cell Péclet
-    ρ·c_p·U·Δx/k ≈ 8.7 (energy balance holds to ~0.5 %, solid drop to ~0.2 %).
-    Returns {case_dir, sif, mesh_name, scalars, pe_cell, oracle: {t_out_c,
-    dt_solid_k, …}}. Raises ValueError on degenerate inputs (via the mesh/sif
-    writers) — including a cell Péclet above 25, where the stabilized advection
-    visibly breaks the energy balance (~12 % under-collection at Pe_cell ≈ 90)."""
-    pe_cell = rho_fluid * cp_fluid * velocity_m_s * (length_m / nx) / k_fluid
-    if pe_cell > 25.0:
-        raise ValueError(
-            f"cell Péclet {pe_cell:.3g} > 25 — the SUPG-stabilized advection "
-            "under-reports the energy balance there (measured ~12% at Pe_cell~90); "
-            "raise nx / k_fluid or lower velocity_m_s")
+    ``profile`` is the fluid's velocity profile for the mean ``velocity_m_s``: 'laminar'
+    (the developed parabola) or 'plug' (uniform, which halves the wall's excess temperature
+    in a short channel). Returns {case_dir, sif, mesh_name, scalars, oracle: {t_out_c,
+    dt_solid_k, …}}. Raises ValueError on degenerate inputs (via the mesh/sif writers)."""
+    if profile not in ("laminar", "plug"):
+        raise ValueError("profile must be 'laminar' or 'plug'")
+    if min(velocity_m_s, k_fluid, rho_fluid, cp_fluid) <= 0:
+        raise ValueError("velocity and material properties must be > 0")
+    # upstream of the wall, conduction against the flow dies out over alpha/U
+    inlet_run = 2.0 * fluid_height_m + 5.0 * k_fluid / (rho_fluid * cp_fluid * velocity_m_s)
     mesh_dir = os.path.join(case_dir, mesh_name)
     os.makedirs(mesh_dir, exist_ok=True)
     files = cht_channel_mesh_files(nx, ny_fluid, ny_solid,
-                                   length_m, fluid_height_m, solid_thickness_m)
+                                   length_m, fluid_height_m, solid_thickness_m,
+                                   inlet_run_m=inlet_run)
     for fname, text in files.items():
         with open(os.path.join(mesh_dir, fname), "w", encoding="utf-8") as f:
             f.write(text)
     sif_text = cht_channel_sif(
         velocity_m_s=velocity_m_s, flux_w_m2=flux_w_m2, t_in_c=t_in_c,
         k_fluid=k_fluid, rho_fluid=rho_fluid, cp_fluid=cp_fluid, k_solid=k_solid,
+        fluid_height_m=fluid_height_m if profile == "laminar" else None,
         mesh_name=mesh_name, scalars=scalars)
     with open(os.path.join(case_dir, "case.sif"), "w", encoding="utf-8") as f:
         f.write(sif_text)
@@ -400,13 +423,34 @@ def write_cht_channel_case(
         "sif": "case.sif",
         "mesh_name": mesh_name,
         "scalars": scalars,
-        "pe_cell": round(pe_cell, 3),
         "oracle": cht_channel_oracle(
             flux_w_m2=flux_w_m2, length_m=length_m,
             fluid_height_m=fluid_height_m, velocity_m_s=velocity_m_s,
             t_in_c=t_in_c, rho=rho_fluid, cp=cp_fluid,
             solid_thickness_m=solid_thickness_m, k_solid=k_solid),
     }
+
+
+def parse_cht_outlet_bulk(case_dir: str, *, fluid_height_m: float, profile: str = "laminar",
+                          scalars: str = "cht.dat") -> float | None:
+    """The outlet's flow-weighted mean temperature [degC] from the nodal values SaveLine
+    wrote, or None. The plain mean over the outlet is not it: the hot layer is the slow one."""
+    try:
+        with open(os.path.join(case_dir, f"outlet_{scalars}"), encoding="utf-8") as fh:
+            rows = [[float(v) for v in line.split()] for line in fh if line.strip()]
+        points = sorted((row[4], row[-1]) for row in rows)     # (y, T)
+    except (OSError, ValueError, IndexError):
+        return None
+
+    def speed(y):
+        return y * (fluid_height_m - y) if profile == "laminar" else 1.0
+    flow = heat = 0.0
+    for (y0, t0), (y1, t1) in zip(points, points[1:]):
+        for g in (0.5 - 0.5 / math.sqrt(3.0), 0.5 + 0.5 / math.sqrt(3.0)):
+            w = 0.5 * (y1 - y0) * speed(y0 + g * (y1 - y0))
+            flow += w
+            heat += w * (t0 + g * (t1 - t0))
+    return heat / flow if flow > 0 else None
 
 
 def parse_cht_scalars(case_dir: str, scalars: str = "cht.dat") -> dict | None:

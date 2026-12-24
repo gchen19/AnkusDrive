@@ -3948,11 +3948,12 @@ def fluid_props(name: str, T_K: float, P_Pa: float = 101325.0) -> dict:
     state (issue #100). ``name`` is a fluid (e.g. 'water', 'air', 'R134a', 'CO2',
     'nitrogen'), ``T_K`` absolute temperature [K], ``P_Pa`` pressure [Pa, default
     1 atm). Returns {ok, density [kg/m³], viscosity [Pa·s], cp [J/kg·K],
-    conductivity [W/m·K], prandtl, kinematic_viscosity [m²/s], fidelity,
-    valid_range_ok, source, warnings, coolprop_available}. This is the DEFAULT
+    conductivity [W/m·K], prandtl, kinematic_viscosity [m²/s], expansion_per_k, phase,
+    fidelity, valid_range_ok, source, warnings, coolprop_available}. This is the DEFAULT
     fluid-property source behind the convection/CFD screens; explicit caller props
     still override. Degrades cleanly when the (opt-in) CoolProp extra is absent:
-    air/water return ≈20 °C constants (fidelity='constant_fallback'); other fluids
+    air/water return ≈20 °C constants (fidelity='constant_fallback', valid_range_ok false
+    more than 10 K away); other fluids
     return {ok:false, reason, install}. CoolProp (MIT) is cited as the source."""
     return _call("fluid_props", name=name, T_K=T_K, P_Pa=P_Pa)
 
@@ -4433,35 +4434,37 @@ def cht_channel_submit(
     cp_fluid: float = 4180.0,
     k_solid: float = 1.0,
     nx: int = 80,
-    ny_fluid: int = 10,
+    ny_fluid: int = 20,
     ny_solid: int = 4,
     case_dir: str | None = None,
     sif: str = "case.sif",
+    profile: str = "laminar",
+    mu_fluid: float | None = None,
 ) -> dict:
-    """Conjugate heat transfer via Elmer (P3 M6 frontier), asynchronous — ONE solve
-    spanning a plug-flow fluid channel AND a conducting solid wall coupled at their
-    shared interface. Requires ElmerSolver; when absent this returns {ok:false,
-    reason, install} rather than raising.
+    """Conjugate heat transfer via Elmer, asynchronous: a laminar fluid channel under a
+    conducting solid wall in ONE solve (a cold plate or heat-sink passage, per unit width).
+    Requires ElmerSolver; when absent returns {ok:false, reason, install}.
 
-    Builds the two-body channel (constant outer `flux_w_m2`, inlet Dirichlet
-    `t_in_c`, all else adiabatic) whose gates are exact WITHOUT a Nusselt
-    correlation: the outlet bulk temperature follows the energy balance
-    q″·L = ṁ·c_p·ΔT and the solid-layer drop is q″·t/k. Defaults are the
-    live-validated water channel (cell Péclet ≈ 9 — the builder rejects > 25, where
-    stabilized advection visibly leaks the energy balance). Also accepts a prepared
-    `case_dir`.
+    `flux_w_m2` enters the wall's outer face, fluid enters at `t_in_c`, all else is
+    adiabatic. `profile` 'laminar' is the developed parabola of mean `velocity_m_s`, 'plug'
+    a uniform velocity; `mu_fluid` has the Reynolds number checked (> 2300 is refused). The
+    outlet bulk temperature and the wall's drop have exact values, and a result more than
+    3 % off either comes back ok:false. Also accepts a prepared `case_dir`.
 
-    Returns the degradation dict or {job_id, status, cache_hit}; poll job_result
-    for {ok, t_outlet_mean_c, t_out_exact_c, energy_balance_ratio (≈1, ±3%),
-    dt_solid_k, dt_solid_exact_k, solid_drop_ratio (≈1), pe_cell, case_dir}."""
+    Returns the degradation dict or {job_id, status, cache_hit}; poll job_result for {ok,
+    t_interface_mean_c, t_outer_mean_c, t_outlet_mean_c (flow-weighted), t_out_exact_c,
+    energy_balance_ratio, dt_solid_k, dt_solid_exact_k, solid_drop_ratio, warnings,
+    case_dir}."""
     params = {"flux_w_m2": flux_w_m2, "velocity_m_s": velocity_m_s,
               "t_in_c": t_in_c, "length_m": length_m,
               "fluid_height_m": fluid_height_m,
               "solid_thickness_m": solid_thickness_m, "k_fluid": k_fluid,
               "rho_fluid": rho_fluid, "cp_fluid": cp_fluid, "k_solid": k_solid,
-              "nx": nx, "ny_fluid": ny_fluid, "ny_solid": ny_solid, "sif": sif}
-    if case_dir is not None:
-        params["case_dir"] = case_dir
+              "nx": nx, "ny_fluid": ny_fluid, "ny_solid": ny_solid, "sif": sif,
+              "profile": profile}
+    for k, v in (("case_dir", case_dir), ("mu_fluid", mu_fluid)):
+        if v is not None:
+            params[k] = v
     return _call("cht_channel_submit", **params)
 
 
@@ -4482,7 +4485,7 @@ def cht_graetz_submit(
     sif: str = "case.sif",
 ) -> dict:
     """Flow-coupled Graetz channel via Elmer (SIMULATION_NEXT B4), asynchronous —
-    the TRUE Nusselt validation that upgrades cht_channel_submit's plug flow:
+    the TRUE Nusselt validation that upgrades cht_channel_submit:
     FlowSolve computes the real laminar profile and HeatSolver rides on it
     (Convection = Computed) between two isothermal walls. Requires ElmerSolver;
     when absent this returns {ok:false, reason, install} rather than raising.
@@ -4753,7 +4756,7 @@ def cfd_internal_flow_submit(
     length_mm: float | None = None,
     body: str | None = None,
     inlet_face: int | None = None,
-    outlet_face: int | None = None,
+    outlet_face: int | list | None = None,
     velocity_m_s: float | None = None,
     flow_rate_lpm: float | None = None,
     fluid: str = "water-20c",
@@ -4770,51 +4773,34 @@ def cfd_internal_flow_submit(
     max_iterations: int | None = None,
     turbulence: str = "laminar",
 ) -> dict:
-    """Internal-flow CFD (pressure drop) via OpenFOAM or SU2, asynchronous. Requires an
-    OpenFOAM (apt/conda) or SU2 binary; when none resolves this returns {ok:false,
-    reason, install} rather than raising. The pipe and geometry-bridge modes need
-    OpenFOAM specifically — they emit OpenFOAM dictionaries — but `channel_height_mm`
-    builds a NATIVE SU2 case, which is why solve_capabilities counts SU2 toward the
-    cfd family (issue #237). On Apple Silicon that is the difference between needing
-    a Multipass VM and not. `turbulence='kOmegaSST'` upgrades the pipe
-    validation case to RANS (SIMULATION_NEXT B3): wall-function k/ω/ν_t with first-cell
-    y+ targeted at ~30–100, developed dp/dx fitted over the second half of a ≥40·D pipe,
-    gated BANDED against Colebrook (`colebrook_ratio` ≈ 1 ± 10 % — the Moody correlation
-    is itself a band, never an exact gate). Four modes:
+    """Internal-flow CFD (pressure drop, flow split) via OpenFOAM or SU2, asynchronous. When
+    neither resolves this returns {ok:false, reason, install}. Laminar by default: above
+    Re 2300 pass `turbulence='kOmegaSST'` (wall functions), or the result is untrusted.
+    The fluid is a `fluid` name or `mu_pa_s`+`rho_kg_m3`. Four modes:
 
-    - **Build the native SU2 plane-channel case** (no OpenFOAM, no VM): pass
-      `channel_height_mm`, optionally `channel_length_mm` (default 10× the height),
-      `velocity_m_s` (default Re 50), a `fluid` or `mu_pa_s`+`rho_kg_m3` (default a
-      light oil — holding Re low with water means millimetres per second, where SU2's
-      incompressible pseudo-time is badly scaled), `nx`/`ny`, `max_iterations`. Gated
-      against the EXACT plane-Poiseuille closed form Δp = 12·μ·U·L/h², returning
-      `poiseuille_ratio` ≈ 1. The inlet is the fully developed parabolic profile, so
-      there is no entrance-length error to drown out with a long domain.
-    - **Build the straight-pipe validation case** (no case prep): pass `diameter_mm`,
-      `length_mm`, and `velocity_m_s` (or `flow_rate_lpm`), with a `fluid` name or
-      explicit `mu_pa_s`+`rho_kg_m3` (mesh density via `n_axial`/`n_radial`, iterations
-      via `end_time`). The handler builds the axisymmetric laminar pipe, runs
-      blockMesh+simpleFoam, and returns the solved Δp next to the Hagen–Poiseuille
-      analytic reference (`cfd_pipe_flow`) — the kickoff's exact CFD gate, `hp_ratio`≈1.
-    - **Solve a real FreeCAD solid — the geometry bridge**: pass a `body` handle plus
-      `inlet_face`/`outlet_face` (1-based indices into the solid's faces; every other
-      face becomes a no-slip wall) and `velocity_m_s` (applied along the inlet face's
-      inward normal). The solid tessellates into a multi-region STL and meshes with
-      blockMesh + snappyHexMesh; `base_cell_mm` sets the background cell size,
-      `location_in_mesh_mm` the kept-region seed point (default: bbox centre — set it
-      for non-convex solids), `stl_tolerance_mm` the tessellation sag. Use the
-      developed-profile `pressure_drop_pa`; also pass `diameter_mm`+`length_mm` to get
-      an `hp_ratio` reference for pipe-like bodies.
-    - **Run a prepared `case_dir`** (optionally an `application`, e.g.
-      'simpleFoam'/'foamRun'); for OpenFOAM its environment is sourced before the
-      run, while an SU2 case (`*.cfg` + `*.su2` mesh) runs as a direct native
-      subprocess — no bash/WSL needed, including on Windows.
+    - **A real FreeCAD solid**: `body` is the FLUID volume, `inlet_face` one of its faces
+      and `outlet_face` one or a list (1-based; every other face is a no-slip wall), with
+      `velocity_m_s` or `flow_rate_lpm` through the inlet along its inward normal. All
+      outlets sit at the same static pressure, 0. `base_cell_mm` is the background cell
+      (default 1/8 of the narrowest opening or bbox side), `location_in_mesh_mm` a point
+      inside the fluid (default: behind the inlet), `stl_tolerance_mm` the tessellation
+      sag. A mesh that does not fill the body's volume is refused, not solved. Returns
+      `pressure_drop_pa` (static, inlet mean minus outlet mean), `total_pressure_loss_pa`
+      (what a pump must supply: static plus dynamic), `outlets` [{face, flow_rate_lpm,
+      flow_fraction}], and `hp_ratio` against Hagen–Poiseuille if you also pass the
+      equivalent `diameter_mm`+`length_mm`.
+    - **A straight pipe**: `diameter_mm`, `length_mm`, `velocity_m_s` or `flow_rate_lpm`;
+      mesh by `n_axial`/`n_radial`. Developed drop, next to the exact Hagen–Poiseuille
+      (`hp_ratio`) or, with kOmegaSST and length ≥ 40·D, Colebrook (`colebrook_ratio`).
+    - **A plane channel on SU2** (no OpenFOAM): `channel_height_mm`, optionally
+      `channel_length_mm` (default 10× the height), `velocity_m_s` (default Re 50),
+      `max_iterations`; next to the exact 12·μ·U·L/h² (`poiseuille_ratio`).
+    - **A prepared `case_dir`**: runs `application`, default the one in controlDict (after
+      blockMesh if the case has no mesh yet). An SU2 case (`*.cfg` + `*.su2`) runs too.
 
-    Returns the degradation dict, or {job_id, status, cache_hit}; poll job_result.
-    Pipe/body cases: {ok, returncode, pressure_drop_pa (developed),
-    pressure_drop_inlet_pa, hagen_poiseuille_pa?, hp_ratio?, n_cells, case_dir};
-    RANS pipe adds {dpdx_pa_m, dpdx_colebrook_pa_m, colebrook_ratio, y_plus_estimate,
-    band_pct}. Prepared case: {ok, returncode, solver, application, case_dir, kind,
+    Returns the degradation dict, or {job_id, status, cache_hit}; poll job_result for {ok,
+    trust: {trusted, reasons, converged, mesh, y_plus}, pressure_drop_pa, reynolds, n_cells,
+    case_dir, ...}. Prepared case: {ok, returncode, solver, application, case_dir, kind,
     stdout_tail}."""
     params = {"fluid": fluid, "stl_tolerance_mm": stl_tolerance_mm,
               "turbulence": turbulence}
@@ -5025,7 +5011,7 @@ def cfd_mesh_independence_submit(
     levels: int = 3,
     refinement_ratio: float = 1.5,
     metric: str | None = None,
-    fluid: str = "air-20c",
+    fluid: str | None = None,
     mu_pa_s: float | None = None,
     rho_kg_m3: float | None = None,
     flow_direction: list | None = None,
@@ -5050,8 +5036,8 @@ def cfd_mesh_independence_submit(
       tessellated ONCE and shared, so the study isolates mesh error instead of mixing in
       a changing STL. Default `metric` 'cd'.
     - **the straight pipe** — pass `diameter_mm`, `length_mm`, `velocity_m_s` (or
-      `flow_rate_lpm`). The ladder scales `n_axial`/`n_radial`. Default `metric`
-      'pressure_drop_pa'.
+      `flow_rate_lpm`). The ladder scales `n_axial`/`n_radial`; metric 'pressure_drop_pa'.
+    `fluid` defaults to air in the tunnel and water in the pipe, as in the single solves.
 
     The COARSEST level is the mesh a plain submit would have built and the study refines
     from there (the tunnel's default cell is already the coarsest that resolves the body
@@ -5067,8 +5053,8 @@ def cfd_mesh_independence_submit(
     gci_pct, monotonic, asymptotic_ratio, order_clamped, warnings, ...}, band_pct,
     extrapolated_value, hagen_poiseuille_pa (pipe family), warnings}."""
     params = {"levels": levels, "refinement_ratio": refinement_ratio,
-              "fluid": fluid, "turbulence": turbulence}
-    for k, v in (("model", model), ("body", body), ("velocity_m_s", velocity_m_s),
+              "turbulence": turbulence}
+    for k, v in (("fluid", fluid), ("model", model), ("body", body), ("velocity_m_s", velocity_m_s),
                  ("diameter_mm", diameter_mm), ("length_mm", length_mm),
                  ("flow_rate_lpm", flow_rate_lpm), ("metric", metric),
                  ("mu_pa_s", mu_pa_s), ("rho_kg_m3", rho_kg_m3),
@@ -5118,8 +5104,7 @@ def cfd_body_drag(
     band_pct 20 and only valid for Re ≈ 1e4–1e6 on a shape that genuinely matches.
 
     Returns {cd, drag_force_n, frontal_area_m2, dynamic_pressure_pa, velocity_m_s,
-    fidelity, band_pct, escalate_to} plus {reynolds, regime, valid_range_ok, warnings}
-    for sphere/cylinder — or {shapes: {name: cd}} for shape='list'."""
+    reynolds, valid_range_ok, warnings, fidelity, band_pct, escalate_to} — or {shapes: {name: cd}} for shape='list'."""
     params = {"shape": shape, "fluid": fluid, "stl_tolerance_mm": stl_tolerance_mm}
     for k, v in (("diameter_mm", diameter_mm), ("velocity_m_s", velocity_m_s),
                  ("length_mm", length_mm), ("frontal_area_mm2", frontal_area_mm2),
@@ -5172,13 +5157,12 @@ def cfd_external_flow_submit(
       viscous traction over it. Cd/Cl/Cm come back on the MEASURED frontal silhouette
       along `flow_direction` (default +x; exact for a convex body — override with
       `frontal_area_mm2` for a re-entrant one) and `reference_length_mm` (default: the
-      largest bbox dimension). Mesh knobs: `base_cell_mm` (default L/2 — a coarser cell
-      is REJECTED, since snappy would then mesh an empty tunnel and report ~0 drag),
-      `surface_refine` [min,max] levels, `wake_refine`, `stl_tolerance_mm`, `end_time`.
-      **Trust**: the laminar path is gated live against the sphere drag curve at Re=1
-      and Re=100 (within ~2 %); `turbulence='kOmegaSST'` runs but has no verified
-      oracle for arbitrary bodies and comes back `gated:false`. Past Re≈1000 a laminar
-      request is flagged in `warnings` rather than silently answered.
+      largest bbox dimension). Mesh knobs: `base_cell_mm` (default L/2, halved near a
+      slender body until it resolves it; coarser is refused), `surface_refine` [min,max]
+      levels, `wake_refine`, `stl_tolerance_mm`, `end_time`.
+      `gated` means checked against known answers: laminar for Re 0.5–300 (sphere),
+      `turbulence='kOmegaSST'` for BLUFF bodies at Re 1e4–2e5 (cube). A wing or streamlined
+      body comes back `gated:false`: its lift and drag can be off by a factor of two.
     - **Build the flat-plate validation case** (no `model`): pass `velocity_m_s`, with
       optional `plate_length_mm` (default 100), a `fluid` name ('air-20c','water-20c',…)
       or explicit `mu_pa_s`+`rho_kg_m3`, and mesh knobs `nx_plate`/`n_y`/`end_time`.
@@ -5188,13 +5172,12 @@ def cfd_external_flow_submit(
       reference Cf=1.328/√Re_L (`blasius_ratio`≈1, ~15 %). `turbulence='kOmegaSST'`
       upgrades it to RANS (default plate_length 1000 mm so Re_L > transition), gated
       BANDED against the mixed-transition Cf = 0.074·Re^(−1/5) − A/Re.
-    - **Run a prepared `case_dir`** (optionally an `application`); OpenFOAM runs with
-      its environment sourced, an SU2 case (`*.cfg` + `*.su2` mesh) runs as a direct
-      native subprocess — no bash/WSL needed, including on Windows.
+    - **Run a prepared `case_dir`**: `application`, default the one in controlDict (after
+      blockMesh if the case has no mesh yet), or an SU2 case (`*.cfg` + `*.su2`).
 
     Returns the degradation dict, or {job_id, status, cache_hit}; poll job_result. Body
     mode: {ok, returncode, cd, cl, cm, drag_force_n, drag_pressure_n, drag_viscous_n,
-    lift_force_n, force_total_n, moment_total_nm, force_drift_pct, n_force_samples,
+    lift_force_n, force_total_n, moment_total_nm, force_settled_pct, trust,
     reynolds, reference_length_m, frontal_area_m2, frontal_area_source,
     moment_reference_m (the bbox centre moments are taken about, not the global origin),
     blockage_ratio, base_cell_m, converged, gated, warnings, case_dir}. Flat plate: {ok, returncode,

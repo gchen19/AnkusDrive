@@ -64,6 +64,7 @@ on:
       - "scripts/ci-container-preflight.sh"
       - "tests/test_container_substrate.py"
       - "tests/test_wind_tunnel.py"
+      - "tests/test_cfd_body.py"
       - "tests/test_macos_relay_shim.py"
       - "tests/test_su2_case.py"
       - "tests/solver_bench/**"
@@ -292,7 +293,7 @@ jobs:
         run: >-
           bash tests/run_macos_heavy.sh
           tests/test_container_substrate.py tests/test_fsi.py tests/test_openfoam.py
-          tests/test_meshbridge.py tests/test_wind_tunnel.py tests/test_molding_fill.py
+          tests/test_meshbridge.py tests/test_wind_tunnel.py tests/test_cfd_body.py tests/test_molding_fill.py
           tests/test_molding_relay.py
           tests/test_granular.py tests/test_elmer.py tests/test_cht.py tests/test_em.py
           tests/test_acoustic_fem.py tests/test_harmonic_fem.py tests/test_em_fullwave.py

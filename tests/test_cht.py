@@ -138,18 +138,42 @@ def test_channel_sif_structure():
     assert "Convection = Constant" in eq1 and "Convection" not in eq2
 
 
-def test_channel_writer_guards_cell_peclet():
+def test_channel_writer_profiles_and_graded_mesh():
+    """The writer used to refuse a cell Peclet above 25, blaming streamwise advection. The
+    error was the uniform mesh across the channel and the wall touching the inlet, so a real
+    cold plate was refused, or solved 50 % off; see the live test below."""
     with tempfile.TemporaryDirectory() as d:
-        try:
-            cht.write_cht_channel_case(d, velocity_m_s=0.01)   # Pe_cell ~ 87
-        except ValueError as e:
-            assert "Péclet" in str(e) or "Peclet" in str(e), e
-        else:
-            raise AssertionError("expected ValueError for Pe_cell > 25")
-        built = cht.write_cht_channel_case(d)                  # defaults: Pe ~ 8.7
-        assert os.path.isfile(os.path.join(d, "case.sif"))
-        assert 5 < built["pe_cell"] < 15, built["pe_cell"]
+        built = cht.write_cht_channel_case(d, velocity_m_s=0.5, fluid_height_m=0.002)
+        sif = open(os.path.join(d, "case.sif"), encoding="utf-8").read()
+        # the parabola 6 U/H^2 y (H - y): its mean over the height is U
+        assert '750000*tx*(0.002-tx)' in sif, sif
         assert abs(built["oracle"]["dt_solid_k"] - 20.0) < 1e-9
+        nodes = [ln.split() for ln in open(os.path.join(d, "chan", "mesh.nodes"), encoding="utf-8")]
+        assert min(float(n[2]) for n in nodes) < -0.002                 # the inlet run
+        ys = sorted({float(n[3]) for n in nodes if float(n[3]) <= 0.002})
+        assert ys[-1] - ys[-2] < 0.1 * (ys[1] - ys[0]), ys              # graded to the wall
+        cht.write_cht_channel_case(d, profile="plug")
+        assert "Convection Velocity 1 = 0.001\n" in open(os.path.join(d, "case.sif"), encoding="utf-8").read()
+        for bad in (dict(profile="turbulent"), dict(velocity_m_s=0.0)):
+            try:
+                cht.write_cht_channel_case(d, **bad)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"expected ValueError for {bad}")
+
+
+def test_outlet_bulk_is_flow_weighted():
+    # T = y on a channel of height 1: weighted by y (1 - y) the mean is 1/2, and T = y^2
+    # gives 3/10 against a plain mean of 1/3
+    with tempfile.TemporaryDirectory() as d:
+        n = 200
+        with open(os.path.join(d, "outlet_cht.dat"), "w", encoding="utf-8") as fh:
+            for i in range(n + 1):
+                fh.write(f"1 2 {i} 0.1 {i / n} 0.0 {(i / n) ** 2}\n")
+        assert abs(cht.parse_cht_outlet_bulk(d, fluid_height_m=1.0) - 0.3) < 1e-4
+        assert abs(cht.parse_cht_outlet_bulk(d, fluid_height_m=1.0, profile="plug") - 1 / 3) < 1e-4
+        assert cht.parse_cht_outlet_bulk(d, fluid_height_m=1.0, scalars="none") is None
 
 
 def test_parse_cht_scalars_reads_columns():
@@ -181,12 +205,36 @@ def test_conjugate_channel_matches_energy_balance_and_solid_drop():
         parsed = cht.parse_cht_scalars(d, built["scalars"])
         assert parsed, "no scalars written"
         orc = built["oracle"]
-        eb = (parsed["t_outlet_mean_c"] - 20.0) / orc["dt_out_k"]
+        bulk = cht.parse_cht_outlet_bulk(d, fluid_height_m=0.005)
+        eb = (bulk - 20.0) / orc["dt_out_k"]
         sd = parsed["dt_solid_k"] / orc["dt_solid_k"]
-        assert 0.97 < eb < 1.03, (parsed["t_outlet_mean_c"], orc["t_out_c"], eb)
+        assert 0.97 < eb < 1.03, (bulk, orc["t_out_c"], eb)
         assert 0.97 < sd < 1.03, (parsed["dt_solid_k"], orc["dt_solid_k"], sd)
         print(f"    conjugate channel: energy balance {eb:.4f}, "
-              f"solid drop {sd:.4f} (Pe_cell {built['pe_cell']})")
+              f"solid drop {sd:.4f}")
+
+
+def test_cold_plate_wall_temperature():
+    """Water at 0.5 m/s in a 2 mm gap takes 5 W/cm2 through an aluminium wall (cell Peclet
+    4400). The mean interface excess is 20.9 K, from marching rho cp u(y) dT/dx = k d2T/dy2
+    with u a laminar parabola; Leveque's closed form gives 20.4 K. Plug flow gives 10.6 K,
+    the number this tool used to return with ok:true."""
+    if skip_heavy("Elmer CHT"):
+        return
+    if not solvers.is_available("elmer"):
+        print("    SKIP — ElmerSolver not installed")
+        return
+    for profile, excess in (("laminar", 20.9), ("plug", 10.6)):
+        with tempfile.TemporaryDirectory() as d:
+            built = cht.write_cht_channel_case(
+                d, velocity_m_s=0.5, fluid_height_m=0.002, k_solid=200.0, flux_w_m2=5e4,
+                profile=profile)
+            proc = subprocess.run(solvers.solver_argv(
+                "elmer", [solvers.find_solver("elmer")["path"], built["sif"]], d),
+                cwd=d, capture_output=True, text=True)
+            assert proc.returncode == 0, proc.stdout[-800:]
+            got = cht.parse_cht_scalars(d)["t_interface_mean_c"] - 20.0
+            assert abs(got / excess - 1) < 0.03, (profile, got, excess)
 
 
 def test_conjugate_channel_zero_flux_negative():

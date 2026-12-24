@@ -233,6 +233,50 @@ def test_snappy_case_validation():
 
 # --- structure: the external half (the virtual wind tunnel, issue #223) ----------
 
+def test_internal_case_takes_turbulence_and_several_outlets():
+    kw = dict(bbox_min_m=(0, 0, 0), bbox_max_m=(0.1, 0.02, 0.02), nu_m2_s=1e-6,
+              inlet_velocity_m_s=(2.0, 0, 0), outlets=("outlet_3", "outlet_7"))
+    files = mb.snappy_internal_case_files(turbulence="kOmegaSST", hydraulic_diameter_m=0.02, **kw)
+    assert "kOmegaSST" in files["constant/turbulenceProperties"]
+    for name in ("0/U", "0/p", "0/k", "0/omega", "0/nut", "system/snappyHexMeshDict"):
+        assert "outlet_3" in files[name] and "outlet_7" in files[name], name
+    for port in ("inlet", "outlet_3", "outlet_7"):
+        assert f"p_{port}" in files["system/controlDict"], port
+    # k = 1.5 (5 % of 2 m/s)^2
+    assert "internalField uniform 0.015;" in files["0/k"], files["0/k"]
+    laminar = mb.snappy_internal_case_files(**kw)
+    assert "laminar" in laminar["constant/turbulenceProperties"] and "0/k" not in laminar
+    try:
+        mb.snappy_internal_case_files(base_cell_m=1e-4, **dict(kw, bbox_max_m=(1, 1, 1)))
+    except ValueError as e:
+        assert "base_cell_mm" in str(e), e
+    else:
+        raise AssertionError("a 1e12-cell background should be refused")
+
+
+def test_slender_body_is_refined_before_its_surface_is_looked_for():
+    """A cell of half the LENGTH steps over a 4:1 body: a first snappy pass must bring the
+    cell near it under 0.7 of its width, the spacing at which some grid node always falls
+    inside a circle of that diameter."""
+    kw = dict(freestream_velocity_m_s=(1, 0, 0), nu_m2_s=1e-5, rho_kg_m3=1.0)
+    with tempfile.TemporaryDirectory() as d:
+        built = mb.write_snappy_external_case(
+            d, stl_text="solid walls\nendsolid walls\n", bbox_min_m=(-0.1, -0.025, -0.025),
+            bbox_max_m=(0.1, 0.025, 0.025), **kw)
+        near = built["domain"]["body_refine"]
+        assert built["domain"]["base_cell_m"] / 2 ** near <= 0.7 * 0.05, built
+        assert [c[0] for c in built["cmds"]] == ["blockMesh", "snappyHexMesh", "snappyHexMesh", "simpleFoam"]
+        first = Path(d, "system", "snappyHexMeshDict.near").read_text(encoding="utf-8")
+        # every cell the body touches has its centre in the box, however thin the body
+        reach = float(first.split("min (")[1].split()[0])
+        assert reach <= -0.1 - 0.5 * built["domain"]["base_cell_m"], first
+        assert "triSurfaceMesh" not in first and f"(1e15 {near})" in first and "snap false" in first
+    # a compact body needs neither the pass nor finer levels
+    cube = mb.snappy_external_case_files(bbox_min_m=(0, 0, 0), bbox_max_m=(0.1, 0.1, 0.1), **kw)
+    assert cube["domain"]["body_refine"] == 0
+    assert "system/snappyHexMeshDict.near" not in cube["files"]
+
+
 def test_projected_area_is_exact_for_convex_bodies():
     sph = mb.sphere_stl_triangles(0.01, n_lat=64, n_lon=128)
     exact = 3.141592653589793 * 0.005 ** 2

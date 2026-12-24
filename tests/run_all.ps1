@@ -322,6 +322,7 @@ $env:RUN_RELIABILITY = $savedRel
 Test-Module 'OpenFOAM CFD (structure + WSL-gated solves)'  'test_openfoam.py'
 Test-Module 'Mesh bridge (ElmerGrid native / snappy via WSL)' 'test_meshbridge.py'
 Test-Module 'Virtual wind tunnel + CFD trust layer (WSL-gated)' 'test_wind_tunnel.py'
+Test-Module 'Internal flow through CAD bodies (WSL-gated)'  'test_cfd_body.py'
 Test-Module 'FSI preCICE (degradation + WSL-gated solve)'  'test_fsi.py'
 
 # --- Linux-only families: skipped on Windows (documented, not silent) -----------
