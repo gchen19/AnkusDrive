@@ -83,6 +83,7 @@ FAMILIES: dict = {
         dfm_check dfa_check moldability_check optics_moldability_check pack_check
         cost_estimate slice_estimate cnc_machinability_check cnc_time_estimate
         tolerance_cost_check tolerance_stackup suggest_loosening fit_check fit_class gdt_check
+        access_check
     """,
     "hand_calcs": """
         fluid_props bolted_joint_check bearing_life spring_check gear_rating belt_drive
@@ -157,7 +158,8 @@ _START = {
     "fem": "Stress, deflection, modes or buckling of a part: fem_solve, ONE call that meshes twice and says whether "
            "the answer converged. Contact, plasticity, long solves: fem_new_analysis and the other fem_* tools.",
     "manufacturing": "Manufacturability of a part: moldability_check (draft, undercuts, walls), cnc_machinability_check, "
-                     "dfm_check, dfa_check. Fits: tolerance_stackup.",
+                     "dfm_check, dfa_check. Room for tools, screws, part removal and hands: access_check. Fits: "
+                     "tolerance_stackup.",
     "simulation": "Mechanisms with real inertias, joints, springs, contact: mechanism_simulate_submit. Flow: "
                   "cfd_internal_flow_submit, cfd_external_flow_submit. Transient heat: thermal_transient_submit. Drop: "
                   "impact_dynamics_submit. No tool for the problem: solve_deck_submit runs a CalculiX, Elmer, OpenFOAM or "

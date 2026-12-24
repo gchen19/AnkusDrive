@@ -5857,6 +5857,55 @@ def cnc_machinability_check(
 
 
 @mcp.tool()
+def access_check(
+    target: str | list[str],
+    fasteners: str | list[str] | None = None,
+    holes: list | None = None,
+    screw: dict | None = None,
+    remove: list[str] | None = None,
+    directions: list | None = None,
+    hand_faces: list | None = None,
+    tools: list[dict] | None = None,
+    hand: dict | None = None,
+    ignore: list[str] | None = None,
+) -> dict:
+    """Can it be assembled and serviced? Tool, screw, part and hand access on an assembly, a part
+    or several handles (`target`). Give one or more of:
+
+    - fasteners: "all" (the default if nothing else is asked) or part names. Finds screws, bolts
+      and nuts by add_fastener's stamp or by shape (imported STEP); each needs a hexagon. For each:
+      can it travel in and out along its axis, and which hex keys, screwdriver, sockets on a
+      ratchet or open wrench reach it and have the swing for one step.
+    - holes: bare cylindrical faces, "Face7" or {part, face}, with `screw` {kind:
+      socket_head_cap_screw | hex_bolt, size: "M6", length}. Both ends are tried.
+    - remove: parts to take out, one at a time, in a straight line, screws in place. Tries the
+      axes and the part's own normals, or your `directions` ('+z' or [x,y,z]).
+    - hand_faces: a flat face to press, or an outer cylinder to grasp. `hand` overrides
+      {finger_mm, palm_mm, depth_mm}.
+
+    `tools` replaces the catalogue with yours: [{diameter_mm, length_mm, lever_reach_mm?,
+    lever_width_mm?, lever_height_mm?, swing_deg?, name?}], lengths from the screw head.
+    `ignore` lists parts not fitted yet, such as a lid.
+
+    Whole motions are checked, not positions along them, so thin obstacles count. Straight moves
+    only. ok is null when it cannot tell.
+
+    Returns {ok, parts, fasteners: [{part, kind, size, drive, axis, insert: {ok, travel_mm (null:
+    unlimited), needs_travel_mm, blocked_by}, smallest_tool, tools_that_fit: [{tool, clearance_mm,
+    swing_deg}], tools_that_do_not: [{tool, why, blocked_by: [{part, overlap_mm, at_mm}],
+    largest_dia_mm}], ok}], holes: [the same], remove: [{part, ok, directions: [the best 3:
+    {direction, ok, travel_mm, blocked_by, ok_after_removing, clearance_mm or overlap_mm}]}],
+    hand: [{ok, gap_around_mm, room_above_mm, blocked_by}], unknown, warnings, basis}."""
+    params: dict = {"target": target}
+    for k, v in (("fasteners", fasteners), ("holes", holes), ("screw", screw), ("remove", remove),
+                 ("directions", directions), ("hand_faces", hand_faces), ("tools", tools), ("hand", hand),
+                 ("ignore", ignore)):
+        if v is not None:
+            params[k] = v
+    return _call("access_check", **params)
+
+
+@mcp.tool()
 def cnc_time_estimate(
     model: str,
     material: str,

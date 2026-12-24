@@ -18041,6 +18041,405 @@ def _h_optics_moldability_check(p):
     return _dfm_on_part(handle, p, "optics_moldability_check")
 
 
+# --- tool, fastener, part and hand access ---------------------------------------
+# Geometry in, verdicts out: ankusdrive/access.py does the reasoning on triangles.
+
+_SCREW_NAME = re.compile(r"screw|bolt|(^|[^a-z])nut([^a-z]|$)|(iso|din)[ _-]?\d{3,5}", re.I)
+_ACCESS_SHOWN = 40
+
+
+def _access_mesh(shape):
+    import Mesh  # noqa: F401  (registers the module MeshPart needs)
+    import MeshPart
+    import numpy as np
+
+    from ankusdrive import access
+    mesh = MeshPart.meshFromShape(Shape=shape.copy(), LinearDeflection=access.CHORD,
+                                  AngularDeflection=0.25, Relative=False)
+    pts, idx = mesh.Topology
+    pts, idx = np.array([tuple(q) for q in pts]).reshape(-1, 3), np.array(idx, int).reshape(-1, 3)
+    if not len(idx):
+        raise ValueError("a part has no surface to check")
+    t = pts[idx]
+    if np.einsum("ij,ij->", t[:, 0], np.cross(t[:, 1], t[:, 2])) < 0:
+        idx = idx[:, ::-1]              # an inside-out import
+    return access.Body(pts, idx)
+
+
+def _access_parts(target):
+    """[{name, leaf, label, shape, source, face0}] for every solid under one or more handles.
+    A leaf holding several solids gives one part each, named leaf#1, leaf#2, ..."""
+    leaves, doc = [], App.ActiveDocument
+    for handle in ([target] if isinstance(target, str) else list(target)):
+        obj = _resolve(handle)
+        base = obj.LinkedObject if obj.isDerivedFrom("App::Link") and obj.LinkedObject is not None else obj
+        doc = obj.Document
+        if base.isDerivedFrom("App::Part"):
+            found = []
+            place = obj.Placement.Matrix if base is not obj else App.Matrix()
+            _leaf_world_shapes(base.Group, place, found)
+            for name, shape in found:
+                leaf = doc.getObject(name.rsplit("/", 1)[-1])
+                leaves.append((name, shape, leaf))
+        else:
+            shape = _world_shape(obj)
+            if shape is None or shape.isNull():
+                raise RuntimeError(f"{handle!r} has no usable Shape")
+            leaves.append((obj.Name, shape, obj))
+    parts, seen = [], set()
+    for name, shape, leaf in leaves:
+        if name in seen:
+            continue
+        seen.add(name)
+        source = leaf
+        if leaf is not None and leaf.isDerivedFrom("App::Link") and leaf.LinkedObject is not None:
+            source = leaf.LinkedObject
+        solids = shape.Solids
+        if not solids:
+            raise ValueError(f"{name!r} is not a solid: access needs to know which side is material")
+        for i, solid in enumerate(solids):
+            parts.append({"name": name if len(solids) == 1 else f"{name}#{i + 1}", "leaf": name, "shape": solid,
+                          "whole": shape, "source": source, "object": leaf,
+                          "label": leaf.Label if leaf is not None else name})
+    if not parts:
+        raise ValueError("the target holds no solid part")
+    return parts
+
+
+def _access_pick(parts, ref, what, one=False):
+    """Indexes of the parts ``ref`` names: a part name, a label, a handle or a subassembly."""
+    if not isinstance(ref, str):
+        raise ValueError(f"{what} takes part names or handles; got {ref!r}")
+    obj = _handles.get(ref)
+    got = [i for i, q in enumerate(parts) if ref in (q["name"], q["leaf"])
+           or (obj is not None and obj in (q["object"], q["source"]))]
+    got = got or [i for i, q in enumerate(parts) if q["leaf"].startswith(ref + "/")]
+    if not got:
+        got = [i for i, q in enumerate(parts) if q["label"] == ref]
+        if one and len({parts[i]["leaf"] for i in got}) > 1:
+            raise ValueError(f"{what}: {len(got)} parts are labelled {ref!r}; use a name: "
+                             + ", ".join(parts[i]["name"] for i in got[:12]))
+    if one and obj is not None and len({parts[i]["leaf"] for i in got}) > 1:
+        raise ValueError(f"{what}: {ref!r} is placed {len(got)} times; use a name: "
+                         + ", ".join(parts[i]["name"] for i in got[:12]))
+    if not got:
+        names = [q["name"] for q in parts]
+        raise ValueError(f"{what}: no part {ref!r}. Parts: " + ", ".join(names[:20])
+                         + (f", ... (+{len(names) - 20} more)" if len(names) > 20 else ""))
+    return got
+
+
+def _access_face(parts, ref, what):
+    """(part index, Part.Face in the world) for 'Face7', a face tag, or {part, face}."""
+    if isinstance(ref, dict):
+        if set(ref) != {"part", "face"}:
+            raise ValueError(f"{what}: a face is {{part, face}}; got {sorted(ref)}")
+        got, face = _access_pick(parts, ref["part"], what, one=True), ref["face"]
+    else:
+        if len({q["leaf"] for q in parts}) > 1:
+            raise ValueError(f"{what}: say which part, as {{\"part\": name, \"face\": {ref!r}}}")
+        got, face = range(len(parts)), ref
+    part = parts[got[0]]
+    whole = part["whole"]
+    if isinstance(face, str) and face.startswith("f_"):
+        local = part["source"].Shape
+        index = next((i for i, f in enumerate(local.Faces) if f"f_{_hash_sig(_face_signature(f))}" == face), None)
+        if index is None:
+            raise ValueError(f"{what}: {part['leaf']!r} has no face {face}")
+    elif isinstance(face, str) and re.fullmatch(r"Face\d+", face) and 1 <= int(face[4:]) <= len(whole.Faces):
+        index = int(face[4:]) - 1
+    else:
+        raise ValueError(f"{what}: {part['leaf']!r} has no face {face!r}; it has Face1 to Face{len(whole.Faces)}")
+    world = whole.Faces[index]
+    owner = next((i for i in got if any(f.isSame(world) for f in parts[i]["shape"].Faces)), got[0])
+    return owner, world
+
+
+def _access_flats(solid):
+    """The flat faces of a solid no bigger than a screw could be, for access.hexagons."""
+    if len(solid.Faces) > 600:
+        return []
+    flat = [f for f in solid.Faces if _surface_kind(f) == "planar"]
+    if not 6 <= len(flat) <= 150:
+        return []
+    return [(tuple(_outward_normal(f)), tuple(f.CenterOfMass), [tuple(v.Point) for v in f.Vertexes]) for f in flat]
+
+
+def _access_axis(face, what):
+    """(axis, centre, radius, lo, hi) of a cylindrical face, lo and hi along the axis."""
+    import numpy as np
+    if _surface_kind(face) != "cylindrical":
+        raise ValueError(f"{what}: a {_surface_kind(face)} face; it must be cylindrical")
+    axis = np.array(tuple(face.Surface.Axis))
+    axis /= np.linalg.norm(axis)
+    c = np.array(tuple(face.Surface.Center))
+    along = [np.array(tuple(v)) @ axis for v in face.tessellate(0.1)[0]]
+    return axis, c - (c @ axis) * axis, float(face.Surface.Radius), float(min(along)), float(max(along))
+
+
+def _access_directions(parts, picked, given):
+    """Unit vectors worth trying: the caller's, or the axes and the part's own normals."""
+    import numpy as np
+    if given:
+        return [np.array(tuple(_pull_vector(d))) for d in given]
+    out = [np.array(v, float) for v in ((0, 0, 1), (0, 0, -1), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0))]
+    own = {}
+    for i in picked:
+        for f in parts[i]["shape"].Faces:
+            kind = _surface_kind(f)
+            if kind == "planar":
+                v = np.array(tuple(_outward_normal(f)))
+            elif kind == "cylindrical":
+                v = np.array(tuple(f.Surface.Axis))
+            else:
+                continue
+            key = tuple(np.round(np.abs(v) if v[np.abs(v).argmax()] > 0 else -np.abs(v), 3))
+            own.setdefault(key, [0.0, v / np.linalg.norm(v)])[0] += f.Area
+    for _, v in sorted(own.values(), key=lambda x: -x[0])[:8]:
+        for d in (v, -v):
+            if all(d @ e < 0.9999 for e in out):
+                out.append(d)
+    return out
+
+
+@handler("access_check")
+def _h_access_check(p):
+    """Assembly and service access on an assembly or a part: see the MCP wrapper."""
+    import numpy as np
+
+    from ankusdrive import access
+    parts = _access_parts(p["target"])
+    gone = {i for ref in p.get("ignore") or [] for i in _access_pick(parts, ref, "ignore")}
+    parts = [q for i, q in enumerate(parts) if i not in gone]
+    if not parts:
+        raise ValueError("ignore leaves no part to check")
+    names = [q["name"] for q in parts]
+    asked = {k: p.get(k) for k in ("fasteners", "holes", "remove", "hand_faces")}
+    if asked["fasteners"] is None and not any(asked.values()):
+        asked["fasteners"] = "all"
+    if asked["holes"] and not p.get("screw"):
+        raise ValueError("holes needs `screw`: {kind: " + " | ".join(access.KINDS) + ", size: 'M6', length: 20}. "
+                         "A hole does not say which screw goes in it")
+    if p.get("directions") and not asked["remove"]:
+        raise ValueError("directions is for `remove`; name the part to take out")
+    given = p.get("tools")
+    if given is not None:
+        if not isinstance(given, list) or not all(isinstance(t, dict) for t in given) or not given:
+            raise ValueError("tools is a list of {name?, diameter_mm, length_mm, lever_reach_mm?, lever_width_mm?, "
+                             "lever_height_mm?, swing_deg?}")
+        for t in given:
+            access.custom_tool(t)
+    for q in parts:
+        q["body"] = _access_mesh(q["shape"])
+        q["tris"] = q["body"].pts[q["body"].idx]
+    tris = np.concatenate([q["tris"] for q in parts])
+    owner = np.repeat(np.arange(len(parts)), [len(q["tris"]) for q in parts])
+    span = float(np.linalg.norm(tris.max((0, 1)) - tris.min((0, 1)))) + 1.0
+
+    def around(origin, axis, without=()):
+        keep = ~np.isin(owner, list(without))
+        return access.Around(tris[keep], owner[keep], origin, axis)
+
+    for i, q in enumerate(parts):
+        card = _orderable_of(q["source"]) if q["source"] is not None else {}
+        q["card"] = card if card.get("kind") in ("socket_head_cap_screw", "hex_bolt", "hex_nut") else {}
+        q["hint"] = bool(_SCREW_NAME.search(f"{q['name'].rsplit('/', 1)[-1]} {q['label']}"))
+        q["screw"] = None
+        if card.get("kind") != "washer":
+            flats = _access_flats(q["shape"])
+            q["screw"] = access.read_screw(flats, q["tris"]) if flats else None
+    screws = {i for i, q in enumerate(parts) if q["screw"]}
+    out, warnings, verdicts = {"parts": len(parts)}, [], []
+
+    if asked["fasteners"]:
+        if asked["fasteners"] == "all":
+            chosen, unknown = sorted(screws), [i for i, q in enumerate(parts) if not q["screw"] and q["hint"]
+                                               and "washer" not in q["label"].lower()]
+        else:
+            if not isinstance(asked["fasteners"], list):
+                raise ValueError("fasteners is \"all\" or a list of part names or handles")
+            chosen = sorted({i for ref in asked["fasteners"] for i in _access_pick(parts, ref, "fasteners")})
+            unknown = [i for i in chosen if not parts[i]["screw"]]
+            chosen = [i for i in chosen if parts[i]["screw"]]
+        rows = [_access_fastener(parts, i, around, names, span, given) for i in chosen]
+        verdicts += [r["ok"] for r in rows] + [None] * len(unknown)
+        rows.sort(key=lambda r: (r["ok"] is True, r["ok"] is None))
+        out["fasteners"] = rows[:_ACCESS_SHOWN]
+        if len(rows) > _ACCESS_SHOWN:
+            out["fasteners_not_shown"] = {"count": len(rows) - _ACCESS_SHOWN,
+                                          "ok": sum(r["ok"] is True for r in rows[_ACCESS_SHOWN:])}
+        if unknown:
+            out["unknown"] = [{"part": names[i], "why": "no hexagon found on it, so neither its drive nor its tool is "
+                                                        "known (slotted, cross and Torx drives are not read)"}
+                              for i in unknown[:_ACCESS_SHOWN]]
+        if not rows and not unknown:
+            warnings.append("no screw, bolt or nut found: none of the parts has a hexagon on its own axis. Name them in "
+                            "`fasteners`, or give `holes` and `screw`")
+
+    if asked["holes"]:
+        out["holes"] = []
+        for ref in asked["holes"]:
+            i, face = _access_face(parts, ref, "holes")
+            row = _access_hole(parts, i, face, p["screw"], around, names, span, given)
+            out["holes"].append({"hole": ref, **row})
+            verdicts.append(row["ok"])
+
+    if asked["remove"]:
+        out["remove"] = []
+        for ref in ([asked["remove"]] if isinstance(asked["remove"], str) else asked["remove"]):
+            picked = _access_pick(parts, ref, "remove", one=True)
+            body = parts[picked[0]]["body"] if len(picked) == 1 else access.Body(
+                np.concatenate([parts[i]["body"].pts for i in picked]),
+                np.concatenate([parts[i]["body"].idx + sum(len(parts[k]["body"].pts) for k in picked[:n])
+                                for n, i in enumerate(picked)]))
+            scene = access.Scene({i: q["body"] for i, q in enumerate(parts) if i not in picked})
+            got = access.removal(body, scene, _access_directions(parts, picked, p.get("directions")), names, screws)
+            out["remove"].append({"part": ref, **got})
+            verdicts.append(got["ok"])
+
+    if asked["hand_faces"]:
+        hand = dict(access.HAND)
+        sizes = p.get("hand") or {}
+        if set(sizes) - set(hand) or any(float(v) <= 0 for v in sizes.values()):
+            raise ValueError(f"hand takes positive {sorted(hand)}; got {sizes}")
+        hand.update({k: float(v) for k, v in sizes.items()})
+        out["hand"] = [{"face": ref, **_access_hand(parts, ref, around, names, span, hand)} for ref in asked["hand_faces"]]
+        verdicts += [r["ok"] for r in out["hand"]]
+
+    ok = False if False in verdicts else None if None in verdicts or not verdicts else True
+    basis = ["straight moves only; every part stands where it is modelled and nothing flexes",
+             f"overlaps up to {access.SLACK} mm count as contact"]
+    if asked["fasteners"] or asked["holes"]:
+        basis.append("hex keys ISO 2936; heads ISO 4762, 4014, 4032 where the part names its standard, else as modelled; "
+                     "sockets, ratchets, screwdrivers and wrench heads are typical sizes; no room is kept for the hand on "
+                     "a key, wrench or ratchet")
+    if asked["hand_faces"]:
+        basis.append("hand sizes are typical of a bare adult hand, not a standard")
+    return {"ok": ok, **out, "warnings": warnings, "basis": basis}
+
+
+def _access_fastener(parts, i, around, names, span, given):
+    """One screw, bolt or nut that is modelled: insertion and tools."""
+    from ankusdrive import access
+    q, s = parts[i], dict(parts[i]["screw"])
+    row = {"part": q["name"], "kind": s["kind"], "size": s["size"]}
+    if q["label"] != q["name"].rsplit("/", 1)[-1]:
+        row["label"] = q["label"]
+    drive, depth, basis = s["drive_mm"], s["depth"], "measured"
+    if q["card"]:
+        d = int(re.sub(r"\D.*", "", str(q["card"]["size"]).lstrip("Mm")) or 0)
+        kind = q["card"]["kind"]
+        table = {"socket_head_cap_screw": access.ISO_4762, "hex_bolt": access.ISO_4014, "hex_nut": access.ISO_4032}[kind]
+        if d in table:
+            drive = table[d][2] if kind == "socket_head_cap_screw" else table[d][1]
+            depth = table[d][3] if kind == "socket_head_cap_screw" else 0.0
+            row.update(kind=kind, size=f"M{d}")
+            basis = {"socket_head_cap_screw": "ISO 4762", "hex_bolt": "ISO 4014", "hex_nut": "ISO 4032"}[kind]
+    if basis == "measured":
+        # A socket is modelled a shade over its key, a head a shade under its wrench.
+        sizes = access.ISO_2936 if s["drive"] == "hex socket" else {v[-1] for v in access.ISO_4014.values()} | {15, 17, 19, 22, 27}
+        near = min(sizes, key=lambda x: abs(x - drive))
+        drive = near if abs(near - drive) <= 0.045 * near else drive
+    row["drive"] = {"type": s["drive"], "mm": drive, "basis": basis}
+
+    def on(axis, z):
+        return s["centre"] + z * axis
+
+    ends = [(s["axis"], s["top"], s["bearing"])]
+    if s["kind"] == "hex_nut":
+        ends.append((-s["axis"], -s["bearing"], -s["top"]))
+    best = None
+    for axis, top, bearing in ends:
+        tall, r = top - bearing, dict(row, axis=access._at(axis), head_at_mm=access._at(on(axis, top)))
+        seat = around(on(axis, bearing), axis, (i,))
+        screw = {"head_r": s["head_r"], "head_h": tall, "length": bearing - s["tip"], "shank_r": s["shank_r"],
+                 "cone": s.get("cone")}
+        if s["kind"] == "hex_nut":
+            bore = max(s["shank_r"], 0.3 * drive) + 2 * access.SLACK
+            stud = max(0.0, seat.top_of(bore) - tall)
+            screw.update(bore=bore, length=tall + stud, cone=False)
+        r["insert"] = access.check_insert(seat, screw, names, span)
+        head = around(on(axis, top), axis, (i,))
+        if s["drive"] == "hex socket":
+            tools = access.hex_key_tools(drive, depth)
+        else:
+            tools = access.hex_head_tools(drive, tall if s["kind"] == "hex_nut" else s["hex"][1] - s["hex"][0])
+        _access_tools(r, head, tools, given, depth, names, span)
+        if best is None or (r["ok"] is True and best["ok"] is not True) or (
+                not best["insert"]["ok"] and r["insert"]["ok"]):
+            best = r
+    return best
+
+
+def _access_tools(row, head, tools, given, depth, names, span):
+    from ankusdrive import access
+    if given:
+        tools = [access.custom_tool(t, depth) for t in given]
+    if not tools:
+        row.update(ok=False if not row["insert"]["ok"] else None, tools=None,
+                   why=f"no catalogue tool for a {row['drive']['mm']:g} mm {row['drive']['type']}; describe yours in `tools`")
+        return
+    got = [access.check_tool(head, t, names, span) for t in tools]
+    fits = sorted((g for g in got if g["ok"]), key=lambda g: g["needs_height_mm"])
+    row["smallest_tool"] = fits[0]["tool"] if fits else None
+    row["tools_that_fit"] = [{k: v for k, v in g.items() if k != "ok"} for g in fits]
+    row["tools_that_do_not"] = [{k: v for k, v in g.items() if k != "ok"} for g in got if not g["ok"]]
+    row["ok"] = bool(fits) and row["insert"]["ok"]
+
+
+def _access_hole(parts, i, face, spec, around, names, span, given):
+    """A bare hole and the screw it is meant for, tried from both ends."""
+    from ankusdrive import access
+    if not isinstance(spec, dict) or not {"kind", "size", "length"} <= set(spec) or len(spec) > 3:
+        raise ValueError("screw is {kind, size, length}, e.g. {\"kind\": \"hex_bolt\", \"size\": \"M6\", \"length\": 20}")
+    size = re.fullmatch(r"[Mm](\d+)", str(spec["size"]).strip())
+    if spec["kind"] not in access.KINDS or not size:
+        raise ValueError(f"screw kind must be one of {list(access.KINDS)} and size like 'M6'; got {spec}")
+    d, length, cap = int(size[1]), float(spec["length"]), spec["kind"] == "socket_head_cap_screw"
+    table = access.ISO_4762 if cap else access.ISO_4014
+    if d not in table or length <= 0:
+        raise ValueError(f"no {spec['size']} in the table for {spec['kind']}: have " + ", ".join(f"M{k}" for k in table))
+    axis, centre, radius, lo, hi = _access_axis(face, "holes")
+    if not _cyl_is_hole(face, face.Surface):
+        raise ValueError("holes: that face is the outside of a shaft or boss, not a hole")
+    if cap:
+        dk, tall, drive, depth = table[d]
+        head_r, tools = dk / 2.0, access.hex_key_tools(drive, depth)
+    else:
+        (tall, drive), depth = table[d], 0.0
+        head_r, tools = drive / 3 ** 0.5, access.hex_head_tools(drive, tall)
+    best = None
+    for a, seat in ((axis, hi), (-axis, -lo)):
+        row = {"hole_dia_mm": round(2 * radius, 3), "axis": access._at(a), "seat_at_mm": access._at(centre + seat * a),
+               "drive": {"type": "hex socket" if cap else "external hex", "mm": drive,
+                         "basis": "ISO 4762" if cap else "ISO 4014"}}
+        row["insert"] = access.check_insert(around(centre + seat * a, a), {
+            "head_r": head_r, "head_h": tall, "length": length, "shank_r": d / 2.0}, names, span)
+        _access_tools(row, around(centre + (seat + tall) * a, a), tools, given, depth, names, span)
+        if best is None or (row["ok"] and not best["ok"]) or (
+                bool(row["ok"]) == bool(best["ok"]) and row["insert"]["ok"] and not best["insert"]["ok"]):
+            best = row
+    return best
+
+
+def _access_hand(parts, ref, around, names, span, hand):
+    """Room for a hand at a flat face (to press or pull) or round a cylindrical one (to grasp)."""
+    import numpy as np
+
+    from ankusdrive import access
+    i, face = _access_face(parts, ref, "hand_faces")
+    if _surface_kind(face) == "planar":
+        axis, c = np.array(tuple(_outward_normal(face))), np.array(tuple(face.CenterOfMass))
+        r = max(float(np.linalg.norm(np.array(tuple(v)) - c)) for v in face.tessellate(0.1)[0])
+        return access.check_hand(around(c, axis), r, 0.0, names, hand, span)
+    axis, c, r, lo, hi = _access_axis(face, "hand_faces")
+    if _cyl_is_hole(face, face.Surface):
+        raise ValueError("hand_faces: that face is a hole; name the outside of the thing to be held, or a flat face")
+    tries = [access.check_hand(around(c + z * a, a), r, hi - lo, names, hand, span, r + access.SLACK)
+             for a, z in ((axis, hi), (-axis, -lo))]
+    return max(tries, key=lambda t: (t["ok"], -len(t.get("blocked_by", ()))))
+
+
 @handler("moldability_check")
 def _h_moldability_check(p):
     """Geometry-aware moldability DFx screen — resolves the `model` handle's
