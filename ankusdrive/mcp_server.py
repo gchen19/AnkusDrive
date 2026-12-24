@@ -4249,23 +4249,21 @@ def impact_dynamics_submit(
     corner drop. Material from `material` or `youngs_mpa` + `poisson` + `density_kg_m3`.
     `yield_mpa` arms the stress check, `deceleration_limit_g` the fragility check.
 
-    `method`: 'auto' (default) solves an elastic part with the built-in implicit solver, seconds
-    to a minute, and follows it until it leaves the floor. `plastic=True` (+ `tangent_mpa`) lets
-    it yield, in CalculiX; so does 'implicit' (large bending) or 'explicit' (stress waves under
-    100 us), and expect many minutes. `duration_s`, `char_length_mm` (mesh) and `gravity` apply
-    to all; `gap_mm`, `contact_stiffness_mpa_mm`, `time_step_s`, `max_time_step_s`, `samples`
-    and `contact` ('face' | 'node') tune the CalculiX deck and select it.
+    `method`: 'auto' solves an elastic part with the built-in solver, seconds to a minute, until it
+    leaves the floor. CalculiX takes many minutes: `plastic=True` (+ `tangent_mpa`) to let it
+    yield, 'implicit' for large bending, 'explicit' for stress waves under 100 us. `gap_mm`,
+    `contact_stiffness_mpa_mm`, `time_step_s`, `max_time_step_s`, `samples` and `contact`
+    ('face' | 'node') tune its deck and select it. `char_length_mm`: mesh.
 
-    Matches Hertz for a ball (force 10 %, contact time 10 %) and the St-Venant bar. Peak force
-    at first touch and stress at the strike point depend on the mesh, so `peak_g` is filtered
-    over 5 % of the contact and `peak_von_mises_off_contact_mpa` is given beside the overall
-    peak. No friction, no breaking.
+    Within 10 % of Hertz and the St-Venant bar. Peak force at first touch and stress at the
+    strike point depend on the mesh, so `peak_g` is filtered over 5 % of the contact; see also
+    `peak_von_mises_off_contact_mpa`. No friction, no breaking.
 
-    Returns {job_id, status}; job_result: {ok, method, nodes, peak_force_n, peak_g, impulse_n_s, contact_duration_s (of the main strike), strikes, separated,
+    Returns {job_id, status}; job_result: {ok, method, nodes, peak_force_n, peak_g, impulse_n_s,
+    contact_duration_s (main strike), strikes, separated,
     arrested, restitution, spin_rad_s, second_hit_expected, energy_end_ratio,
     peak_von_mises_mpa, peak_stress_location_mm, bar_stress_mpa, force_history,
-    gate: {pass, score, band_pct, checks, utilisation, warnings}}. A run that ends before the
-    fall is stopped, or that gains energy, fails its gate."""
+    gate: {pass, score, band_pct, checks, utilisation, warnings}}."""
     params: dict = {"body": body, "direction": direction, "method": method,
                     "plastic": plastic, "gravity": gravity}
     for k, v in (("contact", contact),
