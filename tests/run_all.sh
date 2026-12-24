@@ -257,6 +257,10 @@ echo "== A/B panel — fair arms, honest grader (free; SKIPs without pyyaml / ca
 python3 tests/test_ab_panel.py
 
 echo
+echo "== Solver panel and benchmark: honest marking (free) =="
+python3 tests/test_solver_panel.py
+
+echo
 echo "== Scenario panel — harder parts on the real tool surface, replayed (free, review item 9) =="
 # Each scenario's correct build, replayed through the paid run's agent loop and the
 # real server, must PASS its geometry checker and a wrong build must FAIL it. No

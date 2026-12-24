@@ -148,6 +148,7 @@ Test-Module 'MCP tool suite driving the worker (#288)' 'test_mcp.py'
 Test-Module 'Reviewer scenarios (#368)' 'test_reviewer_scenarios.py'
 # The with/without-AnkusDrive panel: arms, prompts, cap, statistics; grader self-test needs cadquery.
 Test-Module 'A/B panel - fair arms, honest grader (free)' 'test_ab_panel.py'
+Test-Module 'Solver panel and benchmark marking' 'test_solver_panel.py'
 # Review item 9's scenario panel, free tier: each correct build replayed through the
 # paid run's agent loop must pass its geometry checker, each wrong one must fail.
 $savedRel = $env:RUN_RELIABILITY
