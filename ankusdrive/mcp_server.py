@@ -12,7 +12,8 @@ See that module for the two behaviors it reconciles (crash text, field names).
 **Concurrency (issue #167).** On mcp 2.x, ``MCPServer`` runs every sync tool in
 an anyio worker thread, so a client can have several tool calls executing at
 once. (mcp 1.x's FastMCP calls a sync tool directly on the event-loop thread,
-so there calls run one at a time; the safeguards below cost nothing there.)
+so there calls run one at a time, except the two that wait for a job, which
+``_mcp_compat.run_in_threads`` moves off it; the safeguards below cost nothing there.)
 The per-call ``workspace`` pin is a contextvar set in ``_pin_call_workspace``'s
 async wrapper; ``anyio.to_thread.run_sync`` copies the context into the worker
 thread, so the pin reaches the tool body. Two safeguards keep concurrent calls
@@ -39,6 +40,7 @@ import base64
 import contextvars
 import functools
 import inspect
+import math
 import os
 import threading
 import time
@@ -48,6 +50,7 @@ from pydantic import Field
 
 from .client import Worker, WorkerDied, WorkerError, WorkerLost
 from ._mcp_compat import Server as _Server, ToolError as _ToolError, as_tool_error as _as_tool_error
+from ._mcp_compat import run_in_threads as _run_in_threads
 from . import tool_errors as _tool_errors
 from . import render as _render
 from . import fcstd_provenance as _fcstd_prov
@@ -6177,12 +6180,14 @@ def async_demo_submit(duration_s: float = 0.5, value: float = 1.0) -> dict:
 # An agent has no clock: told "running", it asks again at once, and one solve cost it 40 to
 # 60 turns. So a poll waits. Under a minute, because some clients drop a call after 60 s.
 _JOB_WAIT_S = 45.0
-_JOB_WAIT_MAX_S = 110.0
+_JOB_WAIT_MAX_S = 55.0
 
 
 def _wait_for_job(ask, wait_s):
     """Ask for a job until it has ended or `wait_s` is up. Every ask also runs what the job
     has queued for the worker's main thread; other calls get their turn in between."""
+    if not math.isfinite(wait_s):
+        raise ValueError(f"wait_s must be a number of seconds, not {wait_s}")
     end = time.monotonic() + min(max(float(wait_s), 0.0), _JOB_WAIT_MAX_S)
     while True:
         r = ask()
@@ -6195,7 +6200,7 @@ def _wait_for_job(ask, wait_s):
 @mcp.tool()
 def job_status(job_id: str, wait_s: float = _JOB_WAIT_S) -> dict:
     """Wait for a *_submit job. Returns, without its result, {job_id, kind, status: 'running'|'done'|
-    'failed', elapsed_s, meta, error?} at its end or after wait_s (at most 110; 0 = now).
+    'failed', elapsed_s, meta, error?} at its end or after wait_s (at most 55; 0 = now).
     Other calls work meanwhile."""
     return _wait_for_job(lambda: _call("job_status", job_id=job_id), wait_s)
 
@@ -7167,6 +7172,7 @@ JOURNAL = _journal.apply(mcp, workspace_of=_active_workspace,
 from ankusdrive import image_results as _image_results  # noqa: E402
 
 IMAGE_RESULTS = _image_results.apply(mcp)
+_run_in_threads(mcp._tool_manager, ("job_status", "job_result"))
 _pin_call_workspace(mcp._tool_manager)
 
 

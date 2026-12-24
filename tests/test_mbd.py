@@ -235,6 +235,14 @@ def test_the_host_runner_returns_the_same_numbers():
     assert out["drives"] == here["drives"] and out["engine"] == here["engine"], out["drives"]
 
 
+def test_a_result_that_is_not_finite_reads_the_same_in_either_interpreter():
+    """JSON has no NaN: the host route used to turn such a result into an error."""
+    from ankusdrive import wheel_runner
+    bad = []
+    out = wheel_runner._finite({"a": [1.0, math.nan], "b": {"c": -math.inf}, "d": 2, "e": "x"}, "", bad)
+    assert out == {"a": [1.0, None], "b": {"c": None}, "d": 2, "e": "x"} and bad == ["a[1]", "b.c"], (out, bad)
+
+
 def test_a_tumbling_body_keeps_its_energy_and_attitude():
     """Spun near its middle axis a free box flips over: Euler's equations, integrated here."""
     from scipy.integrate import solve_ivp

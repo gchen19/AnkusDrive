@@ -22,6 +22,9 @@ that do matter are handled here, once:
     that message is what tells the agent what to fix, so
     :func:`as_tool_error` turns a 2.x crash back into a ``ToolError`` with the
     1.x text.
+  * **Threads.** mcp 2.x runs a sync tool in a worker thread. mcp 1.x runs it on the
+    event loop, where a tool that waits stops every other call, so
+    :func:`run_in_threads` gives the tools that wait a thread there too.
 
 Client-side code is not handled here, because importing this module imports the
 SDK's server half: mcp 2.x result models use snake_case attributes
@@ -47,7 +50,28 @@ except ModuleNotFoundError:                  # mcp 1.10 .. 1.x
     UnexpectedToolError = None
     MAJOR = 1
 
-__all__ = ["MAJOR", "Server", "ToolError", "as_tool_error"]
+__all__ = ["MAJOR", "Server", "ToolError", "as_tool_error", "run_in_threads"]
+
+
+def run_in_threads(manager, names) -> None:
+    """On mcp 1.x, run these registered tools off the event loop. Apply after every wrapper
+    that expects a sync ``fn``. A tool a toolset left out is skipped."""
+    if MAJOR != 1:
+        return
+    import functools
+
+    import anyio
+
+    def threaded(fn):
+        @functools.wraps(fn)
+        async def run(**kwargs):
+            return await anyio.to_thread.run_sync(functools.partial(fn, **kwargs))
+        return run
+
+    for name in names:
+        tool = manager._tools.get(name)
+        if tool is not None and not tool.is_async:
+            tool.fn, tool.is_async = threaded(tool.fn), True
 
 
 def as_tool_error(exc: BaseException) -> BaseException:

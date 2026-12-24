@@ -9,6 +9,7 @@ from ``ankusdrive``. TARGETS is the whole list of what it will run.
 """
 import importlib
 import json
+import math
 import sys
 
 HEAD, TAIL = "@@JSON@@", "@@END@@"
@@ -20,11 +21,30 @@ TARGETS = frozenset((
 ))
 
 
+def _finite(value, at, bad):
+    """`value` with every NaN and infinity as None, and where they were in `bad`: JSON has neither."""
+    if isinstance(value, dict):
+        return {k: _finite(v, f"{at}.{k}" if at else str(k), bad) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite(v, f"{at}[{i}]", bad) for i, v in enumerate(value)]
+    if isinstance(value, float) and not math.isfinite(value):
+        bad.append(at)
+        return None
+    return value
+
+
 def call(target, kwargs):
+    """The function's result, the same in either interpreter."""
     if target not in TARGETS:
         raise ValueError(f"{target!r} is not a wheel target")
     module, _, function = target.partition(":")
-    return getattr(importlib.import_module("ankusdrive_analysis." + module), function)(**kwargs)
+    bad = []
+    out = _finite(getattr(importlib.import_module("ankusdrive_analysis." + module), function)(**kwargs), "", bad)
+    if bad and isinstance(out, dict):
+        more = f" and {len(bad) - 5} more" if len(bad) > 5 else ""
+        out["warnings"] = [*(out.get("warnings") or []),
+                           f"not a finite number, given as null: {', '.join(bad[:5])}{more}"]
+    return out
 
 
 def main():

@@ -15554,6 +15554,9 @@ def _h_random_vibration(p):
         raise RuntimeError("no modal results on the analysis: run fem_modal + fem_run first")
     if not run["supports"]:
         raise RuntimeError("the part has no supports, so there is nothing to shake it by")
+    if not run.get("mass_t"):
+        raise RuntimeError("the modal run weighed no solid elements, and the share of the mass each mode "
+                           "moves needs that mass: mesh the part as a solid, then fem_modal + fem_run")
     if any(m["frequency_hz"] == 0.0 for m in run["modes"]):
         raise RuntimeError("a mode has a negative eigenvalue: the loads on the part buckle it")
     import numpy as np
@@ -22064,7 +22067,7 @@ def _h_solve_deck_submit(p):
                 rc, log = _run_foam(case_dir, steps, bashrc, timeout=timeout, untrusted=True)
             elif solver == "su2":
                 _cases.snapshot(case_dir)
-                rc, log = solvers.run_argvs(case_dir, [[info["path"], deck]])
+                rc, log = solvers.run_argvs(case_dir, [[info["path"], deck]], timeout=timeout)
             else:
                 argvs = [[info["path"], "-i", os.path.splitext(deck)[0]]] if solver == "calculix" else \
                     [a for a in (grid, [info["path"], deck]) if a]

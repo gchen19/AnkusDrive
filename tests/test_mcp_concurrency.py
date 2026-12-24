@@ -24,6 +24,8 @@ Three tiers, each skipping (and saying so) when its prerequisite is missing:
   fake one:
     - server_fake_test_timeout_respawns_a_fresh_worker : after a timed-out call the
       next call in that workspace gets a fresh worker and its own reply.
+    - server_fake_test_a_waiting_poll_leaves_the_server_free : another call answers while
+      job_status waits, on both SDK lines.
     - server_fake_test_reaper_spares_a_busy_workspace : a call longer than the idle
       limit is not reaped mid-call when another workspace spawns.
 
@@ -367,6 +369,43 @@ def server_fake_test_timeout_respawns_a_fresh_worker():
         assert e[0]["outcome"] == "unknown" and e[0]["worker_pid"] == old.proc.pid, e[0]
         assert e[-1]["tool"] == "ping" and e[-1]["ok"] is True, e[-1]
         assert e[-1]["worker_pid"] == srv._workers[name].proc.pid != old.proc.pid
+
+
+def server_fake_test_a_waiting_poll_leaves_the_server_free():
+    """Through the tool manager, as a client calls: while one poll waits another call answers,
+    on either SDK line. mcp 1.x runs a tool on the event loop, where the wait stopped both."""
+    real, asked = srv._call, []
+
+    def fake(method, **params):
+        asked.append(method)
+        return {"status": "running"} if method.startswith("job_") else "pong"
+
+    async def both(tool):
+        call = srv.mcp._tool_manager.call_tool
+        waiting = asyncio.create_task(call(tool, {"job_id": "job_1", "wait_s": 1.5}))
+        await asyncio.sleep(0.3)
+        t = time.monotonic()
+        await call("ping", {})
+        took, still = time.monotonic() - t, not waiting.done()
+        await waiting
+        return took, still
+
+    srv._call = fake
+    try:
+        for tool in ("job_status", "job_result"):
+            took, still = asyncio.run(both(tool))
+            assert still and took < 0.8, (tool, took, still)
+        for bad in (float("nan"), float("inf")):
+            try:
+                srv.job_status("job_1", wait_s=bad)
+            except ValueError as e:
+                assert "wait_s" in str(e), e
+            else:
+                raise AssertionError(f"wait_s={bad} was taken")
+        assert srv._JOB_WAIT_S <= srv._JOB_WAIT_MAX_S < 60, "some clients drop a call after 60 s"
+    finally:
+        srv._call = real
+        journal.clear()
 
 
 def server_fake_test_reaper_spares_a_busy_workspace():

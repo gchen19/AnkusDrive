@@ -17,6 +17,7 @@ Two tiers, both runnable on the no-FreeCAD lane:
 Run:  python3 tests/test_su2_native.py
 """
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -52,6 +53,19 @@ def test_run_argvs_stops_at_first_failure():
         ])
         assert rc == 3, (rc, tail)
         assert "ran" in tail and "never-reached" not in tail, tail
+
+
+def test_run_argvs_stops_at_the_timeout():
+    """The time is for the whole sequence, not for each app."""
+    nap = [PY, "-c", "import time; time.sleep(1.2)"]
+    with tempfile.TemporaryDirectory() as d:
+        t = time.monotonic()
+        try:
+            solvers.run_argvs(d, [nap, nap, nap], timeout=2.0)
+        except subprocess.TimeoutExpired:
+            assert time.monotonic() - t < 3.4, time.monotonic() - t
+        else:
+            raise AssertionError("ran past its timeout")
 
 
 def test_run_argvs_runs_in_case_dir():

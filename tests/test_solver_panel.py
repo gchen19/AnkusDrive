@@ -40,8 +40,9 @@ def test_bench_cases_are_complete():
             if c["want"] != "refuse":
                 assert c["want"], c["id"]
                 for value, tol in c["want"].values():
-                    width = float(tol.rstrip("% ")) if isinstance(tol, str) else tol / (abs(value) or 1) * 100
-                    assert 0 < width or value == 0 or tol >= 0, c["id"]
+                    width = float(tol.rstrip("% ")) if isinstance(tol, str) else tol
+                    # a count or a yes/no is wanted exactly; a measured number needs a band
+                    assert width > 0 or (width == 0 and isinstance(value, (int, bool))), (c["id"], value, tol)
     print(f"    {n} cases")
 
 

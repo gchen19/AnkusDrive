@@ -75,7 +75,7 @@ refusals changed; read the "Changed" list before upgrading.
   that holds nothing. A moment on a `force` was dropped.
 - A part its supports do not hold fully solves with a warning: its displacement is drift.
 - `job_status` and `job_result` wait for the job, up to `wait_s` (45 s unless told
-  otherwise; 0 answers at once). An agent used to spend 40 to 60 calls on one solve.
+  otherwise, 55 at most; 0 answers at once). An agent used to spend 40 to 60 calls on one solve.
 - A CalculiX deck with several materials is written in seconds. FreeCAD took 100 s for
   60,000 nodes, and past 120 s the client gave up and the open document was lost.
 - `fem_mesh` called again replaces the mesh and keeps its refinements. It used to add a

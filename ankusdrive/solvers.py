@@ -2825,7 +2825,7 @@ def openinjmoldsim_bashrc() -> str | None:
     return None
 
 
-def run_argvs(case_dir: str, argv_list) -> tuple:
+def run_argvs(case_dir: str, argv_list, timeout: float | None = None) -> tuple:
     """Run a sequence of solver argv lists directly in ``case_dir`` — no shell.
 
     The native counterpart of the worker's bash-based OpenFOAM chain, for solvers
@@ -2834,12 +2834,15 @@ def run_argvs(case_dir: str, argv_list) -> tuple:
     survive untouched and neither ``bash`` nor WSL is required. Apps run
     left-to-right, stopping at the first failure. Returns
     ``(returncode, combined_output_tail)`` — the same contract as the worker's
-    ``_run_foam``."""
+    ``_run_foam``. ``timeout`` seconds cover the whole sequence; past them the running app
+    is killed and ``subprocess.TimeoutExpired`` raised."""
     import subprocess
+    import time
     out, rc = "", 0
+    end = None if timeout is None else time.monotonic() + timeout
     for argv in argv_list:
-        proc = subprocess.run([str(a) for a in argv], cwd=case_dir,
-                              capture_output=True, text=True)
+        proc = subprocess.run([str(a) for a in argv], cwd=case_dir, capture_output=True, text=True,
+                              timeout=None if end is None else max(0.0, end - time.monotonic()))
         out += (proc.stdout or "") + (proc.stderr or "")
         rc = proc.returncode
         if rc != 0:

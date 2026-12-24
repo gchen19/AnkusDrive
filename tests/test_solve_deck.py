@@ -2,6 +2,7 @@
 
 Each solver's leg SKIPs where that solver is not installed.
 """
+import os
 import sys
 import tempfile
 import time
@@ -202,6 +203,28 @@ def refused(w, why, **p):
         assert why in str(e), e
     else:
         assert "install" in r, r
+
+
+def test_su2_stops_at_the_timeout():
+    """A stand-in for a run that never converges, so this needs no SU2."""
+    if sys.platform == "win32":
+        print("SKIP su2 timeout: the stand-in is a shell script")
+        return
+    with tempfile.TemporaryDirectory() as d:
+        fake = Path(d, "SU2_CFD")
+        fake.write_text("#!/bin/sh\nexec sleep 30\n", encoding="utf-8")
+        fake.chmod(0o755)
+        Path(d, "flow.cfg").write_text("ITER= 1000000\n", encoding="utf-8")
+        saved = os.environ.get("ANKUSDRIVE_SU2_PATH")
+        os.environ["ANKUSDRIVE_SU2_PATH"] = str(fake)
+        try:
+            with Worker() as w:
+                r = solve(w, solver="su2", case_dir=d, timeout_s=1.5)
+        finally:
+            os.environ.pop("ANKUSDRIVE_SU2_PATH")
+            if saved is not None:
+                os.environ["ANKUSDRIVE_SU2_PATH"] = saved
+        assert r["ok"] is False and r["wall_s"] < 10 and "timeout_s=1.5" in r["stdout_tail"], r
 
 
 def test_refusals():
