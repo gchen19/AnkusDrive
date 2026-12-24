@@ -133,7 +133,7 @@ FreeCAD. There is no GNU-coreutils dependency (`timeout` is not used).
 Linux (Windows has [`install-solvers.ps1`](../scripts/install-solvers.ps1)):
 
 ```bash
-scripts/install-solvers.sh                    # pip-wheel extras (mbd, topology, optics, fluids)
+scripts/install-solvers.sh                    # pip-wheel extras (mbd, mbd_flex, topology, optics, fluids)
 scripts/install-solvers.sh su2 prusaslicer    # native binaries, auto-discovered — no env vars
 scripts/install-solvers.sh --list             # what resolves right now (≈ ankusdrive doctor)
 ```

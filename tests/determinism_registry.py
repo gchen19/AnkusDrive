@@ -83,6 +83,7 @@ BOUNDED_TOOLS = {
     "cht_graetz_submit", "dem_flow_submit", "dem_pack_submit", "body_conduction_submit",
     "em_fullwave_submit", "em_induction_heating_submit", "em_induction_submit",
     "fsi_pressure_plate_submit", "harmonic_response_submit", "impact_dynamics_submit", "mechanism_simulate_submit",
+    "mechanism_flex_submit",
     "molding_fill_submit", "molding_warpage_submit", "render_photoreal_submit",
     "slice_gcode_submit", "solve_deck_submit", "thermal_radiation_submit", "thermal_transient_submit",
     "topology_optimize_submit",

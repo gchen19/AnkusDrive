@@ -104,6 +104,7 @@ FAMILIES: dict = {
         em_fullwave_submit cfd_internal_flow_submit cfd_external_flow_submit
         cfd_mesh_independence_submit solve_deck_submit fsi_pressure_plate_submit molding_fill_submit
         molding_warpage_submit impact_dynamics_submit dem_pack_submit dem_flow_submit mechanism_simulate_submit
+        mechanism_flex_submit
         topology_optimize_submit topology_to_solid optics_solid_trace study_submit
         optimize_submit slice_gcode_submit async_demo_submit
         fem_cantilever_demo
@@ -160,7 +161,7 @@ _START = {
     "manufacturing": "Manufacturability of a part: moldability_check (draft, undercuts, walls), cnc_machinability_check, "
                      "dfm_check, dfa_check. Room for tools, screws, part removal and hands: access_check. Fits: "
                      "tolerance_stackup.",
-    "simulation": "Mechanisms with real inertias, joints, springs, contact: mechanism_simulate_submit. Flow: "
+    "simulation": "Mechanisms: mechanism_simulate_submit, mechanism_flex_submit (links bend). Flow: "
                   "cfd_internal_flow_submit, cfd_external_flow_submit. Transient heat: thermal_transient_submit. Drop: "
                   "impact_dynamics_submit. No tool for the problem: solve_deck_submit runs a CalculiX, Elmer, OpenFOAM or "
                   "SU2 deck you write.",

@@ -43,6 +43,10 @@ refusals changed; read the "Changed" list before upgrading.
   inertias, springs, stops, friction, time-varying and saturating drives, gears, contact
   between links, joint and pin reactions. Its gates check loop closure, energy and the
   time step.
+- `mechanism_flex_submit`: mechanisms with links that bend, on Exudyn (the `mbd_flex` extra).
+  Takes the links and joints of `mechanism_simulate_submit`. Returns stress, tip deflection,
+  ringing after a move, how far the motion strays from the rigid one, natural
+  frequencies, and how near a link comes to buckling.
 - `impact_dynamics_submit` solves an elastic drop itself, in seconds rather than
   minutes, and follows the part until it leaves the floor.
 - `solve_deck_submit` runs a CalculiX, Elmer or OpenFOAM deck the caller wrote. It starts
@@ -108,6 +112,8 @@ refusals changed; read the "Changed" list before upgrading.
 - **CalculiX's threads.** Its multi-threaded equation solver gave a wrong stress field in 9 of
   700 identical runs, with exit code 0. It now runs on one thread. Set
   `CCX_NPROC_EQUATION_SOLVER` if your build uses another solver.
+- **Mechanisms.** The bending moment of a joint on a part that also carries a loop closure
+  was wrong: 5.9 N·m for 2.4 on a slider-crank's guide.
 - **CFD.** Internal pressure drop was twice the mean pressure instead of the difference
   between the openings; an elbow could be meshed outside the pipe; a laminar solve at a
   turbulent Reynolds number was trusted.

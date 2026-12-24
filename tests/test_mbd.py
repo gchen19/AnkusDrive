@@ -80,6 +80,28 @@ def test_slider_crank_torque_is_the_exact_inverse_dynamics():
     assert abs((piston["max_mm"] - piston["min_mm"]) - 2000 * R) < 0.05, piston     # stroke = 2R
 
 
+def test_guide_moment_beside_a_loop_closure():
+    """The bending moment on the piston's guide, from Newton's laws for the rod: the closing pin's force
+    was once taken to act at the wrong point, and gave 2.4 times this."""
+    w, worst = 2 * math.pi * 10, 0.0
+    for k in range(720):
+        t = 2 * math.pi * k / 720
+
+        def at(q):
+            ax, az = R * math.cos(q), R * math.sin(q)
+            x = ax + math.sqrt(L * L - az * az)
+            return ax, az, x, (ax + x) / 2, az / 2, math.atan2(-az, x - ax)
+        h = 1e-4
+        ax, az, x, cx, cz, _ = p = at(t)
+        acc = [(a - 2 * b + c) / h ** 2 * w * w for a, b, c in zip(at(t + h), p, at(t - h))]
+        fx = -MP * acc[2]                                              # on the rod, at the piston's pin
+        turn = MR * L * L / 12 * acc[5] + (cx - ax) * MR * (acc[4] + G) - (cz - az) * MR * acc[3]
+        fz = (turn - az * fx) / (x - ax)                               # moments about the crank pin
+        worst = max(worst, abs((MP * G + fz) * (x - R - L)))
+    got = _mm().run(slider_crank(w), 0.2, samples=1)["joints"][2]["peak_bending_moment_nm"]
+    assert abs(got - worst) < 0.005 * worst, (got, worst)
+
+
 def test_a_loop_that_cannot_close_is_refused():
     spec = slider_crank(1.0)
     spec["links"][2]["joint_axis"] = [0, 0, 1]

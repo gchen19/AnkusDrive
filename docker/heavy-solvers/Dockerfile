@@ -281,7 +281,7 @@ ENV VIRTUAL_ENV=/opt/venv PATH=/opt/venv/bin:$PATH PIP_NO_CACHE_DIR=1
 RUN python3 -m venv /opt/venv \
  && pip install -q --upgrade pip \
  && pip install -q /src/ankusdrive/packages/ankusdrive-analysis \
-      "/src/ankusdrive[mbd,topology,optics,fluids,optics_gpl]" "ruff==0.15.15" build \
+      "/src/ankusdrive[mbd,mbd_flex,topology,optics,fluids,optics_gpl]" "ruff==0.15.15" build \
       "setuptools>=84.1.0" \
  && pip check
 

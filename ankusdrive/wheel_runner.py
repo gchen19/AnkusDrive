@@ -15,7 +15,7 @@ import sys
 HEAD, TAIL = "@@JSON@@", "@@END@@"
 TARGETS = frozenset((
     "fluids:fluid_props",
-    "mbd_mujoco:run",
+    "mbd_exudyn:run", "mbd_mujoco:run",
     "optics_design:analyze", "optics_design:optimize", "optics_design:rayoptics_flat_trace",
     "optics_design:glass_index",
 ))

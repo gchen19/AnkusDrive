@@ -6080,7 +6080,8 @@ def mechanism_simulate_submit(
     """Simulate how a mechanism MOVES and what loads that puts on it: motor torque or force,
     bearing and pin reactions, speeds, range, and what touches what when. Rigid bodies in
     MuJoCo, from boxes or CAD parts. Asynchronous. Needs the `mbd` extra. For geometry alone
-    (Grashof, stroke, DOF) mechanism_kinematics is exact and instant.
+    (Grashof, stroke, DOF) mechanism_kinematics is exact and instant. For links that bend,
+    mechanism_flex_submit takes the same input.
 
     `links` is a tree; close loops with `loop_closures`. Each link:
     {name, handle OR box_mm + com_mm (default the joint), mass_g | density_g_cm3 | material,
@@ -6134,6 +6135,70 @@ def mechanism_simulate_submit(
         if v is not None:
             params[k] = v
     return _call("mechanism_simulate_submit", **params)
+
+
+@mcp.tool()
+def mechanism_flex_submit(
+    links: list,
+    drivers: list | None = None,
+    duration_s: float = 1.0,
+    settle_s: float = 0.0,
+    damping_ratio: float = 0.01,
+    gravity: list | None = None,
+    loop_closures: list | None = None,
+    gears: list | None = None,
+    springs: list | None = None,
+    loads: list | None = None,
+    coordinates: str | None = None,
+    dt_s: float | None = None,
+    samples: int = 60,
+) -> dict:
+    """Simulate a mechanism whose links BEND: how far a robot arm's tip lags and rings after a
+    move, stress in a coupler or conrod at speed, how far the motion strays from the rigid one,
+    natural frequencies in a pose. Geometrically exact elastic beams in Exudyn, flat or
+    spatial. Asynchronous. Needs the `mbd_flex` extra. If nothing bends enough to matter,
+    mechanism_simulate_submit is faster and also does contact, stops, dry friction and CAD parts.
+
+    Takes the links, drivers, loop_closures, gears, springs, loads, gravity and coordinates of
+    mechanism_simulate_submit, unchanged. Give a link `flexible` to make it a uniform beam:
+    true: a solid bar filling its box_mm, the long side along the bar; stiffness, weight and yield
+    from `material`. Or an object with any of {shape 'rect'|'round', wall_mm (hollow), youngs_mpa,
+    poisson, yield_mpa}, or area_mm2 + i_mm4 [two, about the short sides' directions in x, y, z order]
+    + j_mm4 for any other profile that fits box_mm. com_mm, which it needs, is the bar's middle: half its
+    length from the joint for a bar hinged at its end. mass_g is spread evenly; give a payload or motor as its own link, joint_type
+    'fixed'. Other links stay rigid, and may be CAD handles.
+
+    `duration_s` 0 returns only natural_frequencies and `static` [{link, deflection_mm, stress_mpa,
+    safety_factor}] in the first pose, drives held, with their checks and gates. For a move from rest to rest, angle_deg [[-1, 0], [0, 0], [0.3, 90], [1, 90]]: the first and last rows
+    twice, and running on past the stop gives after_stop.
+    For steady running, `settle_s` leaves the first swings out of the peaks. `damping_ratio` is that
+    of the lowest frequency at which the links bend (default 1 %; bolted machines 1 to 3 %) and decides how
+    long it rings; springs and joints have their own `damping`.
+    Links start already bent by gravity, by loads and torques on at t = 0 and by the motion's own inertia:
+    give a load t_start_s, or a torque a table that starts at 0, to have it strike.
+
+    Refuses what it does not simulate: contact, limits, dry_friction, max_force, a floating base,
+    flexible CAD parts, a flexible rod moving through a guide (duration_s 0 with initial_mm takes it one
+    position at a time), and a link that buckles under the loads it starts with.
+
+    Returns {job_id, status, cache_hit}, or {ok:false, reason, install} without Exudyn.
+    job_result: {natural_frequencies [{hz, link}], links [{link, peak_stress_mpa, stress_at {t_s,
+    along_mm}, safety_factor, peak_deflection_mm (from `measured_from`), peak_departure_mm and
+    end_departure_mm (from the rigid motion), after_stop {amplitude_mm, hz, settles_to_5pct_s}}],
+    drives [{peak, rms, unit, peak_if_rigid}], joints [{peak_reaction_n, peak_bending_moment_nm}],
+    closures, mobility_dof, checks, gates {elements, time_step, energy_balance, loops_closed,
+    reactions, small_strain, slender, no_buckling}, gated, series {columns, rows}, warnings}. `gated` true
+    means twice the elements and half the step each moved the peaks, reactions too, under 2 %, energy balanced
+    within 1 %, strain stayed under 1 %, no link was held past its buckling load and all are slender enough for
+    beam theory. checks.buckling_load_fraction is how near one came. Stress is that of the plain
+    section: no holes, fillets or lugs."""
+    params = {"links": links, "duration_s": duration_s, "settle_s": settle_s, "damping_ratio": damping_ratio,
+              "samples": samples}
+    for k, v in (("drivers", drivers), ("gravity", gravity), ("dt_s", dt_s), ("loop_closures", loop_closures),
+                 ("gears", gears), ("springs", springs), ("loads", loads), ("coordinates", coordinates)):
+        if v is not None:
+            params[k] = v
+    return _call("mechanism_flex_submit", **params)
 
 
 @mcp.tool()

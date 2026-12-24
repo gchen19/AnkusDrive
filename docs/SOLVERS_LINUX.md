@@ -207,6 +207,7 @@ implementation uses solidspy.
 | `thermal_transient` | ✅ apt | ⚠️ source build ([recipe](SOLVERS_MACOS.md#appendix-building-elmer-on-apple-silicon)) | ✅ portable zip |
 | `cfd` | ✅ native | ✅ Multipass VM | ⚠️ WSL2 / SU2 only |
 | `mbd` | ✅ mujoco | ✅ mujoco | ✅ mujoco |
+| `mbd_flex` | ✅ exudyn | pip wheel, not run here yet | pip wheel, not run here yet |
 | `topology` / `optics` | ✅ | ✅ | ✅ |
 | `optics_nonseq` | ✅ | ✅ | ❌ |
 | `slicing` | ✅ apt | ✅ brew | ❌ |
