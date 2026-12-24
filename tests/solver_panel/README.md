@@ -24,7 +24,7 @@ Needs Docker, Python 3.10+, PyYAML and a logged-in `claude`.
     python3 tests/test_solver_panel.py                     # free: grader and case checks
     python3 tests/solver_panel/agents.py build             # once: two images on the heavy solver image
     python3 tests/solver_panel/agents.py check             # free: is each arm what it claims to be?
-    python3 tests/solver_panel/agents.py run NAME --max-usd 20
+    python3 tests/solver_panel/agents.py run NAME --models MODEL --max-usd 20
     python3 tests/solver_panel/agents.py report NAME --blind    # failures without the arm: read this first
     python3 tests/solver_panel/agents.py report NAME
 

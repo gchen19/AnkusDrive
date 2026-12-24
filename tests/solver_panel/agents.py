@@ -2,7 +2,7 @@
 
     python3 tests/solver_panel/agents.py build                      the two images (Dockerfile)
     python3 tests/solver_panel/agents.py check                      free: is each arm what it claims to be?
-    python3 tests/solver_panel/agents.py run NAME --max-usd 20 ...  PAID, on this machine's Claude Code login
+    python3 tests/solver_panel/agents.py run NAME --models MODEL --max-usd 20 ...  PAID, on this machine's Claude Code login
     python3 tests/solver_panel/agents.py report NAME [--blind]
 
 The control arm has every solver AnkusDrive drives, already installed, plus FreeCAD, gmsh,
@@ -355,7 +355,7 @@ def main(argv=None):
     p.add_argument("name")
     p.add_argument("--max-usd", type=float, required=True, help="stop starting trials before the run can pass this")
     p.add_argument("--trial-usd", type=float, default=3.0)
-    p.add_argument("--models", default="claude-opus-5-6")
+    p.add_argument("--models", required=True, help="comma list of model IDs")
     p.add_argument("--effort")
     p.add_argument("--arms", default="solvers,solvers+ankusdrive,ankusdrive-only")
     p.add_argument("--tasks", default="", help="comma list; default all")

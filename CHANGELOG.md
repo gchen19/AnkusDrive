@@ -28,8 +28,8 @@ off-design engineering questions to every solver family through the MCP server a
 checked the replies against independent references. Many tools with green tests gave
 confident wrong answers: they had only ever been asked the textbook case their deck was
 written for. The faults are fixed, mechanism dynamics has a new engine, and two
-evaluations now guard the result ([the audit](docs/SOLVER_AUDIT.md)). Some defaults and refusals changed; read the
-"Changed" list before upgrading.
+evaluations now guard the result ([the audit](docs/SOLVER_AUDIT.md)). Some defaults and
+refusals changed; read the "Changed" list before upgrading.
 
 ### Added
 
@@ -76,8 +76,8 @@ evaluations now guard the result ([the audit](docs/SOLVER_AUDIT.md)). Some defau
   otherwise; 0 answers at once). An agent used to spend 40 to 60 calls on one solve.
 - A CalculiX deck with several materials is written in seconds. FreeCAD took 100 s for
   60,000 nodes, and past 120 s the client gave up and the open document was lost.
-- `fem_mesh` called again replaces the mesh and keeps its refinements. It used to add a second one, which `fem_run`
-  then refused.
+- `fem_mesh` called again replaces the mesh and keeps its refinements. It used to add a
+  second one, which `fem_run` then refused.
 - `fem_cantilever_demo` moved from the `fem` toolset to `simulation`.
 - FEM temperatures are in Celsius. A bare number used to be read as kelvin.
 - PyBullet is gone; the `mbd` extra installs MuJoCo, which has wheels for every platform.
