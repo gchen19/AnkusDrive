@@ -40,7 +40,11 @@ def _devs(dim: dict) -> tuple[float, float, float, int]:
     Accepts ``{nominal, plus, minus}`` (signed deviations, plus>=minus) or the
     symmetric shorthand ``{nominal, tol}``. ``direction`` defaults to +1."""
     nominal = float(dim["nominal"])
-    if "tol" in dim and "plus" not in dim and "minus" not in dim:
+    given = {"tol", "plus", "minus"} & set(dim)
+    if not given or ("tol" in given and len(given) > 1):
+        raise ValueError(f"{dim.get('name', nominal)}: give tol, or plus and minus (0 for "
+                         f"an exact dimension); got {', '.join(sorted(dim))}")
+    if "tol" in given:
         t = abs(float(dim["tol"]))
         plus, minus = t, -t
     else:

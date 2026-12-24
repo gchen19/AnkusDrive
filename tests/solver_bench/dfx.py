@@ -114,7 +114,8 @@ def _tee_prints(m):
     up, down = (m.call("dfm_check", handle=t, process="fdm", pull_axis=a) for a in ("+z", "-z"))
     if "pass" not in up or "pass" not in down:
         return up
-    return {"upright": int(up["pass"]), "bar_down": int(down["pass"])}
+    best = m.call("dfm_check", handle=t, process="fdm", pull_axis=up["printing"]["best_orientation"]["pull_axis"])
+    return {"upright": int(up["pass"]), "bar_down": int(down["pass"]), "as_advised": int(best.get("pass", -1))}
 
 
 def _cube_sliced(m):
@@ -190,7 +191,7 @@ CASES = [
     _case("wall-between-bores", "The web between two 20 mm bores 20.5 mm apart", _web,
           {"pass": [0, 0], "thinnest_mm": [0.5, "10%"]}, "20.5 - 20"),
     _case("fdm-tee", "A T printed upright needs support; printed on its bar it does not", _tee_prints,
-          {"upright": [0, 0], "bar_down": [1, 0]}, "Facet normals: 700 mm2 facing down, against none"),
+          {"upright": [0, 0], "bar_down": [1, 0], "as_advised": [1, 0]}, "Facet normals: 700 mm2 facing down, against none"),
     _case("fdm-cube-sliced", "Filament and time for a 40 mm cube at 20 % infill", _cube_sliced,
           {"filament_cm3": [21.05, "5%"], "print_time_s": [5439, "10%"]}, "PrusaSlicer 2.7.2 run by hand", ["slicing"]),
     _case("fdm-thin-box-estimate", "Filament and time for a 1.2 mm walled box without a slicer", _thin_box_estimate,

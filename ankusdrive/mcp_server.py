@@ -5598,7 +5598,7 @@ def random_vibration(
 def dfm_check(
     faces: list | None = None,
     handle: str | None = None,
-    pull_axis: str = "+z",
+    pull_axis: str | list[float] = "+z",
     process: str | None = None,
     min_wall_mm: float | None = None,
     min_draft_deg: float = 1.0,
@@ -5611,15 +5611,15 @@ def dfm_check(
       thickness. casting needs min_wall_mm.
     - cnc: the cnc_machinability_check screen.
     - sheet (default for a part built by the sheet tools): the sheet_check screen. For a
-      part AnkusDrive did not model, or hand-built bends, `sheet` is {thickness_mm,
-      material?, bends, holes?, interferences?}.
+      part AnkusDrive did not model, or on its own, `sheet` is {thickness_mm, material?,
+      bends: [{id, angle_deg, inner_radius_mm, outer_length_mm}], holes?}.
     - fdm, sla, sls: `pull_axis` is the build direction (up). `printing` gives overhang
       and bridge area, support volume, sealed voids, and best_orientation, whose
       pull_axis you can pass back.
 
     Wall thickness is measured at the thinnest place under each face; min_wall_mm
-    defaults to injection 1.0, cnc 0.8, sheet/fdm/sls 0.8, sla 0.5. An assembly is
-    refused, naming its parts.
+    defaults to injection 1.0, cnc/fdm/sls 0.8, sla 0.5, sheet 0.8 or its gauge if
+    thinner. An assembly is refused, naming its parts.
 
     Returns {process, pull_axis, min_wall_mm, draft_violations, undercut_faces,
     min_wall_violations, findings: [{code, severity, feature, value, limit, at_mm}],
@@ -5911,7 +5911,7 @@ def dem_flow_submit(
 @mcp.tool()
 def optics_moldability_check(
     model: str,
-    pull_axis: str = "+z",
+    pull_axis: str | list[float] = "+z",
     process: str = "injection",
     min_draft_deg: float = 1.0,
     min_wall_mm: float | None = None,

@@ -268,6 +268,13 @@ def test_harder_material_takes_strictly_longer():
         f"({times[-1] / times[1]:.1f}x)", times[-1] / times[1] > 5.0)
 
 
+def test_a_slot_finding_names_the_limit_it_missed():
+    print("test_a_slot_finding_names_the_limit_it_missed")
+    for width, depth, want in ((0.9, 2.0, (0.9, 1.0)), (3.0, 27.0, (9.0, 8.0))):
+        f, = mc.machinability_screen([], slots=[{"name": "s", "width_mm": width, "depth_mm": depth}])["findings"]
+        _check(f"{width} x {depth}", (f["value"], f["limit"]), want)
+
+
 def test_tighter_tolerance_class_takes_strictly_longer():
     print("test_tighter_tolerance_class_takes_strictly_longer")
     grades = ["IT12", "IT11", "IT10", "IT9", "IT8", "IT7", "IT6"]
@@ -477,6 +484,7 @@ def main():
         test_thin_walls_are_flagged_two_sided,
         test_screen_labels_its_fidelity_and_its_limits,
         test_harder_material_takes_strictly_longer,
+        test_a_slot_finding_names_the_limit_it_missed,
         test_tighter_tolerance_class_takes_strictly_longer,
         test_more_removed_volume_and_more_setups_take_longer,
         test_stock_allowance_only_adds_work,

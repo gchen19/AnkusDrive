@@ -310,7 +310,9 @@ class Facets:
             share = {d: float(see[d].mean()) for d in use}
             best = max(share.values(), default=0.0)
             every = np.any(list(see.values()), axis=0).mean() if see else 0.0
-            if best < 0.05:
+            if best < 0.05 or (every < 0.9 and self._self_shaded(
+                    f, pts[k], n[k], ~np.any(list(see.values()), axis=0),
+                    [directions[d] for d in use])):
                 out[int(f)] = []
             elif best >= 0.9 or every < 0.9:
                 # What stays shadowed from everywhere is under a face with no approach
@@ -324,6 +326,16 @@ class Facets:
                     left &= ~see[d]
                 out[int(f)] = parts
         return out
+
+    def _self_shaded(self, face, pts, n, unseen, directions):
+        """Whether the face hides over a tenth of itself (a ball cavity behind a narrow
+        mouth), so that no other face will be named for it."""
+        own = np.zeros(len(pts), bool)
+        for v in np.asarray(directions, float):
+            k = np.flatnonzero(unseen & (n @ v >= -1e-6))
+            hit = self.first(pts[k] + self.eps * n[k], v)[1]
+            own[k] |= (hit >= 0) & (self.face[hit] == face)
+        return own.mean() > 0.1
 
     def slots(self, reach, directions):
         """Facing walls a cutter must fit between: [(face, width, depth, point)], depth
