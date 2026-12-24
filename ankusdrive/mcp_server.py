@@ -3494,10 +3494,12 @@ def fem_solve(
     as fem_add_constraint takes them, with `faces` ([1, "Face3", a tag] or {handle, face}) or
     `refs`: [{"kind": "fixed", "faces": [1]}, {"kind": "force", "faces": [2], "force": 100,
     "direction": [0, 0, -1]}]. study: 'static', 'modal' (loads prestress it) or 'buckling'.
-    char_length: mm, or a list coarse to fine. probes: [x, y, z] points or {handle, face}.
+    n_modes: on a free part, on top of its 6 rigid ones. char_length: mm, a list coarse to fine.
+    probes: list of [x, y, z] or {handle, face}, each with an optional field.
 
-    Returns {analysis, meshes, result (fem_results, fem_modal_results or fem_buckling_results),
-    probes?, change_pct between the last two meshes, converged, warnings?}."""
+    Returns {analysis, meshes, result (as fem_results, fem_modal_results or
+    fem_buckling_results), probes?, change_pct between the last two meshes, converged (true only
+    if every value is; warnings name those that are not), warnings?}."""
     params = {"bodies": bodies, "materials": materials, "conditions": conditions, "study": study,
               "n_modes": n_modes, "large_deflection": large_deflection}
     for key, v in (("char_length", char_length), ("probes", probes)):
@@ -3874,20 +3876,18 @@ def fem_result_probe(
     """Stress, displacement or temperature at a point or on a face.
 
     Pick exactly one mode:
-      * POINT: point=[x, y, z] (mm, model coordinates), interpolated in the mesh; outside
-        it, the nearest node (method='nearest_node', distance_mm).
-      * FACE: handle=<body handle> + face=<'f_*' tag or 'FaceN'>: {min, max, mean} over
-        its mesh nodes.
+      * POINT: point=[x, y, z] (mm), interpolated in the mesh; outside it, the nearest node
+        (method='nearest_node', distance_mm).
+      * FACE: handle=<body handle> + face=<'f_*' tag or 'FaceN'>, over its mesh nodes.
 
     field: 'auto' (default: all but the components) | 'vonmises' | 'principal' (signed:
     tension positive) | 'stress' (components sxx..syz) | 'displacement' |
     'plastic_strain' | 'temperature'.
     Pass `analysis`, or the `job_id` of a finished fem_run_submit solve.
 
-    Returns {mode:'point', query_point, method, element_id?, node?, distance_mm,
-    vonmises_mpa?, principal_max_mpa?, displacement_mm?, displacement_vector?,
-    temperature_c?, ...} or {mode:'face', face, node_count, vonmises_mpa?: {min, max, mean},
-    ..., warnings?: the mesh is too coarse at the face's peak stress}."""
+    Returns {mode:'point', method, distance_mm, vonmises_mpa?, principal_max_mpa?,
+    displacement_mm?, displacement_vector?, temperature_c?, ...} or {mode:'face', node_count,
+    vonmises_mpa?: {min, max, mean}, ...}, with warnings? when not to trust it."""
     params: dict = {"field": field, **_fem_source(analysis, job_id)}
     if point is not None:
         params["point"] = point

@@ -335,7 +335,7 @@ def test_fem_solve_is_the_whole_study():
         push = [ends[0], {"kind": "force", "faces": [2], "force": 1000, "direction": [-1, 0, 0]}]
         r = solve(push, study="buckling", n_modes=1, char_length=4)
         _near(1000 * r["result"]["buckling_factors"][0], math.pi ** 2 * E * inertia / (4 * 60 ** 2), 0.03)
-        assert r["converged"] is None and "one mesh" in r["warnings"][0], r
+        assert r["converged"] is None and "One mesh" in r["warnings"][0], r
 
         # steel then aluminium in one bar, each with its own card
         q = Part(w, 30, 10, 10)
@@ -346,7 +346,7 @@ def test_fem_solve_is_the_whole_study():
                                                                    "PoissonRatio": "0"}])
         _near(r["result"]["max_displacement_mm"], 10 * (30 / E + 30 / 70000), 0.02)
 
-        for why, bad in (("has no key", dict(conditions=[{"kind": "fixed", "face": [1]}])),
+        for why, bad in (("takes no face", dict(conditions=[{"kind": "fixed", "face": [1]}])),
                          ("study must be", dict(study="modes")),
                          ("one per body", dict(materials=[STEEL, STEEL], bodies=q.body)),
                          ("does not have", dict(study="modal", probes=[[0, 0, 0]])),
@@ -354,6 +354,110 @@ def test_fem_solve_is_the_whole_study():
             n = len(w.call("list_objects"))
             _raises(why, solve, **{"bodies": q.body, **bad})
             assert len(w.call("list_objects")) == n, f"{why}: the refusal left something behind"
+
+
+def test_fem_solve_compares_two_different_meshes():
+    """Gmsh caps an element at a tenth of the diagonal and sizes curved faces itself, so asking
+    for less gave the same mesh twice: nothing changed, and it said converged."""
+    if not _live():
+        return
+    with Worker() as w:
+        w.call("new_document", name="t")
+        fix = {"kind": "fixed", "faces": [1]}
+
+        def solve(body, *loads, **a):
+            return w.call("fem_solve", _timeout=400, bodies=body, materials=STEEL, conditions=[fix, *loads], **a)
+
+        cube = w.call("add_primitive", kind="box", w=100, d=100, h=100)["handle"]
+        shear = {"kind": "force", "faces": [2], "force": 1e5, "direction": [0, 0, -1]}
+        r = solve(cube, shear)
+        assert r["meshes"][1]["nodes"] > 1.3 * r["meshes"][0]["nodes"], r["meshes"]
+        # the corner of a clamp is singular
+        assert r["converged"] is False and "Not converged: max_vonmises_mpa" in r["warnings"][0], r
+        r = solve(cube, shear, char_length=[50, 40])
+        assert r["converged"] is None and "nearly the same" in r["warnings"][0], r
+
+        rod = w.call("add_primitive", kind="cylinder", r=5, h=100)["handle"]
+        flat = [f["index"] for f in w.call("list_faces", handle=rod) if abs(f["area"] - math.pi * 25) < 0.1]
+        fix = {"kind": "fixed", "faces": flat[:1]}
+        r = solve(rod, {"kind": "remote", "faces": flat[1:], "point": [0, 0, 100], "moment": [0, 50000, 0]})
+        assert r["meshes"][1]["nodes"] > 1.3 * r["meshes"][0]["nodes"], r["meshes"]
+
+
+def test_ordinary_parts_mesh_the_right_way_out():
+    """ccx stopped on 'nonpositive jacobian' in a plain 100 x 20 x 2 strip and in most small bores."""
+    if not _live():
+        return
+    with Worker() as w:
+        w.call("new_document", name="t")
+        strip = w.call("add_primitive", kind="box", w=100, d=20, h=2)["handle"]
+        ends = [{"kind": "fixed", "faces": [1]},
+                {"kind": "force", "faces": [2], "force": 10, "direction": [0, 0, -1]}]
+        r = w.call("fem_solve", _timeout=400, bodies=strip, materials=STEEL, conditions=ends)
+        _near(r["result"]["max_displacement_mm"], 10 * 100 ** 3 / (3 * E * 20 * 8 / 12), 0.03)
+        block = w.call("add_primitive", kind="box", w=50, d=50, h=20)["handle"]
+        pin = w.call("add_primitive", kind="cylinder", r=2.5, h=40, placement=[25, 25, -10])["handle"]
+        holed = w.call("boolean_op", op="cut", base=block, tool=pin)["handle"]
+        w.call("fem_solve", _timeout=400, bodies=holed, materials=STEEL, conditions=[
+            {"kind": "fixed", "faces": [1]}, {"kind": "pressure", "faces": [2], "pressure": 5}])
+
+
+def test_fem_solve_says_what_it_cannot_vouch_for():
+    if not _live():
+        return
+    with Worker() as w:
+        w.call("new_document", name="t")
+        bar = w.call("add_primitive", kind="box", w=100, d=10, h=10)["handle"]
+        fix = {"kind": "fixed", "faces": [1]}
+        push = {"kind": "force", "faces": [2], "force": 100, "direction": [0, 0, -1]}
+
+        def solve(conditions, **a):
+            return w.call("fem_solve", bodies=bar, materials=STEEL, conditions=conditions, **a)
+
+        n = len(w.call("list_objects"))
+        for why, conditions, a in (
+                ("takes no moment", [fix, {**push, "moment": [0, 5e4, 0]}], {}),
+                ("needs force", [fix, {"kind": "force", "faces": [2]}], {}),
+                ("takes no x", [{**fix, "x": 0}], {}),
+                ("holds nothing", [{"kind": "displacement", "faces": [1]}, push], {}),
+                ("has no Face9", [{"kind": "fixed", "faces": [9]}, push], {}),
+                ("a point is [x, y, z]", [fix, push], {"probes": [50, 5, 6]}),
+                ("a point is [x, y, z]", [fix, push], {"probes": [[50, 5]]}),
+                ("unknown field", [fix, push], {"probes": [{"point": [1, 1, 1], "field": "strain"}]})):
+            _raises(why, solve, conditions, **a)
+            assert len(w.call("list_objects")) == n, f"{why}: the refusal left something behind"
+
+        # a free bar: the elastic modes, not six numbers of round-off
+        r = solve([], study="modal", n_modes=2, char_length=[8, 4])
+        first = 4.7300 ** 2 / (2 * math.pi * 100 ** 2) * math.sqrt(E * 10 ** 4 / 12 / (7.85e-9 * 100))
+        assert r["result"]["rigid_body_modes"] == 6 and r["converged"] is True, r
+        _near(r["result"]["frequencies_hz"][6], first, 0.05)            # it is thick for a beam
+
+        # held along x only: it stretches right and drifts
+        r = solve([{"kind": "displacement", "faces": [1], "x": 0},
+                   {"kind": "force", "faces": [2], "force": 1000, "direction": [1, 0, 0]}], char_length=[8, 4])
+        assert any("3 of the part's 6 rigid motions" in t for t in r["warnings"]), r.get("warnings")
+
+        # nothing but round-off is not a change
+        r = solve([{"kind": "displacement", "faces": [1], "x": 0}, {"kind": "displacement", "faces": [3], "y": 0},
+                   {"kind": "displacement", "faces": [5], "z": 0},
+                   {"kind": "initial_temperature", "temperature": 20, "faces": []},
+                   {"kind": "temperature", "faces": [1, 2, 3, 4, 5, 6], "temperature": 120}], char_length=[8, 4])
+        assert r["result"]["max_vonmises_mpa"] < 0.5 and r["converged"] is True, r
+
+        # every number of a probe counts, and one off the part says so
+        r = solve([fix, push], char_length=[8, 4],
+                  probes=[{"point": [50, 5, 10], "field": "stress"}, {"handle": bar, "face": 2}, [50, 5, 40]])
+        _near(r["probes"][0]["sxx_mpa"], 100 * 50 * 5 / (10 ** 4 / 12), 0.03)
+        assert {"probe 1 sxx_mpa", "probe 2 displacement_mm"} <= set(r["change_pct"]), r["change_pct"]
+        assert any(t.startswith("probe 3: This point is outside") for t in r["warnings"]), r["warnings"]
+
+        # a refinement outlives the mesh it was made on
+        a = r["analysis"]
+        mesh = w.call("fem_mesh", analysis=a, body=bar, char_length=6)
+        fine = w.call("fem_mesh_refinement", mesh=mesh["handle"], refs=[{"handle": bar, "face": 1}], char_length=1)
+        again = w.call("fem_mesh", analysis=a, body=bar, char_length=6)
+        assert again["refinements_kept"] == 1 and again["nodes"] > 0.8 * fine["nodes"] > mesh["nodes"], (fine, again)
 
 
 def test_two_bodies_in_contact_and_bonded():

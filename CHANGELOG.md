@@ -66,7 +66,13 @@ evaluations now guard the result ([the audit](docs/SOLVER_AUDIT.md)). Some defau
   dropped, and the answer looked complete.
 - FEM meshes use quadratic tetrahedra by default. Linear ones made a column buckle at
   2.7 times its real load.
-- `fem_mesh` called again replaces the mesh. It used to add a second one, which `fem_run`
+- FEM meshes are optimised after they are made. As FreeCAD leaves Gmsh, a plain
+  100 x 20 x 2 mm strip and most blocks with a small bore stopped CalculiX with
+  "nonpositive jacobian".
+- `fem_add_constraint` refuses a value its kind ignores, a missing one, and a displacement
+  that holds nothing. A moment on a `force` was dropped.
+- A part its supports do not hold fully solves with a warning: its displacement is drift.
+- `fem_mesh` called again replaces the mesh and keeps its refinements. It used to add a second one, which `fem_run`
   then refused.
 - `fem_cantilever_demo` moved from the `fem` toolset to `simulation`.
 - FEM temperatures are in Celsius. A bare number used to be read as kelvin.

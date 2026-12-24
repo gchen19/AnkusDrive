@@ -14137,7 +14137,11 @@ def _resolve_face_ref(handle, ref):
     if isinstance(ref, str) and ref.startswith("f_"):
         r = _h_resolve_face({"handle": handle, "tag": ref})
         return (obj, r["index"])
-    if isinstance(ref, str) and ref.startswith("Face"):
+    if isinstance(ref, int) and not isinstance(ref, bool):
+        ref = f"Face{ref}"
+    if isinstance(ref, str) and re.fullmatch(r"Face\d+", ref):
+        if not 1 <= int(ref[4:]) <= len(obj.Shape.Faces):
+            raise ValueError(f"{handle!r} has no {ref}: its faces are Face1 to Face{len(obj.Shape.Faces)}")
         return (obj, ref)
     raise ValueError(f"unrecognized face ref: {ref!r}")
 
@@ -14307,6 +14311,46 @@ def _h_fem_set_material(p):
     return {"handle": h, "name": mat_obj.Name}
 
 
+# kind -> (what it needs, what it may take besides)
+_FEM_CONSTRAINT_ARGS = {
+    "fixed": ("", ""),
+    "force": ("force", "direction reversed"),
+    "pressure": ("pressure", "reversed"),
+    "displacement": ("", "x y z x_free y_free z_free"),
+    "temperature": ("temperature", ""),
+    "initial_temperature": ("temperature", ""),
+    "heatflux DFlux": ("flux", "flux_type"),
+    "heatflux Convection": ("ambient_temp film_coef", "flux_type"),
+    "heatflux Radiation": ("ambient_temp", "flux_type emissivity"),
+    "gravity": ("", "direction"),
+    "centrifugal": ("rpm", "point direction"),
+    "remote": ("point", "force direction moment"),
+}
+
+
+def _check_fem_constraint(c):
+    """Refuse what this kind of constraint would ignore: a moment on a 'force' was dropped, and
+    the answer looked complete. Also a missing value, and a displacement that holds nothing."""
+    kind = c.get("kind")
+    name = f"heatflux {c.get('flux_type', 'DFlux')}" if kind == "heatflux" else kind
+    if name not in _FEM_CONSTRAINT_ARGS:
+        kinds = sorted({k.split()[0] for k in _FEM_CONSTRAINT_ARGS})
+        raise ValueError("flux_type must be DFlux|Convection|Radiation" if kind == "heatflux" else
+                         f"unknown constraint kind: {kind!r}; it is one of {', '.join(kinds)}")
+    needs, takes = (set(v.split()) for v in _FEM_CONSTRAINT_ARGS[name])
+    extra = sorted(set(c) - needs - takes - {"analysis", "kind", "refs", "name"})
+    missing = sorted(needs - set(c))
+    if extra or missing:
+        hint = " (a moment is a 'remote' load)" if "moment" in extra else ""
+        raise ValueError(
+            f"{name!r} " + " and ".join(
+                ([f"takes no {', '.join(extra)}{hint}"] if extra else [])
+                + ([f"needs {', '.join(missing)}"] if missing else []))
+            + f"; it takes {', '.join(sorted(needs | takes)) or 'only refs (in fem_solve, or faces)'}")
+    if kind == "displacement" and not {"x", "y", "z"} & set(c):
+        raise ValueError("this displacement holds nothing: give x, y or z (0 to hold it still)")
+
+
 @handler("fem_add_constraint")
 def _h_fem_add_constraint(p):
     """Add a constraint to an analysis; the tool's docstring lists the kinds and arguments.
@@ -14317,6 +14361,7 @@ def _h_fem_add_constraint(p):
     doc = _active_doc()
     analysis = _resolve_analysis(p["analysis"])
     kind = p["kind"]
+    _check_fem_constraint(p)
     refs = _build_references(p.get("refs") or [])
     note = None
     extra = {}
@@ -14372,10 +14417,6 @@ def _h_fem_add_constraint(p):
         c = ObjectsFem.makeConstraintHeatflux(doc, p.get("name", "HeatFlux"))
         c.References = refs
         sub = p.get("flux_type", "DFlux")
-        if sub not in ("DFlux", "Convection", "Radiation"):
-            raise ValueError(
-                f"flux_type must be DFlux|Convection|Radiation (got {sub!r})"
-            )
         c.ConstraintType = sub
         if sub == "DFlux":
             c.DFlux = float(p["flux"])
@@ -14479,6 +14520,11 @@ def _create_fem_mesh(mesh_obj):
     first: whatever is in it afterwards is from this run."""
     import Fem
     from femmesh.gmshtools import GmshTools
+    if mesh_obj.ElementOrder == "2nd" and mesh_obj.Shape is not None and mesh_obj.Shape.Shape.Solids:
+        # As FreeCAD leaves Gmsh, flat slivers and curved edges turn some quadratic tets inside
+        # out, and ccx stops on them. It takes both: either alone still fails on ordinary parts.
+        mesh_obj.OptimizeNetgen = True
+        mesh_obj.HighOrderOptimize = "Optimization"
     old = mesh_obj.FemMesh.copy()  # the property hands out the live mesh
     mesh_obj.FemMesh = Fem.FemMesh()
     said = ""
@@ -14567,6 +14613,15 @@ def _h_fem_mesh(p):
     mesh.ElementOrder = order
     # Gmsh's Coherence merges the nodes of touching parts, which bonds them
     mesh.CoherenceMesh = bool(bonded)
+    # refinements of the mesh this replaces hold on, where they are on the same parts
+    names = {_shape_handle_to_obj(b).Name for b in parts}
+    regions = [r for o in old for r in getattr(o, "MeshRegionList", None) or []]
+    kept = [r for r in regions if all(o.Name in names for o, _s in r.References)]
+    if kept:
+        mesh.MeshRegionList = kept
+        finest = min(r.CharacteristicLength.Value for r in kept)
+        if p.get("min_length") is None and min_length > finest > 0:
+            min_length = mesh.CharacteristicLengthMin = finest
     doc.recompute()
 
     try:
@@ -14574,6 +14629,15 @@ def _h_fem_mesh(p):
     except Exception:
         doc.removeObject(mesh.Name)              # the analysis keeps the mesh it had
         raise
+    notes = []
+    if any(o.FemMesh.NodeCount == mesh.FemMesh.NodeCount and o.CharacteristicLengthMax != mesh.CharacteristicLengthMax
+           for o in old):
+        notes.append("The same mesh as before: Gmsh never goes above a tenth of the part's diagonal, and curved "
+                     "faces set their own size. Pass a smaller char_length to see a change.")
+    for r in regions:
+        if r not in kept:
+            doc.removeObject(r.Name)
+            notes.append(f"The refinement {r.Label!r} was on another part and is gone.")
     for o in old:
         was = getattr(o, "Shape", None)
         for h in [h for h, obj in _handles.items() if obj is o]:
@@ -14589,7 +14653,9 @@ def _h_fem_mesh(p):
         "nodes": mesh.FemMesh.NodeCount,
         "tets": mesh.FemMesh.TetraCount,
         "min_length": min_length,
+        **({"refinements_kept": len(kept)} if kept else {}),
         **({"bonded": bool(bonded)} if len(body_obj.Shape.Solids) > 1 else {}),
+        **({"warnings": notes} if notes else {}),
     }
 
 
@@ -14764,6 +14830,31 @@ def _fem_conditions(analysis):
     return supports, loads, thermal
 
 
+def _fem_free_motions(analysis):
+    """How many of a part's six rigid motions its supports leave free: the rank they are short of
+    6. ccx solves such a part all the same, and drifts by whatever its round-off says."""
+    import numpy as np
+    held, rows, points = _fem_conditions(analysis)[0], [], []
+    for o in analysis.Group:
+        for body, subs in (o.References if o.Name in held else []):
+            for sub in subs:
+                e = body.Shape.getElement(sub) if sub else body.Shape
+                at = [v.Point for v in e.Vertexes] + [q for w in e.Edges for q in w.discretize(5)]
+                points += at
+                rows += [(q, i) for q in at for i in held[o.Name]]
+    if not rows:
+        return 6
+    mid = sum(points, App.Vector()) * (1.0 / len(points))
+    size = max((o.Shape.Shape.BoundBox.DiagonalLength for o in analysis.Group
+                if o.isDerivedFrom("Fem::FemMeshObject") and getattr(o, "Shape", None)), default=1.0)
+    m = []
+    for q, i in rows:
+        r = (q - mid) * (1.0 / size)
+        axis = [float(i == k) for k in range(3)]
+        m.append(axis + list(App.Vector(*axis).cross(r) * -1.0))
+    return 6 - int(np.linalg.matrix_rank(np.array(m), tol=1e-6 * len(m) ** 0.5))
+
+
 def _fem_ccx_path():
     """The ccx fem_run launches: the one the environment names, else FreeCAD's preference,
     else what setup_status finds."""
@@ -14880,6 +14971,9 @@ def _fem_prepare(p):
         "supports": supports,
         "follower": solver.GeometricalNonlinearity in ("nonlinear", True),
         "contact": any(type_of_obj(o) == "Fem::ConstraintContact" for o in analysis.Group),
+        "loose": 0 if kind == "frequency" or not supports or any(
+            type_of_obj(o) == "Fem::ConstraintContact" for o in analysis.Group)
+        else _fem_free_motions(analysis),
         "omp_threads": _fem_omp_threads(),
     }
 
@@ -15020,6 +15114,9 @@ def _fem_finish(state, run):
     if rc != 0:
         errors = [ln.strip() for ln in run["stdout"].splitlines() if "*ERROR" in ln]
         detail = "; ".join(errors[:5]) or (run["stderr"] or run["stdout"])[-800:].strip()
+        if "nonpositive jacobian" in detail:
+            detail += (". The mesh has elements turned inside out: fem_mesh again with a char_length a little "
+                       "smaller, below the wall thickness or the fillet radius")
         raise RuntimeError(
             f"CalculiX exited with code {rc} ({state['analysis_type']} analysis, "
             f"workdir {state['workdir']!r}): {detail}")
@@ -15038,6 +15135,10 @@ def _fem_finish(state, run):
         out.update({k: balance[k] for k in ("applied_force_n", "reaction_force_n", "reactions_n")})
     if state["analysis_type"] == "frequency":
         out["prestressed"] = state["prestressed"]
+    if state["loose"]:
+        out["warnings"] = [
+            f"The supports leave {state['loose']} of the part's 6 rigid motions free. The stress holds if the "
+            "loads balance, but the displacements include a drift that means nothing: hold the part fully"]
     record = dict(out, supports=sorted(state["supports"]),
                   **{k: run[k] for k in ("modes", "factors", "mass_t") if k in run})
     with _unique_result_steps():
@@ -15160,7 +15261,7 @@ def _peak_stress_warning(femmesh, vonmises, node):
     too big for the gradient and the peak reads low. This is an indicator and not an
     error bound: silence does not prove convergence."""
     peak = vonmises.get(node, 0.0)
-    if peak <= 0:
+    if peak < 1e-6:                      # MPa: round-off
         return None
     bend, linear = 0.0, False
     for e in femmesh.Volumes:
@@ -15238,6 +15339,8 @@ def _h_fem_results(p):
         warning = _peak_stress_warning(_result_femmesh(analysis, result), vm, max(vm, key=vm.get))
         if warning:
             out["warnings"] = [warning]
+    if run.get("warnings"):
+        out["warnings"] = out.get("warnings", []) + run["warnings"]
     return out
 
 
@@ -15303,8 +15406,9 @@ def _h_fem_modal_results(p):
     freqs = [m["frequency_hz"] for m in modes]
     out = {"frequencies_hz": freqs, "modes": modes, "prestressed": run.get("prestressed", False)}
     if "supports" in run and not run["supports"]:
-        # round-off puts a free part's rigid motions near 0 Hz, not at it
-        out["rigid_body_modes"] = sum(1 for f in freqs if f < 1e-3 * max(freqs))
+        # round-off puts a free part's rigid motions near 0 Hz, not at it, and they come first
+        out["rigid_body_modes"] = (len(freqs) if len(freqs) <= 6 else
+                                   sum(1 for f in freqs if f < 1e-3 * max(freqs)))
     elif 0.0 in freqs:
         out["warnings"] = ["A mode at 0 Hz on a supported part has a negative eigenvalue: "
                            "the load is past buckling."]
@@ -15608,29 +15712,70 @@ def _h_fem_buckling_results(p):
         out["note"] = "Negative: buckles only if the load is reversed."
     elif factors[0] < 1:
         out["note"] = f"Below 1: the part buckles at {factors[0]:.3g} of the applied load."
+    if run.get("warnings"):
+        out["warnings"] = run["warnings"]
     return out
 
 
 _FEM_STUDIES = {"static": None, "modal": ("fem_modal", "n_modes", "fem_modal_results"),
                 "buckling": ("fem_buckling", "n_factors", "fem_buckling_results")}
-_FEM_CONDITION_KEYS = {
-    "kind", "faces", "refs", "name", "force", "pressure", "direction", "reversed", "x", "y", "z",
-    "x_free", "y_free", "z_free", "temperature", "flux_type", "flux", "ambient_temp", "film_coef",
-    "emissivity", "point", "moment", "rpm"}
 _FEM_CONVERGED_PCT = 5.0
+_FEM_FINER = 1.4        # a mesh with fewer than this many times the nodes shows nothing new
 
 
-def _fem_solve_sizes(shape, given):
-    """The element sizes to solve at, coarse to fine: as given, or one element through the mean
-    wall (2 V/A) and then about four times as many, within what solves in a minute or so."""
-    if given is not None:
-        sizes = sorted((float(h) for h in (given if isinstance(given, (list, tuple)) else [given])),
-                       reverse=True)
-        if not sizes or sizes[-1] <= 0:
-            raise ValueError("char_length must be above 0")
-        return sizes
-    fine = max(0.62 * 2.0 * shape.Volume / shape.Area, (12.0 * shape.Volume / 80000) ** (1 / 3))
-    return [fine / 0.62, fine]
+def _fem_solve_sizes(shape, study):
+    """Two element sizes, coarse to fine: about one and then two elements through the mean
+    wall (2 V/A), within what solves in a minute or so."""
+    n = 40000 if study == "static" else 20000
+    wall = 2.0 * shape.Volume / shape.Area
+    # tets of size h: 12 V/h^3 in a block, and 4 A/h^2 where the wall is thinner than h
+    fine = max(0.62 * wall, (12.0 * shape.Volume / n) ** (1 / 3), (4.0 * shape.Area / n) ** 0.5)
+    # Gmsh never goes above a tenth of the diagonal, whatever it is asked
+    coarse = min(fine / 0.62, shape.BoundBox.DiagonalLength / 10.0)
+    return [coarse, 0.62 * coarse]
+
+
+def _fem_ref(bodies, f, what):
+    """A face as fem_solve takes it, 3 | 'Face3' | tag | {handle, face}, as a checked reference."""
+    if not isinstance(f, dict):
+        if len(bodies) > 1:
+            raise ValueError(f"{what}: with several bodies each face is {{handle, face}}")
+        f = {"handle": bodies[0], "face": f}
+    ref = {"handle": f.get("handle") or bodies[0], "face": f.get("face") or f.get("tag")}
+    _build_references([ref])
+    return ref
+
+
+def _fem_solve_probe(bodies, q, i):
+    from numbers import Real
+    q = dict(q) if isinstance(q, dict) else {"point": q}
+    field = q.get("field", "auto")
+    if field not in ("auto", "vonmises", "principal", "stress", "displacement", "temperature"):
+        raise ValueError(f"probe {i}: unknown field {field!r}")
+    if q.get("point") is None:
+        return {**_fem_ref(bodies, q, f"probe {i}"), "field": field}
+    pt = q["point"]
+    if not isinstance(pt, (list, tuple)) or len(pt) != 3 or not all(isinstance(v, Real) for v in pt):
+        raise ValueError(f"probe {i}: a point is [x, y, z] in mm, not {pt!r}. "
+                         "probes is a list of points or of {handle, face}")
+    return {"point": pt, "field": field}
+
+
+def _fem_probe_values(i, r, auto):
+    """{name: value} of the numbers in a probe's answer; of a face, the largest in size."""
+    out = {}
+    for k, v in r.items():
+        if not k.endswith(("_mpa", "displacement_mm", "_c", "_strain")) or auto and k in (
+                "principal_med_mpa", "max_shear_mpa"):
+            continue
+        out[f"probe {i} {k}"] = max(v["min"], v["max"], key=abs) if isinstance(v, dict) else v
+    return out
+
+
+def _fem_change(old, new, scale):
+    """Percent change of each value, against its own size or, where that is next to nothing,
+    against `scale(name)`: round-off that doubles has not moved."""
+    return {k: round(100.0 * abs(v - old[k]) / max(abs(v), scale(k)), 2) for k, v in new.items() if k in old}
 
 
 @handler("fem_solve")
@@ -15646,31 +15791,36 @@ def _h_fem_solve(p):
     cards = list(given) if isinstance(given, (list, tuple)) else [given] * len(bodies)
     if not bodies or len(cards) != len(bodies):
         raise ValueError(f"{len(cards)} materials for {len(bodies)} bodies: give one for all, or one per body")
-    probes = p.get("probes") or []
-    if probes and study != "static":
-        raise ValueError(f"probes read stress and displacement, which a {study} study does not have")
     # every input is checked before the document is touched
     todo = []
     for i, c in enumerate(p["conditions"], 1):
-        extra = sorted(set(c) - _FEM_CONDITION_KEYS)
-        if extra:
-            raise ValueError(f"condition {i} has no key {', '.join(extra)}; it takes "
-                             f"{', '.join(sorted(_FEM_CONDITION_KEYS))}")
-        refs = list(c.get("refs") or [])
-        for f in c.get("faces") or []:
-            on, face = (f["handle"], f["face"]) if isinstance(f, dict) else (bodies[0], f)
-            if len(bodies) > 1 and not isinstance(f, dict):
-                raise ValueError(f"condition {i}: with several bodies each face is {{handle, face}}")
-            refs.append({"handle": on, "face": f"Face{face}" if isinstance(face, int) else face})
-        _build_references(refs)
-        todo.append({**{k: v for k, v in c.items() if k != "faces"}, "refs": refs})
+        refs = [_fem_ref(bodies, f, f"condition {i}") for f in c.get("faces") or []]
+        c = {**{k: v for k, v in c.items() if k != "faces"}, "refs": list(c.get("refs") or []) + refs}
+        try:
+            _check_fem_constraint(c)
+            _build_references(c["refs"])
+        except ValueError as e:
+            raise ValueError(f"condition {i}: {e}") from None
+        todo.append(c)
+    probes = [_fem_solve_probe(bodies, q, i) for i, q in enumerate(p.get("probes") or [], 1)]
+    if probes and study != "static":
+        raise ValueError(f"probes read stress and displacement, which a {study} study does not have")
     for i, card in enumerate(cards):
         if isinstance(card, str):
             cards[i] = card = _h_material_get({"name": card})
             if card.get("ok") is False:
                 raise ValueError(card["reason"])
     shape = Part.makeCompound([_shape_handle_to_obj(b).Shape for b in bodies])
-    sizes = _fem_solve_sizes(shape, p.get("char_length"))
+    own = p.get("char_length")
+    if own is None:
+        sizes = _fem_solve_sizes(shape, study)
+    else:
+        sizes = sorted((float(h) for h in (own if isinstance(own, (list, tuple)) else [own])), reverse=True)
+        if not sizes or sizes[-1] <= 0:
+            raise ValueError("char_length must be above 0")
+    n_modes = int(p.get("n_modes", 3))
+    if study == "modal" and not any(c["kind"] in ("fixed", "displacement") for c in todo):
+        n_modes += 6                              # a free part's rigid motions come first
 
     a = _h_fem_new_analysis({"name": p.get("name", "Analysis")})["handle"]
     _h_fem_set_solver({"analysis": a, "tunables": {
@@ -15679,10 +15829,15 @@ def _h_fem_solve(p):
         _h_fem_set_material({"analysis": a, "body": body, "material": card})
     for c in todo:
         _h_fem_add_constraint({"analysis": a, **c})
-    meshes, tracked, result, probed = [], [], {}, []
-    for h in sizes:
-        m = _h_fem_mesh({"analysis": a, "body": bodies if len(bodies) > 1 else bodies[0],
-                         "char_length": h})
+    meshes, tracked, result, probed, said = [], [], {}, [], []
+    for step, h in enumerate(sizes):
+        for _ in range(5):
+            m = _h_fem_mesh({"analysis": a, "body": bodies if len(bodies) > 1 else bodies[0],
+                             "char_length": h})
+            # curved faces set their own size, so go on until this mesh really is finer
+            if own is not None or not step or m["nodes"] >= _FEM_FINER * meshes[-1]["nodes"]:
+                break
+            h *= 0.7
         meshes.append({"char_length": round(h, 4), "nodes": m["nodes"]})
         if study == "static":
             run = _h_fem_run({"analysis": a})
@@ -15691,44 +15846,60 @@ def _h_fem_solve(p):
             if run["analysis_type"] == "thermomech":
                 result.update(_h_fem_thermal_results({"analysis": a, "top_n": 1}))
                 values["max_temperature_c"] = result["temperatures_c"]["max"]
-            probed = [_h_fem_result_probe({"analysis": a, "field": q.get("field", "auto"), **q}) for q in (
-                q if isinstance(q, dict) else {"point": q} for q in probes)]
+            probed = [_h_fem_result_probe({"analysis": a, **q}) for q in probes]
             for i, r in enumerate(probed, 1):
-                s = r.get("vonmises_mpa")
-                if s is not None:
-                    values[f"probe {i} vonmises_mpa"] = s["max"] if isinstance(s, dict) else s
+                values.update(_fem_probe_values(i, r, probes[i - 1]["field"] == "auto"))
+            said = result.pop("warnings", []) + [
+                f"probe {i}: {w}" for i, r in enumerate(probed, 1) for w in r.pop("warnings", [])]
         else:
             setup, count, read = _FEM_STUDIES[study]
-            HANDLERS[setup]({"analysis": a, count: int(p.get("n_modes", 3))})
+            HANDLERS[setup]({"analysis": a, count: n_modes})
             _h_fem_run({"analysis": a})
             result = HANDLERS[read]({"analysis": a})
             names, key = (("mode", "frequencies_hz") if study == "modal" else ("factor", "buckling_factors"))
-            values = {f"{names} {i}": v for i, v in enumerate(result[key], 1)}
+            free = result.get("rigid_body_modes", 0)
+            values = {f"{names} {i}": v for i, v in enumerate(result[key], 1) if i > free}
+            said = result.pop("warnings", [])
         tracked.append(values)
 
     out = {"analysis": a, "study": study, "meshes": meshes, "result": result}
     if probed:
         out["probes"] = probed
-    notes = []
-    if len(tracked) > 1:
-        # rigid motions are round-off near 0 Hz, so compare against the largest of their kind too
-        top = max(abs(v) for v in tracked[-1].values()) if study != "static" else 0.0
-        change = {k: round(100.0 * abs(v - tracked[-2][k]) / max(abs(v), 1e-3 * top, 1e-30), 2)
-                  for k, v in tracked[-1].items() if k in tracked[-2]}
-        out["change_pct"] = change
-        moving = [k for k, v in change.items() if v > _FEM_CONVERGED_PCT]
+    if len(tracked) < 2:
+        out["converged"] = None
+        said.insert(0, "One mesh, so nothing says it is fine enough: pass two sizes, or none.")
+    elif meshes[-1]["nodes"] < 1.2 * meshes[-2]["nodes"]:
+        out["converged"] = None
+        said.insert(0, f"The last two meshes are nearly the same ({meshes[-2]['nodes']} and "
+                       f"{meshes[-1]['nodes']} nodes), so comparing them shows nothing: pass a much smaller "
+                       "char_length, below a tenth of the part's diagonal, or none.")
+    else:
+        last = tracked[-1]
+
+        def scale(name):
+            if study != "static":
+                return max(1e-3 * max(map(abs, last.values())), 1e-30)
+            if name.endswith("_c"):
+                t = result["temperatures_c"]
+                return max(t["max"] - t["min"], 1.0)
+            if name.endswith("_mpa"):
+                return max(0.05 * last["max_vonmises_mpa"], 1e-6)
+            return max(0.05 * last["max_displacement_mm"], 1e-9 * shape.BoundBox.DiagonalLength)
+
+        change = out["change_pct"] = _fem_change(tracked[-2], last, scale)
+        peak = "max_vonmises_mpa"
+        moving = [k for k, v in change.items() if v > _FEM_CONVERGED_PCT
+                  or k == peak and any(w.startswith("The peak of") for w in said)]
         out["converged"] = not moving
         if moving:
-            notes.append(f"{', '.join(moving)} still changed by more than {_FEM_CONVERGED_PCT:g} % between the "
-                         "last two meshes: pass a smaller char_length"
-                         + (". A peak at a sharp inside corner or a support's edge never settles: "
-                            "read the stress with probes a wall thickness away"
-                            if "max_vonmises_mpa" in moving else ""))
-    else:
-        out["converged"] = None
-        notes.append("one mesh, so nothing says it is fine enough: pass two sizes, or none")
-    if notes:
-        out["warnings"] = notes
+            still = [k for k in change if k not in moving]
+            said.insert(0, f"Not converged: {', '.join(moving)}"
+                        + (f" (converged: {', '.join(still)})" if still else "")
+                        + ". Pass a smaller char_length"
+                        + (", but a peak at a sharp inside corner or a support's edge never settles: read the "
+                           "stress with probes a wall thickness away." if peak in moving else "."))
+    if said:
+        out["warnings"] = said
     return out
 
 
@@ -15989,6 +16160,13 @@ def _h_fem_result_probe(p):
                 out[key] = nmap[nid]
         if vec_map and nid in vec_map:
             out["displacement_vector"] = vec_map[nid]
+        box = femmesh.BoundBox
+        if out["distance_mm"] > 0.02 * box.DiagonalLength:
+            inside = any(o.Shape.Shape.isInside(P, 1e-3 * box.DiagonalLength, True) for o in analysis.Group
+                         if o.isDerivedFrom("Fem::FemMeshObject") and getattr(o, "Shape", None))
+            if not inside:
+                out["warnings"] = [f"This point is outside the part: the value is from a node "
+                                   f"{out['distance_mm']:.3g} mm away"]
     return out
 
 
