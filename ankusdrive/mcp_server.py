@@ -3389,12 +3389,10 @@ def render_capabilities() -> dict:
 
 @mcp.tool()
 def solve_capabilities() -> dict:
-    """Report which P2 external solvers (CFD/MBD/topology/transient-thermal/optics)
-    are usable right now, to pick a working solver for a *_submit family.
+    """Which external solvers are usable right now, by *_submit family.
 
-    Resolves each solver side-effect-free: a binary by ANKUSDRIVE_<SOLVER>_PATH env
-    -> PATH -> per-OS install dirs; a pip-wheel solver by importability. Executes
-    and installs nothing.
+    A binary is looked for by ANKUSDRIVE_<SOLVER>_PATH, then PATH, then the usual install
+    dirs; a wheel by importability. Executes and installs nothing.
 
     `families[*].any_available` is the gate to trust: AnkusDrive can DRIVE that family
     here. A solver that resolves but that no tool can build a case for is under the
@@ -3413,9 +3411,8 @@ def solve_capabilities() -> dict:
     `toolsets.disabled` has no tools registered in this session — tell the user its
     `enable` instruction rather than concluding the capability does not exist.
 
-    `cases.root` is where every solver deck is written (tell a user who asks where a
-    solve's files went); at most `keep` dirs and `max_gb` GB, reaped oldest-first,
-    none younger than `grace_s` s."""
+    `cases.root` is where every solver deck is written: at most `keep` dirs and `max_gb` GB,
+    reaped oldest first, none younger than `grace_s` s."""
     out = _call("solve_capabilities")
     if isinstance(out, dict):
         out["toolsets"] = TOOLSETS
@@ -3429,21 +3426,19 @@ def setup_status(verify_freecad_boot: bool = False, verify_image: bool = False) 
     when the user asks to set up, diagnose, or finish installing AnkusDrive, then walk
     them through the per-item `fix`/`install_hint` commands for their `platform`.
 
-    Read-only: nothing is executed, installed or mutated (`verify_freecad_boot=True`
-    additionally boots FreeCAD once, time-boxed, purely to read back its version — leave it False unless the
-    user doubts the install actually runs).
+    Read-only: nothing is executed, installed or mutated (`verify_freecad_boot=True` boots
+    FreeCAD once to read its version, for a user who doubts the install runs).
 
     `verify_image=True` checks, OVER THE NETWORK, that the solver container's image
     was signed by this repository (when the user asks if their solvers are
     authentic), adding `container_image.verification` = {status, reason, repo,
     workflow, allowed_by_config, self_declared}. status: `verified` (provenance names
-    this repository's image workflow); `unsigned` (no attestation: a self-built image,
-    common and legitimate, one published before signing, or no network/`gh`; relay it
-    as expected for a custom image; ANKUSDRIVE_ALLOW_UNVERIFIED_IMAGE=1 silences it);
-    `mismatch` (the attestation names a DIFFERENT repository: say plainly that it is
-    an image claiming to be ours; nothing silences it); `unavailable` (the check could
-    not run, `reason` says why; never report it as authentic). `self_declared` is
-    what the image says about itself and is never evidence; only the signature is.
+    this repository's image workflow); `unsigned` (no attestation: expected for a self-built
+    image, one published before signing, or no network/`gh`;
+    ANKUSDRIVE_ALLOW_UNVERIFIED_IMAGE=1 silences it); `mismatch` (the attestation names a
+    DIFFERENT repository: say plainly that it is an image claiming to be ours); `unavailable`
+    (the check could not run, see `reason`; never report it as authentic). `self_declared` is
+    what the image says about itself and is never evidence.
 
     Returns {platform: {system, machine}, freecad: {available, path, source,
     version?, fix?}, install: {kind, source} (venv | pipx | uv_tool | uvx | mcpb —
@@ -3509,7 +3504,6 @@ def fem_set_solver(
     """Give an analysis its CalculiX solver ('ccx'), set for a linear static run; needed defaults
     are filled in. Call again to reset it, for example from modal to static.
 
-
     tunables: solver properties, e.g. {"GeometricalNonlinearity": "nonlinear"} for large
     deflection. Heat with thermal stress: {"AnalysisType": "thermomech", "ThermoMechSteadyState":
     True}, or False with "TimePeriod", "TimeInitialIncrement" and "TimeMaximumIncrement" (s),
@@ -3570,7 +3564,6 @@ def fem_add_constraint(
 ) -> dict:
     """Add a support or load. refs: [{handle, tag}], a face (f_...) or edge (e_...) tag;
     after step_open: {"region": name}. Temperatures are °C, or a string such as '298 K'.
-
 
     kind, and what it takes:
       fixed
@@ -3880,16 +3873,12 @@ def fem_result_probe(
     field: 'auto' (default: all but the components) | 'vonmises' | 'principal' (signed:
     tension positive) | 'stress' (components sxx..syz) | 'displacement' |
     'plastic_strain' | 'temperature'.
-
-    field: 'auto' (every field present) | 'vonmises' | 'displacement' | 'temperature'.
     Pass `analysis`, or the `job_id` of a finished fem_run_submit solve.
 
-    Returns (point mode) {mode:'point', query_point, method, element_id?, node?,
-    distance_mm, vonmises_mpa?, principal_max_mpa?, displacement_mm?,
-    displacement_vector?, temperature_c?, ...}; (face mode) {mode:'face', face, node_count,
-    vonmises_mpa?:{min,max,mean}, displacement_mm?:{...}, temperature_c?:{...},
-    warnings?: the mesh is too coarse at the face's peak stress}.
-    """
+    Returns {mode:'point', query_point, method, element_id?, node?, distance_mm,
+    vonmises_mpa?, principal_max_mpa?, displacement_mm?, displacement_vector?,
+    temperature_c?, ...} or {mode:'face', face, node_count, vonmises_mpa?: {min, max, mean},
+    ..., warnings?: the mesh is too coarse at the face's peak stress}."""
     params: dict = {"field": field, **_fem_source(analysis, job_id)}
     if point is not None:
         params["point"] = point
