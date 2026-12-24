@@ -81,6 +81,8 @@ refusals changed; read the "Changed" list before upgrading.
 - `fem_add_constraint` refuses a value its kind ignores, a missing one, and a displacement
   that holds nothing. A moment on a `force` was dropped.
 - A part its supports do not hold fully solves with a warning: its displacement is drift.
+- `tools/list` is 15,000 characters shorter with an `mcp` older than 2.4, which sent a title
+  for every parameter. Its size limit failed the heavy CI lane and passed everywhere else.
 - `job_status` and `job_result` wait for the job, up to `wait_s` (45 s unless told
   otherwise, 55 at most; 0 answers at once). An agent used to spend 40 to 60 calls on one solve.
 - A CalculiX deck with several materials is written in seconds. FreeCAD took 100 s for

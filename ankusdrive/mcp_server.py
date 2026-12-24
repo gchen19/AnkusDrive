@@ -50,7 +50,7 @@ from pydantic import Field
 
 from .client import Worker, WorkerDied, WorkerError, WorkerLost
 from ._mcp_compat import Server as _Server, ToolError as _ToolError, as_tool_error as _as_tool_error
-from ._mcp_compat import run_in_threads as _run_in_threads
+from ._mcp_compat import drop_schema_titles as _drop_schema_titles, run_in_threads as _run_in_threads
 from . import tool_errors as _tool_errors
 from . import render as _render
 from . import fcstd_provenance as _fcstd_prov
@@ -7294,6 +7294,7 @@ JOURNAL = _journal.apply(mcp, workspace_of=_active_workspace,
 from ankusdrive import image_results as _image_results  # noqa: E402
 
 IMAGE_RESULTS = _image_results.apply(mcp)
+_drop_schema_titles(mcp._tool_manager)
 _run_in_threads(mcp._tool_manager, ("job_status", "job_result"))
 _pin_call_workspace(mcp._tool_manager)
 
