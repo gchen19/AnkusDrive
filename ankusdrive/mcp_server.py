@@ -4032,10 +4032,11 @@ def fit_check(hole: dict, shaft: dict) -> dict:
 @mcp.tool()
 def fit_class(basic_size: float, fit: str = "H7/g6") -> dict:
     """ISO 286 limits for a fit code (e.g. 'H7/g6'), in mm. v1 covers a hole-basis
-    H with shaft clearance letters (h, g, f, e). Returns {basic_size, fit,
+    H with shaft letters e to h (clearance), js, k, m, n (transition) and p, r, s
+    (interference). Returns {basic_size, fit,
     hole:{upper_dev,lower_dev,min,max}, shaft:{...}, fit_class, min_clearance,
     max_clearance, prob_interference}. Errors on an out-of-table size (>500 mm) or
-    an unsupported code (non-H hole or interference shaft letter)."""
+    an unsupported code (a non-H hole, or another shaft letter)."""
     return _call("fit_class", basic_size=basic_size, fit=fit)
 
 
@@ -5459,34 +5460,36 @@ def random_vibration(
 def dfm_check(
     faces: list | None = None,
     handle: str | None = None,
-    pull_axis: str = "+z",
-    process: str = "injection",
+    pull_axis: str | list[float] = "+z",
+    process: str | None = None,
     min_wall_mm: float | None = None,
     min_draft_deg: float = 1.0,
     sheet: dict | None = None,
 ) -> dict:
-    """Screen a part for manufacturability against a pull/tool axis. Give a
-    hand-built `faces` list of {name, draft_deg, wall_mm?} — draft_deg relative to
-    pull_axis (0 = a vertical wall needing draft; <0 = a re-entrant undercut) — OR
-    a live `handle`, whose per-face descriptors are read off the solid (draft vs
-    the pull axis + a ray-cast undercut test + inward-chord wall sampling) and
-    scored identically. One part only: an assembly handle is refused, naming its
-    parts. draft_violations are 0≤draft<min_draft_deg,
-    undercut_faces are draft<0, min_wall_violations are wall_mm<min_wall_mm
-    (defaults by process: injection 1.0, cnc 0.5, sheet/fdm 0.8).
+    """Screen one part for how it is made. Give a live `handle`, or hand-built
+    `faces` [{name, draft_deg, wall_mm?}]. `process` picks the rules:
 
-    Sheet metal: a `handle` built by sheet_base/sheet_flange/sheet_tab/sheet_hem is
-    ALSO screened against the press-brake rules (minimum bend radius by material,
-    minimum flange length, hole-to-bend distance, refold collision) — DELEGATED to
-    the implementation sheet_check calls, so the two cannot disagree. Pass an
-    explicit `sheet` block {thickness_mm, material?, bends, holes?, interferences?}
-    to screen bends on a part AnkusDrive did not model.
+    - injection (default), casting: draft and undercut against `pull_axis`, wall
+      thickness. casting needs min_wall_mm.
+    - cnc: the cnc_machinability_check screen.
+    - sheet (default for a part built by the sheet tools): the sheet_check screen. For a
+      part AnkusDrive did not model, or on its own, `sheet` is {thickness_mm, material?,
+      bends: [{id, angle_deg, inner_radius_mm, outer_length_mm}], holes?}.
+    - fdm, sla, sls: `pull_axis` is the build direction (up). `printing` gives overhang
+      and bridge area, support volume, sealed voids, and best_orientation, whose
+      pull_axis you can pass back.
+
+    Wall thickness is measured at the thinnest place under each face; min_wall_mm
+    defaults to injection 1.0, cnc/fdm/sls 0.8, sla 0.5, sheet 0.8 or its gauge if
+    thinner. An assembly is refused, naming its parts.
 
     Returns {process, pull_axis, min_wall_mm, draft_violations, undercut_faces,
-    min_wall_violations, score, pass} — plus n_faces + wall_thickness_stats on the
-    handle path, and a `sheet` sub-result {ok, findings, rules, fidelity, band_pct}
-    whose failures also gate `pass` on the sheet-metal path."""
-    params = {"pull_axis": pull_axis, "process": process, "min_draft_deg": min_draft_deg}
+    min_wall_violations, findings: [{code, severity, feature, value, limit, at_mm}],
+    score, pass, n_faces, wall_thickness_stats, sheet?, printing?}. For cnc: no pull_axis
+    or draft, but setups, setup_directions, setup_axes, warnings."""
+    params = {"pull_axis": pull_axis, "min_draft_deg": min_draft_deg}
+    if process is not None:
+        params["process"] = process
     if faces is not None:
         params["faces"] = faces
     if handle is not None:
@@ -5757,25 +5760,14 @@ def dem_flow_submit(
 @mcp.tool()
 def optics_moldability_check(
     model: str,
-    pull_axis: str = "+z",
+    pull_axis: str | list[float] = "+z",
     process: str = "injection",
     min_draft_deg: float = 1.0,
     min_wall_mm: float | None = None,
 ) -> dict:
-    """Moldability screen for a part against a single pull axis — geometric, no
-    solver. Resolves the `model` handle's solid, then per face computes the draft
-    relative to `pull_axis` from the outward normal (draft_deg = 90 − angle(normal,
-    pull); 0 = a wall parallel to the pull that needs draft) and ray-casts the face
-    centroid along ±pull: a face the straight pull frees in neither direction is a
-    re-entrant UNDERCUT (reported with negative draft). Inward chords give a wall-
-    thickness distribution. Scored through the same DfM machinery as dfm_check.
-
-    `pull_axis`: '+z'/'-x'/… or an [x,y,z] vector. `process` ('injection'|'cnc'|
-    'sheet'|'fdm') sets the default min wall; override with `min_wall_mm`.
-
-    Returns {process, pull_axis, n_faces, undercut_faces, draft_violations,
-    min_wall_violations, wall_thickness_stats:{min_mm,mean_mm,max_mm,n}, score,
-    pass}."""
+    """dfm_check on a `model` handle, for an optic pulled from a mould along `pull_axis`
+    ('+z'/'-x'/… or [x,y,z]): draft, undercut and wall thickness. Same rules;
+    returns what dfm_check returns."""
     params = {"model": model, "pull_axis": pull_axis, "process": process,
               "min_draft_deg": min_draft_deg}
     if min_wall_mm is not None:
@@ -5795,22 +5787,14 @@ def moldability_check(
     warn_ratio: float = 2.0,
     fail_ratio: float = 3.0,
 ) -> dict:
-    """Geometry-aware moldability DFx screen — resolves the `model` handle's
-    solid, samples local wall thickness per face via inward chords (the same
-    machinery as optics_moldability_check), then grades it through the pure-Python
-    moldability screen: WALL-THICKNESS QUALITY (recommended-band range /
-    uniformity / sink risk, cooling tied to the thickest wall) + the CTE
-    SHRINKAGE estimate for the resin. Low-fidelity gate — escalate_to=
-    'molding_fill_submit'.
+    """moldability_screen on a live solid: wall thickness is measured on the `model`
+    handle (the typical section under each face that has a wall behind it, plus the
+    thinnest and thickest place) and graded for range, uniformity, sink and cooling,
+    with the resin's shrinkage. `material` drives the recommended band, shrinkage and
+    cooling; `nominal_mm` anchors the range check (else the mean section).
 
-    `material` drives the recommended-wall band, the CTE shrinkage, and cooling
-    (degrades gracefully when the corpus lacks the issue #106 fields).
-    `nominal_mm` anchors the range check (else the sampled-wall mean). The same
-    shrinkage/thickness overrides as moldability_screen apply.
-
-    Returns the moldability_screen verdict {thickness:{…}, shrinkage:{…}, pass,
-    score, fidelity, band_pct, warnings, escalate_to} plus {n_faces,
-    n_wall_samples}."""
+    Returns the moldability_screen verdict plus {n_faces, n_wall_samples, thinnest,
+    thickest} (each {wall_mm, at_mm})."""
     params: dict[str, Any] = {"model": model, "t_ambient_c": t_ambient_c,
                               "sink_factor": sink_factor, "warn_ratio": warn_ratio,
                               "fail_ratio": fail_ratio}
@@ -5929,30 +5913,24 @@ def cnc_machinability_check(
     min_wall_mm: float = 0.8,
     max_setups: int = 3,
 ) -> dict:
-    """3-axis CNC machinability screen off a live solid — pure geometry, NO CAM
-    engine (no toolpath, no gouge check, no holder collision).
+    """3-axis CNC machinability screen off a live solid: geometry only, no toolpath or
+    holder collision. The part is first squared to its own flat faces, so how it sits in
+    the CAD frame does not matter; `setup_axes` gives the machine axes in part
+    coordinates when they differ (else null), and directions like '+z' refer to them.
 
-    Counts SETUPS from a tool-approach census: for every machined face, which of
-    ±X/±Y/±Z can both address it (the normal does not point away — a wall parallel
-    to the tool axis is milled by the cutter's periphery) and reach it (a ray from
-    the face escapes the solid, the same caster the moldability undercut check
-    uses), reduced to a minimum cover. Faces lying on the stock envelope are
-    excluded: they are billet surfaces, and counting them would quote six setups
-    for a plain block.
+    Counts SETUPS: the fewest of ±X/±Y/±Z from which a tool sees every machined face.
+    Faces on the stock envelope are billet and excluded. Findings: 'undercut' (no
+    approach reaches the face, a bore off the machine axes included), 'deep_pocket'
+    (depth over corner diameter past max_l_over_d), 'narrow_slot' (depth over width, the
+    same limit), 'small_radius' / 'sharp_internal_corner' (below the smallest cutter),
+    'thin_wall'. `pass` is false when any fires; more than max_setups is a warning. An
+    ordinal screen (fidelity='correlation'): rank variants with `score`.
 
-    Findings: 'undercut' (a machined face no principal approach reaches — 5-axis, a
-    special cutter, or a redesign), 'deep_pocket' (depth/(2·corner radius) past
-    max_l_over_d — the corner radius caps the cutter and it cannot reach),
-    'small_radius' (an internal corner below the smallest cutter quoted, including a
-    SHARP planar corner reported as radius 0, which no rotating tool can produce),
-    'thin_wall'. `pass` is false when any fires; more than max_setups is a warning,
-    not a failure. fidelity='correlation', band_pct=None (an ordinal screen — rank
-    variants with `score`, don't gate on it).
-
-    Returns {setups, setup_directions, coverage, machined_faces, stock_faces,
-    machined_area_mm2, min_internal_radius_mm, max_l_over_d_seen, undercut_faces,
-    findings:[{code, severity, feature, detail}], warnings, score, pass, fidelity,
-    band_pct, basis, escalate_to='cnc_time_estimate', limitations, n_faces}."""
+    Returns {setups, setup_directions, setup_axes, coverage, machined_faces,
+    stock_faces, machined_area_mm2, min_internal_radius_mm, max_l_over_d_seen,
+    undercut_faces, min_wall_mm, findings:[{code, severity, feature, detail, at_mm?}],
+    warnings, score, pass, fidelity, band_pct, basis, escalate_to='cnc_time_estimate',
+    limitations, n_faces}."""
     return _call("cnc_machinability_check", model=model,
                  max_l_over_d=max_l_over_d,
                  min_tool_radius_mm=min_tool_radius_mm,
@@ -5991,14 +5969,15 @@ def cnc_time_estimate(
 
     fidelity='correlation', band_pct=50 — the RSS of MRR scatter (±40 %) and
     cut-time utilisation scatter (±25 %), against the flat table's ±100 %; supply a
-    measured `mrr_cm3_min` and it tightens to 30. Feed `machine_time_hr` into
-    cost_estimate(machine_time_hr=…) to replace the table there too.
+    measured `mrr_cm3_min` and it tightens to 30. For cost_estimate pass
+    machine_time_hr=cycle_time_hr (cutting only), setup_min=setup_min_total and
+    stock_volume_mm3; machine_time_hr here includes setup.
 
-    Returns {machine_time_min, machine_time_hr, roughing_min, finishing_min,
+    Returns {machine_time_min, machine_time_hr, cycle_time_hr, roughing_min, finishing_min,
     cutting_min, setup_min_total, removed_volume_mm3, stock_volume_mm3,
     removal_fraction, machined_area_mm2, setups, setups_basis, material_class,
     material_basis, mrr_cm3_min, finish_cm2_min, utilisation, tolerance, bbox_mm,
-    part_volume_mm3, fidelity, band_pct, basis, warnings, next}."""
+    part_volume_mm3, setup_axes, fidelity, band_pct, basis, warnings, next}."""
     params: dict = {"model": model, "material": material,
                     "stock_allowance_mm": stock_allowance_mm,
                     "setup_min": setup_min, "utilisation": utilisation}
@@ -6038,9 +6017,11 @@ def slice_gcode_submit(
     between them (a 20 mm cube at 100% lands ~1.008 — the skirt).
 
     Returns the degradation dict or {job_id, status, cache_hit}; poll job_result
-    for {ok, gcode_path, filament_mm, filament_cm3, filament_g, print_time_s,
-    print_time_text, layer_count, config (the slicer's echoed settings),
-    analytic?, deposited_ratio?}."""
+    for {ok, warnings (the slicer's own print warnings, and a part off the bed),
+    gcode_path, filament_mm, filament_cm3, filament_g, support_cm3, print_time_s,
+    print_time_text, layer_count, printer {profile, bed_mm, max_height_mm}, config (the
+    slicer's echoed settings), analytic?, deposited_ratio?}. Load a printer profile with
+    extra_args=["--load", "profile.ini"]."""
     params = {"layer_height_mm": layer_height_mm,
               "infill_fraction": infill_fraction, "supports": supports,
               "material": material}
@@ -7139,39 +7120,32 @@ def sheet_check(handle: str, k_factor: float | None = None,
                 hole_to_bend_t: float | None = None,
                 material: str | None = None,
                 thickness_mm: float | None = None) -> dict:
-    """Press-brake manufacturability screen for a sheet part — four rules, each with
-    the number it came from:
+    """Press-brake manufacturability screen for a sheet part. Each finding carries the
+    measured value and the limit it missed:
 
-      min_bend_radius   — an inside radius below the material's minimum (a corpus
-                          value per material: 3t for 6061-T6, 1t for A36, 0.5t for
-                          annealed 1100) cracks the outer fibre.
-      min_flange_length — an outer leg under 4t + R has no die shoulder to sit on
-                          and dives into the vee.
-      hole_to_bend      — a hole whose EDGE is nearer the bend tangent than 2t + R
-                          draws into an oval. Holes are read off the real solid, not
-                          declared.
-      refold_collision  — two features that occupy the same space once folded,
-                          found by actually intersecting them rather than by a rule.
+      min_bend_radius   — inside radius below the material's minimum (3t for 6061-T6,
+                          1t for A36, 0.5t for annealed 1100): the outer fibre cracks.
+      min_flange_length — an outer leg under 4t + R has no die shoulder to sit on.
+      hole_to_bend      — a hole, slot or cut-out nearer the bend tangent than 2t + R
+                          is drawn out of shape. Read off the real solid.
+      hole_min_diameter, hole_to_edge, hole_to_hole — under 1t (punching).
+      bend_relief       — a bend ending part-way along an edge with no notch.
+      refold_collision  — two features in the same space once folded.
 
-    A hem is screened as a two-hit hem (bend, then flatten) and exempted from the
-    air-bend radius and flange rules, which would otherwise fail every hem ever
-    drawn. A flat pattern whose feature footprints overlap is a finding too, not a
-    warning dropped on the floor. An unrecognised material degrades to a bend-class
-    fallback WITH an info finding saying so, rather than skipping the rule silently.
+    A hem is screened as a two-hit hem and exempt from the air-bend radius and flange
+    rules. An unrecognised material falls back to a bend-class minimum, with an info
+    finding. A solid block is refused.
 
-    min_flange_t / hole_to_bend_t: override the thresholds (multiples of thickness).
-    material / thickness_mm: for a part NOT built by the sheet tools (addon-built or
-        imported — see sheet_unfold), which is screened off its recovered bends; it
-        has no feature model to refold, so refold_collision does not apply and the
-        result carries `source` and `volume_gate` instead.
+    min_flange_t / hole_to_bend_t: override those thresholds (multiples of thickness).
+    material / thickness_mm: for a part NOT built by the sheet tools (see sheet_unfold),
+    screened off its recovered bends; refold_collision does not apply there.
 
-    fidelity='correlation' with band_pct=None — these are press-brake rules of
-    thumb, thresholds for ranking and gating rather than measured predictions.
+    These are rules of thumb for ranking and gating (fidelity='correlation').
 
-    Returns {ok, findings, fail_count, rules, min_bend_radius_mm,
-    min_bend_radius_source, flat_size, blank_area_mm2, k_factors, thickness_mm,
-    material, fidelity, band_pct}. Each finding carries {code, severity, message}
-    plus the measured value and the limit it missed."""
+    Returns {ok, findings:[{code, severity, message, value_mm?, limit_mm?}], fail_count,
+    rules, not_checked, min_bend_radius_mm, min_bend_radius_source, flat_size,
+    blank_area_mm2, k_factors, thickness_mm, material, fidelity, band_pct, source?,
+    volume_gate?}."""
     params: dict = {"handle": handle}
     for key, value in (("k_factor", k_factor), ("bend_table", bend_table),
                        ("min_flange_t", min_flange_t),

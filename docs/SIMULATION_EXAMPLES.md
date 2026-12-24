@@ -535,28 +535,30 @@ that angle — proving the family sees *time-varying* interference a static
 ### Example — grade one part four ways
 
 ```text
-dfm_check(model="body_1", process="injection")
-dfa_check(assembly="assembly_1")
-slice_estimate(model="body_1", profile="standard", material="PLA")
-cost_estimate(model="body_1", process="injection", material="ABS", quantity=10000)
-pack_check(model_or_assembly="assembly_1", carton={"l_mm":300,"w_mm":200,"h_mm":150})
+dfm_check(handle="body_1", process="injection")
+dfa_check(part_count=12, fastener_count=8, unique_part_count=4, insertion_axes=3)
+slice_gcode_submit(body="body_1", supports=True)          # a job: poll job_result
+cost_estimate(volume_mm3=12000, process="injection", material="ABS", quantity=10000,
+              tooling_usd=8000)
+pack_check(part_bbox_mm=[250, 150, 120], carton_mm=[300, 200, 150], mass_g=900)
 ```
 
 ### Expected result
 
 ```json
 {
-  "dfm": {"draft_violations":[{"face":"f_rib","draft_deg":0.0}],
-          "undercut_faces":[], "min_wall_violations":[],
-          "min_radius_violations":[], "tool_access_issues":[], "score":0.78},
+  "dfm": {"draft_violations":["Face7"], "undercut_faces":[], "min_wall_violations":[],
+          "findings":[{"code":"draft", "severity":"fail", "feature":"Face7",
+                       "value":0.0, "limit":1.0}],
+          "score":0.9, "pass":false},
   "dfa": {"part_count":12, "fastener_count":8, "insertion_axes":3,
-          "handling_difficulty":"medium", "symmetry_score":0.6},
-  "slice": {"print_time_min":92, "support_volume_mm3":4100,
-            "layer_count":250, "filament_g":34.5, "mass_g":34.5},
-  "cost": {"material_cost":0.42,"process_cost":0.18,"unit_cost":0.60,
-           "breakdown":{"tooling_amortized":0.05}},
-  "pack": {"fits":true,"void_fraction":0.34,"dim_weight_kg":1.8,
-           "carrier_tier":"standard","drop_crush_flag":false}
+          "handling_difficulty":"high", "assembly_efficiency":0.2},
+  "slice": {"print_time_s":4022, "support_cm3":4.7, "layer_count":260,
+            "filament_g":11.7, "warnings":[]},
+  "cost": {"material_cost":0.04, "process_cost":0.04, "tooling_amortized":0.8,
+           "unit_cost":0.88, "warnings":[]},
+  "pack": {"fits":true, "void_fraction":0.5, "dim_weight_kg":1.8,
+           "actual_mass_kg":0.9, "billable_weight_kg":1.8}
 }
 ```
 

@@ -66,6 +66,7 @@ def slice_estimate(
     nozzle_mm: float = 0.4,
     filament_dia_mm: float = 1.75,
     density_g_cc: float | None = None,
+    area_mm2: float | None = None,
 ) -> dict:
     """First-order FDM slice estimate: deposited mass, filament, layers, time.
 
@@ -95,11 +96,18 @@ def slice_estimate(
         volumetric_flow  = nozzle_mm * layer_height_mm * print_speed_mm_s  (mm^3/s)
         print_time_min   = deposited_volume_mm3 / volumetric_flow / 60
 
+    **Pass the part's surface ``area_mm2``** (mass_properties gives it) and the
+    solid share is computed instead of guessed: a shell three perimeters thick over the
+    whole surface, ``min(volume, area · 3 · 1.125 · nozzle)``, printed at 0.6 of
+    ``print_speed_mm_s`` and the infill at 1.6 of it, as slicer profiles do. That is
+    usually within 35 % of PrusaSlicer (65 % on a wide flat slab); ``wall_fraction`` alone is
+    half or double for anything thin-walled, and says so (``band_pct`` 100).
+
     A finer layer_height raises layer_count and (with flow ∝ layer_height) the
     print time, monotonically.
 
     Returns {mass_g, filament_g, deposited_volume_mm3, layer_count,
-    print_time_min, infill_fraction}."""
+    print_time_min, infill_fraction, fidelity, band_pct, warnings}."""
     if volume_mm3 < 0:
         raise ValueError("volume_mm3 must be >= 0")
     if not bbox_mm or len(bbox_mm) < 3:
@@ -126,15 +134,28 @@ def slice_estimate(
     mass_g = volume_mm3 * 1e-3 * rho
 
     # deposited material: solid perimeter walls + infilled interior.
-    fill_factor = wall_fraction + infill_fraction * (1.0 - wall_fraction)
-    deposited_volume_mm3 = volume_mm3 * fill_factor
+    warnings = []
+    if area_mm2 is not None:
+        if area_mm2 <= 0:
+            raise ValueError("area_mm2 must be > 0")
+        shell = min(volume_mm3, area_mm2 * 3 * 1.125 * nozzle_mm)
+    else:
+        shell = volume_mm3 * wall_fraction
+        if infill_fraction < 1.0:
+            warnings.append(
+                f"the solid shell is taken as {wall_fraction:.0%} of the volume, which is "
+                "half the truth for a thin-walled part; pass area_mm2, or run "
+                "slice_gcode_submit")
+    infill = infill_fraction * (volume_mm3 - shell)
+    deposited_volume_mm3 = shell + infill
     filament_g = deposited_volume_mm3 * 1e-3 * rho
 
     layer_count = math.ceil(bbox_mm[2] / layer_height_mm)
 
     # volumetric throughput at the nozzle -> deposition time.
     volumetric_flow = nozzle_mm * layer_height_mm * print_speed_mm_s
-    print_time_min = (deposited_volume_mm3 / volumetric_flow / 60.0
+    paced = shell / 0.6 + infill / 1.6 if area_mm2 is not None else deposited_volume_mm3
+    print_time_min = (paced / volumetric_flow / 60.0
                       if volumetric_flow > 0 else float("inf"))
 
     return {
@@ -145,6 +166,9 @@ def slice_estimate(
         "print_time_min": (round(print_time_min, 2)
                            if math.isfinite(print_time_min) else None),
         "infill_fraction": infill_fraction,
+        "fidelity": "correlation",
+        "band_pct": 65.0 if area_mm2 is not None else 100.0,
+        "warnings": warnings,
     }
 
 
@@ -198,6 +222,46 @@ def parse_gcode_time(text: str) -> int:
     return total
 
 
+def slicer_warnings(log: str) -> list:
+    """The slicer's own ``print warning:`` blocks, one string each: the lines up to the
+    next progress step ('89 => ...')."""
+    import re
+    blocks = re.findall(r"^print warning:\s*(.*?)(?=^\d+ =>|^Slicing result|\Z)", log,
+                        re.M | re.S)
+    return [" ".join(b.split()) for b in blocks]
+
+
+def _walk_moves(gcode_text):
+    """(support filament mm, lowest and highest [x, y, z] printed) over the extruding
+    moves, for absolute (M82) and relative (M83) extrusion."""
+    kind, relative, last_e = "", False, 0.0
+    at, lo, hi, support = [None] * 3, None, None, 0.0
+    for line in gcode_text.splitlines():
+        if line.startswith(";TYPE:"):
+            kind = line[6:]
+        elif line.startswith("M83"):
+            relative = True
+        elif line.startswith("M82"):
+            relative = False
+        elif line.startswith("G92") and "E" in line:
+            last_e = float(line.split("E", 1)[1].split()[0])
+        elif line.startswith("G1 "):
+            word = {w[0]: float(w[1:]) for w in line.split(";", 1)[0].split()[1:]
+                    if w[0] in "XYZE"}
+            for i, axis in enumerate("XYZ"):
+                at[i] = word.get(axis, at[i])
+            if "E" in word:
+                fed = word["E"] if relative else word["E"] - last_e
+                last_e = word["E"]
+                if fed > 0 and ("X" in word or "Y" in word) and None not in at:
+                    if kind.startswith("Support"):
+                        support += fed
+                    if kind != "Custom":
+                        lo = list(map(min, lo, at)) if lo else list(at)
+                        hi = list(map(max, hi, at)) if hi else list(at)
+    return support, lo, hi
+
+
 def parse_gcode_stats(gcode_text: str, density_g_cc: float | None = None) -> dict:
     """Statistics of a PrusaSlicer G-code file (pass the TEXT — read the file
     first): the footer's filament length/volume, the estimated print time, the
@@ -206,8 +270,12 @@ def parse_gcode_stats(gcode_text: str, density_g_cc: float | None = None) -> dic
     configured, so ``filament_g`` is recomputed from the volume when
     ``density_g_cc`` is given.
 
-    Returns {filament_mm, filament_cm3, filament_g, print_time_s, print_time_text,
-    layer_count, config: {layer_height_mm, first_layer_height_mm,
+    ``support_cm3`` sums the extrusion under the support ``;TYPE:`` markers.
+    ``warnings`` names a print that leaves the profile's bed or height.
+
+    Returns {filament_mm, filament_cm3, filament_g, support_cm3, print_time_s,
+    print_time_text, layer_count, printer: {profile, bed_mm, max_height_mm}, warnings,
+    config: {layer_height_mm, first_layer_height_mm,
     fill_density_pct, perimeters, nozzle_mm, filament_dia_mm}} (missing footer
     entries are None). Raises ValueError when the text has no filament footer at
     all (not a PrusaSlicer G-code)."""
@@ -243,10 +311,34 @@ def parse_gcode_stats(gcode_text: str, density_g_cc: float | None = None) -> dic
         "nozzle_mm": footer(r"^; nozzle_diameter\s*=\s*([\d.]+)"),
         "filament_dia_mm": footer(r"^; filament_diameter\s*=\s*([\d.]+)"),
     }
+    filament_dia = config["filament_dia_mm"] or 1.75
+    support_mm, lo, hi = _walk_moves(gcode_text)
+    bed_text = re.search(r"^; bed_shape\s*=\s*(.+)$", gcode_text, re.M)
+    corners = ([tuple(float(c) for c in p.split("x")) for p in bed_text[1].split(",")]
+               if bed_text else [])
+    # Only the name of a real profile: with none loaded the slicer uses its defaults.
+    name = re.search(r"^; printer_settings_id[ \t]*=[ \t]*(.*)$", gcode_text, re.M)
+    printer = {"profile": (name[1].strip() if name else "") or "slicer default",
+               "bed_mm": [max(c) - min(c) for c in zip(*corners)] if corners else None,
+               "max_height_mm": footer(r"^; max_print_height\s*=\s*([\d.]+)")}
+    warnings = []
+    if corners and lo and any(
+            a < min(c) - 1e-6 or b > max(c) + 1e-6
+            for a, b, c in zip(lo, hi, zip(*corners))):
+        warnings.append(
+            "the print, skirt included, is {:.0f} x {:.0f} mm and does not fit the {:g} x {:g} mm bed of "
+            "the {} profile".format(hi[0] - lo[0], hi[1] - lo[1], *printer["bed_mm"],
+                                    printer["profile"]))
+    if printer["max_height_mm"] and lo and hi[2] > printer["max_height_mm"]:
+        warnings.append(f"the print is {hi[2]:.0f} mm tall and the profile stops at "
+                        f"{printer['max_height_mm']:g} mm")
     return {
         "filament_mm": filament_mm,
         "filament_cm3": filament_cm3,
         "filament_g": filament_g,
+        "support_cm3": round(support_mm * math.pi / 4.0 * filament_dia ** 2 / 1000.0, 3),
+        "printer": printer,
+        "warnings": warnings,
         "print_time_s": print_time_s,
         "print_time_text": print_time_text,
         "layer_count": layer_count,

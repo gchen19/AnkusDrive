@@ -259,8 +259,8 @@ ANALYSIS_SWEEP = [
     ("fit_check", dict(hole={"nominal": 20.0, "plus": 0.021, "minus": 0.0},
                        shaft={"nominal": 20.0, "plus": -0.007, "minus": -0.020})),
     ("tolerance_stackup", dict(
-        chain=[{"nominal": 10, "plus": 0.1, "minus": 0.1},
-               {"nominal": 5, "plus": 0.05, "minus": 0.05}],
+        chain=[{"nominal": 10, "plus": 0.1, "minus": -0.1},
+               {"nominal": 5, "plus": 0.05, "minus": -0.05}],
         method="montecarlo", samples=5000)),
     ("gdt_check", dict(control="position", zone=0.25, offset={"x": 0.1, "y": 0.0})),
     # --- tolerance <-> cost coupling ---

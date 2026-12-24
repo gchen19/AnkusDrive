@@ -4815,6 +4815,19 @@ def test_slice_gcode_cube_end_to_end_matches_analytic():
         assert res["print_time_s"] and res["filament_g"] > 0, res
         # sliced volume vs the analytic estimate for the same body
         assert 0.95 < res["deposited_ratio"] < 1.10, res["deposited_ratio"]
+        # a 40 mm bridge gets no support unless the slicer is told to, and that is said
+        block = w.call("add_primitive", kind="box", w=60, d=20, h=22)["handle"]
+        gap = w.call("add_primitive", kind="box", w=40, d=20, h=20, placement=[10, 0, 0])["handle"]
+        portal = w.call("boolean_op", op="cut", base=block, tool=gap)["handle"]
+        for extra, supported in (([], False), (["--dont-support-bridges=0"], True)):
+            sub = w.call("slice_gcode_submit", body=portal, supports=True, extra_args=extra)
+            deadline = time.monotonic() + 120
+            while w.call("job_status", job_id=sub["job_id"])["status"] not in ("done", "failed"):
+                assert time.monotonic() < deadline
+                time.sleep(0.5)
+            res = w.call("job_result", job_id=sub["job_id"])["result"]
+            assert (res["support_cm3"] > 1.0) is supported, res["support_cm3"]
+            assert any("none placed" in t for t in res["warnings"]) is not supported, res["warnings"]
         # validation: no body and no stl_path is a clean error
         try:
             w.call("slice_gcode_submit", infill_fraction=0.5)

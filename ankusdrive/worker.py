@@ -15948,7 +15948,7 @@ def _h_weld_group(p):
 
 def _stackup_chain_from_shape(shape, axis, default_tol=None, general="m"):
     """Derive a 1-D dimension chain off a LIVE solid — the tolerance half of the
-    issue #175 v2 Shape wiring (the DfX half is ``_dfm_face_descriptors``). Every
+    issue #175 v2 Shape wiring. Every
     planar face whose normal is (anti)parallel to the measurement axis is a step
     surface; the sorted unique face stations along the axis cut the solid's
     extent into consecutive links — the chain a height gauge reads off a stepped
@@ -16370,62 +16370,40 @@ def _h_cfd_body_drag(p):
 
 @handler("dfm_check")
 def _h_dfm_check(p):
-    """Manufacturability screen (dfx.dfm_check). Two input modes:
+    """Manufacturability screen (dfx.dfm_check): an explicit `faces` list, or a live
+    `handle` graded by the rules of its `process`:
 
-    * **hand-built** — pass an explicit `faces` list [{name, draft_deg, wall_mm?}].
-    * **live handle (v2 Shape wiring)** — pass a `handle`/`model` and the per-face
-      descriptors are derived off the live solid via the face-classification
-      machinery (`_dfm_face_descriptors`: draft vs the pull axis + a ray-cast
-      undercut test + inward-chord wall sampling), then scored identically. This
-      is the issue #175 acceptance path: dfm_check(handle) reproduces the finding a
-      hand-built descriptor produces today, plus a wall_thickness_stats block.
+    * injection / casting — draft and undercut against `pull_axis`, wall thickness.
+    * cnc — the cnc_machinability_check screen, the same call.
+    * sheet — the sheet_check screen, the same call. The default process for a part
+      built by the sheet tools.
+    * fdm / sla / sls — overhang, bridges, support volume, sealed voids and wall
+      thickness with `pull_axis` as the build direction, and the best of several
+      orientations.
 
-    A SHEET-METAL handle needs no third mode: when the handle carries a sheet-metal
-    feature model (it came from sheet_base and friends) the press-brake rules —
-    minimum bend radius, minimum flange, hole-to-bend, refold collision — are
-    derived from that model and folded in under `sheet`, by DELEGATING to the same
-    `sheetmetal.check_bends` the sheet_check tool calls. Pass an explicit `sheet`
-    block to screen bends on a part AnkusDrive did not model. Either way there is one
-    implementation of those rules, so dfm_check and sheet_check cannot disagree
-    about the same part.
-
-    An ASSEMBLY handle is refused by name (#529, `_dfm_part_shape`): the screen is
-    one part against one pull axis and one process, and it costs three booleans per
-    face against the whole shape it is given.
+    An ASSEMBLY handle is refused by name (#529, `_dfm_part_shape`): the screen is one
+    part against one axis and one process.
 
     Args: faces OR handle/model; pull_axis ('+z'/… or [x,y,z]), process, min_wall_mm,
     min_draft_deg, sheet. Returns the dfx.dfm_check verdict (with wall_thickness_stats
-    and n_faces added on the handle path, and `sheet` on the sheet-metal path)."""
+    and n_faces added on the handle path)."""
     from ankusdrive.analysis import dfx
     p = dict(p)
     handle = p.pop("model", None) or p.pop("handle", None)
-    if handle and p.get("sheet") is None and handle in _sheet_models:
-        model, flat = _sheet_flat(handle, p)
-        p["sheet"] = {
-            "thickness_mm": model["thickness"], "material": model.get("material"),
-            "bends": [dict(b, id=b["name"]) for b in flat["bends"]],
-            "interferences": _sheet_interferences(model),
-        }
-    if handle and not p.get("faces"):
-        shape = _dfm_part_shape(handle)
-        pull_axis = p.get("pull_axis", "+z")
-        pull = _pull_vector(pull_axis)
-        min_draft = float(p.get("min_draft_deg", 1.0))
-        faces, walls = _dfm_face_descriptors(shape, pull, min_draft)
-        res = dfx.dfm_check(
-            faces=faces, pull_axis=str(pull_axis),
-            process=p.get("process", "injection"),
-            min_wall_mm=p.get("min_wall_mm"), min_draft_deg=min_draft,
-            sheet=p.get("sheet"))
-        res["n_faces"] = len(shape.Faces)
-        if walls:
-            res["wall_thickness_stats"] = {
-                "min_mm": round(min(walls), 4), "mean_mm": round(sum(walls) / len(walls), 4),
-                "max_mm": round(max(walls), 4), "n": len(walls)}
-        else:
-            res["wall_thickness_stats"] = {"min_mm": None, "mean_mm": None,
-                                           "max_mm": None, "n": 0}
-        return res
+    if handle and p.get("faces"):
+        raise ValueError("pass `faces` or a `handle`, not both: a handle's faces are "
+                         "read off the solid")
+    if not (handle or p.get("faces") or p.get("sheet")):
+        raise ValueError("dfm_check needs a `handle`, `faces`, or a `sheet` block")
+    if handle:
+        if p.get("process") is None and (handle in _sheet_models or p.get("sheet")):
+            p["process"] = "sheet"
+        if p.get("sheet") and p["process"] != "sheet":
+            raise ValueError(f"a `sheet` block is graded for process 'sheet', not "
+                             f"{p['process']!r}")
+        return _dfm_on_part(handle, p, "dfm_check")
+    p["process"] = p.get("process") or ("injection" if p.get("faces") else "sheet")
+    p["faces"] = p.get("faces") or []
     return dfx.dfm_check(**p)
 
 
@@ -16530,23 +16508,141 @@ def _h_suggest_loosening(p):
 
 # --- CNC machinability + machining time (issue #231) --------------------------
 #
-# The geometry half of the two screening tiers. Deliberately reuses the moldability
-# ray machinery (`_ray_hits_solid`): "no straight pull frees this face" and "no
-# 3-axis approach reaches this face" are the same occlusion question asked of
-# different direction sets, and there is no reason for two ray casters in one file.
+# The geometry half of the two screening tiers, on the same rays the moldability
+# checks cast (ankusdrive/facets.py): "no straight pull frees this face" and "no
+# 3-axis approach reaches this face" are one occlusion question.
 #
 # NO CAM engine, by design — no toolpath, no gouge check, no holder collision.
 
-def _stock_faces(shape, tol=None):
+# Both hold the Shape itself: isSame on a dead one could match a recycled pointer.
+_facet_cache = []                       # [(shape, Facets)]
+_cnc_cache = []                         # [(shape, _cnc_part dict)]
+
+
+def _cached(cache, shape, make, keep=4):
+    for held, value in cache:
+        if held.isSame(shape):
+            return value
+    value = make(shape)
+    cache.append((shape, value))
+    del cache[:-keep]
+    return value
+
+
+def _facets_of(shape):
+    """The shape's ankusdrive.facets.Facets, tessellated once."""
+    return _cached(_facet_cache, shape, _tessellated)
+
+
+def _tessellated(shape):
+    import Mesh  # noqa: F401  (registers the module MeshPart needs)
+    import MeshPart
+    import numpy as np
+
+    from ankusdrive.facets import Facets
+    tol = max(shape.BoundBox.DiagonalLength * 2e-4, 0.005)
+    # A copy, to leave no mesh behind on the caller's shape. One segment per B-rep face.
+    mesh = MeshPart.meshFromShape(Shape=shape.copy(), LinearDeflection=tol,
+                                  AngularDeflection=0.2, Relative=False, Segments=True)
+    if not mesh.CountFacets:
+        raise ValueError("the shape has no surface to screen")
+    pts, idx = mesh.Topology
+    tris = np.array([tuple(q) for q in pts])[np.array(idx)]
+    owner = np.zeros(len(tris), int)
+    for i in range(mesh.countSegments()):
+        owner[mesh.getSegment(i)] = i
+    if np.einsum("ij,ij->", tris[:, 0], np.cross(tris[:, 1], tris[:, 2])) < 0:
+        tris = tris[:, ::-1]            # an inside-out import
+    return Facets(tris, owner, tol,
+                  [_surface_kind(f) != "planar" for f in shape.Faces])
+
+
+def _at_mm(point):
+    return [round(float(c), 3) for c in point]
+
+
+def _cnc_part(shape):
+    """The part standing square to its own machine axes, with everything both CNC tools
+    read off it: {shape, facets, stock, faces, axes, back}. ``axes`` is None when the
+    CAD frame already serves, else {'+x': [x, y, z], ...}; ``back`` maps a point to the
+    caller's frame."""
+    return _cached(_cnc_cache, shape, _cnc_read)
+
+
+def _cnc_read(shape):
+    import numpy as np
+    turn = _cnc_frame(shape)
+    axes = None
+    if turn is not None:
+        m = App.Matrix(*[float(v) for row in turn for v in (*row, 0.0)], 0, 0, 0, 1)
+        shape = shape.copy()
+        shape.Placement = App.Placement(m).multiply(shape.Placement)
+        axes = {name: _at_mm(turn.T @ np.array(d)) for name, d in _PULL_AXES.items()}
+    facets = _facets_of(shape)
+    box = _blend_envelope(shape)            # BoundBox is loose around a tilted cylinder
+    stock = _stock_faces(shape, box)
+    return {"shape": shape, "facets": facets, "stock": stock, "axes": axes, "box": box,
+            "faces": _cnc_face_census(shape, facets, stock),
+            "back": lambda p: _at_mm(p if turn is None else turn.T @ np.asarray(p))}
+
+
+def _cnc_frame(shape):
+    """Rows of the rotation that stands the part square to the world axes, or None when
+    it already is. Built from the planar faces' normals, taking the pair whose box is
+    smallest: a machinist squares the billet to the part, not to the CAD origin."""
+    import numpy as np
+    normals, areas = [], []
+    for face in shape.Faces:
+        if _surface_kind(face) == "planar":
+            n = np.array(_outward_normal(face))
+        elif _surface_kind(face) == "cylindrical":
+            n = np.array(face.Surface.Axis)
+        else:
+            continue
+        for i, m in enumerate(normals):
+            if abs(n @ m) > 1.0 - 1e-8:
+                areas[i] += face.Area
+                break
+        else:
+            normals.append(n)
+            areas.append(face.Area)
+    if not normals:
+        return None
+    pts = _facets_of(shape).tris.reshape(-1, 3)
+    box = lambda r: float(np.prod(np.ptp(pts @ r.T, axis=0)))  # noqa: E731
+    order = sorted(range(len(normals)), key=lambda i: -round(areas[i], 6))
+    best = None
+    for i in order[:6]:
+        across = [normals[j] for j in order if abs(normals[i] @ normals[j]) < 1e-6][:3]
+        across = across or [np.eye(3)[np.abs(normals[i]).argmin()]]
+        for b in across:
+            b = b - (b @ normals[i]) * normals[i]
+            b = b / np.linalg.norm(b)
+            r = np.array([normals[i], b, np.cross(normals[i], b)])
+            v = box(r)
+            if best is None or v < best[0] * (1.0 - 1e-6):
+                best = (v, r)
+    if box(np.eye(3)) <= best[0] * (1.0 + 1e-3):
+        return None
+    # Name each axis after the world axis it lies closest to.
+    from itertools import permutations
+    r = max((best[1][list(p)] for p in permutations(range(3))),
+            key=lambda q: np.abs(np.diag(q)).sum())
+    r = r * np.where(np.diag(r) < 0, -1.0, 1.0)[:, None]
+    if np.linalg.det(r) < 0:
+        k = int(np.abs(np.diag(r)).argmin())
+        r[k] = -r[k]
+    return r
+
+
+def _stock_faces(shape, bbox):
     """Per-face flags marking the ones lying ON the stock envelope.
 
     A planar face whose outward normal is a principal direction and whose centroid
     sits on the matching bounding-box plane is a sawn/extruded billet surface, not a
     machined feature. Excluding these is what makes a plain rectangular block quote
     ONE setup instead of six — see analysis/machining.setup_cover."""
-    bbox = shape.BoundBox
-    if tol is None:
-        tol = max(bbox.DiagonalLength * 1e-6, 1e-6)
+    tol = max(bbox.DiagonalLength * 1e-6, 1e-6)
     limits = {"+x": bbox.XMax, "-x": bbox.XMin, "+y": bbox.YMax,
               "-y": bbox.YMin, "+z": bbox.ZMax, "-z": bbox.ZMin}
     axis_of = {"+x": 0, "-x": 0, "+y": 1, "-y": 1, "+z": 2, "-z": 2}
@@ -16569,88 +16665,36 @@ def _stock_faces(shape, tol=None):
     return flags
 
 
-def _face_probe_points(face, max_points=5):
-    """A few points that are genuinely ON ``face``, centroid first.
-
-    The centroid alone is not enough and not even always valid: a face with a hole
-    in it (the top of a block with a boss fused on) has its centre of mass sitting
-    in the hole, so a ray from there reports the boss as an obstruction and the
-    ordinary top face reads as an undercut. Walking a small parameter grid and
-    keeping only the points ``isInside`` accepts fixes that, and it also makes the
-    reachability answer the RIGHT question — can the tool get at ANY of this face —
-    rather than the accidental question of what one particular point can see."""
-    pts = []
-    tol = 1e-7
-    c = face.CenterOfMass
-    try:
-        if face.isInside(c, max(face.BoundBox.DiagonalLength * 1e-6, 1e-6), True):
-            pts.append(c)
-    except Exception:
-        pass
-    u0, u1, v0, v1 = face.ParameterRange
-    for fu in (0.5, 0.25, 0.75):
-        for fv in (0.5, 0.25, 0.75):
-            if len(pts) >= max_points:
-                return pts
-            u = u0 + (u1 - u0) * fu
-            v = v0 + (v1 - v0) * fv
-            try:
-                p = face.valueAt(u, v)
-                if face.isInside(p, tol, True):
-                    pts.append(p)
-            except Exception:
-                continue
-    return pts or [c]
-
-
-def _cnc_face_census(shape, directions):
+def _cnc_face_census(shape, facets, stock):
     """Per-face tool-approach descriptors for analysis/machining.setup_cover.
 
-    A face is REACHABLE from direction d when the tool can address it (the outward
-    normal does not point away from d — a wall parallel to the tool axis is milled
-    by the cutter's periphery, so ``n·d >= 0`` is the test, not ``> 0``) and can get
-    to it (a ray from just off the face along d escapes the solid). The escape test
-    is `_ray_hits_solid`, the moldability undercut caster.
-
-    A handful of points per face are probed (`_face_probe_points`) and the face
-    counts as reachable from d if ANY of them escapes — the tool only has to get at
-    part of the surface. Sampling is still sparse, so a face shadowed everywhere
-    except at a probe point can read as reachable; that limitation is reported on
-    the screen rather than papered over."""
-    bbox = shape.BoundBox
-    reach = bbox.DiagonalLength * 2.0 + 1.0
-    eps = max(bbox.DiagonalLength * 1e-4, 1e-4)
-    stock = _stock_faces(shape)
-    faces = []
+    A direction serves a face when the tool can address it (the outward normal does not
+    point away — a wall along the tool axis is milled by the cutter's periphery) and
+    points spread over the face see clear of the solid along it. A closed bore is only
+    reached along its own axis. Visibility is a line, not a cutter with a radius."""
+    axes = {i: (tuple(f.Surface.Axis), f.Surface.Radius)
+            for i, f in enumerate(shape.Faces) if _surface_kind(f) == "cylindrical"}
+    reach = facets.approaches(_PULL_AXES, axes)
+    out = []
     for i, face in enumerate(shape.Faces):
-        n = _outward_normal(face)
-        if n.Length == 0:
-            continue
-        n = App.Vector(n).normalize()
-        reachable = []
-        if not stock[i]:
-            offsets = [p + App.Vector(n).multiply(eps)
-                       for p in _face_probe_points(face)]
-            for name in directions:
-                d = App.Vector(*_PULL_AXES[name])
-                if n.dot(d) < -1e-6:
-                    continue                       # the tool would be behind it
-                if any(not _ray_hits_solid(shape, pt, App.Vector(d), reach)
-                       for pt in offsets):
-                    reachable.append(name)
-        faces.append({"name": f"Face{i + 1}", "reachable": reachable,
-                      "on_stock": bool(stock[i]), "area_mm2": round(face.Area, 4)})
-    return faces
+        parts = [] if stock[i] else reach.get(i, [])
+        entry = {"name": f"Face{i + 1}", "on_stock": bool(stock[i]),
+                 "reachable": [d for d in _PULL_AXES if any(d in p for p in parts)],
+                 "area_mm2": round(face.Area, 4)}
+        if len(parts) > 1:
+            entry["approaches"] = parts
+        out.append(entry)
+    return out
 
 
-def _cnc_internal_radii(shape, faces, max_edges=400):
+def _cnc_internal_radii(shape, faces, stock):
     """Internal (concave) corner records ``{name, radius_mm, depth_mm}``.
 
     Two sources, both of which cap the tool a machinist can use:
 
     * a CONCAVE cylindrical face — a bored hole or a filleted pocket corner. Its
-      surface radius is the largest cutter that fits and its axial extent is how far
-      that cutter has to reach, so depth/(2·radius) is the classic L/D number.
+      surface radius is the largest cutter that fits and its extent along the approach
+      is how far that cutter has to reach, so depth/(2·radius) is the classic L/D number.
       Concavity is read from the normal: an internal cylinder's outward normal
       points back toward its own axis.
     * a SHARP straight internal corner between two planar faces — radius 0. A
@@ -16658,11 +16702,9 @@ def _cnc_internal_radii(shape, faces, max_edges=400):
       reporting it as "radius 0" rather than omitting it is what stops the screen
       from silently passing an unmakeable pocket.
 
-    Concavity of an edge is decided by how much material surrounds it: intersect a
-    small sphere centred on the edge midpoint with the solid — over half inside means
-    the material wraps around the edge, i.e. it is an internal corner. That is
-    unambiguous, unlike any test built from the two face normals alone (a 90°
-    convex and a 90° concave edge have identical normal pairs).
+    An edge is concave when one face, stepping away from the edge, climbs above the
+    other's plane. The two normals alone cannot say (a 90° convex and a 90° concave
+    edge have identical normal pairs).
 
     **Not every concave edge needs a fillet**, and this is the distinction that
     keeps the finding useful: a pocket's floor-to-wall corner is cut sharp by the
@@ -16674,9 +16716,7 @@ def _cnc_internal_radii(shape, faces, max_edges=400):
     :func:`_cnc_face_census`, which is where those directions come from.
 
     Edges are only examined when at least one neighbouring face is machined (a
-    stock-to-stock edge is a billet arris), and the sphere test is capped at
-    ``max_edges`` so a dense import cannot turn a screen into a solve."""
-    import Part
+    stock-to-stock edge is a billet arris)."""
     out = []
     for i, face in enumerate(shape.Faces):
         if _surface_kind(face) != "cylindrical":
@@ -16704,24 +16744,30 @@ def _cnc_internal_radii(shape, faces, max_edges=400):
             continue
         if App.Vector(n).normalize().dot(App.Vector(radial).normalize()) >= 0:
             continue                              # convex boss, not a bore/fillet
-        depth = abs(float(pr[3]) - float(pr[2]))
+        # A floor fillet or a half-round channel is cut across its axis: its length is
+        # travel, not reach.
+        bb = face.BoundBox
+        depth = min(({"x": bb.XLength, "y": bb.YLength, "z": bb.ZLength}[d[1]]
+                     for d in faces[i]["reachable"]
+                     if abs(axis.dot(App.Vector(*_PULL_AXES[d]))) < 1.0 - 1e-6),
+                    default=math.inf)
+        depth = min(depth, abs(float(pr[3]) - float(pr[2])))
         out.append({"name": f"Face{i + 1}", "radius_mm": round(radius, 4),
                     "depth_mm": round(depth, 4)})
 
-    stock = _stock_faces(shape)
     if all(stock):
         return out                                # a plain billet has no corners
     reach = {f["name"]: set(f.get("reachable") or []) for f in faces}
-    bbox = shape.BoundBox
-    r_probe = max(min(bbox.DiagonalLength * 0.005, 1.0), 1e-3)
-    examined = 0
+    owners = {}
+    for k, f in enumerate(shape.Faces):
+        for e in f.Edges:
+            owners.setdefault(e.hashCode(), []).append((e, k))
+    step = max(shape.BoundBox.DiagonalLength * 1e-5, 1e-6)
     for j, edge in enumerate(shape.Edges):
-        if examined >= max_edges:
-            break
-        if _surface_kind_of_curve(edge) != "line":
+        # The pole of a sphere or cone is an edge with no curve at all.
+        if edge.Degenerated or _surface_kind_of_curve(edge) != "line":
             continue
-        neighbours = [k for k, f in enumerate(shape.Faces)
-                      if any(e.isSame(edge) for e in f.Edges)]
+        neighbours = [k for e, k in owners.get(edge.hashCode(), ()) if e.isSame(edge)]
         if len(neighbours) != 2:
             continue
         if all(stock[k] for k in neighbours):
@@ -16735,11 +16781,8 @@ def _cnc_internal_radii(shape, faces, max_edges=400):
             # undercut finding already owns. Reporting it again would just noise up
             # the same defect.
             continue
-        tangent = edge.tangentAt(
-            (edge.FirstParameter + edge.LastParameter) / 2.0)
-        if tangent.Length == 0:
-            continue
-        tangent = App.Vector(tangent).normalize()
+        middle = (edge.FirstParameter + edge.LastParameter) / 2.0
+        tangent = App.Vector(edge.tangentAt(middle)).normalize()
         # A sharp corner only needs a fillet when the cutter has to reach it with
         # its PERIPHERY, i.e. when every shared approach runs along the edge. A
         # floor-to-wall corner (edge across the approach) is cut by the flat end of
@@ -16747,14 +16790,12 @@ def _cnc_internal_radii(shape, faces, max_edges=400):
         if not all(abs(tangent.dot(App.Vector(*_PULL_AXES[d]))) > 1.0 - 1e-4
                    for d in common):
             continue
-        mid = edge.valueAt((edge.FirstParameter + edge.LastParameter) / 2.0)
-        examined += 1
-        try:
-            probe = Part.makeSphere(r_probe, mid)
-            inside = shape.common(probe).Volume
-        except Exception:
-            continue
-        if inside > 0.5 * probe.Volume + 1e-12:
+        a, b = (shape.Faces[k] for k in neighbours)
+        mid = edge.valueAt(middle)
+        into = _outward_normal(a).cross(tangent)
+        if not a.isInside(mid + into * step, step * 1e-3, True):
+            into = into * -1.0
+        if into.dot(_outward_normal(b)) > 1e-3:
             out.append({"name": f"Edge{j + 1}", "radius_mm": 0.0,
                         "depth_mm": round(edge.Length, 4)})
     return out
@@ -16767,33 +16808,20 @@ def _surface_kind_of_curve(edge):
     return name.lower()
 
 
-def _cnc_wall_samples(shape):
-    """Local wall thickness per machined face, by the inward chord the moldability
-    tools already use. Only machined faces are probed: the chord across a plain
-    billet is the stock thickness, which says nothing about a thin rib."""
-    import Part
-    bbox = shape.BoundBox
-    reach = bbox.DiagonalLength * 2.0 + 1.0
-    eps = max(bbox.DiagonalLength * 1e-4, 1e-4)
-    stock = _stock_faces(shape)
-    walls = []
-    for i, face in enumerate(shape.Faces):
-        if stock[i]:
-            continue
-        n = _outward_normal(face)
-        if n.Length == 0:
-            continue
-        n = App.Vector(n).normalize()
-        in_pt = face.CenterOfMass - App.Vector(n).multiply(eps)
-        try:
-            chord = shape.common(
-                Part.makeLine(in_pt, in_pt - App.Vector(n).multiply(reach)))
-            if chord.Length > 1e-6:
-                walls.append({"name": f"Face{i + 1}",
-                              "wall_mm": round(chord.Length, 4)})
-        except Exception:
-            pass
-    return walls
+def _cnc_wall_samples(part, min_wall_mm):
+    """The thinnest wall under each machined face. The chord across a plain billet is
+    the stock thickness, which says nothing about a thin rib."""
+    return [{"name": f"Face{i + 1}", "wall_mm": round(wall, 4), "at_mm": part["back"](at)}
+            for i, (wall, at) in part["facets"].thinnest(min_wall_mm).items()
+            if not part["stock"][i]]
+
+
+def _cnc_slots(part):
+    """Gaps between facing machined walls, as {name, width_mm, depth_mm, at_mm}."""
+    reach = {i: f["reachable"] for i, f in enumerate(part["faces"]) if f["reachable"]}
+    return [{"name": f"Face{i + 1}", "width_mm": round(width, 4),
+             "depth_mm": round(depth, 4), "at_mm": part["back"](at)}
+            for i, width, depth, at in part["facets"].slots(reach, _PULL_AXES)]
 
 
 @handler("cnc_machinability_check")
@@ -16802,14 +16830,13 @@ def _h_cnc_machinability_check(p):
     engine (no toolpath, no gouge check, no holder collision; the Path/CAM tier is a
     separate decision).
 
-    Resolves the `model` handle's shape and derives four things: a tool-approach
-    census (for each machined face, which of ±X/±Y/±Z can both address it and reach
-    it, the reach test being the same ray caster the moldability undercut check
-    uses) reduced to a minimum setup cover; internal corner records (concave
-    cylinders give radius + axial reach, sharp planar internal corners give radius
-    0); and inward-chord wall samples. Faces lying on the stock envelope are
-    excluded from the census — they are billet surfaces, and counting them would
-    quote six setups for a plain block.
+    The part is squared to its own planar faces first (`setup_axes` says how when that
+    is not the CAD frame), then five things are read off it: a tool-approach census per
+    machined face reduced to a minimum setup cover; internal corner records (concave
+    cylinders give radius + axial reach, sharp planar internal corners give radius 0);
+    the width and depth of slots; and wall thickness. Faces on the stock envelope are
+    excluded from the census — they are billet surfaces, and counting them would quote
+    six setups for a plain block.
 
     Findings: `undercut` (a machined face no principal approach reaches),
     `deep_pocket` (L/D past the tooling limit), `small_radius` /
@@ -16821,25 +16848,32 @@ def _h_cnc_machinability_check(p):
     {setups, setup_directions, coverage, machined_faces, stock_faces,
     machined_area_mm2, min_internal_radius_mm, max_l_over_d_seen, undercut_faces,
     findings, warnings, score, pass, fidelity, band_pct, basis, escalate_to,
-    limitations, n_faces}."""
-    from ankusdrive.analysis import machining
+    limitations, n_faces, setup_axes}."""
     handle = p.get("model") or p.get("handle")
     if not handle:
         raise ValueError("cnc_machinability_check needs a `model` handle")
-    _, shape = _shape_of(handle)
+    return _cnc_screen(_shape_of(handle)[1], p)
 
-    faces = _cnc_face_census(shape, machining.PRINCIPAL_DIRECTIONS)
+
+def _cnc_screen(shape, p):
+    from ankusdrive.analysis import machining
+    part = _cnc_part(shape)
+    faces = part["faces"]
+    min_wall_mm = p.get("min_wall_mm")          # 0 is a value: no limit
+    min_wall_mm = float(machining.MIN_WALL_MM if min_wall_mm is None else min_wall_mm)
     res = machining.machinability_screen(
         faces=faces,
-        internal_radii=_cnc_internal_radii(shape, faces),
-        wall_samples=_cnc_wall_samples(shape),
+        internal_radii=_cnc_internal_radii(part["shape"], faces, part["stock"]),
+        wall_samples=_cnc_wall_samples(part, min_wall_mm),
+        slots=_cnc_slots(part),
         max_l_over_d=float(p.get("max_l_over_d", machining.MAX_L_OVER_D)),
         min_tool_radius_mm=float(
             p.get("min_tool_radius_mm", machining.MIN_TOOL_RADIUS_MM)),
-        min_wall_mm=float(p.get("min_wall_mm", machining.MIN_WALL_MM)),
+        min_wall_mm=min_wall_mm,
         max_setups=int(p.get("max_setups", machining.MAX_SETUPS)),
     )
     res["n_faces"] = len(shape.Faces)
+    res["setup_axes"] = part["axes"]
     return res
 
 
@@ -16876,17 +16910,15 @@ def _h_cnc_time_estimate(p):
     if not handle:
         raise ValueError("cnc_time_estimate needs a `model` handle")
     _, shape = _shape_of(handle)
-    bbox = shape.BoundBox
+    part = _cnc_part(shape)
+    bbox = part["box"]
     bbox_mm = [round(bbox.XLength, 6), round(bbox.YLength, 6),
                round(bbox.ZLength, 6)]
-
-    stock = _stock_faces(shape)
-    machined_area = sum(f.Area for f, s in zip(shape.Faces, stock) if not s)
+    machined_area = sum(f.Area for f, s in zip(shape.Faces, part["stock"]) if not s)
 
     setups = p.pop("setups", None)
     if setups is None:
-        cover = machining.setup_cover(
-            _cnc_face_census(shape, machining.PRINCIPAL_DIRECTIONS))
+        cover = machining.setup_cover(part["faces"])
         setups = cover["setups"]
         setups_basis = ("derived from the tool-approach census "
                         f"({'/'.join(cover['directions']) or 'none'})")
@@ -16900,8 +16932,10 @@ def _h_cnc_time_estimate(p):
     res["bbox_mm"] = bbox_mm
     res["part_volume_mm3"] = round(shape.Volume, 3)
     res["setups_basis"] = setups_basis
-    res["next"] = ("cost_estimate(machine_time_hr=<machine_time_hr>) — replaces "
-                   "the order-of-magnitude table and tightens the rollup's band")
+    res["setup_axes"] = part["axes"]
+    res["next"] = ("cost_estimate(process='cnc', machine_time_hr=<cycle_time_hr>, "
+                   "setup_min=<setup_min_total>, stock_volume_mm3=<stock_volume_mm3>) — "
+                   "setup is then spread over the lot and the whole billet is paid for")
     return res
 
 
@@ -16928,9 +16962,9 @@ def _h_slice_gcode_submit(p):
     skirt).
 
     Returns the degradation dict or {job_id, status, cache_hit}; poll job_result
-    for {ok, gcode_path, filament_mm, filament_cm3, filament_g, print_time_s,
-    print_time_text, layer_count, config, analytic?, deposited_ratio?,
-    stdout_tail}."""
+    for {ok, warnings, gcode_path, filament_mm, filament_cm3, filament_g, support_cm3,
+    print_time_s, print_time_text, layer_count, printer, config, analytic?,
+    deposited_ratio?, stdout_tail}."""
     info = _require_solver("prusaslicer")
     if not info["ok"]:                               # graceful degradation (verified)
         return info
@@ -16958,7 +16992,7 @@ def _h_slice_gcode_submit(p):
             volume_mm3=obj.Shape.Volume,
             bbox_mm=[bb.XLength, bb.YLength, bb.ZLength],
             material=material, infill_fraction=infill_fraction,
-            layer_height_mm=layer_height_mm,
+            layer_height_mm=layer_height_mm, area_mm2=obj.Shape.Area,
             **({"density_g_cc": float(density)} if density is not None else {}))
     elif stl_path:
         if not os.path.isfile(stl_path):
@@ -16998,6 +17032,13 @@ def _h_slice_gcode_submit(p):
                 out["reason"] = f"unparseable G-code: {exc}"
                 return out
             out.update(stats)
+            out["warnings"] = _slicing.slicer_warnings(
+                (proc.stdout or "") + (proc.stderr or "")) + stats["warnings"]
+            if supports and not stats["support_cm3"]:
+                out["warnings"].append(
+                    "supports were asked for and none placed: the slicer leaves bridges "
+                    "of any length unsupported unless "
+                    "extra_args=['--dont-support-bridges=0']")
             if analytic:
                 out["analytic"] = analytic
                 if analytic["deposited_volume_mm3"] > 0 and stats["filament_cm3"]:
@@ -17043,21 +17084,6 @@ def _pull_vector(pull_axis):
     return v
 
 
-def _ray_hits_solid(shape, start, direction, reach):
-    """True if the segment from `start` along unit `direction` for `reach` mm
-    passes through the solid's interior — the occlusion test behind the undercut
-    check. Uses a boolean common of the solid with the probe edge; any surviving
-    edge length above a small tolerance means the ray re-enters material."""
-    import Part
-    end = start + direction.multiply(reach)
-    try:
-        seg = Part.makeLine(start, end)
-        common = shape.common(seg)
-    except Exception:
-        return False
-    return common.Length > 1e-6
-
-
 def _dfm_part_shape(handle, tool="dfm_check"):
     """The ONE part a `dfm_check` handle names, or a refusal that says what to pass.
     `tool` names the caller in the message: the moldability checks share the
@@ -17094,105 +17120,184 @@ def _dfm_part_shape(handle, tool="dfm_check"):
         f"own pull_axis and process. Parts: {shown}. list_assembly_parts names them all.")
 
 
-def _dfm_face_descriptors(shape, pull, min_draft_deg=1.0):
-    """Derive per-face DfM descriptors {name, draft_deg, wall_mm?} off a LIVE
-    solid, using the same face-classification geometry as the moldability tools:
-    draft_deg = 90 - angle(outward normal, pull) (its sign encodes which mold half
-    releases the face), a re-entrant face the straight pull cannot free in either
-    direction is reported with a negative draft (an undercut for dfx.dfm_check),
-    and an inward chord samples the local wall thickness. Returns (faces, walls)
-    where `walls` is the list of sampled wall thicknesses (mm). This is the v2
-    Shape-wiring bridge: it lets dfx.dfm_check read a handle instead of a
-    hand-built descriptor list (issue #175)."""
+def _wall_stats(thin, thick):
+    # Faces with a wall behind them: across a rim the ray reads the wall's height.
+    walls = [w for i, (w, _) in thin.items() if i in thick]
+    return {"min_mm": round(min(walls), 4) if walls else None,
+            "mean_mm": round(sum(walls) / len(walls), 4) if walls else None,
+            "max_mm": round(max(walls), 4) if walls else None, "n": len(walls)}
+
+
+def _dfm_on_part(handle, p, tool):
+    """dfm_check on a live part: the rules of `process`, in dfx.dfm_check's shape."""
+    from ankusdrive.analysis import dfx
+    shape = _dfm_part_shape(handle, tool)
+    process = p.get("process") or "injection"
+    axis = p.get("pull_axis") or "+z"
+    pull = _pull_vector(axis)
+    limit = dfx.min_wall(process, p.get("min_wall_mm"))
+    sheet = None
+    if process == "sheet":
+        sheet = p.get("sheet") or _sheet_screen(handle, p)
+        if p.get("min_wall_mm") is None:    # thin sheet is a gauge, not a thin wall
+            limit = min(limit, float(sheet["thickness_mm"]))
+    facets = _facets_of(shape)
+    thin, thick = facets.thinnest(limit), facets.sections()
+    if process == "cnc":
+        got = _cnc_screen(shape, p)
+        return {"process": process, "min_wall_mm": got["min_wall_mm"],
+                "undercut_faces": got["undercut_faces"],
+                "min_wall_violations": [f["feature"] for f in got["findings"]
+                                        if f["code"] == "thin_wall"],
+                "score": got["score"], "pass": got["pass"], "findings": got["findings"],
+                "warnings": got["warnings"], "setups": got["setups"],
+                "setup_directions": got["setup_directions"],
+                "setup_axes": got["setup_axes"], "n_faces": got["n_faces"],
+                "wall_thickness_stats": _wall_stats(thin, thick)}
+
+    faces = [{"name": f"Face{i + 1}"} for i in range(len(shape.Faces))]
+    for i, (wall, at) in thin.items():
+        faces[i].update(wall_mm=round(wall, 4), at_mm=_at_mm(at))
+    if process in dfx.MOULDED:
+        for i, draft in _drafts(shape, facets, pull).items():
+            faces[i]["draft_deg"] = round(draft, 4)
+        for i, (share, at) in facets.trapped(tuple(pull)).items():
+            faces[i].update(draft_deg=-max(faces[i]["draft_deg"], 1e-4),
+                            blocked_fraction=round(share, 3), blocked_at_mm=_at_mm(at))
+    res = dfx.dfm_check(faces=faces, pull_axis=str(axis), process=process,
+                        min_wall_mm=limit,
+                        min_draft_deg=float(p.get("min_draft_deg", 1.0)), sheet=sheet)
+    if process in _PRINT_RULES:
+        printing = _print_screen(shape, facets, pull, process)
+        res["findings"] += printing.pop("findings")
+        res["printing"] = printing
+        flagged = {*res["min_wall_violations"], *printing.get("overhang_faces", ())}
+        res["score"] = round(1.0 - len(flagged) / len(faces), 3)
+        res["pass"] = not any(f["severity"] == "fail" for f in res["findings"])
+    res["n_faces"] = len(shape.Faces)
+    res["wall_thickness_stats"] = _wall_stats(thin, thick)
+    return res
+
+
+def _drafts(shape, facets, pull):
+    """{face index: draft in degrees off ``pull``}, unsigned. A curved face reads the
+    draft all but the shallowest tenth of its area exceeds: a dome passes through zero at
+    its rim, a cylinder is zero all over."""
     import math as _math
 
-    import Part
-    bbox = shape.BoundBox
-    reach = bbox.DiagonalLength * 2.0 + 1.0          # comfortably exits the solid
-    eps = max(bbox.DiagonalLength * 1e-4, 1e-4)      # step just off the surface
-    faces = []
-    walls = []
+    import numpy as np
+    pts, tri, inner = facets.samples
+    out = {}
     for i, face in enumerate(shape.Faces):
-        idx = f"Face{i + 1}"
-        n = _outward_normal(face)
-        if n.Length == 0:
+        if facets.curved[i]:
+            normals = []
+            for q in pts[inner & (facets.face[tri] == i)]:
+                try:
+                    normals.append(face.normalAt(*face.Surface.parameter(App.Vector(*q))))
+                except Exception:       # noqa: BLE001 - a pole has no normal
+                    continue
+            normals = normals or [_outward_normal(face)]
+        else:
+            normals = [_outward_normal(face)]
+        lean = np.sort([abs(n.dot(pull)) / n.Length for n in normals if n.Length])
+        if len(lean):
+            out[i] = _math.degrees(_math.asin(min(1.0, lean[len(lean) // 10])))
+    return out
+
+
+# Down-facing surfaces flatter than this (degrees from horizontal) need support, and
+# the gap that prints without any between two anchored ends (mm). A powder bed holds
+# the part up, so sls has neither. Common design-guide values.
+_PRINT_RULES = {"fdm": (45.0, 10.0), "sla": (30.0, 0.0), "sls": None}
+# Share of the support column that is printed: slicers fill it at 15-25 %.
+_SUPPORT_DENSITY = 0.2
+
+
+def _print_screen(shape, facets, up, process):
+    """Additive screen along build direction ``up``: {rules, overhang_area_mm2,
+    bridge_area_mm2, overhang_faces, support_envelope_cm3, support_material_cm3,
+    height_mm, bed_contact_mm2, sealed_voids_mm3, best_orientation, findings}."""
+    import numpy as np
+    voids = []
+    for solid in shape.Solids:
+        outer = solid.OuterShell
+        voids += [round(abs(Part.Solid(sh).Volume), 3) for sh in solid.Shells
+                  if not sh.isSame(outer)]
+    findings = []
+    if voids:
+        what = {"fdm": "nothing gets in to remove support",
+                "sla": "uncured resin stays inside",
+                "sls": "loose powder stays inside"}[process]
+        findings.append({"code": "sealed_void",
+                         "severity": "warn" if process == "fdm" else "fail",
+                         "detail": f"{len(voids)} closed cavity(ies), "
+                                   f"{sum(voids) / 1000:.3g} cm3: {what}; add drain holes"})
+    out = {"sealed_voids_mm3": voids, "findings": findings}
+    rules = _PRINT_RULES[process]
+    if rules is None:
+        return out
+    angle, bridge = rules
+
+    def look(direction, count):
+        return facets.overhang(direction, angle_deg=angle, bridge=bridge, count=count)
+
+    here = look(tuple(up), 2000)
+    # Lay each large flat face on the bed, and try the six CAD axes.
+    tries = [tuple(up)] + [d for d in _PULL_AXES.values()]
+    flat = sorted((f for f in shape.Faces if _surface_kind(f) == "planar"),
+                  key=lambda f: -f.Area)
+    tries += [tuple(_outward_normal(f) * -1.0) for f in flat[:12]]
+    seen, best = [], None
+    for d in tries:
+        d = np.array(d, float) / np.linalg.norm(d)
+        if any(d @ e > 1.0 - 1e-6 for e in seen):
             continue
-        n = App.Vector(n).normalize()
-        cos = max(-1.0, min(1.0, n.dot(pull)))
-        phi = _math.degrees(_math.acos(cos))         # angle of normal from +pull
-        draft = 90.0 - phi                           # >0 toward pull, <0 against
-
-        c = face.CenterOfMass
-        out_pt = c + App.Vector(n).multiply(eps)
-        releasable_plus = not _ray_hits_solid(shape, out_pt, App.Vector(pull), reach)
-        releasable_minus = not _ray_hits_solid(
-            shape, out_pt, App.Vector(pull).multiply(-1.0), reach)
-        undercut = not (releasable_plus or releasable_minus)
-        draft_deg = -abs(draft) if undercut else abs(draft)
-
-        in_pt = c - App.Vector(n).multiply(eps)
-        wall_mm = None
-        try:
-            chord = shape.common(Part.makeLine(in_pt, in_pt - App.Vector(n).multiply(reach)))
-            if chord.Length > 1e-6:
-                wall_mm = round(chord.Length, 4)
-                walls.append(chord.Length)
-        except Exception:
-            pass
-
-        fdesc = {"name": idx, "draft_deg": round(draft_deg, 4)}
-        if wall_mm is not None:
-            fdesc["wall_mm"] = wall_mm
-        faces.append(fdesc)
-    return faces, walls
+        seen.append(d)
+        got = look(d, 300)
+        # Least support first; among equals the lowest part, which prints fastest.
+        rank = (round(got["support_volume"] / 1000.0, 2), round(got["height"], 3))
+        if best is None or rank < best[0]:
+            best = (rank, d, got)
+    out.update(
+        rules={"self_supporting_deg": angle, "bridge_mm": bridge},
+        overhang_area_mm2=round(here["area"], 2),
+        bridge_area_mm2=round(here["bridge_area"], 2),
+        overhang_faces=[f"Face{i + 1}" for i in here["faces"]],
+        support_envelope_cm3=round(here["support_volume"] / 1000.0, 3),
+        support_material_cm3=round(
+            here["support_volume"] / 1000.0 * _SUPPORT_DENSITY, 3),
+        height_mm=round(here["height"], 3), bed_contact_mm2=round(here["bed_area"], 2),
+        best_orientation={
+            "pull_axis": [round(float(c), 6) for c in best[1]],
+            "support_envelope_cm3": best[0][0], "height_mm": best[0][1],
+            "overhang_area_mm2": round(best[2]["area"], 2)})
+    if here["area"] > max(1.0, 1e-4 * facets.diag ** 2):
+        findings.append({
+            "code": "overhang", "severity": "fail", "at_mm": _at_mm(here["at"]),
+            "detail": f"{here['area']:.4g} mm2 faces down flatter than {angle:g} deg from "
+                      "horizontal with nothing under it"
+                      + (f" and spans over {bridge:g} mm" if bridge else "")
+                      + "; print with supports, or see best_orientation"})
+    return out
 
 
 @handler("optics_moldability_check")
 def _h_optics_moldability_check(p):
-    """Moldability screen for an optical (or any) part against a single pull axis —
-    geometric, no solver. Resolves the `model` handle to its solid, then for every
-    face computes the draft relative to `pull_axis` from the outward normal
-    (draft_deg = 90 − angle(normal, pull); 0 is a wall parallel to the pull that
-    needs draft) and ray-casts the face centroid along ±pull to decide releasability
-    — a face the straight pull cannot free in either direction is a re-entrant
-    UNDERCUT (its draft_deg is reported negative so it falls out as an undercut).
-    Inward chords give a wall-thickness distribution. The per-face descriptors are
-    scored through analysis/dfx.dfm_check.
-
-    Args: model (handle), pull_axis ('+z'/'-x'/… or [x,y,z]), process
-    ('injection'|'cnc'|'sheet'|'fdm', default injection), min_draft_deg (default 1.0),
-    min_wall_mm (optional, else the process default). Returns {process, pull_axis,
-    n_faces, undercut_faces, draft_violations, min_wall_violations,
-    wall_thickness_stats:{min_mm,mean_mm,max_mm,n}, score, pass}."""
-    from ankusdrive.analysis import dfx
+    """Moldability screen for an optical (or any) part against a single pull axis: the
+    dfm_check screen of `process` (default injection) on the `model` handle, the same
+    call. See dfm_check."""
     handle = p.get("model") or p.get("handle")
     if not handle:
         raise ValueError("optics_moldability_check needs a `model` handle")
-    shape = _dfm_part_shape(handle, "optics_moldability_check")
-    pull = _pull_vector(p.get("pull_axis", "+z"))
-    min_draft = float(p.get("min_draft_deg", 1.0))
-
-    faces, walls = _dfm_face_descriptors(shape, pull, min_draft)
-
-    res = dfx.dfm_check(
-        faces=faces, pull_axis=str(p.get("pull_axis", "+z")),
-        process=p.get("process", "injection"),
-        min_wall_mm=p.get("min_wall_mm"), min_draft_deg=min_draft)
-    if walls:
-        res["wall_thickness_stats"] = {
-            "min_mm": round(min(walls), 4), "mean_mm": round(sum(walls) / len(walls), 4),
-            "max_mm": round(max(walls), 4), "n": len(walls)}
-    else:
-        res["wall_thickness_stats"] = {"min_mm": None, "mean_mm": None, "max_mm": None, "n": 0}
-    res["n_faces"] = len(shape.Faces)
-    return res
+    return _dfm_on_part(handle, p, "optics_moldability_check")
 
 
 @handler("moldability_check")
 def _h_moldability_check(p):
     """Geometry-aware moldability DFx screen — resolves the `model` handle's
-    solid, samples local wall thickness per face via inward chords (the same
-    machinery as optics_moldability_check), then grades it through the pure-Python
+    solid, measures the typical section under each face that has a wall behind it (the
+    largest ball that fits, so a rim does not read as thick) plus the thinnest and the
+    thickest place in the part, then grades it through the pure-Python
     moldability screen (ankusdrive.analysis.molding): the wall-thickness quality
     sub-screen (range / uniformity / sink risk, cooling tied to the thickest
     wall) plus the CTE shrinkage estimate for the resin. Low-fidelity gate —
@@ -17205,33 +17310,22 @@ def _h_moldability_check(p):
     t_solidify_c, t_ambient_c, sink_factor, warn_ratio, fail_ratio). Returns the
     moldability_screen verdict {thickness:{…}, shrinkage:{…}, pass, score,
     fidelity, band_pct, warnings, escalate_to} augmented with
-    {n_faces, n_wall_samples}."""
+    {n_faces, n_wall_samples, thinnest, thickest} (each {wall_mm, face?, at_mm})."""
     from ankusdrive.analysis import molding
     handle = p.get("model") or p.get("handle")
     if not handle:
         raise ValueError("moldability_check needs a `model` handle")
     shape = _dfm_part_shape(handle, "moldability_check")
 
-    bbox = shape.BoundBox
-    reach = bbox.DiagonalLength * 2.0 + 1.0
-    eps = max(bbox.DiagonalLength * 1e-4, 1e-4)
-
-    # Inward-chord wall samples per face (reuse optics_moldability_check's chord).
-    walls = []
-    import Part
-    for face in shape.Faces:
-        n = _outward_normal(face)
-        if n.Length == 0:
-            continue
-        n = App.Vector(n).normalize()
-        c = face.CenterOfMass
-        in_pt = c - App.Vector(n).multiply(eps)
-        try:
-            chord = shape.common(Part.makeLine(in_pt, in_pt - App.Vector(n).multiply(reach)))
-            if chord.Length > 1e-6:
-                walls.append(round(chord.Length, 4))
-        except Exception:
-            pass
+    facets = _facets_of(shape)
+    sections = facets.sections()
+    thick = sections.pop(None)
+    # To the micron: finer is ray-casting noise, which tips an exact 2:1 step over 2.
+    walls = [round(w, 3) for w, _ in sections.values()] + [round(thick[0], 3)]
+    thin = min(((w, i, at) for i, (w, at) in facets.thinnest().items()),
+               key=lambda t: t[0], default=None)
+    if thin:
+        walls.append(round(thin[0], 3))
 
     res = molding.moldability_screen(
         wall_samples=(walls or None),
@@ -17244,6 +17338,9 @@ def _h_moldability_check(p):
         warn_ratio=p.get("warn_ratio", 2.0),
         fail_ratio=p.get("fail_ratio", 3.0),
     )
+    res["thickest"] = {"wall_mm": round(thick[0], 4), "at_mm": _at_mm(thick[1])}
+    res["thinnest"] = thin and {"wall_mm": round(thin[0], 4), "face": f"Face{thin[1] + 1}",
+                                "at_mm": _at_mm(thin[2])}
     res["n_faces"] = len(shape.Faces)
     res["n_wall_samples"] = len(walls)
     return res
@@ -23772,7 +23869,7 @@ def _sheet_holes(model, shape):
     coordinates, so they land in the flat pattern and in the hole-to-bend screen.
 
     A hole is a cylindrical face whose axis is normal to some flat region, whose
-    axial extent is the sheet thickness, and whose centre falls inside that region.
+    axial extent is the sheet itself, and whose centre falls inside that region.
     OCC often splits a full bore into two half-cylinders, so hits are deduped by
     (region, centre, diameter) rather than counted per face."""
     from ankusdrive import sheetmetal as sm
@@ -23784,18 +23881,18 @@ def _sheet_holes(model, shape):
         surf = face.Surface
         axis = (surf.Axis.x, surf.Axis.y, surf.Axis.z)
         centre = (surf.Center.x, surf.Center.y, surf.Center.z)
-        bb = face.BoundBox
+        v0, v1 = face.ParameterRange[2:]
         for region in model["regions"]:
             n = tuple(region["n_3"])
-            if abs(sm._d3(sm._n3(axis), n)) < 1.0 - 1e-6:
-                continue
-            depth = abs(bb.XLength * n[0]) + abs(bb.YLength * n[1]) \
-                + abs(bb.ZLength * n[2])
-            if abs(depth - t) > 1e-4:
+            along = sm._d3(sm._n3(axis), n)
+            if abs(along) < 1.0 - 1e-6:
                 continue
             d = sm._s3(centre, tuple(region["origin3"]))
             q = (sm._d3(d, tuple(region["e1_3"])), sm._d3(d, tuple(region["e2_3"])))
-            if abs(sm._d3(d, n)) > t + 1e-4:
+            # surf.Center is where the drill was placed, not where the hole is: only
+            # the face's own span along the axis says which sheet it goes through.
+            ends = sorted(sm._d3(d, n) + v * along for v in (v0, v1))
+            if abs(ends[0]) > 1e-4 or abs(ends[1] - t) > 1e-4:
                 continue
             if not _point_in_polygon(q, [tuple(v) for v in region["polygon"]]):
                 continue
@@ -23859,7 +23956,12 @@ def _sheet_recovered(handle, p):
 
 
 def _sheet_flat(handle, p):
-    """Develop a sheet part, folding in any holes read off its solid."""
+    """Develop a sheet part, folding in any holes read off its solid.
+
+    The feature model knows bends and the solid knows cuts. When the round holes found
+    do not account for all the material cut from the folded part (a slot, a notch, a
+    countersink, a hole through a bend), the solid is developed instead: a flat pattern
+    short of a cut is a wrong blank."""
     from ankusdrive import sheetmetal as sm
     if handle not in _sheet_models:
         return _sheet_recovered(handle, p)
@@ -23867,6 +23969,13 @@ def _sheet_flat(handle, p):
     _, shape = _shape_of(handle)
     model = json.loads(json.dumps(model))
     model["holes"] = _sheet_holes(model, shape)
+    cut = _sheet_build(sm.build_recipes(model)).Volume - shape.Volume
+    drilled = sum(math.pi * (h["diameter_mm"] / 2.0) ** 2 for h in model["holes"]) \
+        * model["thickness"]
+    if abs(cut - drilled) > max(1e-6 * shape.Volume, 1e-3):
+        return _sheet_recovered(handle, {
+            "thickness_mm": model["thickness"], "material": model.get("material"),
+            "k_factor": p.get("k_factor"), "bend_table": p.get("bend_table")})
     return model, sm.unfold(model, k=p.get("k_factor"),
                             bend_table=p.get("bend_table"))
 
@@ -24092,7 +24201,7 @@ def _sheet_interferences(model):
 def _h_sheet_check(p):
     """Press-brake manufacturability screen for a sheet part.
 
-    Four rules, each with the number it came from:
+    Rules, each with the number it came from:
 
       min_bend_radius   — inside radius below the material's minimum (a corpus
                           value per material, e.g. 3t for 6061-T6, 1t for A36)
@@ -24100,7 +24209,11 @@ def _h_sheet_check(p):
       min_flange_length — an outer leg under 4t + R has no die shoulder to sit on
                           and dives into the vee.
       hole_to_bend      — a hole whose EDGE is nearer the bend tangent than 2t + R
-                          draws into an oval. Holes are read off the real solid.
+                          draws into an oval; a slot or cut-out the same. Read off the
+                          real solid.
+      hole_min_diameter, hole_to_edge, hole_to_hole — under 1t the punch breaks or
+                          the web between cuts distorts.
+      bend_relief       — a bend that ends part-way along an edge tears there.
       refold_collision  — two features that occupy the same space once folded,
                           found by actually intersecting them, not by a rule.
 
@@ -24116,18 +24229,30 @@ def _h_sheet_check(p):
     fidelity='correlation' with band_pct=None: these are press-brake rules of thumb,
     thresholds for ranking and gating rather than measured predictions.
 
-    Returns {ok, findings, fail_count, rules, min_bend_radius_mm, flat_size,
-    blank_area_mm2, k_factors, thickness_mm, material, fidelity, band_pct}."""
+    Returns {ok, findings, fail_count, rules, not_checked, min_bend_radius_mm,
+    flat_size, blank_area_mm2, k_factors, thickness_mm, material, fidelity, band_pct}."""
+    return _sheet_screen(p["handle"], p)
+
+
+def _sheet_screen(handle, p):
     from ankusdrive import sheetmetal as sm
-    model, flat = _sheet_flat(p["handle"], p)
+    model, flat = _sheet_flat(handle, p)
     kw = {}
     for key in ("min_flange_t", "hole_to_bend_t"):
         if p.get(key) is not None:
             kw[key] = float(p[key])
     if model.get("recovered"):
-        # No feature model to refold, and the solid is already the folded part: a
-        # real self-collision would have failed to build it.
-        result = sm.check(model, flat=flat, interferences=[], **kw)
+        if not flat["bends"] and min(flat["flat_size"]) < 2 * flat["thickness"]:
+            raise ValueError(
+                f"{handle!r} is not a sheet part: it has no bend and is "
+                f"{flat['thickness']:g} mm thick against a "
+                f"{min(flat['flat_size']):g} mm outline. cnc_machinability_check "
+                "screens a solid block")
+        # An imported part has no feature model to refold, and its solid is already
+        # the folded part: a real self-collision would have failed to build it.
+        result = sm.check(model, flat=flat, interferences=(
+            _sheet_interferences(_sheet_model(handle))
+            if handle in _sheet_models else []), **kw)
         result["source"] = flat["source"]
         result["volume_gate"] = flat["volume_gate"]
         return result
