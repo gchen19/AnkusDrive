@@ -16,6 +16,7 @@ The very first response line is `{"ready": true, "freecad": [...], "python": [..
 emitted before entering the dispatch loop so the host can confirm the worker booted.
 """
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -23,6 +24,7 @@ import re
 import sys
 import time
 import traceback
+import uuid
 
 # This file is launched as a bare script (`freecadcmd worker.py`), so the repo
 # root isn't on sys.path. Add it so pure-Python `ankusdrive.analysis.*` modules
@@ -13969,6 +13971,42 @@ def _shape_handle_to_obj(handle_or_name):
     return obj
 
 
+def _solve_key(p, kind, derived):
+    """The cache key of a background solve: a hash of everything the caller gave.
+
+    ``p`` is the whole request, so an argument nobody remembered to list cannot be left out.
+    What a request only names is hashed by content: a handle by its shape, a file by its bytes,
+    a prepared case directory by its deck. Keying a body on its volume, area and bounding box
+    returned the previous design's temperatures after a hole was moved, and keying a prepared
+    case on its path returned the old answer after its input was edited. ``derived`` is what
+    the handler resolved from elsewhere (material cards, defaults). Main thread only: it reads
+    shapes."""
+    from ankusdrive import cases, jobs
+
+    named = {}
+
+    def look(v):
+        if isinstance(v, dict):
+            for x in v.values():
+                look(x)
+        elif isinstance(v, (list, tuple)):
+            for x in v:
+                look(x)
+        elif isinstance(v, str) and v not in named:
+            obj = _handles.get(v) or (App.ActiveDocument and App.ActiveDocument.getObject(v))
+            shape = getattr(obj, "Shape", None)
+            if shape is not None and not shape.isNull():
+                named[v] = hashlib.blake2b(shape.exportBrepToString().encode(), digest_size=12).hexdigest()
+            elif os.path.isfile(v):
+                named[v] = cases._file_hash(v)
+            elif os.path.isdir(v):
+                # over cases' size limit there is no digest: never the same key twice
+                named[v] = cases.manifest(v)["digest"] or uuid.uuid4().hex
+
+    look(p)
+    return jobs.content_key(kind, {"args": p, "named": named, "derived": derived})
+
+
 def _resolve_face_ref(handle, ref):
     """Convert a tag string or 'FaceN' into a (object, 'FaceN') tuple."""
     obj = _shape_handle_to_obj(handle)
@@ -16749,7 +16787,7 @@ def _h_slice_gcode_submit(p):
         stl_path, gcode_path, layer_height_mm=layer_height_mm,
         infill_fraction=infill_fraction, supports=supports,
         extra_args=p.get("extra_args"))
-    key = jobs.content_key("slice_gcode", {
+    key = _solve_key(p, "slice_gcode", {
         "stl": os.path.abspath(stl_path), "argv": argv[1:], "rho": rho})
 
     def _work():
@@ -17414,7 +17452,7 @@ def _h_em_fullwave_submit(p):
                          "(want 'waveguide_sweep' or 'dipole_s11')")
 
     timeout = int(p.get("timeout", 600))
-    key = jobs.content_key("em_fullwave", problem)
+    key = _solve_key(p, "em_fullwave", problem)
 
     def _work():
         out = _run_em_fullwave_gpl(problem, python_exe, timeout=timeout)
@@ -17483,7 +17521,7 @@ def _h_fsi_pressure_plate_submit(p):
         "max_iterations": int(p.get("max_iterations", 50)),
     }
     timeout = int(p.get("timeout", 900))
-    key = jobs.content_key("fsi_pressure_plate", params)
+    key = _solve_key(p, "fsi_pressure_plate", params)
 
     def _work():
         case_dir = _cases.new("fsi_precice")
@@ -17629,7 +17667,7 @@ def _h_dem_pack_submit(p):
         "steps": int(p.get("steps", 30000)),
     }
     timeout = int(p.get("timeout", 600))
-    key = jobs.content_key("dem_pack", problem)
+    key = _solve_key(p, "dem_pack", problem)
 
     def _work():
         res = _run_dem_gpl(problem, yade_exe, timeout=timeout)
@@ -17687,7 +17725,7 @@ def _h_dem_flow_submit(p):
         "flow_steps": int(p.get("flow_steps", 60000)),
     }
     timeout = int(p.get("timeout", 900))
-    key = jobs.content_key("dem_flow", problem)
+    key = _solve_key(p, "dem_flow", problem)
 
     def _work():
         res = _run_dem_gpl(problem, yade_exe, timeout=timeout)
@@ -17906,7 +17944,7 @@ def _h_acoustic_radiation_submit(p):
 
     timeout = int(p.get("timeout", 900))
     # mesh_solve carries the (large) vertex arrays in the cache key only by a hash
-    key = jobs.content_key("acoustic_bem", problem)
+    key = _solve_key(p, "acoustic_bem", problem)
 
     def _work():
         out = _run_bempp(problem, python_exe, timeout=timeout)
@@ -18194,7 +18232,7 @@ def _h_mechanism_simulate_submit(p):
         out["warnings"] = warnings + out["warnings"]
         return out
 
-    return jobs.submit("mechanism_simulate", _work, key=jobs.content_key("mechanism_simulate", kwargs),
+    return jobs.submit("mechanism_simulate", _work, key=_solve_key(p, "mechanism_simulate", kwargs),
                        meta={"n_links": len(spec["links"]) + 1, "duration_s": kwargs["duration_s"]})
 
 
@@ -18248,7 +18286,7 @@ def _h_topology_optimize_submit(p):
     fixed_nodes = p.get("fixed_nodes")
     keep_out = p.get("keep_out")
     keep_in = p.get("keep_in")
-    key = jobs.content_key("topology_optimize", {
+    key = _solve_key(p, "topology_optimize", {
         "nelx": nelx, "nely": nely, "nelz": nelz, "keep_fraction": keep_fraction,
         "penal": penal, "rmin": rmin, "max_iter": max_iter, "tol": tol, "load": load,
         "fixed_dofs": fixed_dofs, "loads": loads, "fixed_nodes": fixed_nodes,
@@ -18569,7 +18607,7 @@ def _thermal_body_submit(p, info):
     grid_argv = [elmergrid] + built["elmergrid_argv"][1:]
 
     bb = obj.Shape.BoundBox
-    key = jobs.content_key("thermal_transient", {"body": {
+    key = _solve_key(p, "thermal_transient", {"body": {
         "volume": round(obj.Shape.Volume, 6), "area": round(obj.Shape.Area, 6),
         "bbox": [round(v, 6) for v in (bb.XLength, bb.YLength, bb.ZLength)],
         "n_faces": len(faces), "conv": conv, "char": char_length,
@@ -18758,7 +18796,7 @@ def _molding_warpage_submit(p, info):
         span_mm=span_mm, thickness_mm=thick_mm, dT_through_k=dT, cte_per_k=cte)
 
     bb = obj.Shape.BoundBox
-    key = jobs.content_key("molding_warpage", {"body": {
+    key = _solve_key(p, "molding_warpage", {"body": {
         "volume": round(obj.Shape.Volume, 6), "area": round(obj.Shape.Area, 6),
         "bbox": [round(v, 6) for v in (bb.XLength, bb.YLength, bb.ZLength)],
         "char": char_length, "E": E, "nu": nu, "cte": cte, "dT": dT,
@@ -18938,7 +18976,7 @@ def _impact_dynamics_submit(p, info):
                               density_kg_m3=rho)
 
     bb = obj.Shape.BoundBox
-    key = jobs.content_key("impact_dynamics", {"body": {
+    key = _solve_key(p, "impact_dynamics", {"body": {
         "volume": round(obj.Shape.Volume, 6), "area": round(obj.Shape.Area, 6),
         "bbox": [round(c, 6) for c in (bb.XLength, bb.YLength, bb.ZLength)],
         "char": char_length, "E": E, "nu": nu, "rho": rho, "sy": sy,
@@ -18949,12 +18987,14 @@ def _impact_dynamics_submit(p, info):
         "dtmax": p.get("max_time_step_s"),
         "grav": built["gravity"], "samples": built["samples"], "glim": g_limit,
         "contact": built["contact"]}})
+    threads = _fem_omp_threads()
 
     def _work():
         import subprocess
         argv = [ccx_bin] + built["argv"][1:]
         _cases.snapshot(case_dir)              # the deck, before ccx writes into it
-        proc = subprocess.run(argv, cwd=case_dir, capture_output=True, text=True)
+        proc = subprocess.run(argv, cwd=case_dir, capture_output=True, text=True,
+                              env=dict(os.environ, OMP_NUM_THREADS=str(threads)))
         hist = _imp.parse_impact_dat(
             os.path.join(case_dir, built["job_name"] + ".dat"), tuple(built["direction"]))
         out = {
@@ -19090,7 +19130,7 @@ def _h_thermal_transient_submit(p):
         if not os.path.isdir(case_dir):
             raise ValueError(f"case_dir {case_dir!r} is not a directory")
         sif = p.get("sif", "case.sif")
-        key = jobs.content_key("thermal_transient",
+        key = _solve_key(p, "thermal_transient",
                                {"case_dir": os.path.abspath(case_dir), "sif": sif})
 
         def _work():
@@ -19127,7 +19167,7 @@ def _h_thermal_transient_submit(p):
         "n_elements": int(p.get("n_elements", 40)),
         "n_steps": int(p.get("n_steps", 120)),
     }
-    key = jobs.content_key("thermal_transient", {"slab": slab})
+    key = _solve_key(p, "thermal_transient", {"slab": slab})
 
     def _work():
         from ankusdrive.analysis import elmer as _elmer
@@ -19192,7 +19232,7 @@ def _h_thermal_radiation_submit(p):
             raise ValueError(f"case_dir {case_dir!r} is not a directory")
         sif = p.get("sif", "case.sif")
         import glob as _glob
-        key = jobs.content_key("thermal_radiation",
+        key = _solve_key(p, "thermal_radiation",
                                {"case_dir": os.path.abspath(case_dir), "sif": sif})
 
         def _work():
@@ -19230,7 +19270,7 @@ def _h_thermal_radiation_submit(p):
         "n_x": int(p.get("n_x", 80)),
         "k_plate": float(p.get("k_plate", 400.0)),
     }
-    key = jobs.content_key("thermal_radiation", {"plates": plates})
+    key = _solve_key(p, "thermal_radiation", {"plates": plates})
 
     def _work():
         from ankusdrive.analysis import elmer as _elmer
@@ -19323,7 +19363,7 @@ def _h_cht_channel_submit(p):
         if not os.path.isdir(case_dir):
             raise ValueError(f"case_dir {case_dir!r} is not a directory")
         sif = p.get("sif", "case.sif")
-        key = jobs.content_key("cht_channel",
+        key = _solve_key(p, "cht_channel",
                                {"case_dir": os.path.abspath(case_dir), "sif": sif})
 
         def _work_prepared():
@@ -19348,7 +19388,7 @@ def _h_cht_channel_submit(p):
     for k in ("nx", "ny_fluid", "ny_solid"):
         if p.get(k) is not None:
             params[k] = int(p[k])
-    key = jobs.content_key("cht_channel", {"channel": params})
+    key = _solve_key(p, "cht_channel", {"channel": params})
 
     def _work():
         cdir = _cases.new("elmer_cht")
@@ -19407,7 +19447,7 @@ def _h_cht_graetz_submit(p):
         if not os.path.isdir(case_dir):
             raise ValueError(f"case_dir {case_dir!r} is not a directory")
         sif = p.get("sif", "case.sif")
-        key = jobs.content_key("cht_graetz",
+        key = _solve_key(p, "cht_graetz",
                                {"case_dir": os.path.abspath(case_dir), "sif": sif})
 
         def _work_prepared():
@@ -19430,7 +19470,7 @@ def _h_cht_graetz_submit(p):
     for k in ("nx", "ny", "max_iterations"):
         if p.get(k) is not None:
             params[k] = int(p[k])
-    key = jobs.content_key("cht_graetz", {"channel": params})
+    key = _solve_key(p, "cht_graetz", {"channel": params})
 
     def _work():
         cdir = _cases.new("elmer_graetz")
@@ -19491,7 +19531,7 @@ def _h_acoustic_fem_submit(p):
         if not os.path.isdir(case_dir):
             raise ValueError(f"case_dir {case_dir!r} is not a directory")
         sif = p.get("sif", "case.sif")
-        key = jobs.content_key("acoustic_fem",
+        key = _solve_key(p, "acoustic_fem",
                                {"case_dir": os.path.abspath(case_dir), "sif": sif})
 
         def _work_prepared():
@@ -19514,7 +19554,7 @@ def _h_acoustic_fem_submit(p):
                   if p.get(k) is not None}
         if p.get("n_elements") is not None:
             params["n_elements"] = int(p["n_elements"])
-        key = jobs.content_key("acoustic_fem", {"duct": params})
+        key = _solve_key(p, "acoustic_fem", {"duct": params})
 
         def _work():
             cdir = _cases.new("elmer_ac_duct")
@@ -19550,7 +19590,7 @@ def _h_acoustic_fem_submit(p):
         for k in ("nx", "ny", "mode_nx", "mode_ny", "n_steps"):
             if p.get(k) is not None:
                 params[k] = int(p[k])
-        key = jobs.content_key("acoustic_fem", {"cavity": params})
+        key = _solve_key(p, "acoustic_fem", {"cavity": params})
 
         def _work_cavity():
             cdir = _cases.new("elmer_ac_cav")
@@ -19621,7 +19661,7 @@ def _h_harmonic_response_submit(p):
         if not os.path.isdir(case_dir):
             raise ValueError(f"case_dir {case_dir!r} is not a directory")
         sif = p.get("sif", "case.sif")
-        key = jobs.content_key("harmonic_response",
+        key = _solve_key(p, "harmonic_response",
                                {"case_dir": os.path.abspath(case_dir), "sif": sif})
 
         def _work_prepared():
@@ -19644,7 +19684,7 @@ def _h_harmonic_response_submit(p):
     for k in ("nx", "ny", "n_sweep"):
         if p.get(k) is not None:
             params[k] = int(p[k])
-    key = jobs.content_key("harmonic_response", {"beam": params})
+    key = _solve_key(p, "harmonic_response", {"beam": params})
 
     def _work():
         cdir = _cases.new("elmer_frf")
@@ -19756,7 +19796,7 @@ def _h_em_conduction_submit(p):
             params[k] = int(p[k])
     if p.get("conductor") is not None:
         params["conductor"] = str(p["conductor"])
-    key = jobs.content_key("em_conduction", {"strip": params})
+    key = _solve_key(p, "em_conduction", {"strip": params})
 
     def _work():
         cdir = _cases.new("elmer_dc")
@@ -19809,7 +19849,7 @@ def _h_em_induction_heating_submit(p):
         if not os.path.isdir(case_dir):
             raise ValueError(f"case_dir {case_dir!r} is not a directory")
         sif = p.get("sif", "case.sif")
-        key = jobs.content_key("em_induction_heating",
+        key = _solve_key(p, "em_induction_heating",
                                {"case_dir": os.path.abspath(case_dir), "sif": sif})
 
         def _work_prepared():
@@ -19836,7 +19876,7 @@ def _h_em_induction_heating_submit(p):
     for k in ("n_steps", "nx", "ny"):
         if p.get(k) is not None:
             params[k] = int(p[k])
-    key = jobs.content_key("em_induction_heating", {"slab": params})
+    key = _solve_key(p, "em_induction_heating", {"slab": params})
 
     def _work():
         cdir = _cases.new("elmer_indheat")
@@ -19899,7 +19939,7 @@ def _h_em_induction_submit(p):
             params[k] = int(p[k])
     if p.get("conductor") is not None:
         params["conductor"] = str(p["conductor"])
-    key = jobs.content_key("em_induction", {"skin": params})
+    key = _solve_key(p, "em_induction", {"skin": params})
 
     def _work():
         cdir = _cases.new("elmer_skin")
@@ -20087,7 +20127,7 @@ def _openfoam_submit(p, kind):
     app = p.get("application") or os.path.basename(info["path"])
     solver_bin = info["path"] if not p.get("application") else (shutil.which(app) or app)
     env_bashrc = solvers.openfoam_bashrc() if is_openfoam else None
-    key = jobs.content_key(f"cfd_{kind}_flow",
+    key = _solve_key(p, f"cfd_{kind}_flow",
                            {"case_dir": os.path.abspath(case_dir), "app": app})
 
     def _work():
@@ -20163,7 +20203,7 @@ def _cfd_pipe_rans_submit(p):
         diameter_mm=diameter_mm, length_mm=length_mm, velocity_m_s=velocity,
         mu_pa_s=mu, rho_kg_m3=rho)
     env_bashrc = solvers.openfoam_bashrc()
-    key = jobs.content_key("cfd_internal_flow", {"pipe_rans": {
+    key = _solve_key(p, "cfd_internal_flow", {"pipe_rans": {
         "D": D, "L": L, "U": velocity, "nu": nu, "rho": rho,
         "na": n_axial, "nr": n_radial, "et": end_time}})
 
@@ -20245,7 +20285,7 @@ def _cfd_pipe_submit(p):
     hp = _cfd.pipe_pressure_drop(diameter_mm=diameter_mm, length_mm=length_mm,
                                  velocity_m_s=velocity, mu_pa_s=mu, rho_kg_m3=rho)
     env_bashrc = solvers.openfoam_bashrc()
-    key = jobs.content_key("cfd_internal_flow", {"pipe": {
+    key = _solve_key(p, "cfd_internal_flow", {"pipe": {
         "D": D, "L": L, "U": velocity, "nu": nu, "rho": rho,
         "na": n_axial, "nr": n_radial, "et": end_time}})
 
@@ -20365,7 +20405,7 @@ def _cfd_body_submit(p):
             diameter_mm=float(p["diameter_mm"]), length_mm=float(p["length_mm"]),
             velocity_m_s=velocity, mu_pa_s=mu, rho_kg_m3=rho)
 
-    key = jobs.content_key("cfd_internal_flow", {"body": {
+    key = _solve_key(p, "cfd_internal_flow", {"body": {
         "volume": round(obj.Shape.Volume, 6), "area": round(obj.Shape.Area, 6),
         "inlet": inlet_i, "outlet": outlet_i, "U": velocity, "nu": nu, "rho": rho,
         "stl_tol": stl_tol, "cell": base_cell or 0, "loc": loc, "et": end_time}})
@@ -20494,7 +20534,7 @@ def _cfd_channel_su2_submit(p):
         rho_kg_m3=rho, mu_pa_s=mu,
         nx=int(p.get("nx", 40)), ny=int(p.get("ny", 40)),
         max_iter=int(p.get("max_iterations", 3000)))
-    key = jobs.content_key("cfd_channel_su2", {k: built[k] for k in (
+    key = _solve_key(p, "cfd_channel_su2", {k: built[k] for k in (
         "height_mm", "length_mm", "velocity_m_s", "rho_kg_m3", "mu_pa_s",
         "n_cells")})
 
@@ -20573,7 +20613,7 @@ def _cfd_flat_plate_rans_submit(p):
         length_mm=plate_length_mm, velocity_m_s=velocity,
         width_mm=thickness_m * 1000.0, mu_pa_s=mu, rho_kg_m3=rho)
     env_bashrc = solvers.openfoam_bashrc()
-    key = jobs.content_key("cfd_external_flow", {"plate_rans": {
+    key = _solve_key(p, "cfd_external_flow", {"plate_rans": {
         "L": L, "U": velocity, "nu": nu, "rho": rho, "nxp": nx_plate, "ny": n_y,
         "gy": grading_y, "H": height_m, "et": end_time}})
 
@@ -20663,7 +20703,7 @@ def _cfd_flat_plate_submit(p):
     bl = _cfd.flat_plate_drag(length_mm=plate_length_mm, velocity_m_s=velocity,
                               width_mm=thickness_m * 1000.0, mu_pa_s=mu, rho_kg_m3=rho)
     env_bashrc = solvers.openfoam_bashrc()
-    key = jobs.content_key("cfd_external_flow", {"plate": {
+    key = _solve_key(p, "cfd_external_flow", {"plate": {
         "L": L, "U": velocity, "nu": nu, "rho": rho, "nxp": nx_plate, "ny": n_y,
         "gy": grading_y, "H": height_m, "et": end_time}})
 
@@ -20846,7 +20886,7 @@ def _cfd_external_body_submit(p):
     obj, bbox_min, bbox_max = inp["obj"], inp["bbox_min"], inp["bbox_max"]
     stl_tol, end_time = inp["stl_tol"], inp["end_time"]
 
-    key = jobs.content_key("cfd_external_flow", {"tunnel": {
+    key = _solve_key(p, "cfd_external_flow", {"tunnel": {
         "volume": round(obj.Shape.Volume, 6), "area": round(obj.Shape.Area, 6),
         "bbox": [round(v, 9) for v in (*bbox_min, *bbox_max)],
         "U": velocity, "dir": [round(v, 9) for v in dhat], "nu": nu, "rho": rho,
@@ -21081,7 +21121,7 @@ def _h_cfd_mesh_independence_submit(p):
                                      velocity_m_s=velocity, mu_pa_s=mu, rho_kg_m3=rho)
         key_body = {"D": D, "L": L, "U": velocity, "na": n_axial0, "nr": n_radial0}
 
-    key = jobs.content_key("cfd_mesh_independence", {
+    key = _solve_key(p, "cfd_mesh_independence", {
         "family": family, "metric": metric, "ladder": [m for _, m in ladder],
         **key_body})
 
@@ -21222,7 +21262,7 @@ def _molding_openinjmoldsim_submit(p, of_bin):
     env_bashrc = solvers.openinjmoldsim_bashrc()
     nx, ny = int(p.get("nx", 60)), int(p.get("ny", 8))
     length_m = float(p.get("length_mm", 20.0)) / 1000.0
-    key = jobs.content_key("molding_fill",
+    key = _solve_key(p, "molding_fill",
                            {"oims": os.path.abspath(case_dir), "bin": of_bin})
 
     def _work():
@@ -21309,7 +21349,7 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
                      if _card.get("mold_shrinkage_pct") else None)
     except Exception:
         _shr_band = None
-    key = jobs.content_key("molding_fill", {"oims_gen": {
+    key = _solve_key(p, "molding_fill", {"oims_gen": {
         "L": length_m, "H": height_m, "D": depth_m, "nx": nx, "ny": ny,
         "resin": resin, "peak": peak_pa, "melt": melt_k, "mold": mold_k,
         "h": wall_h, "stages": stages, "npack": n_pack, "cool": cool_window_s,
@@ -21475,7 +21515,7 @@ def _h_molding_fill_submit(p):
         if not os.path.isdir(case_dir):
             raise ValueError(f"molding_fill_submit case_dir not found: {case_dir}")
         app = p.get("application", "interFoam")
-        key = jobs.content_key("molding_fill",
+        key = _solve_key(p, "molding_fill",
                                {"prepared": os.path.abspath(case_dir), "app": app})
 
         def _work_prepared():
@@ -21509,7 +21549,7 @@ def _h_molding_fill_submit(p):
     machine_pmax = float(p.get("machine_max_pressure_pa", 1.8e8))
     fill_pass = float(p.get("fill_fraction_pass", 0.97))
 
-    key = jobs.content_key("molding_fill", {"cavity": {
+    key = _solve_key(p, "molding_fill", {"cavity": {
         "L": length_m, "H": height_m, "D": depth_m, "nx": nx, "ny": ny, "U": U,
         "et": end_time_s, "rho": melt_rho, "nu": melt_nu, "carreau": carreau}})
 

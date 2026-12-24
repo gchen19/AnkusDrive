@@ -337,6 +337,7 @@ python3 tests/test_slicing.py
 echo
 echo "== Async job-registry toys (pure-Python; no FreeCAD) =="
 python3 tests/test_jobs.py
+python3 tests/test_solve_cache.py
 
 echo
 echo "== SU2 plane-channel case (#237 item 3; live gate when SU2 resolves) =="
