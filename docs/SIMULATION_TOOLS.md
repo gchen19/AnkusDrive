@@ -476,10 +476,12 @@ Each family lists: the agent question it answers · backend · new-dependency we
   (`analysis/mbd_exudyn.py`). It returns peak stress and deflection, how far the motion strays
   from a rigid run of the same mechanism, what rings on after a stop, and natural frequencies in
   the first pose (`duration_s` 0 gives those alone). Each answer is repeated with half the
-  elements and twice the step; energy, loop closure, strain and slenderness are gates too.
-  `tests/test_mbd_flex.py` holds it to beam theory, to three independent solves
+  elements and twice the step; energy, loop closure, reactions, strain and slenderness are gates too.
+  So is buckling: a straight beam in a simulation stands under any load, so the stiffness of each
+  state is asked for a direction in which it gives way.
+  `tests/test_mbd_flex.py` holds it to beam theory, to four independent solves
   (`tests/flex_reference.py`) and, with stiff links, to MuJoCo.
-- **Not in it:** flexible CAD parts, contact, stops, dry friction or a floating base with
+- **Not in it:** flexible CAD parts, a flexible rod moving through a guide, contact, stops, dry friction or a floating base with
   flexible links; whirling; stress at holes, fillets and lugs; lubricated or rolling-element bearing models, and stress
   from an impact (contact there is a rigid-body penalty; use `impact_dynamics_submit`).
 

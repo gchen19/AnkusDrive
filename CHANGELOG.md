@@ -45,8 +45,8 @@ refusals changed; read the "Changed" list before upgrading.
   time step.
 - `mechanism_flex_submit`: mechanisms with links that bend, on Exudyn (the `mbd_flex` extra).
   Takes the links and joints of `mechanism_simulate_submit`. Returns stress, tip deflection,
-  ringing after a move, how far the motion strays from the rigid one, and natural
-  frequencies.
+  ringing after a move, how far the motion strays from the rigid one, natural
+  frequencies, and how near a link comes to buckling.
 - `impact_dynamics_submit` solves an elastic drop itself, in seconds rather than
   minutes, and follows the part until it leaves the floor.
 - `solve_deck_submit` runs a CalculiX, Elmer or OpenFOAM deck the caller wrote.

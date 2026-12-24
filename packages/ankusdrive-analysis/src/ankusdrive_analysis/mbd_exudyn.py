@@ -21,6 +21,7 @@ What makes the numbers usable:
 """
 from __future__ import annotations
 
+import itertools
 import math
 
 import numpy as np
@@ -50,6 +51,8 @@ def beam(box_m, mass_kg, youngs_pa, poisson=0.3, shape="rect", wall_m=None, area
     length = box[axis]
     if not (youngs_pa and youngs_pa > 0) or not -1 < poisson < 0.5:
         raise ValueError("a flexible link needs a Young's modulus > 0 and a Poisson's ratio below 0.5")
+    if yield_pa is not None and not yield_pa > 0:
+        raise ValueError("the yield strength must be > 0")
     if length < 3 * max(b, c):
         raise ValueError(f"a flexible link must be a beam: its long side ({1000 * length:g} mm) is under 3 times the "
                          f"next ({1000 * max(b, c):g} mm). Leave it rigid, or study the part with fem_solve")
@@ -70,6 +73,17 @@ def beam(box_m, mass_kg, youngs_pa, poisson=0.3, shape="rect", wall_m=None, area
         iy, iz = (second, first) if axis == 1 else (first, second)
         if min(a, iy, iz, j) <= 0:
             raise ValueError("area_mm2, i_mm4 and j_mm4 must be > 0")
+        # a profile inside the box is no stiffer than the solid box, nor less stiff than its area pressed flat
+        for what, v, top, f in (("area_mm2", a, b * c, 1e6), ("i_mm4 about " + "xyz"[(axis + 1) % 3], iy, b * c ** 3 / 12, 1e12),
+                                ("i_mm4 about " + "xyz"[(axis + 2) % 3], iz, c * b ** 3 / 12, 1e12),
+                                ("j_mm4", j, _rect_torsion(max(b, c), min(b, c))[0], 1e12)):
+            if v > 1.01 * top:
+                raise ValueError(f"{what} {v * f:.4g} is more than a solid bar filling box_mm has ({top * f:.4g}): "
+                                 "box_mm must be the outer size of the profile; check the units (mm)")
+        for v, wide, k in ((iy, b, 1), (iz, c, 2)):
+            if v < 0.99 * a ** 3 / (12 * wide * wide):
+                raise ValueError(f"i_mm4 about {'xyz'[(axis + k) % 3]} ({v * 1e12:.4g}) is too small for area_mm2 {a * 1e6:.4g} in this "
+                                 "box: give the two about the short sides' directions, in x, y, z order")
         ky = kz = 0.5
         t_max = 0.5 * min(b, c) / j
     elif shape == "round":
@@ -440,21 +454,24 @@ class _Model:
     """The assembled mechanism in Exudyn. ``bend`` False makes every link rigid: the same
     joints, drives and loads, for the motion the flexible one is compared with."""
 
-    def __init__(self, spec, tree, speeds, gravity, elements, bend=True, loss=0.0, hold=(), whole=None):
+    def __init__(self, spec, tree, speeds, gravity, elements, bend=True, loss=None, hold=(), whole=None, pull=None):
         import exudyn.itemInterface as eii
         self.exu, self.eii = _exudyn(), eii
-        self.spec, self.tree, self.links, self.loss = spec, tree, spec["links"], loss
+        # loss: seconds, the damping of each link's six stiffnesses (stretch, two shears, twist, two bends) over the stiffness
+        self.spec, self.tree, self.links, self.loss = spec, tree, spec["links"], loss or {}
+        self.pull = pull or {}
         self.gravity, self.bend = np.array(gravity, float), bend
         self.sc = self.exu.SystemContainer()
         self.mbs = self.sc.AddSystem()
         self.resting, self.whole = False, whole           # the length of the run
-        self.frozen = True                                # the drives stand at t = 0 for the static start
+        self.still = 0.0                                  # drives and loads stand at this time; None: they run
         self.speeds = speeds
         self.flexible = {i for i, lk in enumerate(self.links) if lk.get("flex")}
         self.sensors, self.sustain, self.nodes = {}, [], []
         self.ground = self.mbs.AddObject(eii.ObjectGround())
         self.zero = self.mbs.AddMarker(eii.MarkerNodeCoordinate(
             nodeNumber=self.mbs.AddNode(eii.NodePointGround()), coordinate=0))
+        self.touch = [self._touch(i) for i in range(len(self.links))]
         self.stations = {i: self._stations(i) for i in self.flexible}
         self.body, self.mesh = {}, {}
         for i in range(len(self.links)):
@@ -468,6 +485,8 @@ class _Model:
         self.held = [self._hold(k) for k in hold]
         self._watch()
         self.mbs.Assemble()
+        self.at = {i: [self.mbs.GetNodeODE2Index(n) for n, k in self.nodes if k == i] for i in range(len(self.links))}
+        self.twisting = any(ld.get("follower") or ld.get("torque_nm") for ld in spec.get("loads") or [])
 
     # -- where things sit on a flexible link
     def basis(self, i):
@@ -483,11 +502,10 @@ class _Model:
     def used(self, i):
         """Points of link i, in its frame, where something is attached: its own joint first."""
         t = self.tree
-        pts = [("its joint", np.zeros(3))] if t.kind[i] != "free" else []
+        pts = [("its joint", t.R[i].T @ (self.touch[i][1] - t.p[i]))] if t.kind[i] != "free" else []
         for k in range(len(self.links)):
             if t.parent[k] == i:
-                pts.append((f"the joint of {self.links[k].get('name') or f'link {k}'}",
-                            np.array(self.links[k].get("joint_pos_m", [0, 0, 0]), float)))
+                pts.append((f"the joint of {self.links[k].get('name') or f'link {k}'}", t.R[i].T @ (self.touch[k][0] - t.p[i])))
         for key in ("loop_closures", "springs"):
             for k, it in enumerate(self.spec.get(key) or []):
                 pts += [(f"{key}[{k}]", np.array(it[f"at_{s}_m"], float)) for s in "ab" if int(it[f"link_{s}"]) == i]
@@ -496,11 +514,27 @@ class _Model:
                 pts.append((f"loads[{k}]", np.array(ld.get("at_m", self.links[i].get("com_m", [0, 0, 0])), float)))
         return pts
 
+    def _touch(self, i):
+        """World points where the joint of link i holds its parent and the link: one point, save on a slide that has moved.
+        There a flexible rail is loaded where the slider now is, and a flexible rod where its guide now is."""
+        t = self.tree
+        hung, at = (t.p[i], t.p[i]) if t.kind[i] == "free" else (t.hung[i][1], t.p[i])
+        rail, own = slides_along(self.spec, i)
+        return at if rail else hung, hung if own and own != "end" else at
+
     def _stations(self, i):
         fx = self.links[i]["flex"]
         cuts = [0.0, fx["length"]]
-        for what, x in self.used(i):
-            s, _ = self.along(i, x)
+        t = self.tree
+        # a slide's travel is measured from where it was hung, wherever it now touches
+        gauge = [(f"the joint of link {k}", t.R[i].T @ (t.hung[k][1] - t.p[i])) for k in range(len(self.links)) if t.parent[k] == i]
+        for what, x in self.used(i) + gauge + ([("its joint", np.zeros(3))] if t.kind[i] == "prismatic" else []):
+            s, off = self.along(i, x)
+            half = np.array([fx["cy"], fx["cz"]])
+            if (np.abs(off) - half).max() > 2 * half.max():
+                raise ValueError(f"link {i} ({self.links[i].get('name') or 'unnamed'}) is flexible, and {what} is {1000 * np.linalg.norm(off):.3g} mm "
+                                 "to the side of its middle line. The bar runs along the longest side of box_mm, through com_mm: check "
+                                 "both; or give the arm that reaches there as a rigid link of its own, joint_type 'fixed'")
             if not -1e-3 * fx["length"] <= s <= (1 + 1e-3) * fx["length"]:
                 over = 1000 * max(-s, s - fx["length"])
                 raise ValueError(f"link {i} ({self.links[i].get('name') or 'unnamed'}) is flexible, and {what} is {over:.3g} mm "
@@ -548,9 +582,12 @@ class _Model:
             h = s[k + 1] - s[k]
             g = [1 / (1 / (kk * fx["G"] * fx["A"]) + h * h / (12 * fx["E"] * ii))
                  for kk, ii in ((fx["ky"], fx["Iz"]), (fx["kz"], fx["Iy"]))]
+            # tension works against the shear stiffness, here lowered to carry the residual bending: a strap pulled hard
+            # would zigzag out of its plane. Only where stability is asked about; a finer mesh does the same
+            g = [v + max(self.pull.get(i, 0.0), 0.0) for v in g]
             c = np.array([fx["E"] * fx["A"], *g, fx["G"] * fx["J"], fx["E"] * fx["Iy"], fx["E"] * fx["Iz"]])
             stiff.append(c)
-            sec = self.exu.BeamSection(stiffnessMatrix=np.diag(c), dampingMatrix=np.diag(self.loss * c),
+            sec = self.exu.BeamSection(stiffnessMatrix=np.diag(c), dampingMatrix=np.diag(self.loss.get(i, 0.0) * c),
                                        massPerLength=fx["rho_a"], inertia=spin)
             o = mbs.AddObject(eii.ObjectBeamGeometricallyExact(nodeNumbers=[nodes[k], nodes[k + 1]], length=h, sectionData=sec))
             mbs.AddLoad(eii.LoadMassProportional(markerNumber=mbs.AddMarker(eii.MarkerBodyMass(bodyNumber=o)),
@@ -593,11 +630,13 @@ class _Model:
         z = base @ t.axis[i]
         f = _frame(z)
         child = _turn(z * t.q[i]) @ f if kind == "revolute" else t.R[i] @ base.T @ f if kind == "ball" else f
-        m0 = self.marker(t.parent[i], hung, f)
-        m1 = self.marker(i, t.p[i], child)
+        m0, m1 = self.marker(t.parent[i], hung, f), self.marker(i, t.p[i], child)
         axes = {"revolute": [1, 1, 1, 1, 1, 0], "prismatic": [1, 1, 0, 1, 1, 1], "ball": [1, 1, 1, 0, 0, 0],
                 "fixed": [1] * 6}[kind]
-        con = mbs.AddObject(eii.ObjectJointGeneric(markerNumbers=[m0, m1], constrainedAxes=axes))
+        (xa, xb), pair = self.touch[i], [m0, m1]
+        if kind == "prismatic" and np.linalg.norm(xa - hung) + np.linalg.norm(xb - t.p[i]) > 1e-9:
+            pair = [self.marker(t.parent[i], xa, f), self.marker(i, xb, child)]
+        con = mbs.AddObject(eii.ObjectJointGeneric(markerNumbers=pair, constrainedAxes=axes))
         coord = None
         if kind == "revolute":
             data = mbs.AddNode(eii.NodeGenericData(numberOfDataCoordinates=1, initialCoordinates=[t.q[i]]))
@@ -633,7 +672,7 @@ class _Model:
             if dr["mode"] == "torque":
                 f = make_law(dr["law"])
                 item = mbs.AddLoad(eii.LoadCoordinate(markerNumber=coord, load=f(0.0)[0], loadUserFunction=(
-                    lambda mbs, t, load, f=f: f(0.0 if self.frozen else t)[0])))
+                    lambda mbs, t, load, f=f: f(self._now(t))[0])))
             else:
                 f, k = path(dr, t.q[i]), len(self.drives)
                 item = mbs.AddObject(eii.ObjectConnectorCoordinate(
@@ -665,14 +704,24 @@ class _Model:
                     continue
                 v = [float(c) for c in ld[key]]
                 timed = {} if on <= 0 and off == math.inf else {"loadVectorUserFunction": (
-                    lambda mbs, t, load, v=v, on=on, off=off: v if on <= (0.0 if self.frozen else t) < off else [0.0] * 3)}
+                    lambda mbs, t, load, v=v, on=on, off=off: [c * float(self._lit(self._now(t), on, off)) for c in v])}
                 mbs.AddLoad(cls(markerNumber=m, loadVector=v, bodyFixed=follow, **timed))
                 self.pushes.append({"marker": m, "v": np.array(v), "key": key, "on": on, "off": off, "follow": follow})
+
+    def _lit(self, t, on, off):
+        """The part of the step around ``t`` for which a load is on, so that a short blow has its impulse at any step."""
+        h = self.dt if self.still is None else 0.0
+        if h == 0:
+            return np.where((on <= t) & (t < off), 1.0, 0.0)
+        return np.clip((np.minimum(off, t + h / 2) - np.maximum(on if on > 0 else -math.inf, t - h / 2)) / h, 0.0, 1.0)
+
+    def _now(self, t):
+        return t if self.still is None else self.still
 
     def _aim(self, k, t, order):
         """Where drive k holds its joint at time t (order 0), or how fast (order 1)."""
         dr = self.drives[k]
-        if self.frozen:
+        if self.still is not None:
             return 0.0 if order else dr["f"](0.0)[0]
         if not self.stepping:                   # differenced around t = 0 for the first accelerations
             y, v, a = dr["steps"][2]
@@ -808,10 +857,15 @@ class _Model:
             if dr["mode"] != "torque":
                 dr["steps"] = _as_stepped(dr["f"], n, self.dt)
                 dr["top"] = dr.get("top") or max(abs(dr["f"](x)[1]) for x in np.linspace(0, self.whole or duration, 400))
-        self.frozen = self.stepping = False
+        self.still, self.stepping, self.states = None, False, []
+        every, sd, now = max(1, n // 2000), self.mbs.systemData, self.exu.ConfigurationType.Current
+        count = itertools.count()
 
         def begun(mbs, t):
             self.stepping = True
+            if self.bend and next(count) % every == 0:                  # what buckling() looks at
+                self.states.append((t - self.dt, np.array(sd.GetODE2Coordinates(now)), np.array(sd.GetAECoordinates(now)),
+                                    np.array(sd.GetDataCoordinates(now))))
             return True
         self.mbs.SetPreStepUserFunction(begun)
         try:
@@ -824,35 +878,96 @@ class _Model:
             raise RuntimeError(f"the solver stopped after {len(t) - 1} of {n} steps")
         return t, {k: v[:, 1:] for k, v in out.items()}
 
-    def frequencies(self, count=6, free=0):
-        """Lowest natural frequencies of small motion about the pose with the drives held, and the link that
-        carries most of the kinetic energy of each: [{hz, link}]. ``free`` is how many ways the rigid mechanism
-        can still move: those are left out unless something gives them stiffness."""
-        try:
-            from scipy.linalg import eigh
-        except ImportError:
-            raise RuntimeError("Exudyn needs scipy for natural frequencies: pip install scipy") from None
+    def rest(self):
+        """The initial state, as :meth:`march` keeps states: (time, coordinates, reactions, data)."""
+        sd, I = self.mbs.systemData, self.exu.ConfigurationType.Initial                                 # noqa: E741
+        return 0.0, *(np.array(f(I)) for f in (sd.GetODE2Coordinates, sd.GetAECoordinates, sd.GetDataCoordinates))
+
+    def tangent(self, state):
+        """Small motion about a state of :meth:`march` or :meth:`rest`, within the constraints, q = N^T z:
+        (mass, stiffness, stiffness of the links' material alone, N), and the last of them for all coordinates. The
+        stiffness has in it what the loads and the reactions of that state do: a hanging bar's weight stiffens it.
+        For a model made by :func:`_probe`, whose damping is its material stiffness."""
+        from scipy.linalg import qr
+        sd, I = self.mbs.systemData, self.exu.ConfigurationType.Initial                                 # noqa: E741
         ss = self._settings()
         ss.linearSolver.solverType = self.exu.LinearSolverType.EXUdense
-        m, k, _d, _c, null = self.exu.solver.ComputeLinearizedSystem(
-            self.mbs, ss, projectIntoConstraintNullspace=True, returnConstraintNullspace=True,
-            singularValuesTolerance=1e-10, computeAtStaticEquilibrium=not free)
-        w2, z = eigh((k + k.T) / 2, (m + m.T) / 2)
-        full = self.exu.solver.ComputeLinearizedSystem(self.mbs, ss, returnConstraintJacobian=True)[0]
+        ss.staticSolver.newton.numericalDifferentiation.constraintReactionDerivative = True
+        for o in self.held:
+            self.mbs.SetObjectParameter(o, "activeConnector", False)
+        self.still = state[0]
+        sd.SetODE2Coordinates(state[1], configuration=I)
+        sd.SetAECoordinates(state[2], configuration=I)
+        sd.SetDataCoordinates(state[3], configuration=I)
+        solver = self.exu.MainSolverStatic()
+        try:
+            solver.InitializeSolver(self.mbs, ss)
+            n = solver.GetODE2size()
+            solver.ComputeMassMatrix(self.mbs)
+            m = np.array(solver.GetSystemMassMatrix())[:n, :n]
+            solver.ComputeJacobianODE2RHS(self.mbs, scalarFactor_ODE2=-1, scalarFactor_ODE1=0, computeLoadsJacobian=1)
+            solver.ComputeJacobianAE(self.mbs, scalarFactor_ODE2=1.0, scalarFactor_ODE1=0.0)
+            full = np.array(solver.GetSystemJacobian())
+            solver.ComputeJacobianODE2RHS(self.mbs, scalarFactor_ODE2=0, scalarFactor_ODE2_t=-1, scalarFactor_ODE1=0)
+            d = np.array(solver.GetSystemJacobian())[:n, :n]
+        finally:
+            solver.FinalizeSolver(self.mbs, ss)
+        q, r, _ = qr(full[:n, n:], pivoting=True)
+        held = np.abs(np.diag(r))
+        nul = q[:, int((held > 1e-10 * held.max(initial=0)).sum()):].T
+        d = (d + d.T) / 2
+        return nul @ m @ nul.T, nul @ full[:n, :n] @ nul.T, nul @ d @ nul.T, nul, m, d
+
+    def modes(self, free, state):
+        """What :meth:`tangent` says of a pose: the natural modes [{hz, link, bends}], lowest first, where ``bends`` is the
+        links' own share in stiffness terms, (rad/s)^2; ``pressed``, the load as a part of what buckles a link;
+        ``link``, which one; and ``rate``, how fast it then grows (1/s). ``free`` is how many ways the rigid mechanism can
+        still move: motions that bend nothing, which are no buckling when they fall."""
+        try:
+            from scipy.linalg import eig, eigh
+        except ImportError:
+            raise RuntimeError("Exudyn needs scipy for natural frequencies: pip install scipy") from None
+        m, k, d, nul, m_all, d_all = self.tangent(state)
+        sym = (k + k.T) / 2
+        w2, z = eigh(sym, m)
         out, near = [], 1e-6 * abs(w2[min(free, len(w2) - 1)])
-        for k, (v, w) in enumerate(zip(z.T, w2)):
-            if w <= 0 or k < free and w < near:                          # a free motion, or a pose that is not stable
+        for v, w in zip(z.T, w2):
+            if w <= near:                                        # a free motion, or one that falls away
                 continue
-            q = null.T @ v
-            p = q * (full @ q)
-            share = np.zeros(len(self.links))
-            for n, i in self.nodes:
-                c = self.mbs.GetNodeODE2Index(n)
-                share[i] += p[c:c + 7].sum()
-            out.append({"hz": float(math.sqrt(w) / (2 * math.pi)), "link": int(np.argmax(share))})
-            if len(out) == count:
-                break
-        return out
+            q = nul.T @ v
+            p = q * (m_all @ q)
+            share = [sum(p[c:c + 7].sum() for c in self.at[i]) for i in range(len(self.links))]
+            out.append({"hz": float(math.sqrt(w) / (2 * math.pi)), "link": int(np.argmax(share)), "bends": float(v @ d @ v), "shape": q})
+        _, rigid = eigh(d, m)
+        e = rigid[:, free:]                                      # motions that bend the links, clear of the free ones
+        ke, de = e.T @ (k if self.twisting else sym) @ e, e.T @ d @ e
+        if self.twisting:                                        # a load that turns with its link: no potential, so no symmetry
+            left, vec = eig(ke, de)
+            j = int(np.argmin(left.real))
+            left, vec = left.real[j], vec[:, j].real
+            rate = float(np.max(np.sqrt(-eig(ke, e.T @ m @ e, right=False).astype(complex)).real))
+        else:
+            left, vec = eigh(ke, de, subset_by_index=[0, 0])
+            left, vec = left[0], vec[:, 0]
+            rate = math.sqrt(max(0.0, -eigh(ke, e.T @ m @ e, eigvals_only=True, subset_by_index=[0, 0])[0]))
+        q = nul.T @ (e @ vec)
+        worked = []
+        for i in range(len(self.links)):
+            c = np.concatenate([np.arange(c, c + 7) for c in self.at[i]])
+            worked.append(q[c] @ d_all[np.ix_(c, c)] @ q[c])
+        return {"modes": out, "pressed": 1 - float(left), "link": int(np.argmax(worked)), "rate": rate if left < 0 else 0.0}
+
+
+_PARTS = (np.array([0, 1, 0, 0, 0, 1.0]), np.array([0, 0, 1, 0, 1, 0.0]), np.array([1, 0, 0, 1, 0, 0.0]))     # bend one way, the other, the rest
+
+
+def _probe(spec, tree, gravity, elements, hold, part=sum(_PARTS), pull=None):
+    """The mechanism standing still with its links' material stiffness as damping and no other damper, for :meth:`_Model.modes`.
+    ``pull`` is the tension (N) each link has at most in the states asked about."""
+    bare = dict(spec, links=[dict(lk, damping=0.0) for lk in spec["links"]],
+                springs=[dict(s, damping_n_s_m=0.0) for s in spec.get("springs") or []])
+    return _Model(bare, tree, [(np.zeros(3), np.zeros(3))] * len(spec["links"]), gravity, elements,
+                  loss={i: part for i, lk in enumerate(bare["links"]) if lk.get("flex")}, hold=hold, pull=pull)
 
 
 def _as_stepped(f, n, dt):
@@ -955,8 +1070,8 @@ def _energy(model, t, d):
         for k, (c, h) in enumerate(zip(m["stiff"], m["h"])):
             e = np.hstack([d[("strain", i, k)][:, _NVT], d[("curve", i, k)]])
             pot = pot + 0.5 * h * (e * e) @ c
-            if model.loss:
-                lost = lost + model.loss * h * np.gradient(e, t, axis=0) ** 2 @ c
+            if i in model.loss:
+                lost = lost + h * np.gradient(e, t, axis=0) ** 2 @ (model.loss[i] * c)
     for i, lk in enumerate(model.links):
         if ("q", i) in d and (lk.get("stiffness") or lk.get("damping")):
             pot = pot + 0.5 * float(lk.get("stiffness", 0)) * (d[("q", i)][:, 0] - float(lk.get("spring_rest", 0))) ** 2
@@ -970,7 +1085,7 @@ def _energy(model, t, d):
     for k, dr in enumerate(model.drives):
         power = power + _drive_load(model, k, t, d) * d[("qd", dr["link"])][:, 0]
     for k, p in enumerate(model.pushes):
-        f = np.where((t >= p["on"]) & (t < p["off"]), 1.0, 0.0)[:, None] * p["v"]
+        f = model._lit(t, p["on"], p["off"])[:, None] * p["v"]
         if p["follow"]:
             f = np.einsum("tij,tj->ti", d[("pushr", k)].reshape(-1, 3, 3), f)
         power = power + np.sum(f * d[("pushv", k)], axis=1)
@@ -999,6 +1114,19 @@ def _along_slide(model, i, t, d):
     return f
 
 
+def _reactions(model, t, d, keep):
+    """Size over time of each joint's force, then each closing pin's; and of each joint's bending moment."""
+    push, moment = [], []
+    for i, kind in enumerate(model.tree.kind):
+        if ("force", i) in d:
+            f = np.linalg.norm(d[("force", i)], axis=1)
+            push.append((np.hypot(f, _along_slide(model, i, t, d)) if kind == "prismatic" else f)[keep])
+            m = d[("moment", i)][keep]
+            moment.append(np.linalg.norm(m[:, :2] if kind == "revolute" else m, axis=1))
+    push += [np.linalg.norm(d[("pin", k, 0)][keep], axis=1) for k in range(len(model.closures))]
+    return push, moment
+
+
 def _peaks(model, t, d, twin, settle, since):
     """Everything the convergence check compares, and the raw series the report is made of."""
     keep = t >= settle - 1e-12
@@ -1006,6 +1134,8 @@ def _peaks(model, t, d, twin, settle, since):
     for k in range(len(model.drives)):
         f = _drive_load(model, k, t, d)
         out["drives"].append(f)
+    out["units"] = [int(model.tree.kind[dr["link"]] == "revolute") for dr in model.drives]
+    out["push"], out["moment"] = _reactions(model, t, d, keep)
     for i, m in model.mesh.items():
         x = _shape(model, i, d)
         bend, where = _deflection(model, i, x, d)
@@ -1019,11 +1149,14 @@ def _peaks(model, t, d, twin, settle, since):
 
 
 def _moved(a, b):
-    """Percent by which the peaks of run ``a`` differ from those of the finer run ``b``, the worst of them."""
+    """Percent by which the peaks of run ``a`` differ from those of the finer run ``b``: the worst of what the links
+    do, and the worst joint or pin reaction."""
     pairs = []
     n = [np.abs(f[r["keep"]]).max() for r in (a, b) for f in r["drives"]]
     pairs += list(zip(n[:len(n) // 2], n[len(n) // 2:]))
-    worst = max([abs(p - q) / q for p, q in pairs if q > 1e-9] or [0.0])
+    # a drive that bears under 1 % of what the joints do (a slide parked on its brake) has little but noise
+    noise = [0.01 * max([v.max() for v in b[what]] or [0.0]) for what in ("push", "moment")]
+    worst = max([abs(p - q) / max(q, noise[unit]) for (p, q), unit in zip(pairs, b["units"]) if max(q, noise[unit]) > 1e-9] or [0.0])
     rings = [(r_a["ring"], b["links"][i]["ring"]) for i, r_a in a["links"].items() if r_a["ring"] is not None and b["links"][i]["ring"]]
     for p, q in rings:                                              # what is left after the stop, if it is anything
         if q > 0.05 * max(float(np.linalg.norm(lk["stray"], axis=2).max()) for lk in b["links"].values() if lk["stray"] is not None):
@@ -1033,10 +1166,32 @@ def _moved(a, b):
                        [r["keep"]].max()) for r in (a, b)] for i in b["links"] if b["links"][i][what] is not None]
         top = max([v[1] for v in vals] or [0.0])                     # a link that hardly bends has only noise
         worst = max([worst] + [abs(p - q) / max(q, 0.05 * top) for p, q in vals if top > 0])
-    return round(100 * float(worst), 3)
+    held = 0.0
+    for what in ("push", "moment"):
+        top = max([v.max() for v in b[what]] or [0.0])
+        held = max([held] + [abs(p.max() - q.max()) / max(q.max(), 0.05 * top) for p, q in zip(a[what], b[what]) if top > 1e-9])
+    return round(100 * float(worst), 3), round(100 * float(held), 3)
 
 
 # --- the study ------------------------------------------------------------------------
+
+def slides_along(spec, i):
+    """(does link i slide along its flexible parent, how does it slide along its own length if it is flexible). The
+    second is False, 'end' where the joint holds it by an end, as a carriage does, or how far from the nearer end (m)
+    it is held: a rod through a guide."""
+    lk = spec["links"][i]
+    if lk.get("joint_type") != "prismatic":
+        return False, False
+    a = np.array(lk.get("joint_axis", [0, 0, 1]), float)
+    fx, rail = lk.get("flex"), spec["links"][lk["parent"]].get("flex") if lk.get("parent", -1) >= 0 else None
+    own = False
+    if fx and abs(a[fx["axis"]]) > 0.5 * np.linalg.norm(a):
+        reach = fx["length"] / 2 - abs(float(lk.get("com_m", [0, 0, 0])[fx["axis"]]))
+        own = "end" if reach <= 2 * max(fx["cy"], fx["cz"]) else reach
+    x, y, z, w = lk.get("link_orn_quat", [0, 0, 0, 1])
+    a = a + 2 * w * np.cross([x, y, z], a) + 2 * np.cross([x, y, z], np.cross([x, y, z], a))
+    return bool(rail) and bool(abs(a[rail["axis"]]) > 0.5 * np.linalg.norm(a)), own
+
 
 def refuse(spec, moving=True):
     """Raise ValueError for what this engine does not do, naming the way out."""
@@ -1055,13 +1210,15 @@ def refuse(spec, moving=True):
             raise ValueError(f"{who}: dry friction is not simulated with flexible links; use damping, or {rigid}")
         if lk.get("joint_type") == "ball" and lk.get("damping"):
             raise ValueError(f"{who}: a ball joint takes no damping here")
-        rail = spec["links"][lk["parent"]].get("flex") if lk.get("parent", -1) >= 0 else None
-        if moving and rail and lk.get("joint_type") == "prismatic":
-            a, (x, y, z, w) = np.array(lk["joint_axis"], float), lk.get("link_orn_quat", [0, 0, 0, 1])
-            a = a + 2 * w * np.cross([x, y, z], a) + 2 * np.cross([x, y, z], np.cross([x, y, z], a))
-            if abs(a[rail["axis"]]) > 0.5 * np.linalg.norm(a):
-                raise ValueError(f"{who} slides along a flexible link, which would go on feeling it at one point: set duration_s 0 and "
-                                 f"initial_mm for one position at a time, or {rigid}")
+        rail, own = slides_along(spec, i)
+        parked = any(dr["link"] == i and dr["mode"] == "position" and isinstance(dr["law"], (int, float)) for dr in spec.get("drivers") or [])
+        if moving and not parked and rail:
+            raise ValueError(f"{who} slides along a flexible link, which would go on feeling it at one point: set duration_s 0 and "
+                             f"initial_mm for one position at a time, or {rigid}")
+        if moving and not parked and own and own != "end":
+            raise ValueError(f"{who} is a flexible rod that slides along its own length, held {1000 * own:.4g} mm from its end as by a guide it "
+                             "runs through. How much of it stands out would change, which is not simulated: set duration_s 0 and "
+                             "initial_mm for one position at a time. If a carriage takes the whole rod along, put its joint at the rod's end")
     for k, dr in enumerate(spec.get("drivers") or []):
         if dr.get("max_force") is not None:
             raise ValueError(f"drivers[{k}]: a drive that stalls is not simulated with flexible links; give the motor's load "
@@ -1079,6 +1236,9 @@ def _first_steps(spec, duration, hz):
             f = make_law(law)
             w = max(abs(f(t)[0 if dr["mode"] == "velocity" else 1]) for t in np.linspace(0, duration, 400))
             dt = min(dt, math.radians(2.0) / w) if w > 0 else dt
+    for ld in spec.get("loads") or []:                         # a blow lasts a few steps
+        if 0 < ld.get("t_end_s", math.inf) - max(ld.get("t_start_s", 0.0), 0.0) < math.inf:
+            dt = min(dt, max((ld["t_end_s"] - max(ld.get("t_start_s", 0.0), 0.0)) / 8, duration / _MAX_STEPS * 8))
     for s in spec.get("springs") or []:
         m = min([spec["links"][int(s[k])]["mass_kg"] for k in ("link_a", "link_b") if int(s[k]) >= 0] or [1.0])
         dt = min(dt, 2 * math.pi * math.sqrt(m / s["stiffness_n_m"]) / 60) if s["stiffness_n_m"] > 0 else dt
@@ -1157,7 +1317,7 @@ def run(spec: dict, duration_s: float = 1.0, dt_s: float | None = None, gravity=
     if not 0 <= settle_s < max(duration_s, 1e-30):
         raise ValueError("settle_s must be less than duration_s")
     at = _ready(spec)
-    tree, names, links = at["tree"], at["names"], spec["links"]
+    tree, names = at["tree"], at["names"]
     free = max(at["mobility"] - len(at["held"]), 0)
     warnings = list(_drive_stops(spec, names, duration_s))
     for dr in spec.get("drivers") or []:
@@ -1168,24 +1328,37 @@ def run(spec: dict, duration_s: float = 1.0, dt_s: float | None = None, gravity=
                 warnings.append(f"The table of {names[dr['link']]} is already at {100 * v / top:.0f} % of its top speed at t = 0, and its links "
                                 "start as if they had long been moving. To start from rest, repeat the first row a moment earlier: "
                                 "[[-1, a], [0, a], ...]")
-    still = [(np.zeros(3), np.zeros(3))] * len(links)
-    first = _Model(spec, tree, still, gravity, 16, hold=at["hold"] if duration_s == 0 else ())
-    try:
-        if not free or duration_s == 0:
-            first.hang()
-        modes = first.frequencies(free=free)
-    except ValueError:
-        raise
-    except Exception as e:
-        raise RuntimeError("the pose at t = 0 has no equilibrium: " + str(e).strip().splitlines()[0][:200]) from None
-    hz = modes[0]["hz"] if modes else None
+    def pose(n):
+        """The mechanism standing as it starts, bent by its loads, and its modes."""
+        m = _probe(spec, tree, gravity, n, at["hold"])
+        try:
+            m.hang()
+            pull = {i: float(max(m.mbs.GetObjectOutputBody(o, m.exu.OutputVariableType.StrainLocal, configuration=m.exu.ConfigurationType.Initial)[0]
+                                 * c[0] for o, c in zip(k["els"], k["stiff"]))) for i, k in m.mesh.items()}
+            return m, _probe(spec, tree, gravity, n, at["hold"], pull=pull).modes(free, m.rest())
+        except (ValueError, RuntimeError) as e:
+            if "scipy" in str(e):
+                raise
+            raise RuntimeError("the pose at t = 0 has no equilibrium: " + str(e).strip().splitlines()[0][:200]) from None
+    first, at_first = pose(16)
+    modes, pressed = at_first["modes"], at_first["pressed"]
+    if pressed >= 1:
+        raise ValueError(f"{names[at_first['link']]} buckles: the loads at t = 0 are {pressed:.3g} times what it can carry before it gives way, "
+                         "so it has no stable pose to start from. Make it stiffer or shorter, or lower the load")
     out = {"engine": f"Exudyn {_exudyn().__version__}", "natural_frequencies": [
-        {"hz": float(f"{m['hz']:.6g}"), "link": names[m["link"]]} for m in modes], "mobility_dof": at["mobility"]}
+        {"hz": float(f"{m['hz']:.6g}"), "link": names[m["link"]]} for m in modes[:6]], "mobility_dof": at["mobility"]}
     if duration_s == 0:
-        return {**out, **_at_rest(first, names), "warnings": warnings}
-    loss = 2 * damping_ratio / (2 * math.pi * hz) if hz else 0.0
+        return {**out, **_at_rest(first, at_first, *pose(8), names, warnings)}
+    # the links' damping is set where they do the bending: on a mode that only stretches a spring it would be enormous
+    bending = [m for m in modes if m["bends"] > 0.5 * (2 * math.pi * m["hz"]) ** 2] or sorted(modes, key=lambda m: -m["bends"] / m["hz"] ** 2)[:1]
+    hz = bending[0]["hz"] if bending else None
+    loss = _losses(spec, at, gravity, first, bending, damping_ratio) if bending and damping_ratio else None
+    if loss and bending[0] is not modes[0]:
+        warnings.append(f"damping_ratio is set on the bending of the links, from {hz:.4g} Hz up. Slower motion ({modes[0]['hz']:.4g} Hz), on springs or "
+                        "under gravity, is damped only by the damping given to joints and springs")
     flat = _Model(spec, tree, at["speeds"], gravity, 16, bend=False, whole=duration_s)
     acc = flat.first_accelerations()
+    warnings += _switched_on(spec, at, acc, names)
     twins, runs, stuck = {}, {}, {}
     since = quiet_after(spec, duration_s) if at["mobility"] <= len(at["held"]) else None
     since = None if since is None else max(since, settle_s)
@@ -1206,7 +1379,14 @@ def run(spec: dict, duration_s: float = 1.0, dt_s: float | None = None, gravity=
         except Exception as e:
             raise RuntimeError("the links could not be brought to equilibrium at the start: "
                                + str(e).strip().splitlines()[0][:200]) from None
-        t, d = m.march(duration_s, dt)
+        try:
+            t, d = m.march(duration_s, dt)
+        except _Stopped:
+            low = None if twins[dt] is None else buckling(spec, at, gravity, m, n, free)
+            if low and low["pressed"] >= 0.9:
+                raise ValueError(f"{names[low['link']]} buckles at t = {low['from']:.4g} s: its load reaches what it can carry before it gives way, "
+                                 "and the motion cannot be followed past that. Make it stiffer or shorter, or lower the load") from None
+            raise
         runs[n, dt] = {"model": m, "t": t, "d": d, "dt": dt, "n": n, **_peaks(m, t, d, twins[dt], settle_s, since)}
         return runs[n, dt]
     n, dt = 8, float(dt_s) if dt_s else _first_steps(spec, duration_s, hz)
@@ -1215,7 +1395,11 @@ def run(spec: dict, duration_s: float = 1.0, dt_s: float | None = None, gravity=
         last = attempt == 5
         try:
             r = solve(n, dt)
-            changes = {"elements": _moved(solve(n // 2, dt), r), "time_step": _moved(solve(n, 2 * dt), r)} if check else {}
+            changes = {}
+            if check:
+                (e, e_push), (h, h_push) = _moved(solve(n // 2, dt), r), _moved(solve(n, 2 * dt), r)
+                changes = {"elements": e, "time_step": h, "reactions": max(e_push, h_push)}
+                more_push = e_push > max(_TOL, h_push)
         except _Stopped as stopped:                                         # a finer step may get past
             if last or dt_s or 4 * duration_s / dt > _MAX_STEPS or len(stuck) > 1 and np.ptp(list(stuck.values())) < 0.02 * duration_s:
                 if stuck:
@@ -1232,32 +1416,147 @@ def run(spec: dict, duration_s: float = 1.0, dt_s: float | None = None, gravity=
         if last or not (any(worse.values()) or energy > 1.0):
             break
         steps = duration_s / dt
-        finer = not dt_s and (worse.get("time_step") or energy > 1.0) and 2 * steps <= _MAX_STEPS / 5
-        more = worse.get("elements") and n < 32
+        finer = not dt_s and (worse.get("time_step") or energy > 1.0 or worse.get("reactions") and not more_push) and 2 * steps <= _MAX_STEPS / 5
+        more = (worse.get("elements") or worse.get("reactions") and more_push) and n < 32
         if not finer and not more:
             break
         n, dt = (2 * n if more else n), (dt / 2 if finer else dt)
         runs = {k: v for k, v in runs.items() if k[1] in (dt, 2 * dt)}      # the series are large
+    look, k = (runs[n // 2, dt], n // 2) if n > 8 and (n // 2, dt) in runs else (r, n)     # 8 elements are plenty for it
+    worst = buckling(spec, at, gravity, look["model"], k, free, (look["t"], look["d"]))
     return {**out, **_report(spec, at, r, twins[dt], changes, energy, warnings, damping_ratio, duration_s,
-                             settle_s, since, samples)}
+                             settle_s, since, samples, worst)}
 
 
-def _at_rest(model, names):
-    """The static bend in the first pose."""
-    out = []
+def _losses(spec, at, gravity, first, bending, ratio):
+    """Damping of each flexible link, for :class:`_Model`: each way it bends gets ``ratio`` at the lowest of the modes
+    ``bending`` it takes part in so. A strip swung in its stiff plane would else get there the damping set for its soft
+    one, several times over."""
+    out = {i: np.zeros(6) for i in first.flexible}
+    state = first.rest()
+    for part in _PARTS:
+        d = _probe(spec, at["tree"], gravity, 16, at["hold"], part).tangent(state)[-1]
+        for i in out:
+            c = np.concatenate([np.arange(c, c + 7) for c in first.at[i]])
+            share = [m["shape"][c] @ d[np.ix_(c, c)] @ m["shape"][c] / m["bends"] for m in bending]
+            k = next((k for k, v in enumerate(share) if v > 0.01), int(np.argmax(share)))
+            out[i] += part * 2 * ratio * 2 * math.pi * bending[k]["hz"] / bending[k]["bends"]
+    return out
+
+
+def _switched_on(spec, at, acc, names):
+    """A warning where a motor or load already on at t = 0 pushes a mechanism off from rest."""
+    if max(np.abs(v).max() for v, w in at["speeds"]) + max(np.abs(w).max() for v, w in at["speeds"]) > 1e-9:
+        return []
+    on = [names[dr["link"]] + (" drive's torque_nm" if at["tree"].kind[dr["link"]] == "revolute" else " drive's force_n")
+          for dr in spec.get("drivers") or [] if dr["mode"] == "torque" and make_law(dr["law"])(0.0)[0]
+          and max(np.abs(x).max() for x in acc[dr["link"]]) > 1e-3]
+    on += [f"load on {names[ld['link']]}" for ld in spec.get("loads") or []
+           if ld.get("t_start_s", 0.0) <= 0 < ld.get("t_end_s", 1.0) and max(np.abs(x).max() for x in acc[ld["link"]]) > 1e-3]
+    if not on:
+        return []
+    return [f"At t = 0 the {' and the '.join(on)} is already on and pushes the mechanism off from rest: the links start bent as if it had come "
+            "on slowly. Switched on at once it bends them up to about twice as far: for that, start it a little later "
+            "(a table [[0, 0], [0.01, 0], [0.0101, 2], [1, 2]], or t_start_s)"]
+
+
+def buckling(spec, at, gravity, model, n, free, record=None):
+    """How near a link comes to buckling in a run of ``model``: {pressed, link, t, growth, from}. ``pressed`` is the largest
+    part of the buckling load, 1 and over being past it, and ``t`` when. A straight bar in a simulation does not
+    move sideways by itself however hard it is pressed, so this asks the stiffness of each state instead. ``growth``
+    is the number of e-foldings any small crookedness makes while the load is past it."""
+    states = model.states
+    if not states:
+        return None
+    t, d = record or (None, {})
+    pull = {i: float(max(d[("strain", i, k)][:, 0].max() * m["stiff"][k][0] for k in range(len(m["els"]))))
+            for i, m in model.mesh.items()} if record else None
+    probe = _probe(spec, at["tree"], gravity, n, at["hold"], pull=pull)
+    seen, times = {}, np.array([s[0] for s in states])
+
+    def look(picks):
+        for k in picks:
+            if k not in seen:
+                m = probe.modes(free, states[k])
+                seen[k] = m["pressed"], m["link"], m["rate"]
+    look(int(k) for k in np.linspace(0, len(states) - 1, 40))
+    if record:                                                # and when each link is pressed hardest
+        for i, m in model.mesh.items():
+            hard = np.min([d[("strain", i, k)][:, 0] for k in range(len(m["els"]))], axis=0)
+            look([int(np.argmin(np.abs(times - t[int(np.argmin(hard))])))])
+    else:                                                     # it stopped: the last of it matters
+        look(range(max(0, len(states) - 4), len(states)))
+    known = sorted(seen)
+    for a, b in zip(known, known[1:]):                        # when it begins and ends
+        if max(seen[a][0], seen[b][0]) >= 1 and b - a > 1:
+            look(sorted({int(k) for k in np.linspace(a, b, 8)}))
+    known = sorted(seen)
+    top = max(known, key=lambda k: seen[k][0])
+    rate = np.array([seen[k][2] for k in known])
+    return {"pressed": seen[top][0], "link": seen[top][1], "t": float(times[top]), "growth": float(_sum(rate, times[known])[-1]),
+            "from": float(next((times[k] for k in known if seen[k][0] >= 1), times[top]))}
+
+
+def _bent_by_loads(model):
+    """[(link, deflections, measured from, stress, strain, depth)] in the static pose the model was left in."""
+    out, d = [], {}
     V, I = model.exu.OutputVariableType, model.exu.ConfigurationType.Initial                         # noqa: E741
-    d = {}
     for i, m in model.mesh.items():
         for n in m["nodes"]:
             d[("x", int(n))] = np.array(model.mbs.GetNodeOutput(n, V.Position, I))[None]
             d[("r", int(n))] = np.array(model.mbs.GetNodeOutput(n, V.RotationMatrix, I))[None]
-        bend, where = _deflection(model, i, _shape(model, i, d), d)
         e = [np.array([model.mbs.GetObjectOutputBody(o, v, configuration=I) for o in m["els"]])[None]
              for v in (V.StrainLocal, V.CurvatureLocal)]
-        stress, _, _ = _strength(model.links[i]["flex"], m["stiff"], m["h"], e[0][..., _NVT], e[1])
-        out.append({"link": names[i], "deflection_mm": round(1000 * float(bend.max()), 6), "measured_from": where,
-                    "stress_mpa": round(float(stress.max()) / 1e6, 6)})
-    return {"static": out}
+        out.append((i, *_deflection(model, i, _shape(model, i, d), d),
+                    *_strength(model.links[i]["flex"], m["stiff"], m["h"], e[0][..., _NVT], e[1])))
+    return out
+
+
+def _at_rest(model, modes, coarse, coarse_modes, names, warnings):
+    """The static bend in the first pose, and what the same with half the elements says of it."""
+    out, small, slender, moved = [], True, True, []
+    half = _bent_by_loads(coarse)
+    for (i, bend, where, stress, strain, deep), (_, bend2, _, stress2, *_) in zip(_bent_by_loads(model), half):
+        entry = {"link": names[i], "deflection_mm": round(1000 * float(bend.max()), 6), "measured_from": where,
+                 "stress_mpa": round(float(stress.max()) / 1e6, 6)}
+        ok = _judge(model.links[i]["flex"], names[i], entry, float(stress.max()), float(strain.max()),
+                    float(deep[stress.max(axis=2) >= stress.max() / 2].max()), warnings)
+        small, slender = small and ok[0], slender and ok[1]
+        moved += [(float(bend2.max()), float(bend.max()), "bend"), (float(stress2.max()), float(stress.max()), "stress")]
+        out.append(entry)
+    worst = [abs(a["hz"] - b["hz"]) / b["hz"] for a, b in list(zip(coarse_modes["modes"], modes["modes"]))[:1]]
+    for what in ("bend", "stress"):
+        top = max(b for _, b, k in moved if k == what)
+        worst += [abs(a - b) / max(b, 0.05 * top) for a, b, k in moved if k == what and top > 1e-12]
+    change = round(100 * max(worst, default=0.0), 3)
+    if change > _TOL:
+        warnings.append(f"Doubling the elements to {len(model.mesh[out and min(model.mesh)]['els'])} per link still moves the answer by {change:.3g} %")
+    _press(modes["pressed"], names[modes["link"]], warnings)
+    gates = {"elements": change <= _TOL, "small_strain": small, "slender": slender, "no_buckling": True}
+    return {"static": out, "checks": {"change_on_doubling_elements_pct": change, "buckling_load_fraction": round(max(modes["pressed"], 0.0), 4)},
+            "gates": gates, "gated": all(gates.values()), "warnings": warnings}
+
+
+def _press(part, name, warnings, when=""):
+    if part > 0.6:
+        warnings.append(f"{name} carries {100 * part:.0f} % of its buckling load{when}. A real bar is never quite straight nor loaded quite in the "
+                        "middle, and bends far more than this one: offset the load by what the parts allow and run again")
+
+
+def _judge(fx, name, entry, stress, strain, deep, warnings):
+    """Puts the safety factor on a link's ``entry`` and warns where the beam stops being one. ``deep`` is its depth in the
+    plane it bends in. Returns (strain is small, it is slender)."""
+    if fx.get("yield"):
+        entry.update(yield_mpa=round(fx["yield"] / 1e6, 3), safety_factor=round(fx["yield"] / max(stress, 1e-9), 3))
+        if stress > fx["yield"]:
+            warnings.append(f"{name} is stressed past its yield ({stress / 1e6:.4g} of {fx['yield'] / 1e6:.4g} MPa): the beam "
+                            "stays elastic, so its bend after that is too small")
+    if strain > _SMALL_STRAIN:
+        warnings.append(f"{name} is strained by {100 * strain:.2g} %: past 1 % linear elasticity does not hold")
+    if fx["length"] < 8 * deep:
+        warnings.append(f"{name} is only {fx['length'] / deep:.1f} times as long as it is deep: beam theory leaves out how the load "
+                        "spreads near its pins. Check it with fem_solve")
+    return strain <= _SMALL_STRAIN, fx["length"] >= 8 * deep
 
 
 def _far_end(model, i):
@@ -1299,7 +1598,7 @@ def _sum_mean(y, t):
     return np.trapezoid(y, t, axis=0) / (t[-1] - t[0]) if hasattr(np, "trapezoid") else np.trapz(y, t, axis=0) / (t[-1] - t[0])
 
 
-def _report(spec, at, r, twin, changes, energy, warnings, zeta, duration, settle, since, samples):
+def _report(spec, at, r, twin, changes, energy, warnings, zeta, duration, settle, since, samples, worst):
     m, t, d, names, links, keep = r["model"], r["t"], r["d"], at["names"], spec["links"], r["keep"]
     rev = [k == "revolute" for k in m.tree.kind]
     bent = []
@@ -1324,20 +1623,18 @@ def _report(spec, at, r, twin, changes, energy, warnings, zeta, duration, settle
                  "peak_deflection_mm": round(1000 * float(bend[b_at]), 6), "deflection_at": {
                      "t_s": round(float(t[b_at[0]]), 6), "along_mm": round(1000 * float(s[b_at[1]]), 3)},
                  "measured_from": lk["from"], "elements": len(s) - 1}
-        if fx.get("yield"):
-            entry.update(yield_mpa=round(fx["yield"] / 1e6, 3), safety_factor=round(fx["yield"] / max(peak, 1e-9), 3))
-            if peak > fx["yield"]:
-                warnings.append(f"{nm} is stressed past its yield ({peak / 1e6:.4g} of {fx['yield'] / 1e6:.4g} MPa): the beam "
-                                "stays elastic, so its bend after that is too small")
-        strain = float(lk["strain"][keep].max())
-        if strain > _SMALL_STRAIN:
-            small = False
-            warnings.append(f"{nm} is strained by {100 * strain:.2g} %: past 1 % linear elasticity does not hold")
         deep = float(lk["deep"][keep][lk["stress"][keep].max(axis=2) > peak / 2].max())       # where and when it is worked
-        if fx["length"] < 8 * deep:
-            slender = False
-            warnings.append(f"{nm} is only {fx['length'] / deep:.1f} times as long as it is deep: beam theory leaves out how the load "
-                            "spreads near its pins. Check it with fem_solve")
+        ok = _judge(fx, nm, entry, peak, float(lk["strain"][keep].max()), deep, warnings)
+        small, slender = small and ok[0], slender and ok[1]
+        if slides_along(spec, i)[1] == "end":
+            # the point of the rod now at the place where the joint is hung: inside the rod if a guide there is meant
+            c, half = float(links[i].get("com_m", [0, 0, 0])[fx["axis"]]), fx["length"] / 2
+            q = d[("q", i)][:, 0] * np.sign(np.array(links[i].get("joint_axis", [0, 0, 1]), float)[fx["axis"]])
+            inside = float(np.max(half - np.abs(-q - c)))
+            if inside > 2 * max(fx["cy"], fx["cz"]):
+                warnings.append(f"{nm} is taken as carried along by its end, by a carriage. If it slides through a guide that stays where it is, "
+                                f"these numbers do not hold: up to {1000 * inside:.4g} mm of it passes the guide. For that put its joint where "
+                                "the guide is, set duration_s 0 and give initial_mm for one position at a time")
         cols.append(f"{nm}.stress_mpa")
         data.append(lk["stress"].max(axis=(1, 2)) / 1e6)
         if lk["stray"] is not None:
@@ -1366,12 +1663,8 @@ def _report(spec, at, r, twin, changes, energy, warnings, zeta, duration, settle
     for i, nm in enumerate(names):
         j = {"link": nm, "type": m.tree.kind[i]}
         if ("force", i) in d:
-            push = np.linalg.norm(d[("force", i)], axis=1)
-            if m.tree.kind[i] == "prismatic":
-                push = np.hypot(push, _along_slide(m, i, t, d))
-            j["peak_reaction_n"] = round(float(push[keep].max()), 4)
-            mom = d[("moment", i)][keep]
-            j["peak_bending_moment_nm"] = round(float(np.linalg.norm(mom[:, :2] if rev[i] else mom, axis=1).max()), 6)
+            k = sum(("force", q) in d for q in range(i))
+            j["peak_reaction_n"], j["peak_bending_moment_nm"] = round(float(r["push"][k].max()), 4), round(float(r["moment"][k].max()), 6)
         if ("q", i) in d:
             u, f = ("deg", 180 / math.pi) if rev[i] else ("mm", 1000.0)
             q, qd = f * d[("q", i)][:, 0], f * d[("qd", i)][:, 0]
@@ -1381,11 +1674,21 @@ def _report(spec, at, r, twin, changes, energy, warnings, zeta, duration, settle
     gap, pins = 0.0, []
     for k, lc in enumerate(m.closures):
         gap = max(gap, float(np.linalg.norm(d[("end", k, 0)] - d[("end", k, 1)], axis=1).max()))
-        pins.append({"closure": k, "peak_force_n": round(float(np.linalg.norm(d[("pin", k, 0)][keep], axis=1).max()), 4)})
+        pins.append({"closure": k, "peak_force_n": round(float(r["push"][k - len(m.closures)].max()), 4)})
     gates = {"elements": None if not changes else changes["elements"] <= _TOL,
              "time_step": None if not changes else changes["time_step"] <= _TOL,
+             "reactions": None if not changes else changes["reactions"] <= _TOL,
              "energy_balance": bool(energy <= 1.0), "loops_closed": bool(gap <= 1e-3 * m.tree.size()) if m.closures else None,
-             "small_strain": small, "slender": slender}
+             "small_strain": small, "slender": slender, "no_buckling": not worst or worst["growth"] < 1.0}
+    if worst and worst["pressed"] >= 1:
+        warnings.append(f"{names[worst['link']]} is pressed past its buckling load, up to {worst['pressed']:.3g} times it at t = {worst['t']:.4g} s, from t = "
+                        f"{worst['from']:.4g} s on. " + ("A real bar gives way there; this one, perfectly straight, need not show it, so its "
+                        "stress and bend mean nothing after that" if worst["growth"] >= 1 else "It is too short a time for it to give way"))
+    elif worst:
+        _press(worst["pressed"], names[worst["link"]], warnings, f" at t = {worst['t']:.4g} s")
+    if gates["reactions"] is False:
+        warnings.append(f"Halving the step or doubling the elements still moves a joint or pin reaction by {changes['reactions']:.3g} %: a load "
+                        "that strikes at once has no settled peak there. Let it rise over a few ms, or give a smaller dt_s")
     if gates["elements"] is False:
         warnings.append(f"Doubling the elements to {r['n']} per link still moves a peak by {changes['elements']:.3g} %")
     if gates["time_step"] is False:
@@ -1408,7 +1711,8 @@ def _report(spec, at, r, twin, changes, energy, warnings, zeta, duration, settle
     pick = sorted({round(j * (len(t) - 1) / k) for j in range(k + 1)})
     return {"links": bent, "drives": drives, "joints": joints, "closures": pins, "damping_ratio": zeta,
             "checks": {"energy_balance_pct": round(float(energy), 4), "max_closure_gap_mm": round(1000 * gap, 9), "dt_s": r["dt"],
-                       **({"change_on_doubling_elements_pct": changes["elements"], "change_on_halving_step_pct": changes["time_step"]}
-                          if changes else {})},
+                       **({"change_on_doubling_elements_pct": changes["elements"], "change_on_halving_step_pct": changes["time_step"],
+                           "change_of_reactions_pct": changes["reactions"]} if changes else {}),
+                       "buckling_load_fraction": round(max(worst["pressed"], 0.0), 4) if worst else None},
             "gates": gates, "gated": all(v is not False for v in gates.values()) and bool(changes),
             "series": {"columns": cols, "rows": [[float(f"{c[j]:.7g}") for c in data] for j in pick]}, "warnings": warnings}

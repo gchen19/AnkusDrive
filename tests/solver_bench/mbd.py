@@ -241,6 +241,66 @@ def flex_fourbar(m):
     return {"stray_mm": r["links"][1]["end_departure_mm"], "torque_nm": peak_drive(r), "crank_mpa": r["links"][0]["peak_stress_mpa"]}
 
 
+EULER = math.pi ** 2 * 210e9 * 0.04 * 0.02 ** 3 / 12 / (4 * 1.2 ** 2)       # N, a 20 x 40 x 1200 mm steel post on a clamped foot
+
+
+def flex_post(m, part, aside, **k):
+    return m.job("mechanism_flex_submit", timeout=120, links=[
+        {"name": "post", "box_mm": [20, 40, 1200], "com_mm": [0, 0, 600], "joint_type": "prismatic", "density_g_cm3": 7.85,
+         "flexible": {"youngs_mpa": 210000, "yield_mpa": 350}},
+        {"name": "load", "box_mm": [200, 200, 100], "com_mm": [aside, 0, 0], "mass_g": 1000 * part * EULER / G, "parent": 0, "joint_type": "fixed",
+         "joint_at_mm": [0, 0, 1200]}], drivers=[{"link": 0, "position_mm": [[-1, 0], [0, 0], [0.5, 200], [1, 200]]}], **k)
+
+
+def flex_lift(m):
+    return flex_post(m, 1.5, 0, duration_s=1.0)
+
+
+def flex_lean(m):
+    r = flex_post(m, 0.8, 1, duration_s=0)["result"]
+    return {"lean_mm": r["static"][0]["deflection_mm"], "part": r["checks"]["buckling_load_fraction"]}
+
+
+def flex_rod(m, **k):
+    return m.job("mechanism_flex_submit", timeout=120, coordinates="world", links=[
+        {"name": "house", "box_mm": [300, 40, 40], "com_mm": [150, 0, 0], "mass_g": 2000, "joint_type": "fixed"},
+        {"name": "rod", "box_mm": [500, 16, 16], "com_mm": [150, 0, 0], "parent": 0, "joint_type": "prismatic", "joint_axis": [1, 0, 0],
+         "joint_at_mm": [300, 0, 0], "density_g_cm3": 7.85, "flexible": {"youngs_mpa": 210000, "shape": "round"},
+         **({"initial_mm": 300} if k["duration_s"] == 0 else {})},
+        {"name": "tool", "box_mm": [40, 40, 40], "mass_g": 10000, "parent": 1, "joint_type": "fixed", "joint_at_mm": [400, 0, 0]}], **k)
+
+
+def flex_rod_moving(m):
+    return flex_rod(m, duration_s=2, drivers=[{"link": 1, "position_mm": [[-1, 0], [0, 0], [1.5, 300], [2, 300]]}])
+
+
+def flex_rod_out(m):
+    r = flex_rod(m, duration_s=0, drivers=[{"link": 1, "position_mm": 300}])["result"]["static"][0]
+    return {"sag_mm": r["deflection_mm"], "stress_mpa": r["stress_mpa"]}
+
+
+def flex_struck(m):
+    r = solve(m, "mechanism_flex_submit", duration_s=0.06, gravity=[0, 0, 0], links=[
+        {"name": "lever", "box_mm": [400, 20, 10], "com_mm": [200, 0, 0], "joint_axis": [0, 1, 0], "density_g_cm3": 7.85,
+         "flexible": {"youngs_mpa": 210000}},
+        {"name": "wheel", "box_mm": [60, 40, 60], "mass_g": 1000, "parent": 0, "joint_type": "fixed", "joint_at_mm": [400, 0, 0]}],
+        springs=[{"link_a": 0, "link_b": -1, "at_a_mm": [400, 0, 0], "at_b_mm": [400, 0, 150], "stiffness_n_mm": 0.5, "free_length_mm": 150}],
+        loads=[{"link": 0, "at_mm": [200, 0, 0], "force_n": [0, 0, 300], "t_start_s": 0.02, "t_end_s": 0.022}])
+    return {"stress_mpa": r["links"][0]["peak_stress_mpa"]}
+
+
+def flex_overload(m):
+    r = solve(m, "mechanism_flex_submit", duration_s=0, loads=[{"link": 0, "at_mm": [400, 0, 0], "force_n": [0, 0, -500]}], links=[
+        {"name": "bar", "box_mm": [400, 10, 10], "com_mm": [200, 0, 0], "joint_type": "fixed", "material": "AL6061-T6", "flexible": {}}])
+    return {"stress_mpa": r["static"][0]["stress_mpa"], "safety": r["static"][0].get("safety_factor"), "trusted": float(r.get("gated", True))}
+
+
+def flex_wrong_section(m):
+    return m.call("mechanism_flex_submit", duration_s=0, links=[
+        {"name": "arm", "box_mm": [400, 10, 20], "com_mm": [200, 0, 0], "joint_type": "fixed", "material": "AL6061-T6",
+         "flexible": {"area_mm2": 2000, "i_mm4": [1e6, 1e6], "j_mm4": 1e6}}])
+
+
 def flex_stop(m):
     return m.call("mechanism_flex_submit", links=[
         {"name": "arm", "box_mm": [400, 10, 20], "com_mm": [200, 0, 0], "joint_axis": [0, 0, 1], "limits_deg": [0, 90],
@@ -307,6 +367,21 @@ FLEX = [
     dict(id="flex-fourbar", problem="How far a four-bar of 4 mm aluminium strays from its rigid path when run up to 600 rpm",
          run=flex_fourbar, want={"stray_mm": [0.979, "3%"], "torque_nm": [2.520, "3%"], "crank_mpa": [47.69, "3%"]},
          reference="corotational finite elements, Newmark in time"),
+    dict(id="flex-lift-post", problem="A lift post carrying 1.5 times its Euler load", run=flex_lift, want="refuse",
+         reference="Euler: it buckles, so it has no safety factor"),
+    dict(id="flex-leaning-post", problem="How far a post at 0.8 of its Euler load leans when the load sits 1 mm off centre", run=flex_lean,
+         want={"lean_mm": [1 / math.cos(math.pi / 2 * math.sqrt(0.8)) - 1, "2%"], "part": [0.8, "1%"]}, reference="secant formula"),
+    dict(id="flex-rod-moving-out", problem="Stress in a rod with 10 kg on it as it slides out of its housing", run=flex_rod_moving, want="refuse",
+         reference="its overhang grows from 100 to 400 mm; the tool holds it at one point"),
+    dict(id="flex-rod-out", problem="The same rod, 400 mm out", run=flex_rod_out,
+         want={"sag_mm": [98.0665 * 0.4 ** 3 / (3 * 210e9 * math.pi * 0.016 ** 4 / 64) * 1e3, "4%"], "stress_mpa": [98.0665 * 0.4 * 32 / math.pi / 0.016 ** 3 / 1e6, "4%"]},
+         reference="cantilever from the housing's mouth; the rod's own weight adds 3 %"),
+    dict(id="flex-struck-lever", problem="Stress in a sprung lever hit for 2 ms, 1 % damping", run=flex_struck,
+         want={"stress_mpa": [100.54, "3%"]}, reference="linear finite elements, mode by mode"),
+    dict(id="flex-overloaded-bar", problem="An aluminium bar bent to four times its yield", run=flex_overload,
+         want={"stress_mpa": [1084.1, "1%"], "safety": [276 / 1084.1, "1%"], "trusted": [0, 0]}, reference="elastica by shooting"),
+    dict(id="flex-impossible-section", problem="A hand-given section ten times the area of its own box", run=flex_wrong_section, want="refuse",
+         reference="nothing inside 10 x 20 mm has 2000 mm2"),
     dict(id="flex-angle-stop", problem="A flexible arm running into an angle stop", run=flex_stop, want="refuse",
          reference="stops are not simulated with flexible links"),
     dict(id="flex-asked-of-rigid", problem="A flexible link given to the rigid-body tool", run=flex_in_rigid, want="refuse",

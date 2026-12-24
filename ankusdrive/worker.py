@@ -19078,7 +19078,7 @@ def _mbd_density(item, vol_mm3, what):
 def _mbd_beam(lk, what):
     """A flexible link's (beam for mbd_exudyn, mass in kg, warnings)."""
     from ankusdrive.analysis import materials, mbd_exudyn
-    given = {} if lk["flexible"] is True else lk["flexible"]
+    given = {} if lk["flexible"] is True else lk["flexible"]                 # {} too is a solid bar of the material
     known = {"shape", "wall_mm", "youngs_mpa", "poisson", "yield_mpa", "area_mm2", "i_mm4", "j_mm4"}
     if not isinstance(given, dict) or set(given) - known:
         raise ValueError(f"{what}: flexible is true, or an object with any of {', '.join(sorted(known))}")
@@ -19087,6 +19087,9 @@ def _mbd_beam(lk, what):
                          "its section in flexible (area_mm2, i_mm4, j_mm4); or keep it rigid")
     if not lk.get("box_mm"):
         raise ValueError(f"{what}: give box_mm, the bar's outer size, its long side along the bar")
+    if lk.get("com_mm") is None and lk.get("joint_type") != "free":
+        raise ValueError(f"{what}: a flexible link needs com_mm, the bar's middle: [L/2, 0, 0] for a bar along x hinged at its end "
+                         "([0, 0, 0] if it is held by its middle)")
     card = materials.get(lk["material"]) if lk.get("material") else None
 
     def value(key, default=None):
@@ -19209,7 +19212,7 @@ def _mbd_spec(p):
             si["initial_rate"] = f * float(lk.get("initial_rate_dps" if ang else "initial_rate_mm_s") or 0.0)
         if lk.get(f"limits_{unit}") is not None:
             si["limits"] = [f * float(x) for x in lk[f"limits_{unit}"]]
-        if lk.get("flexible"):
+        if lk.get("flexible") is not None and lk["flexible"] is not False:
             si["flex"], si["mass_kg"], notes = _mbd_beam(lk, f"links[{i}]")
             warnings += notes
             si.update(com_m=local(i, lk["com_mm"]) if lk.get("com_mm") is not None else [0.0, 0.0, 0.0],
@@ -19320,7 +19323,7 @@ def _h_mechanism_simulate_submit(p):
     from ankusdrive import jobs, solvers
     from ankusdrive.analysis import mbd_mujoco
 
-    if any(lk.get("flexible") for lk in p["links"]):
+    if any(lk.get("flexible") is not None and lk["flexible"] is not False for lk in p["links"]):
         raise ValueError("links are rigid here: mechanism_flex_submit takes the same links with flexible ones among them")
     spec, warnings = _mbd_spec(p)
     mbd_mujoco.validate(spec)

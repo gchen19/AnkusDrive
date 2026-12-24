@@ -6102,20 +6102,22 @@ def mechanism_flex_submit(
     true: a solid bar filling its box_mm, the long side along the bar; stiffness, weight and yield
     from `material`. Or an object with any of {shape 'rect'|'round', wall_mm (hollow), youngs_mpa,
     poisson, yield_mpa}, or area_mm2 + i_mm4 [two, about the short sides' directions in x, y, z order]
-    + j_mm4 for any other profile. com_mm is the bar's middle: half its length from the joint for a bar
-    hinged at its end. mass_g is spread evenly; give a payload or motor as its own link, joint_type
+    + j_mm4 for any other profile that fits box_mm. com_mm, which it needs, is the bar's middle: half its
+    length from the joint for a bar hinged at its end. mass_g is spread evenly; give a payload or motor as its own link, joint_type
     'fixed'. Other links stay rigid, and may be CAD handles.
 
-    `duration_s` 0 returns only natural_frequencies and the static bend in the first pose, drives
-    held. For a move from rest to rest, angle_deg [[-1, 0], [0, 0], [0.3, 90], [1, 90]]: the first and last rows
+    `duration_s` 0 returns only natural_frequencies and `static` [{link, deflection_mm, stress_mpa,
+    safety_factor}] in the first pose, drives held, with their checks and gates. For a move from rest to rest, angle_deg [[-1, 0], [0, 0], [0.3, 90], [1, 90]]: the first and last rows
     twice, and running on past the stop gives after_stop.
     For steady running, `settle_s` leaves the first swings out of the peaks. `damping_ratio` is that
-    of the lowest frequency (default 1 %; bolted machines 1 to 3 %) and decides how long it rings.
-    Links start already bent by gravity, by loads on at t = 0 and by the motion's own inertia:
-    give a load t_start_s to have it strike.
+    of the lowest frequency at which the links bend (default 1 %; bolted machines 1 to 3 %) and decides how
+    long it rings; springs and joints have their own `damping`.
+    Links start already bent by gravity, by loads and torques on at t = 0 and by the motion's own inertia:
+    give a load t_start_s, or a torque a table that starts at 0, to have it strike.
 
     Refuses what it does not simulate: contact, limits, dry_friction, max_force, a floating base,
-    flexible CAD parts.
+    flexible CAD parts, a flexible rod moving through a guide (duration_s 0 with initial_mm takes it one
+    position at a time), and a link that buckles under the loads it starts with.
 
     Returns {job_id, status, cache_hit}, or {ok:false, reason, install} without Exudyn.
     job_result: {natural_frequencies [{hz, link}], links [{link, peak_stress_mpa, stress_at {t_s,
@@ -6123,9 +6125,10 @@ def mechanism_flex_submit(
     end_departure_mm (from the rigid motion), after_stop {amplitude_mm, hz, settles_to_5pct_s}}],
     drives [{peak, rms, unit, peak_if_rigid}], joints [{peak_reaction_n, peak_bending_moment_nm}],
     closures, mobility_dof, checks, gates {elements, time_step, energy_balance, loops_closed,
-    small_strain, slender}, gated, series {columns, rows}, warnings}. `gated` true means twice the
-    elements and half the step each moved the peaks under 2 %, energy balanced within 1 %, strain
-    stayed under 1 % and the links are slender enough for beam theory. Stress is that of the plain
+    reactions, small_strain, slender, no_buckling}, gated, series {columns, rows}, warnings}. `gated` true
+    means twice the elements and half the step each moved the peaks, reactions too, under 2 %, energy balanced
+    within 1 %, strain stayed under 1 %, no link was held past its buckling load and all are slender enough for
+    beam theory. checks.buckling_load_fraction is how near one came. Stress is that of the plain
     section: no holes, fillets or lugs."""
     params = {"links": links, "duration_s": duration_s, "settle_s": settle_s, "damping_ratio": damping_ratio,
               "samples": samples}

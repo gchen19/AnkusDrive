@@ -8,11 +8,14 @@ arguments needs FreeCAD, and the rigid limit needs ``mujoco``.
 Run:  .venv/bin/python3 tests/test_mbd_flex.py
 """
 import math
+import os
 import sys
 import time
 import traceback
 from pathlib import Path
 
+for _k in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS"):          # as solvers.run_wheel does: small matrices
+    os.environ.setdefault(_k, "1")
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
 
@@ -100,7 +103,7 @@ def test_sections():
         size = [0.02] * 3
         size[axis] = 0.5
         short = [k for k in range(3) if k != axis]
-        mine = beam(size, 1.0, 200e9, area_m2=1e-4, i_m4=[1e-8, 4e-8], j_m4=1e-9)
+        mine = beam(size, 1.0, 200e9, area_m2=1e-4, i_m4=[2.5e-9, 1e-8], j_m4=1e-9)
         load = [0.0] * 3
         load[short[0]] = 5.0                                 # bends about the second short axis
         end = [0.0] * 3
@@ -108,7 +111,7 @@ def test_sections():
         link = dict(bar("b", size), flex=mine, mass_kg=1.0)
         r = _fx().run(dict(links=[dict(link, joint_type="fixed")], loads=[dict(link=0, at_m=end, force_n=load)]), 0.0,
                       gravity=(0, 0, 0))
-        near(r["static"][0]["deflection_mm"], 1e3 * (5 * 0.125 / (3 * 200e9 * 4e-8) + 5 * 0.5 / (0.5 * 200e9 / 2.6 * 1e-4)), 0.002,
+        near(r["static"][0]["deflection_mm"], 1e3 * (5 * 0.125 / (3 * 200e9 * 1e-8) + 5 * 0.5 / (0.5 * 200e9 / 2.6 * 1e-4)), 0.002,
              f"bending and shear of a bar along {axis}")
     twist = _fx().run(dict(links=[bar("b", [0.5, 0.02, 0.01], joint_type="fixed")],
                            loads=[dict(link=0, at_m=[0.5, 0, 0], torque_nm=[8.0, 0, 0])]), 0.0, gravity=(0, 0, 0))
@@ -157,7 +160,7 @@ def test_spin_up_stiffens_the_beam():
     frame runs away here."""
     from flex_reference import turning_beam
     length, ws, ts = 10.0, 6.0, 15.0
-    e, side = 7e10, math.sqrt(12 * 1.4e4 / 2.8e7)                     # EA 2.8e7, EI 1.4e4, 1.2 kg/m
+    e, side = 7e9, math.sqrt(12 * 1.4e4 / 2.8e7)       # EA 2.8e7, EI 1.4e4, 1.2 kg/m, and wide enough not to tip over sideways
     link = dict(bar("beam", [length, side, 2.8e7 / e / side], joint_axis=[0, 0, 1]), mass_kg=12.0)
     link["flex"] = _fx().beam([length, side, 2.8e7 / e / side], 12.0, e)
     k = [ts * n / 60 for n in range(61)]
@@ -172,6 +175,7 @@ def test_spin_up_stiffens_the_beam():
     c = r["series"]["columns"].index("beam.end_dx_mm")
     end = r["series"]["rows"][-1]
     assert math.hypot(end[c], end[c + 1]) < 3.0, "at full speed it must straighten again"
+    assert r["gates"]["no_buckling"], "pulled hard, not pressed"
 
 
 CRANK, ROD = 0.05, 0.3
@@ -220,6 +224,122 @@ def test_a_flexible_fourbar_strays_from_the_rigid_one():
     near(r["drives"][0]["peak"], abs(torque).max(), 0.015, "crank torque")
     for lk, s in zip(r["links"], stress):
         near(lk["peak_stress_mpa"], s.max() / 1e6, 0.02, lk["link"])
+
+
+def test_damping_goes_to_the_links_not_to_their_spring():
+    """A lever on a soft spring, hit in the middle. Its bending rings at 144 Hz with 1 % damping, although the whole thing
+    swings at 3 Hz on the spring and the lever bends sideways at 38 Hz."""
+    from flex_reference import struck_lever
+    i = 0.02 * 0.01 ** 3 / 12
+    t, moment, _ = struck_lever(0.4, STEEL[0] * i, STEEL[1] * 2e-4, 1.0, 6e-4, 500.0, 300.0, 0.002, 0.13, 0.01)
+    want = abs(moment).max(axis=1) * 0.005 / i / 1e6
+    r = _fx().run(dict(
+        links=[bar("lever", [0.4, 0.02, 0.01], joint_axis=[0, 1, 0]),
+               dict(name="wheel", mass_kg=1.0, half_extents_m=[0.03, 0.02, 0.03], parent=0, joint_type="fixed", joint_pos_m=[0.4, 0, 0])],
+        springs=[dict(link_a=0, link_b=-1, at_a_m=[0.4, 0, 0], at_b_m=[0.4, 0, 0.15], stiffness_n_m=500.0, free_length_m=0.15)],
+        loads=[dict(link=0, at_m=[0.2, 0, 0], force_n=[0, 0, 300], t_start_s=0.02, t_end_s=0.022)]),
+        0.15, dt_s=5e-5, check=False, samples=3000, gravity=(0, 0, 0))
+    near(r["links"][0]["peak_stress_mpa"], want.max(), 0.02, "stress of the blow")
+    c = r["series"]["columns"].index("lever.stress_mpa")
+    late = max(row[c] for row in r["series"]["rows"] if row[0] >= 0.13)
+    near(late, want[t >= 0.11].max(), 0.04, "what still rings 0.11 s later")
+    assert any("37.9 Hz" in w and "3.231 Hz" in w for w in r["warnings"]), r["warnings"]
+
+
+def test_a_blow_has_its_impulse_at_any_step():
+    """3 N*s on 1 kg between two steps of the solver."""
+    s = dict(links=[dict(bar("bar", [0.4, 0.02, 0.02]), joint_type="prismatic", joint_axis=[0, 0, 1])],
+             loads=[dict(link=0, force_n=[0, 0, 1000], t_start_s=0.0113, t_end_s=0.0143)])
+    m = s["links"][0]["mass_kg"]
+    r = _fx().run(s, 0.2, dt_s=0.002, check=False, gravity=(0, 0, 0), damping_ratio=0.2, samples=100)
+    z = [row[1] for row in r["series"]["rows"]]
+    near((z[-1] - z[-3]) / 1000 / (r["series"]["rows"][-1][0] - r["series"]["rows"][-3][0]), 3.0 / m, 0.01, "speed after the blow")
+
+
+# --- buckling, and rods that slide --------------------------------------------------
+
+def _post(part, tall=0.0, aside=0.0, **k):
+    """A 20 x 40 x 1200 mm steel post on a lift, under ``part`` of its Euler load, whose centre is ``tall`` above it."""
+    p = part * math.pi ** 2 * STEEL[0] * 0.04 * 0.02 ** 3 / 12 / (4 * 1.2 ** 2)
+    return dict(links=[bar("post", [0.02, 0.04, 1.2], joint_type="prismatic", joint_axis=[0, 0, 1]),
+                       dict(name="load", mass_kg=p / G, half_extents_m=[0.05] * 3, parent=0, joint_type="fixed", joint_pos_m=[0, 0, 1.2],
+                            com_m=[aside, 0, tall])],
+                drivers=[dict(link=0, mode="position", law={"table": [[-1, 0], [0, 0], [0.5, 0.2], [1, 0.2]], "smooth": True})], **k)
+
+
+def test_a_post_that_buckles_is_not_called_safe():
+    run, k = _fx().run, math.pi / 2
+    raises(lambda: run(_post(1.5), 1.0), "post buckles", "1.5 times")
+    raises(lambda: run(_post(1.5, aside=0.001), 0.0), "post buckles")
+    r = run(_post(0.8, aside=0.001), 0.0)                                            # below it the secant formula holds
+    near(r["static"][0]["deflection_mm"], 1 / math.cos(k * math.sqrt(0.8)) - 1, 0.015, "beam-column")
+    near(r["checks"]["buckling_load_fraction"], 0.8, 0.005, "how near")
+    assert any("% of its buckling load" in w for w in r["warnings"]), r["warnings"]
+    # a payload whose centre is 0.4 m above the top buckles it earlier: k h tan(k L) = 1
+    lo, hi = 0.0, k / 1.2 - 1e-9
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if mid * 0.4 * math.tan(mid * 1.2) < 1 else (lo, mid)
+    top = (lo * 1.2 / k) ** 2
+    near(run(_post(0.9 * top, tall=0.4), 0.0)["checks"]["buckling_load_fraction"], 0.9, 0.01, "a tall payload")
+    # a deep narrow blade tips over sideways: P = 4.013 sqrt(E I G J) / L^2 (Timoshenko)
+    blade = dict(bar("blade", [0.5, 0.003, 0.03], joint_type="fixed"))
+    fx = blade["flex"]
+    crit = 4.013 * math.sqrt(fx["E"] * fx["Iz"] * fx["G"] * fx["J"]) / 0.25
+    push = dict(links=[blade], loads=[dict(link=0, at_m=[0.5, 0, 0], force_n=[0, 0, -0.7 * crit])])
+    near(run(push, 0.0, gravity=(0, 0, 0))["checks"]["buckling_load_fraction"], 0.7, 0.03, "sideways")
+    push["loads"][0]["force_n"][2] = -1.3 * crit
+    raises(lambda: run(push, 0.0, gravity=(0, 0, 0)), "blade buckles")
+
+
+def test_buckling_in_motion():
+    post = _post(0.1)
+    post["links"][0]["joint_type"], post["drivers"] = "fixed", []
+    p = post["links"][1]["mass_kg"] * G / 0.1
+
+    def push(part, until):
+        return _fx().run(dict(post, loads=[dict(link=0, at_m=[0, 0, 1.2], force_n=[0, 0, -part * p], t_start_s=0.05, t_end_s=until)]),
+                         0.4, dt_s=5e-4, check=False)
+    r = push(1.5, 0.3)
+    assert r["gates"]["no_buckling"] is False and any("past its buckling load" in w for w in r["warnings"]), (r["checks"], r["warnings"])
+    assert 1.6 < r["checks"]["buckling_load_fraction"] < 3.1, r["checks"]          # its own weight, and up to twice a load put on at once
+    r = push(1.5, 0.0505)                                                             # a blow too short to bend it
+    assert r["gates"]["no_buckling"], (r["checks"], r["warnings"])
+    # a press rod under 2.5 times its Euler load: the run cannot go on, and says why
+    rod = bar("rod", [0.25, 0.012, 0.006], parent=0, joint_pos_m=[0.03, 0, 0])
+    force = 2.5 * math.pi ** 2 * STEEL[0] * 0.012 * 0.006 ** 3 / 12 / 0.25 ** 2
+    raises(lambda: _fx().run(dict(
+        links=[dict(name="crank", mass_kg=0.2, half_extents_m=[0.015, 0.01, 0.01], com_m=[0.015, 0, 0], joint_axis=[0, -1, 0]), rod,
+               dict(name="ram", mass_kg=1.0, half_extents_m=[0.02] * 3, joint_type="prismatic", joint_axis=[1, 0, 0], joint_pos_m=[0.28, 0, 0])],
+        loop_closures=[dict(link_a=1, link_b=2, at_a_m=[0.25, 0, 0], at_b_m=[0, 0, 0])], drivers=[dict(link=0, mode="velocity", law=2 * math.pi)],
+        loads=[dict(link=2, at_m=[0, 0, 0], force_n=[-force, 0, 0], t_start_s=0.05)]), 0.2), "rod buckles at t = 0.05")
+
+
+def test_a_rod_through_a_guide():
+    """Its overhang grows as it comes out. At each position it is a cantilever from the guide; in motion it is refused."""
+    run, i = _fx().run, math.pi * 0.016 ** 4 / 64
+    rod = dict(name="rod", mass_kg=1e-3, half_extents_m=[0.25, 0.008, 0.008], com_m=[-0.15, 0, 0], parent=0, joint_type="prismatic",
+               joint_axis=[1, 0, 0], joint_pos_m=[0.3, 0, 0], flex=_fx().beam([0.5, 0.016, 0.016], 1e-3, 210e9, shape="round"))
+    tele = dict(links=[dict(name="house", mass_kg=2.0, half_extents_m=[0.15, 0.02, 0.02], com_m=[0.15, 0, 0], joint_type="fixed"), rod,
+                       dict(name="tool", mass_kg=10.0, half_extents_m=[0.02] * 3, parent=1, joint_type="fixed", joint_pos_m=[0.1, 0, 0])])
+    for out in (0.0, 0.3):
+        r = run(dict(tele, drivers=[dict(link=1, mode="position", law=out)]), 0.0)["static"][0]
+        near(r["stress_mpa"], 98.1 * (0.1 + out) * 0.008 / i / 1e6, 0.005, f"stress, out by {out}")
+        near(r["deflection_mm"], 98.1 * (0.1 + out) ** 3 / (3 * 210e9 * i) * 1e3, 0.02, f"sag, out by {out}")
+    move = {"table": [[-1, 0], [0, 0], [1.5, 0.3], [2, 0.3]], "smooth": True}
+    raises(lambda: run(dict(tele, drivers=[dict(link=1, mode="position", law=move)]), 2.0), "a guide it runs through", "duration_s 0", "initial_mm")
+    assert run(dict(tele, drivers=[dict(link=1, mode="position", law=0.3)]), 0.02, check=False)["links"][0]["peak_stress_mpa"] > 95, "parked"
+    # held by its end it is carried along, or is it: the way that would draw it through a guide gets a warning
+    for way, told in ((0.05, False), (-0.05, True)):
+        lift = _post(0.05)
+        lift["drivers"][0]["law"] = {"table": [[-1, 0], [0, 0], [0.1, way], [0.2, way]], "smooth": True}
+        assert any("carried along by its end" in w for w in run(lift, 0.11, check=False)["warnings"]) is told, way
+    # a cart parked along a flexible rail loads it where the cart is
+    rail = dict(links=[bar("rail", [0.5, 0.02, 0.02], joint_type="fixed"), dict(name="cart", mass_kg=50.0, half_extents_m=[0.02] * 3, parent=0,
+                                                                                joint_type="prismatic", joint_axis=[1, 0, 0], joint_pos_m=[0.1, 0, 0])],
+                drivers=[dict(link=1, mode="position", law=0.2)])
+    ei, w = 210e9 * 0.02 ** 4 / 12, 7850 * 4e-4 * G
+    near(run(rail, 0.0)["static"][0]["deflection_mm"], 1e3 * (50 * G * 0.3 ** 2 * 1.2 / (6 * ei) + w * 0.5 ** 4 / (8 * ei)), 0.01, "sag of the rail")
 
 
 # --- the rigid limit --------------------------------------------------------------
@@ -315,6 +435,60 @@ def test_gates_can_fail():
     assert r["gates"]["slender"] is False and r["gated"] is False
 
 
+def test_a_static_answer_is_judged_too():
+    """Yield, strain, slenderness and element count, as for a run."""
+    e = [0.4, 0, 0]
+    alu = bar("bar", [0.4, 0.01, 0.01], ALU, joint_type="fixed")
+    alu["flex"]["yield"] = 276e6
+    r = _fx().run(dict(links=[alu], loads=[dict(link=0, at_m=e, force_n=[0, 0, -500])]), 0.0)
+    assert r["static"][0]["safety_factor"] < 0.3 and any("past its yield" in w for w in r["warnings"]), r
+    assert r["gates"]["small_strain"] is False and r["gated"] is False, r["gates"]
+    r = _fx().run(dict(links=[bar("stub", [0.062, 0.02, 0.02], joint_type="fixed")], loads=[dict(link=0, at_m=[0.062, 0, 0], force_n=[0, 0, -3000])]), 0.0)
+    assert r["gates"]["slender"] is False and r["gated"] is False and any("fem_solve" in w for w in r["warnings"]), r
+    r = _fx().run(dict(links=[alu], loads=[dict(link=0, at_m=e, force_n=[0, 0, -20])]), 0.0)
+    assert r["gated"] and not r["warnings"], (r["gates"], r["warnings"])
+    near(r["static"][0]["safety_factor"], 276 / (20 * 0.4 * 6 / 1e-6 / 1e6 + 2700 * 1e-4 * G * 0.08 * 6), 0.01, "safety factor")
+
+
+def test_reactions_are_in_the_gate():
+    """An undamped step load: stress and bend settle, the reaction does not."""
+    r = _fx().run(dict(links=[bar("b", [0.4, 0.02, 0.01], ALU, joint_type="fixed")], loads=[
+        dict(link=0, at_m=[0.4, 0, 0], force_n=[0, 0, -50], t_start_s=0.01)]), 0.05, dt_s=1e-4, damping_ratio=0.0, gravity=(0, 0, 0))
+    assert r["gates"]["elements"] and r["gates"]["time_step"], r["checks"]
+    assert r["gates"]["reactions"] is False and r["gated"] is False and any("reaction" in w for w in r["warnings"]), r["checks"]
+
+
+def test_a_motor_already_on_at_rest_is_pointed_out():
+    arm = bar("arm", [0.5, 0.008, 0.03], ALU, joint_axis=[0, 0, 1], joint_type="fixed", parent=0)
+    hub = dict(name="hub", mass_kg=1.0, half_extents_m=[0.04, 0.04, 0.02])
+
+    def told(law, **k):
+        r = _fx().run(dict(links=[dict(hub, **k), arm], drivers=[dict(link=0, mode="torque", law=law)]), 0.06, check=False, gravity=(0, 0, 0))
+        return any("already on" in w for w in r["warnings"]), r["links"][0]["peak_deflection_mm"]
+    on, late = told(2.0), told({"table": [[0, 0], [0.01, 0], [0.0101, 2], [1, 2]]})
+    assert on[0] and not late[0] and late[1] > 1.7 * on[1], (on, late)
+    assert not told(2.0, initial_rate=3.0)[0], "a mechanism under way has been running"
+
+
+def test_a_section_must_fit_its_box():
+    beam = _fx().beam
+    raises(lambda: beam([0.4, 0.01, 0.02], 1.0, 7e10, area_m2=2e-3, i_m4=[1e-6, 1e-6], j_m4=1e-6), "area_mm2", "solid bar")
+    raises(lambda: beam([0.4, 0.01, 0.02], 1.0, 7e10, area_m2=1e-4, i_m4=[1e-6, 1e-9], j_m4=1e-9), "i_mm4 about y", "solid bar")
+    raises(lambda: beam([0.4, 0.01, 0.02], 1.0, 7e10, area_m2=1e-4, i_m4=[4e-9, 1e-9], j_m4=8e-9), "j_mm4", "solid bar")
+    raises(lambda: beam([0.4, 0.01, 0.02], 1.0, 7e10, area_m2=2e-4, i_m4=[1.6667e-9, 1.6667e-9], j_m4=4e-9), "too small", "x, y, z order")
+    raises(lambda: beam([0.4, 0.01, 0.02], 1.0, 7e10, yield_pa=-5e6), "yield")
+    for axis in range(3):                                # an I-profile, 40 high: right, and with its two values swapped
+        size = [0.02] * 3
+        size[axis] = 0.6
+        up = (axis + 1) % 3                              # its height, a local y
+        size[up] = 0.04
+        a, strong, weak, j = 2e-3 * 0.02 * 2 + 0.036 * 1.5e-3, (0.02 * 0.04 ** 3 - 0.0185 * 0.036 ** 3) / 12, 2 * 2e-3 * 0.02 ** 3 / 12, 1.5e-10
+        two = [strong if k == (axis + 2) % 3 else weak for k in range(3) if k != axis]
+        fx = beam(size, 1.0, 2e11, area_m2=a, i_m4=two, j_m4=j)
+        near(fx["Iz"], strong, 1e-9)
+        raises(lambda: beam(size, 1.0, 2e11, area_m2=a, i_m4=two[::-1], j_m4=j), "i_mm4 about")
+
+
 def test_what_it_does_not_simulate_is_refused():
     run, arm = _fx().run, bar("arm", [0.4, 0.01, 0.02])
     raises(lambda: run(dict(links=[{k: v for k, v in arm.items() if k != "flex"}]), 1.0), "no link is flexible")
@@ -326,6 +500,9 @@ def test_what_it_does_not_simulate_is_refused():
     raises(lambda: run(dict(links=[arm, dict(name="cart", mass_kg=1.0, half_extents_m=[0.01] * 3, parent=0, joint_type="prismatic",
                                              joint_axis=[1, 0, 0], joint_pos_m=[0.2, 0, 0])]), 1.0), "slides along a flexible link")
     raises(lambda: _fx().beam([0.02, 0.01, 0.01], 1.0, 2e11), "under 3 times")
+    across = dict(arm, com_m=[0, 0.2, 0])
+    raises(lambda: run(dict(links=[across]), 0.0), "its joint is 200 mm to the side")
+    raises(lambda: run(dict(links=[arm], loads=[dict(link=0, at_m=[0.4, 0.3, 0], force_n=[0, 0, 1])]), 0.0), "loads[0] is 300 mm", "joint_type 'fixed'")
     locked = slider_crank(10.0)
     locked["links"][2]["joint_pos_m"] = [CRANK + ROD, 0, 0.27]
     raises(lambda: run(locked, 0.7), "jams at t =")
@@ -361,6 +538,15 @@ def test_the_tool_takes_the_links_of_the_rigid_one():
         refused("mechanism_simulate_submit", "mechanism_flex_submit", links=links)
         refused("mechanism_flex_submit", "material", links=[dict(links[0], material=None, mass_g=200)])
         refused("mechanism_flex_submit", "wall_mm", links=[dict(links[0], flexible={"wall": 2})])
+        # an empty object is the same solid bar: two of them end to end are one of 800 mm
+        half = dict(links[0], joint_type="fixed", flexible={})
+        r = ask("mechanism_flex_submit", links=[half, dict(half, name="end", parent=0, joint_at_mm=[400, 0, 0], flexible=True)], duration_s=0)
+        near(r["natural_frequencies"][0]["hz"], 1.87510407 ** 2 / (2 * math.pi) * math.sqrt(68.9e9 * 1e-4 / 12 / 2700) / 0.64, 0.01, "both halves bend")
+        assert len(r["static"]) == 2, r["static"]
+        refused("mechanism_simulate_submit", "mechanism_flex_submit", links=[half])
+        refused("mechanism_flex_submit", "com_mm", links=[{k: v for k, v in links[0].items() if k != "com_mm"}])
+        refused("mechanism_flex_submit", "yield", links=[dict(links[0], flexible={"yield_mpa": -5})])
+        refused("mechanism_flex_submit", "solid bar", links=[dict(links[0], flexible={"area_mm2": 2000, "i_mm4": [1e6, 1e6], "j_mm4": 1e6})])
         refused("mechanism_flex_submit", "cannot be flexible yet", links=[{"handle": "Body", "material": "AL6061-T6", "flexible": True}])
         r = ask("mechanism_flex_submit", links=[dict(links[0], mass_g=1200)], duration_s=0, drivers=[{"link": 0, "angle_deg": 0}])
         assert any("joint_type 'fixed'" in w for w in r["warnings"]), r["warnings"]

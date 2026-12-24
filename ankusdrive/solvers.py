@@ -2232,6 +2232,9 @@ def run_wheel(target: str, kwargs: dict, timeout_s: float = 1800.0):
     # belong to FreeCAD's Python and would break another version's standard library
     import ankusdrive_analysis
     env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME", "LD_LIBRARY_PATH")}
+    if target.startswith("mbd_exudyn"):                 # many small matrices: threads only wait for each other there
+        for k in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+            env.setdefault(k, "1")
     parent = os.path.dirname(os.path.dirname(os.path.abspath(ankusdrive_analysis.__file__)))
     try:
         proc = subprocess.run([exe, os.path.abspath(wheel_runner.__file__)],

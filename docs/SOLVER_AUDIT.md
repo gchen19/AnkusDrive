@@ -136,7 +136,7 @@ How far to trust it:
 ## What to do next
 
 1. **Structural:** bolt preload, bearing loads and springs. They come up in most real assemblies.
-2. **Mechanisms:** flexible CAD parts, reduced to their low modes, and stops and contact with flexible links.
+2. **Mechanisms:** flexible CAD parts, reduced to their low modes; stops and contact with flexible links; flexible rods moving through a guide.
 3. **Manufacturability:** tool, fastener and service access. Try quiddity for the features first.
 4. **EM:** NGSolve for resonances and for magnetostatics with saturation and force.
 5. **Panel:** harder tasks, more trials, and a weaker model, which may gain more from checked tools.

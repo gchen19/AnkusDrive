@@ -4,6 +4,8 @@
   stiffening (Kane, Ryan and Banerjee 1987), integrated by scipy.
 * ``conrod``: a slider-crank's rod at constant crank speed. Sine modes about the moving
   chord, with the rod's axial force and turning speed in its stiffness.
+* ``struck_lever``: a hinged lever on a spring, hit in the middle. Linear finite elements,
+  integrated mode by mode.
 * ``Planar``: any planar linkage of beams. Corotational Euler-Bernoulli finite elements in
   the fixed frame, Newmark in time.
 
@@ -226,6 +228,52 @@ def tip_mass_hz(length, ei, rho_a, mass):
     return x * x / (2 * math.pi) * math.sqrt(ei / rho_a) / length ** 2
 
 
+def struck_lever(length, ei, rho_a, tip_mass, tip_inertia, stiffness, blow, seconds, t_end, ratio, n=40):
+    """A lever hinged at one end, a wheel and a spring at the other, pushed in the middle by ``blow`` N for ``seconds``.
+    The beam's own damping is ``ratio`` at the first mode that bends it. Returns t, the bending moment at every node
+    (time, node) and the frequencies."""
+    from scipy.linalg import eigh
+    h, dof = length / n, 2 * n + 2
+    ke = ei / h ** 3 * np.array([[12, 6 * h, -12, 6 * h], [6 * h, 4 * h * h, -6 * h, 2 * h * h], [-12, -6 * h, 12, -6 * h],
+                                 [6 * h, 2 * h * h, -6 * h, 4 * h * h]])
+    me = rho_a * h / 420 * np.array([[156, 22 * h, 54, -13 * h], [22 * h, 4 * h * h, 13 * h, -3 * h * h], [54, 13 * h, 156, -22 * h],
+                                     [-13 * h, -3 * h * h, -22 * h, 4 * h * h]])
+    beam, m = np.zeros((dof, dof)), np.zeros((dof, dof))
+    for e in range(n):
+        beam[2 * e:2 * e + 4, 2 * e:2 * e + 4] += ke
+        m[2 * e:2 * e + 4, 2 * e:2 * e + 4] += me
+    m[-2, -2] += tip_mass
+    m[-1, -1] += tip_inertia
+    k = beam.copy()
+    k[-2, -2] += stiffness
+    keep = [i for i in range(dof) if i]                                          # the hinge
+    w2, z = eigh(k[np.ix_(keep, keep)], m[np.ix_(keep, keep)], subset_by_index=[0, 11])
+    w, own = np.sqrt(w2), np.einsum("ik,ij,jk->k", z, beam[np.ix_(keep, keep)], z)
+    zeta = ratio * own / own[1] * w[1] / w                     # stiffness-proportional in the beam alone; mode 0 is the spring's
+    t = np.linspace(0, t_end, 8001)
+    f, wd = blow * z[keep.index(n)], w * np.sqrt(1 - zeta ** 2 + 0j)            # the highest modes creep back
+
+    def step(x):                                               # a unit force kept on from x = 0
+        x = np.maximum(x, 0)[:, None]
+        a, b = -zeta * w + 1j * wd, -zeta * w - 1j * wd
+        return (1 + (b * np.exp(a * x) - a * np.exp(b * x)) / (a - b)).real / w2
+    q = (step(t) - step(t - seconds)) * f
+    u = np.zeros((dof, len(w)))
+    u[keep] = z
+    return t, q @ np.stack([ke[3] @ u[2 * e:2 * e + 4] for e in range(n)], axis=1), w / (2 * math.pi)
+
+
+def elastica(length, ei, load):
+    """Root moment of a cantilever under a large dead load across its end: ei phi'' = -load cos(phi), shot from the root."""
+    from scipy.integrate import solve_ivp
+    from scipy.optimize import brentq
+
+    def end(m):
+        s = solve_ivp(lambda x, y: [y[1], -load * math.cos(y[0]) / ei], (0, length), [0.0, m / ei], rtol=1e-10, atol=1e-12)
+        return s.y[1, -1]
+    return brentq(end, 0.0, load * length * 1.0001)
+
+
 def eased(angle, t_move):
     """A smooth table from rest to rest is one cubic: (rate, acceleration)."""
     def f(t):
@@ -252,6 +300,11 @@ def bench():
     hz = math.pi / 2 * math.sqrt(e * depth ** 2 / 12 / 2700) / 0.16 ** 2
     _, bend, stress = conrod(0.03, 0.16, 0.012, depth, w, 0.1, e, 2700.0, 0.08, beta(hz))
     print(f"conrod: stress {stress.max() / 1e6:.3f} MPa, bend {1e3 * bend.max():.4f} mm")
+    ei = 210e9 * 0.02 * 0.01 ** 3 / 12
+    _, moment, hz = struck_lever(0.4, ei, 7850 * 2e-4, 1.0, (0.06 ** 2 + 0.06 ** 2) / 12, 500.0, 300.0, 0.002, 0.25, 0.01)
+    print(f"struck lever: {hz[0]:.3f} and {hz[1]:.2f} Hz, stress {abs(moment).max() * 0.005 / (0.02 * 0.01 ** 3 / 12) / 1e6:.2f} MPa")
+    # its own weight is one two-hundredth of the load; as a point load at the middle it adds w L^2 / 2 cos(phi), under 0.4 %
+    print(f"overloaded bar: root stress {elastica(0.4, 68.9e9 * 0.01 ** 4 / 12, 500.0) * 6 / 0.01 ** 3 / 1e6:.1f} MPa without its weight")
     for n, steps in ((6, 2000), (10, 3000)):
         _, stray, torque, stress = fourbar(0.32, 0.09, 0.29, 0.25, 0.02, 0.004, 20 * math.pi, 0.1, 0.16, 68.9e9, 2700.0, n=n, steps=steps)
         print(f"four-bar, {n} elements: stray {1e3 * stray.max():.4f} mm, torque {abs(torque).max():.4f} N*m, undamped, crank {stress[0].max() / 1e6:.3f} MPa")
