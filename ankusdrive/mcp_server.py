@@ -6178,12 +6178,12 @@ _JOB_WAIT_S = 45.0
 _JOB_WAIT_MAX_S = 110.0
 
 
-def _wait_for_job(method, wait_s, **params):
+def _wait_for_job(ask, wait_s):
     """Ask for a job until it has ended or `wait_s` is up. Every ask also runs what the job
     has queued for the worker's main thread; other calls get their turn in between."""
     end = time.monotonic() + min(max(float(wait_s), 0.0), _JOB_WAIT_MAX_S)
     while True:
-        r = _call(method, **params)
+        r = ask()
         left = end - time.monotonic()
         if r.get("status") != "running" or left <= 0:
             return r
@@ -6192,18 +6192,18 @@ def _wait_for_job(method, wait_s, **params):
 
 @mcp.tool()
 def job_status(job_id: str, wait_s: float = _JOB_WAIT_S) -> dict:
-    """Wait for a *_submit job, without its result: {job_id, kind, status: 'running'|'done'|
-    'failed', elapsed_s, meta, error?} when it ends or after wait_s (at most 110; 0 = now).
+    """Wait for a *_submit job. Returns, without its result, {job_id, kind, status: 'running'|'done'|
+    'failed', elapsed_s, meta, error?} at its end or after wait_s (at most 110; 0 = now).
     Other calls work meanwhile."""
-    return _wait_for_job("job_status", wait_s, job_id=job_id)
+    return _wait_for_job(lambda: _call("job_status", job_id=job_id), wait_s)
 
 
 @mcp.tool()
 def job_result(job_id: str, discard: bool = False, wait_s: float = _JOB_WAIT_S) -> dict:
-    """Wait for a job as job_status does and fetch its outcome: {job_id, kind, status,
+    """Wait as job_status does. Returns the outcome: {job_id, kind, status,
     elapsed_s, result | error}; while 'running', neither: call again. discard=True frees a
     finished job and its cache entry."""
-    return _wait_for_job("job_result", wait_s, job_id=job_id, discard=discard)
+    return _wait_for_job(lambda: _call("job_result", job_id=job_id, discard=discard), wait_s)
 
 
 @mcp.tool()
