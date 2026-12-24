@@ -1,0 +1,187 @@
+"""solve_deck_submit: a deck the caller wrote runs, and what goes wrong is said (needs solvers).
+
+Each solver's leg SKIPs where that solver is not installed.
+"""
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+
+from ankusdrive import Worker, WorkerError  # noqa: E402
+from ankusdrive.analysis import openfoam  # noqa: E402
+
+CUBE = """*NODE,NSET=N
+1,0,0,0
+2,1,0,0
+3,1,1,0
+4,0,1,0
+5,0,0,1
+6,1,0,1
+7,1,1,1
+8,0,1,1
+*ELEMENT,TYPE=C3D8,ELSET=E
+1,1,2,3,4,5,6,7,8
+*MATERIAL,NAME=M
+*ELASTIC
+210000,0.
+*SOLID SECTION,ELSET=E,MATERIAL=M
+*BOUNDARY
+1,1,3
+2,1,3
+3,1,3
+4,1,3
+*STEP
+*STATIC
+*CLOAD
+5,3,52.5
+6,3,52.5
+7,3,52.5
+8,3,52.5
+*NODE PRINT,NSET=N
+U
+*END STEP
+"""
+# -u'' = 1 on (0,1), u = 0 at both ends: 1/8 in the middle
+SIF = """Header
+  Mesh DB "." "mesh"
+End
+Simulation
+  Coordinate System = Cartesian 1D
+  Simulation Type = Steady
+End
+Body 1
+  Equation = 1
+  Material = 1
+  Body Force = 1
+End
+Body Force 1
+  Heat Source = 1
+End
+Material 1
+  Density = 1
+  Heat Conductivity = 1
+End
+Equation 1
+  Active Solvers(2) = 1 2
+End
+Solver 1
+  Equation = Heat
+  Procedure = "HeatSolve" "HeatSolver"
+  Variable = Temperature
+  Linear System Solver = Direct
+End
+Solver 2
+  Equation = Save
+  Procedure = "SaveData" "SaveScalars"
+  Filename = "out.dat"
+  Variable 1 = Temperature
+  Operator 1 = max
+End
+Boundary Condition 1
+  Target Boundaries(2) = 1 2
+  Temperature = 0
+End
+"""
+
+
+def solve(w, **p):
+    r = w.call("solve_deck_submit", **p)
+    if "job_id" not in r:
+        return r
+    end = time.monotonic() + 120
+    while time.monotonic() < end:
+        s = w.call("job_result", job_id=r["job_id"])
+        if s["status"] != "running":
+            return s["result"]
+        time.sleep(0.1)
+    raise AssertionError("still running")
+
+
+def absent(r, solver):
+    if "install" in r:
+        print(f"    SKIP: no {solver}")
+        return True
+    return False
+
+
+def test_calculix():
+    with Worker() as w, tempfile.TemporaryDirectory() as d:
+        Path(d, "a.inp").write_text(CUBE, encoding="utf-8")
+        r = solve(w, solver="calculix", case_dir=d, read=["a.dat"])
+        if absent(r, "ccx"):
+            return
+        assert r["ok"], r
+        top = [ln.split() for ln in r["text"]["a.dat"].splitlines() if ln.split()[:1] == ["7"]][0]
+        assert abs(float(top[3]) - 0.001) < 1e-8, top          # 210 N on 1 mm2 of 210 GPa
+        assert "a.frd" in r["written"], r["written"]
+        # an edited deck is a new problem, not the last answer
+        Path(d, "a.inp").write_text(CUBE.replace("52.5", "105."), encoding="utf-8")
+        r = solve(w, solver="calculix", case_dir=d, read=["a.dat"])
+        top = [ln.split() for ln in r["text"]["a.dat"].splitlines() if ln.split()[:1] == ["7"]][0]
+        assert abs(float(top[3]) - 0.002) < 1e-8, top
+        Path(d, "a.inp").write_text(CUBE.replace("*ELASTIC\n210000,0.\n", ""), encoding="utf-8")
+        r = solve(w, solver="calculix", case_dir=d)
+        assert r["ok"] is False and any("ERROR" in e for e in r["errors"]), r
+
+
+def test_elmer():
+    with Worker() as w, tempfile.TemporaryDirectory() as d:
+        m, n = Path(d, "mesh"), 10
+        m.mkdir()
+        Path(d, "c.sif").write_text(SIF, encoding="utf-8")
+        (m / "mesh.header").write_text(f"{n + 1} {n} 2\n2\n202 {n}\n101 2\n", encoding="utf-8")
+        (m / "mesh.nodes").write_text("".join(f"{i + 1} -1 {i / n} 0 0\n" for i in range(n + 1)), encoding="utf-8")
+        (m / "mesh.elements").write_text("".join(f"{i} 1 202 {i} {i + 1}\n" for i in range(1, n + 1)), encoding="utf-8")
+        (m / "mesh.boundary").write_text(f"1 1 1 0 101 1\n2 2 {n} 0 101 {n + 1}\n", encoding="utf-8")
+        r = solve(w, solver="elmer", case_dir=d, read=["out.dat"])
+        if absent(r, "Elmer"):
+            return
+        assert r["ok"] and abs(float(r["text"]["out.dat"].split()[0]) - 0.125) < 1e-6, r
+
+
+def test_openfoam():
+    with Worker() as w, tempfile.TemporaryDirectory() as d:
+        openfoam.write_pipe_case(d, diameter_m=0.01, length_m=0.05, velocity_m_s=0.05, nu_m2_s=1e-6, n_axial=10,
+                                 n_radial=5, end_time=20)
+        r = solve(w, solver="openfoam", case_dir=d)
+        if absent(r, "OpenFOAM"):
+            return
+        assert r["ok"] and "log.blockMesh" in r["written"] and "log.simpleFoam" in r["written"], r
+        for bad in (["simpleFoam; id"], ["simpleFoam -case $(id)"], ["/bin/sh"], [""]):
+            refused(w, "plain", solver="openfoam", case_dir=d, commands=bad)
+
+
+def refused(w, why, **p):
+    try:
+        r = w.call("solve_deck_submit", **p)
+    except WorkerError as e:
+        assert why in str(e), e
+    else:
+        assert "install" in r, r
+
+
+def test_refusals():
+    with Worker() as w, tempfile.TemporaryDirectory() as d:
+        refused(w, "solver must be", solver="nastran", case_dir=d)
+        refused(w, "not a directory", solver="calculix", case_dir=d + "/none")
+        refused(w, "0 .inp files", solver="calculix", case_dir=d)
+        Path(d, "a.inp").write_text(CUBE, encoding="utf-8")
+        refused(w, "outside case_dir", solver="calculix", case_dir=d, read=["../x"])
+        Path(d, "b.inp").write_text(CUBE, encoding="utf-8")
+        refused(w, "2 .inp files", solver="calculix", case_dir=d)
+
+
+if __name__ == "__main__":
+    failed = 0
+    for name, fn in list(globals().items()):
+        if name.startswith("test_"):
+            try:
+                fn()
+                print(f"PASS {name}")
+            except Exception as e:                      # noqa: BLE001 - report each test
+                failed += 1
+                print(f"FAIL {name}: {type(e).__name__}: {e}")
+    sys.exit(bool(failed))

@@ -51,10 +51,11 @@ from ._mcp_compat import Server as _Server, ToolError as _ToolError, as_tool_err
 from . import tool_errors as _tool_errors
 from . import render as _render
 from . import fcstd_provenance as _fcstd_prov
+from . import toolsets as _toolsets
 from .analysis import mcp_tools as _analysis_tools   # tools written once (#573)
 
 
-mcp = _Server("ankusdrive")
+mcp = _Server("ankusdrive", instructions=_toolsets.instructions())
 
 # --- workspace pool -----------------------------------------------------------
 #
@@ -4362,6 +4363,35 @@ def thermal_transient_submit(
 
 
 @mcp.tool()
+def solve_deck_submit(
+    solver: str,
+    case_dir: str,
+    input: str | None = None,
+    commands: list | None = None,
+    mesh: str | None = None,
+    read: list | None = None,
+    timeout_s: float = 3600.0,
+) -> dict:
+    """Run a deck YOU wrote, when no other tool covers the problem. The other solver tools each
+    build one kind of case; this one runs anything the solver itself can do.
+
+    `solver`: 'calculix' (`input`='x.inp'), 'elmer' ('x.sif'; `mesh`='part.unv' or '.msh' is first
+    converted by ElmerGrid into mesh/), 'openfoam' (`commands`=['blockMesh', 'simpleFoam'], default
+    blockMesh then controlDict's application) or 'su2' ('x.cfg'). `input` may be left out when
+    case_dir holds just one. `read` names text outputs to return, e.g. ['x.dat'], 20 kB each. For
+    a deck with a part's mesh in it, run fem_mesh and fem_run and edit the .inp in their workdir.
+
+    Nothing checks the physics: compare with a hand estimate and refine the mesh. Returns {job_id,
+    status, cache_hit}; job_result gives {ok, returncode, errors, wall_s, written: {file: bytes},
+    text: {file: content}, stdout_tail}."""
+    params = {"solver": solver, "case_dir": case_dir, "timeout_s": timeout_s}
+    for key, v in (("input", input), ("commands", commands), ("mesh", mesh), ("read", read)):
+        if v is not None:
+            params[key] = v
+    return _call("solve_deck_submit", **params)
+
+
+@mcp.tool()
 def thermal_radiation_submit(
     t1_c: float | None = None,
     t2_c: float | None = None,
@@ -7303,7 +7333,6 @@ _tool_annotations.apply(mcp)
 
 # Then drop the tool families this install did not enable (#377). Annotations run
 # first so every tool is classified regardless of which families are on.
-from ankusdrive import toolsets as _toolsets  # noqa: E402
 
 TOOLSETS = _toolsets.apply(mcp)
 

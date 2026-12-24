@@ -84,7 +84,7 @@ BOUNDED_TOOLS = {
     "em_fullwave_submit", "em_induction_heating_submit", "em_induction_submit",
     "fsi_pressure_plate_submit", "harmonic_response_submit", "impact_dynamics_submit", "mechanism_simulate_submit",
     "molding_fill_submit", "molding_warpage_submit", "render_photoreal_submit",
-    "slice_gcode_submit", "thermal_radiation_submit", "thermal_transient_submit",
+    "slice_gcode_submit", "solve_deck_submit", "thermal_radiation_submit", "thermal_transient_submit",
     "topology_optimize_submit",
     # DOE studies (issue #227). The study layer's OWN contribution is exact and
     # proven so in tests/test_study.py: a grid is deterministic by construction and

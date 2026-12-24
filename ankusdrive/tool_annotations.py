@@ -144,6 +144,7 @@ DESTRUCTIVE = {
     "fem_run_submit": "purges the analysis's previous results and writes solver files into the workdir",
     "fem_cantilever_demo": "writes solver files into a caller-supplied workdir",
     "render_job": "discard=True drops the finished render's result",
+    "solve_deck_submit": "runs the solver inside a caller-supplied case_dir, writing into it",
     "thermal_transient_submit": "runs the solver inside a caller-supplied case_dir, writing into it",
     "thermal_radiation_submit": "runs the solver inside a caller-supplied case_dir, writing into it",
     "cht_channel_submit": "runs the solver inside a caller-supplied case_dir, writing into it",

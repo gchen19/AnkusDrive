@@ -101,7 +101,7 @@ FAMILIES: dict = {
         acoustic_fem_submit acoustic_radiation_submit harmonic_response_submit
         em_conduction_submit em_induction_submit em_induction_heating_submit
         em_fullwave_submit cfd_internal_flow_submit cfd_external_flow_submit
-        cfd_mesh_independence_submit fsi_pressure_plate_submit molding_fill_submit
+        cfd_mesh_independence_submit solve_deck_submit fsi_pressure_plate_submit molding_fill_submit
         molding_warpage_submit impact_dynamics_submit dem_pack_submit dem_flow_submit mechanism_simulate_submit
         topology_optimize_submit topology_to_solid optics_solid_trace study_submit
         optimize_submit slice_gcode_submit async_demo_submit
@@ -137,6 +137,37 @@ LABELS = {
 
 # The Claude Desktop extension's toggle defaults: model -> drawing -> analysis.
 BUNDLE_DEFAULT = ("core", "drawings", "fem")
+
+
+# What the server says about itself when a client connects. With this many tools a client shows
+# the agent names only, so this is where it learns what exists and where to start. Keep it under
+# 2 kB: clients cut it there. tests/test_toolsets.py checks that every tool named here is real.
+_ABOUT = """\
+FreeCAD and engineering solvers in one live session. Units: mm, N, MPa, kg, degrees C. Parts are
+handles: open_document or step_open, then list_objects; pick faces with query_faces. A *_submit
+tool returns a job_id: poll job_result. A result's `fidelity` says closed-form estimate or solve;
+`warnings` and `ok` matter. Unknown arguments are errors. solve_capabilities lists the solvers.
+
+Prefer these over writing your own script: each already meshes the part, binds loads to CAD
+faces, reads the results back, and reports what it could not check.
+"""
+_START = {
+    "drawings": "Drawings: make_drawing_page, then drawing_gate.",
+    "fem": "Stress, heat, modes, buckling of a part: fem_new_analysis, fem_set_material, fem_add_constraint, "
+           "fem_mesh, fem_run, fem_results. Halve the mesh once before you trust a peak stress.",
+    "manufacturing": "Manufacturability of a part: moldability_check (draft, undercuts, walls), cnc_machinability_check, "
+                     "dfm_check, dfa_check. Fits: tolerance_stackup.",
+    "simulation": "Mechanisms with real inertias, joints, springs, contact: mechanism_simulate_submit. Flow: "
+                  "cfd_internal_flow_submit, cfd_external_flow_submit. Transient heat: thermal_transient_submit. Drop: "
+                  "impact_dynamics_submit. No tool for the problem: solve_deck_submit runs a CalculiX, Elmer, OpenFOAM or "
+                  "SU2 deck you write.",
+}
+
+
+def instructions(enabled: tuple | None = None) -> str:
+    """The MCP ``instructions`` for the enabled families."""
+    enabled = current() if enabled is None else enabled
+    return _ABOUT + "\n" + "\n".join(f"- {_START[f]}" for f in FAMILIES if f in enabled and f in _START)
 
 
 def family_of(tool: str) -> str:

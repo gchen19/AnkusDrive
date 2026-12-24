@@ -19976,7 +19976,7 @@ def _h_em_induction_submit(p):
 
 # --- CFD (family 6 P2; OpenFOAM/SU2-backed) -----------------------------------
 
-def _run_foam(case_dir, argv_list, env_bashrc, unset_sigfpe=False):
+def _run_foam(case_dir, argv_list, env_bashrc, unset_sigfpe=False, timeout=None):
     """Run a sequence of OpenFOAM apps (each an argv list) in ``case_dir``, sourcing
     ``env_bashrc`` first so WM_PROJECT_DIR/FOAM_ETC are exported — without that the
     foam apps abort with "Could not find mandatory etc entry 'controlDict'". Apps run
@@ -20035,7 +20035,7 @@ def _run_foam(case_dir, argv_list, env_bashrc, unset_sigfpe=False):
     # subsequent job_status times out while the solve itself completes fine. Verified
     # live on macOS (bash -c on Linux never reads stdin, which is why it hid there).
     proc = subprocess.run(solvers.bash_argv(script, case_dir), cwd=case_dir,
-                          stdin=subprocess.DEVNULL, capture_output=True, text=True)
+                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
     tail = solvers.clean_wsl_text((proc.stdout or "") + (proc.stderr or ""))
     return proc.returncode, tail[-2000:]
 
@@ -20160,6 +20160,121 @@ def _openfoam_submit(p, kind):
 
     return jobs.submit(f"cfd_{kind}_flow", _work, key=key,
                        meta={"case_dir": case_dir, "kind": kind, "application": app})
+
+
+def _deck_foam_steps(case_dir, commands):
+    """[[app, arg, ...], ...] for an OpenFOAM case: the caller's commands, or blockMesh (when
+    the case has a dictionary for it) and then controlDict's application. They reach a shell
+    line, so only plain application names and plain arguments pass."""
+    import shlex
+    if not commands:
+        control = os.path.join(case_dir, "system", "controlDict")
+        with open(control, encoding="utf-8", errors="replace") as fh:
+            app = re.search(r"^\s*application\s+(\w+)\s*;", fh.read(), re.M)
+        if not app:
+            raise ValueError("system/controlDict names no application: pass commands=[...]")
+        mesh = os.path.isfile(os.path.join(case_dir, "system", "blockMeshDict"))
+        commands = (["blockMesh"] if mesh else []) + [app.group(1)]
+    steps = [shlex.split(c) if isinstance(c, str) else [str(a) for a in c] for c in commands]
+    for step in steps:
+        if not step or not re.fullmatch(r"[A-Za-z]\w*", step[0]) or \
+                not all(re.fullmatch(r"[\w./:=,+-]+", a) for a in step[1:]):
+            raise ValueError(f"not a plain OpenFOAM command: {' '.join(step)!r}")
+    return steps
+
+
+@handler("solve_deck_submit")
+def _h_solve_deck_submit(p):
+    """Run a solver deck the caller wrote, off the MCP channel. See mcp_server."""
+    from ankusdrive import jobs, solvers
+    solver, case_dir = p.get("solver"), os.path.abspath(p.get("case_dir") or "")
+    if solver not in ("calculix", "elmer", "openfoam", "su2"):
+        raise ValueError("solver must be 'calculix', 'elmer', 'openfoam' or 'su2'")
+    info = _require_solver(solver)
+    if not info["ok"]:
+        return info
+    if not p.get("case_dir") or not os.path.isdir(case_dir):
+        raise ValueError(f"case_dir {p.get('case_dir')!r} is not a directory")
+
+    def inside(name):
+        full = os.path.realpath(os.path.join(case_dir, name))
+        if os.path.commonpath([full, os.path.realpath(case_dir)]) != os.path.realpath(case_dir):
+            raise ValueError(f"{name!r} is outside case_dir")
+        return full
+
+    deck, ext = p.get("input"), {"calculix": ".inp", "elmer": ".sif", "su2": ".cfg"}.get(solver)
+    if ext and not deck:
+        found = sorted(n for n in os.listdir(case_dir) if n.lower().endswith(ext))
+        if len(found) != 1:
+            raise ValueError(f"case_dir has {len(found)} {ext} files {found[:8]}: name one with input=")
+        deck = found[0]
+    if deck and not os.path.isfile(inside(deck)):
+        raise ValueError(f"no {deck!r} in case_dir")
+    wanted = list(p.get("read") or [])
+    for name in wanted:
+        inside(name)
+    mesh, grid = p.get("mesh"), None
+    if mesh:
+        kinds = {".unv": "8", ".msh": "14"}
+        kind = kinds.get(os.path.splitext(mesh)[1].lower())
+        if solver != "elmer" or kind is None:
+            raise ValueError("mesh= converts a .unv or .msh file for elmer only")
+        inside(mesh)
+        grid = [_sibling_bin(info["path"], "ElmerGrid", "elmer"), kind, "2", mesh, "-autoclean", "-out", "mesh"]
+    steps = _deck_foam_steps(case_dir, p.get("commands")) if solver == "openfoam" else None
+    bashrc = solvers.openfoam_bashrc() if solver == "openfoam" else None
+    threads, timeout = _fem_omp_threads(), float(p.get("timeout_s", 3600))
+    if timeout <= 0:
+        raise ValueError("timeout_s must be > 0")
+
+    def _work():
+        import subprocess
+        t0 = time.time()
+        env = dict(os.environ, OMP_NUM_THREADS=str(threads))
+        try:
+            if solver == "openfoam":
+                rc, log = _run_foam(case_dir, steps, bashrc, timeout=timeout)
+            elif solver == "su2":
+                _cases.snapshot(case_dir)
+                rc, log = solvers.run_argvs(case_dir, [[info["path"], deck]])
+            else:
+                argvs = [[info["path"], "-i", os.path.splitext(deck)[0]]] if solver == "calculix" else \
+                    [a for a in (grid, [info["path"], deck]) if a]
+                rc, log = 0, ""
+                for argv in argvs:
+                    r = _run_solver(solver, argv, cwd=case_dir, env=env, capture_output=True, text=True,
+                                    errors="replace", timeout=max(1.0, timeout - (time.time() - t0)))
+                    rc, log = r.returncode, log + (r.stdout or "") + (r.stderr or "")
+                    if rc:
+                        break
+        except subprocess.TimeoutExpired:
+            rc, log = None, f"stopped after timeout_s={timeout:g}"
+        full = log
+        if solver == "openfoam":                         # _run_foam returns a tail; the logs are on disk
+            full = "".join(open(os.path.join(case_dir, n), encoding="utf-8", errors="replace").read()
+                           for n in sorted(os.listdir(case_dir)) if n.startswith("log.")) or log
+        errors = [ln.strip()[:300] for ln in full.splitlines()
+                  if re.search(r"\*ERROR|ERROR:|FOAM FATAL|^Error |diverg", ln)][:12]
+        text = {}
+        for name in wanted:
+            try:
+                with open(inside(name), encoding="utf-8", errors="replace") as fh:
+                    text[name] = fh.read(20_000)
+            except OSError as e:
+                text[name] = f"unreadable: {e.strerror}"
+        made = {}
+        for root, _dirs, names in os.walk(case_dir):
+            for n in names:
+                f = os.path.join(root, n)
+                if len(made) < 60 and os.path.getmtime(f) >= t0 - 1:
+                    made[os.path.relpath(f, case_dir)] = os.path.getsize(f)
+        # a fixed-form solver can stop on an error and still exit 0
+        return {"ok": rc == 0 and not any("*ERROR" in e or "FOAM FATAL" in e for e in errors),
+                "returncode": rc, "solver": solver, "case_dir": case_dir, "errors": errors,
+                "wall_s": round(time.time() - t0, 2), "written": made, "text": text, "stdout_tail": log[-2000:]}
+
+    return jobs.submit("solve_deck", _work, key=_solve_key(p, "solve_deck", {"deck": deck}),
+                       meta={"solver": solver, "case_dir": case_dir})
 
 
 def _is_rans(p) -> bool:
