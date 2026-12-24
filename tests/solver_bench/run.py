@@ -6,7 +6,8 @@
 The per-solver tests check each tool on the textbook case its deck was written for, usually
 against the closed form the tool ships. This asks off-design questions through the same stdio
 server an agent uses, and checks the answer against a reference that is neither the tool nor
-its own oracle. Each FAMILY.py here holds CASES: {id, family, problem, needs, run(m), want, reference}.
+its own oracle. Each FAMILY.py here holds CASES: {id, family, problem, needs, run(m), want, reference};
+`needs` names solvers or families as solve_capabilities lists them.
 
 An answer is one of
     right      every value within tolerance, or a refusal where refusing is right
@@ -155,10 +156,12 @@ def run_case(m, case):
 def run_family(cases):
     m = MCP()
     try:
-        caps = m.call("solve_capabilities").get("families", {})
+        can = m.call("solve_capabilities")
+        ready = ({n for n, v in can.get("families", {}).items() if v.get("any_available")}
+                 | {n for n, v in can.get("solvers", {}).items() if v.get("available")})
         out = []
         for c in cases:
-            missing = [n for n in c.get("needs", []) if not caps.get(n, {}).get("any_available")]
+            missing = [n for n in c.get("needs", []) if n not in ready]
             r = ({"id": c["id"], "family": c["family"], "verdict": "skipped", "got": f"no {', '.join(missing)}", "want": c["want"], "wall_s": 0}
                  if missing else run_case(m, c))
             print(f"{r['verdict']:9s} {r['wall_s']:6.1f}s {r['family']}/{r['id']}" + ("" if r["verdict"] == "right" else f"  got {r['got']}  want {r['want']}"), flush=True)
