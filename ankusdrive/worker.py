@@ -17368,6 +17368,10 @@ def _h_slice_gcode_submit(p):
                     out["deposited_ratio"] = round(
                         stats["filament_cm3"] * 1000.0
                         / analytic["deposited_volume_mm3"], 4)
+        elif not out["ok"]:
+            said = [ln.strip() for ln in out["stdout_tail"].splitlines()
+                    if ln.strip() and " => " not in ln]
+            out["reason"] = "the slicer refused the part: " + " ".join(said[-3:])
         return out
 
     return jobs.submit("slice_gcode", _work, key=key,

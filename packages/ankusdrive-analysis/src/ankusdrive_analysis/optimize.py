@@ -121,14 +121,15 @@ def validate_design_vars(variables) -> list:
                 if step != int(step):
                     raise ValueError(f"variable {name!r}: an integer needs an integer step")
                 step = int(step)
-            if hi <= lo:
+            if hi < lo or (hi == lo and step is None):
                 raise ValueError(f"variable {name!r}: max must exceed min "
                                  f"(got min={lo:g}, max={hi:g})")
             if step is not None:
-                if not 0 < step <= hi - lo or (hi - lo) / step > 1e5:
+                if hi > lo and (not 0 < step <= hi - lo or (hi - lo) / step > 1e5):
                     raise ValueError(f"variable {name!r}: step {step:g} does not fit "
                                      f"{lo:g}..{hi:g}")
-                levels = [lo + step * i for i in range(int((hi - lo) / step + 1e-9) + 1)]
+                levels = [lo] if hi == lo else [
+                    lo + step * i for i in range(int((hi - lo) / step + 1e-9) + 1)]
         start = var.get("start")
         if levels is None:
             lo, hi = float(lo), float(hi)

@@ -40,6 +40,18 @@ TURB_CONDS = {"diameter_mm": "$diameter_mm", "length_mm": 1000,
 
 # --- declaring the search -------------------------------------------------------
 
+def test_a_whole_number_pinned_by_its_bounds_is_one_choice():
+    got = op.validate_design_vars([{"name": "n", "type": "integer", "min": 3, "max": 3}])
+    assert got[0]["levels"] == [3], got
+    for bad in ({"min": 3, "max": 3}, {"type": "integer", "min": 1.2, "max": 1.8}):
+        try:
+            op.validate_design_vars([{"name": "n", **bad}])
+        except ValueError as e:
+            assert "max must exceed min" in str(e), e
+        else:
+            raise AssertionError(f"{bad} was accepted")
+
+
 def test_design_vars_must_be_bounded():
     got = op.validate_design_vars([{"name": "d", "min": 5, "max": 25}])
     assert got[0]["start"] == 15.0                       # midpoint by default
