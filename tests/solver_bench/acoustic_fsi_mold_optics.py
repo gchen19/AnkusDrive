@@ -70,10 +70,13 @@ def enclosure(m):
 # --- a flap in a flow ---------------------------------------------------------
 
 def flap_swing(m):
-    r = solve(m, "fsi_pressure_plate_submit", youngs_pa=4e8, end_time_s=0.2, time_window_s=0.008)
-    path = [(t, x) for t, x, _ in r["tip_history"]]
-    top = max(path, key=lambda q: q[1])
-    return {"period_s": min((q for q in path if q[0] > top[0]), key=lambda q: q[1])[0]}
+    r = solve(m, "fsi_pressure_plate_submit", timeout=58, youngs_pa=4e8, end_time_s=0.16, time_window_s=0.01)
+    x = [q[1] for q in r["tip_history"]]
+
+    def turn(i):                                        # between samples, by a parabola
+        return 0.01 * (i + (x[i - 1] - x[i + 1]) / (2 * (x[i - 1] - 2 * x[i] + x[i + 1])))
+    top = x.index(max(x))                               # the start jolts the flap, so count from its first turn
+    return {"period_s": 2 * (turn(x.index(min(x[top:]), top)) - turn(top))}
 
 
 def flap_period():
