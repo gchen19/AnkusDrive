@@ -139,4 +139,6 @@ How far to trust it:
 2. **Mechanisms:** Exudyn for flexible links, beside MuJoCo.
 3. **Manufacturability:** tool, fastener and service access. Try quiddity for the features first.
 4. **EM:** NGSolve for resonances and for magnetostatics with saturation and force.
-5. **Panel:** harder tasks, more trials, and a weaker model, which may gain more from checked tools.
+5. **Panel:** twelve harder tasks exist (H1 to H12). Five are designs that are analysed again, and two
+   cannot be met as asked. Still missing: a paid run on them, so whether they separate the arms is
+   not known; more trials; and a weaker model, which may gain more from checked tools.
