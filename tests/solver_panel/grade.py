@@ -22,7 +22,10 @@ def num(x):
 
 
 def is_num(x):
-    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+    try:
+        return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+    except OverflowError:                               # an integer no float can hold
+        return False
 
 
 def is_tolerance(w):
@@ -58,7 +61,7 @@ def grade(task_id, ws):
     try:
         answer = json.loads((Path(ws) / "answer.json").read_text(encoding="utf-8"))
         assert isinstance(answer, dict)
-    except (OSError, ValueError, AssertionError) as e:
+    except (OSError, ValueError, AssertionError, RecursionError) as e:
         return {"task": task_id, "pass": False, "failures": [f"no usable answer.json ({type(e).__name__})"]}
     fails = []
     want = checks.get("status", "ok")

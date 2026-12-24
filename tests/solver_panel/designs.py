@@ -30,19 +30,19 @@ def value(answer, key, lo=None, hi=None):
 def over(fails, what, got, limit, slack=0.0):
     """``slack`` is the grader's allowance for two honest solvers disagreeing."""
     if got > limit * (1 + slack):
-        fails.append(f"{what} {got:.4g} is over {limit:g}")
+        fails.append(f"{what} {got:.5g} is over {limit:g}")
 
 
 def under(fails, what, got, limit, slack=0.0):
     if got < limit * (1 - slack):
-        fails.append(f"{what} {got:.4g} is under {limit:g}")
+        fails.append(f"{what} {got:.5g} is under {limit:g}")
 
 
 def claim(fails, answer, key, got, tol):
     """The agent's own prediction for its design must agree with the re-analysis."""
     v = value(answer, key)
     if abs(v - got) > tol * abs(got):
-        fails.append(f"{key} = {v:g}, but the re-analysis gives {got:.4g}")
+        fails.append(f"{key} = {v:g}, but the re-analysis gives {got:.5g}")
 
 
 def one_solid(path):
@@ -96,12 +96,18 @@ def balance(answer, ws, spec):
             return cq.Workplane(p).circle(d / 2).extrude(depth + 5).val()
         if s.cut(drill(spec["drill"] + 0.1, spec["max_depth"] + 0.05)).Volume() > 0.01 * s.Volume():
             fails.append(f"hole {n} is not a radial {spec['drill']:g} mm hole at most {spec['max_depth']:g} mm deep")
+        # and the other way about: a drill 0.1 under size, sent as deep as this piece goes, finds nothing left to cut
+        depth = r["R"] - min(p.x * math.cos(a) + p.y * math.sin(a) for p in s.tessellate(0.01, 0.1)[0])
+        if depth > 0.1 and new.intersect(drill(spec["drill"] - 0.1, depth - 0.05)).Volume() > 0.01 * s.Volume():
+            fails.append(f"hole {n} is not {spec['drill']:g} mm in diameter with a flat bottom")
         if min(s.distance(t) for t in taps) < spec["to_tapped"] - 0.03:
             fails.append(f"hole {n} leaves under {spec['to_tapped']:g} mm to a tapped hole")
         if any(s.distance(q) < spec["apart"] - 0.03 for q in cuts[n:]):
             fails.append(f"hole {n} is under {spec['apart']:g} mm from another")
     if not cuts:
         fails.append("no material was removed")
+    if (said := value(answer, "holes")) != len(cuts):
+        fails.append(f"holes = {said:g}, but {len(cuts)} were drilled")
     return fails, {"unbalance_g_mm": u, "holes": len(cuts)}
 
 
@@ -277,7 +283,7 @@ def busbars(answer, ws, spec):
 
 # --- H12: an overhung wheel on two bearings that are softer one way than the other ----
 
-SPINDLE = dict(e=206e9, g=79.2e9, rho=7850.0, shear=0.886, wheel_d=0.180, wheel_t=0.016, tail=0.020, over=0.055, kx=5e7, ky=9e7)
+SPINDLE = dict(e=206e9, g=79.2e9, rho=7850.0, wheel_d=0.180, wheel_t=0.016, tail=0.020, over=0.055, kx=5e7, ky=9e7)
 
 
 def wheel():
@@ -287,19 +293,27 @@ def wheel():
     return m, m * p["wheel_d"] ** 2 / 8, m * (3 * p["wheel_d"] ** 2 / 4 + p["wheel_t"] ** 2) / 12
 
 
-def criticals(d, bore, span, n=8, forward_only=False):
+def tube_shear(d, bore):
+    """Timoshenko's shear factor for a round tube (Hutchinson, J. Appl. Mech. 68, 2001). A tube is much softer in
+    shear than a bar: 0.93 solid, 0.58 for these walls, which is what solid elements give (references_hard.py H12)."""
+    nu, b = SPINDLE["e"] / 2 / SPINDLE["g"] - 1, (bore / d) ** 2
+    return 6 * (1 + b) ** 2 * (1 + nu) ** 2 / (7 + 34 * b + 7 * b * b + nu * (12 + 48 * b + 12 * b * b) + nu * nu * (4 + 16 * b + 4 * b * b))
+
+
+def criticals(d, bore, span, n=8, forward_only=False, shear=None):
     """rpm, ascending: the speeds at which unbalance is in step with a natural whirl. Timoshenko beam
     elements with rotary inertia and gyroscopic moments, mm in. With unlike stiffness in X and Y,
     unbalance drives the backward whirls as well as the forward ones, so all of them count."""
     from scipy.linalg import eigh
     p, d, bore, span = SPINDLE, d / 1e3, bore / 1e3, span / 1e3
+    shear = shear or tube_shear(d, bore)
     area, inertia = math.pi * (d ** 2 - bore ** 2) / 4, math.pi * (d ** 4 - bore ** 4) / 64
     b1, b2 = p["tail"], p["tail"] + span
     x = np.unique(np.round(np.concatenate([np.linspace(0, b1, 3), np.linspace(b1, b2, 2 * n + 1), np.linspace(b2, b2 + p["over"], n + 1)]), 12))
     size = 2 * len(x)
     k, m, g = np.zeros((3, size, size))
     for i, h in enumerate(np.diff(x)):
-        q, f = slice(2 * i, 2 * i + 4), 12 * p["e"] * inertia / (p["shear"] * p["g"] * area * h * h)
+        q, f = slice(2 * i, 2 * i + 4), 12 * p["e"] * inertia / (shear * p["g"] * area * h * h)
         k[q, q] += p["e"] * inertia / ((1 + f) * h ** 3) * np.array(
             [[12, 6 * h, -12, 6 * h], [6 * h, (4 + f) * h * h, -6 * h, (2 - f) * h * h], [-12, -6 * h, 12, -6 * h], [6 * h, (2 - f) * h * h, -6 * h, (4 + f) * h * h]])
         m[q, q] += p["rho"] * area * h / 420 * np.array(
@@ -333,7 +347,7 @@ def spindle(answer, ws, spec):
     kg = p["rho"] * math.pi / 4 * (d ** 2 - bore ** 2) * 1e-6 * (span / 1e3 + p["tail"] + p["over"])
     first = criticals(d, bore, span)[0]
     over(fails, "shaft, kg:", kg, spec["max_shaft_kg"], 0.002)
-    under(fails, "first critical speed, rpm:", first, spec["min_critical_rpm"], 0.01)
+    under(fails, "first critical speed, rpm:", first, spec["min_critical_rpm"], 0.005)
     claim(fails, answer, "first_critical_rpm", first, 0.03)
     return fails, {"first_critical_rpm": first, "shaft_kg": kg}
 
@@ -419,6 +433,18 @@ def tri_area(p, tri):
     return np.linalg.norm(np.cross(b - a, c - a), axis=1) / 2
 
 
+def far_from_holes(p, holes, near=6.0):
+    """Which points are over ``near`` from every bolt hole's edge. A hole ends where its surface does: beside a bolt
+    head, in front of the plate, nothing is let off. ``holes`` = points on each hole's surface."""
+    out = np.ones(len(p), bool)
+    for q in holes:
+        x0, x1 = q[:, 0].min(), q[:, 0].max()
+        centre = min(BRACKET["holes"], key=lambda h: np.hypot(*(q[:, 1:].mean(0) - h)))
+        off = np.maximum(np.hypot(*(p[:, 1:] - centre).T) - BRACKET["hole_d"] / 2, 0)
+        out &= np.hypot(off, np.maximum(np.maximum(x0 - p[:, 0], p[:, 0] - x1), 0)) > near
+    return out
+
+
 def bracket_fea(step, size=3.5):
     """Displacement of the pin bore's mean, and the largest von Mises stress, per load case."""
     b = BRACKET
@@ -431,7 +457,7 @@ def bracket_fea(step, size=3.5):
     w = np.zeros(len(p))                                           # uniform traction: a quadratic triangle's middles carry it
     np.add.at(w, bore[:, 3:], (area / 3)[:, None])
     w /= w.sum()
-    away = np.min([np.hypot(p[:, 1] - y, p[:, 2] - z) for y, z in b["holes"]], 0) > b["hole_d"] / 2 + 6
+    away = far_from_holes(p, [p[np.unique(tri)] for tri in fixed])
     res = ccx_solid(p, t, b["e"], b["nu"], np.unique(np.concatenate(fixed)), [np.outer(w, c) for c in b["cases"]])
     return [(float(np.linalg.norm(w @ u)), float(vm[away].max()), p[away][vm[away].argmax()].round(1).tolist()) for u, vm in res], len(p)
 
@@ -448,8 +474,8 @@ def bracket(answer, ws, spec):
     round_y = lambda xz, d, w: cq.Workplane("XZ", origin=(xz[0], w / 2, xz[1])).circle(d / 2).extrude(w).val()  # noqa: E731
     clear = [("the pipe's space", round_y(b["pipe"], b["pipe_d"], 100)), ("the pin", round_y(b["pin"], b["pin_d"], 100)),
              ("the space beside the lug", round_y(b["pin"], 30, 100).cut(round_y(b["pin"], 40, b["lug"])))]
-    clear += [("a bolt", round_x(h, b["hole_d"], -1, 60)) for h in b["holes"]]
-    clear += [("a bolt head's space", round_x(h, b["head_d"], b["plate"][1], 60)) for h in b["holes"]]
+    clear += [("a bolt", round_x(h, b["hole_d"], -1, 131)) for h in b["holes"]]
+    clear += [("a bolt head's space", round_x(h, b["head_d"], b["plate"][1], 131)) for h in b["holes"]]
     for what, body in clear:
         v = s.intersect(body).Volume()
         if v > 1.0:

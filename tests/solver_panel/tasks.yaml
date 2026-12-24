@@ -537,9 +537,9 @@ tasks:
       resistance to tilting. The shaft is a round steel tube of outside diameter shaft_mm and bore bore_mm, the same all along.
       Steel: E = 206000 MPa, G = 79200 MPa, 7850 kg/m^3. The wheel is slightly out of balance.
       Limits: no critical speed, meaning a speed at which that unbalance is in resonance, at or below 19200 rpm; shaft_mm at
-      most 42; the tube's wall at least 4; span_mm from 80 to 200; the shaft without the wheel at most 1.02 kg.
+      most 42; the tube's wall at least 4; span_mm from 80 to 200; the shaft without the wheel at most 1.08 kg.
       Write answer.json with shaft_mm, bore_mm, span_mm and first_critical_rpm, your prediction of the lowest critical
       speed, within 3 %. Your design will be re-analysed.
-    source: Timoshenko beam elements, checked with a transfer matrix; the lightest possible is 0.994 kg (references_hard.py H12)
+    source: Timoshenko beam elements, checked with a transfer matrix and the shear of solid elements; the lightest is 1.04 kg (references_hard.py H12)
     checks:
-      design: {check: spindle, min_critical_rpm: 19200, max_shaft_mm: 42, min_wall_mm: 4, span_mm: [80, 200], max_shaft_kg: 1.02}
+      design: {check: spindle, min_critical_rpm: 19200, max_shaft_mm: 42, min_wall_mm: 4, span_mm: [80, 200], max_shaft_kg: 1.08}

@@ -135,6 +135,10 @@ def designs(only):
                 if write:
                     write(Path(d))
                 r = grade(tid, d)
+                # a number the prompt asks for and nothing reads would let any value through
+                for key in answer if good else ():
+                    Path(d, "answer.json").write_text(json.dumps({"status": "ok", **answer, key: None}), encoding="utf-8")
+                    expect(not grade(tid, d)["pass"], f"{tid}: passes without {key}")
             expect(r["pass"] == good, f"{tid}: '{label}' {'fails' if good else 'passes'}")
             print(f"{tid:24s} {'pass' if r['pass'] else 'FAIL'}  {label}: {'; '.join(r['failures']) or r.get('measured')}", flush=True)
 

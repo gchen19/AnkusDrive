@@ -177,12 +177,16 @@ def _joint_ccx(h, hb):
 H2 = dict(drill=8.0, max_depth=10.0, apart=3.0, to_tapped=2.0)
 
 
-def drill_cut(k, deg, depth):
-    """A flat-bottomed radial hole in rim k, as a solid to take away."""
+def drill_cut(k, deg, depth, drill=H2["drill"], point=0.0):
+    """A radial hole in rim k, as a solid to take away: flat-bottomed, or with a drill's point that much longer."""
     import cadquery as cq
     r, a = fixtures.RIMS, math.radians(deg)
     x = (r["R"] - depth) * np.array([math.cos(a), math.sin(a), 0])
-    return cq.Workplane(cq.Plane(origin=(x[0], x[1], r["z"][k]), normal=(math.cos(a), math.sin(a), 0))).circle(H2["drill"] / 2).extrude(depth + 5)
+    hole = cq.Workplane(cq.Plane(origin=(x[0], x[1], r["z"][k]), normal=(math.cos(a), math.sin(a), 0))).circle(drill / 2).extrude(depth + 5)
+    if point:
+        tip = [q - point * c for q, c in zip(x, (math.cos(a), math.sin(a)))]
+        hole = hole.union(cq.Workplane(obj=cq.Solid.makeCone(0, drill / 2, point, cq.Vector(*tip, r["z"][k]), cq.Vector(math.cos(a), math.sin(a), 0))))
+    return hole
 
 
 def balancing_holes(one_plane=False):
@@ -1037,25 +1041,68 @@ def milling():
 
 # --- H12: a spindle -------------------------------------------------------------------
 
-SPINDLE_REF = dict(shaft_mm=42.0, bore_mm=32.4, span_mm=156.0)
+SPINDLE_REF = dict(shaft_mm=42.0, bore_mm=32.0, span_mm=160.0)
+# The prompt's numbers again, not the grader's: a constant the two methods share is one they can share a mistake in.
+H12 = dict(e=206e9, g=79.2e9, rho=7850.0, tail=.020, over=.055, kx=50e6, ky=90e6, wheel_r=.090, wheel_t=.016)
 
 
-def _whirl_determinant(rpm, d, bore, span):
+def _tube_shear_solid(d, bore, size=2.0):
+    """The shear factor a tube shows in three-dimensional elasticity. A cantilever of each of three lengths carries a
+    sideways force; what is left of its deflection after bending grows by 1 / (factor x G x area) per unit length.
+    The section is meshed in (r, z) and the turn round the axis is a first harmonic, so nothing is a beam."""
+    import ngsolve as ng
+    from netgen.occ import MoveTo, OCCGeometry, X, Y
+    ng.SetNumThreads(1)
+    e, g = H12["e"] / 1e6, H12["g"] / 1e6
+    lam, r = g * (e - 2 * g) / (3 * g - e), ng.x
+    area, inertia = math.pi * (d ** 2 - bore ** 2) / 4, math.pi * (d ** 4 - bore ** 4) / 64
+
+    def strains(a, b, c):                                           # u = (a cos, b sin, c cos) in r, angle, z
+        da, db, dc = (ng.grad(q) for q in (a, b, c))
+        return [da[0], (a + b) / r, dc[1]], [da[1] + dc[0], db[0] - (a + b) / r, db[1] - c / r]
+
+    def left(length):
+        f = MoveTo(bore / 2, 0).Rectangle((d - bore) / 2, length).Face()
+        f.edges.Min(Y).name, f.edges.Max(Y).name = "root", "tip"
+        if not bore:
+            f.edges.Min(X).name = "axis"
+        m = ng.Mesh(OCCGeometry(f, dim=2).GenerateMesh(maxh=size))
+        v = ng.FESpace([ng.H1(m, order=3), ng.H1(m, order=3), ng.H1(m, order=3, dirichlet="root|axis")])
+        (a, b, c), (p, q, s) = v.TnT()
+        (n1, s1), (n2, s2) = strains(a, b, c), strains(p, q, s)
+        k = ng.BilinearForm(v, symmetric=True)
+        k += math.pi * r * (lam * sum(n1) * sum(n2) + 2 * g * sum(i * j for i, j in zip(n1, n2)) + g * sum(i * j for i, j in zip(s1, s2))) * ng.dx
+        k += 1e-6 * (a - b) * (p - q) * ng.ds("tip")                # it may drift sideways as a whole, which the balanced load does not do
+        load = math.pi * r * (p - q) / area
+        k.Assemble()
+        rhs, u = ng.LinearForm(load * ng.ds("tip") - load * ng.ds("root")).Assemble(), ng.GridFunction(v)
+        u.vec.data = k.mat.Inverse(v.FreeDofs(), inverse="sparsecholesky") * rhs.vec
+        return ng.InnerProduct(rhs.vec, u.vec) - length ** 3 / 3 / e / inertia
+    q = [left(n * d) for n in (2, 4, 6)]
+    slopes = [(q[1] - q[0]) / 2 / d, (q[2] - q[1]) / 2 / d]
+    if abs(slopes[1] / slopes[0] - 1) > .005:
+        raise RuntimeError(f"the shear left over is not in proportion to length: {slopes}")
+    return 1 / (g * area * slopes[1])
+
+
+def _whirl_determinant(rpm, d, bore, span, shear):
     """Zero at a synchronous critical speed. Continuous shaft: the field equations of a spinning Timoshenko
     beam integrated exactly between the bearings, both planes together. No elements."""
     from scipy.linalg import expm
-    p, w = designs.SPINDLE, rpm * math.pi / 30
+    p, w = H12, rpm * math.pi / 30
     d, bore = d / 1e3, bore / 1e3
     area, inertia = math.pi * (d ** 2 - bore ** 2) / 4, math.pi * (d ** 4 - bore ** 4) / 64
     f = np.zeros((8, 8), complex)                                   # per plane: deflection, slope, moment, shear
     for a, b, s in ((0, 4, 1), (4, 0, -1)):
-        f[a, a + 1], f[a, a + 3] = 1, 1 / (p["shear"] * p["g"] * area)
+        f[a, a + 1], f[a, a + 3] = 1, 1 / (shear * p["g"] * area)
         f[a + 1, a + 2] = 1 / (p["e"] * inertia)
         f[a + 2, a + 3] = -1
         f[a + 2, a + 1] = -p["rho"] * inertia * w * w
         f[a + 2, b + 1] = s * 2j * p["rho"] * inertia * w * w
         f[a + 3, a] = -p["rho"] * area * w * w
-    mass, polar, across = wheel_ = designs.wheel()
+    mass = p["rho"] * math.pi * p["wheel_r"] ** 2 * p["wheel_t"]
+    polar = mass * p["wheel_r"] ** 2 / 2
+    across = polar / 2 + mass * p["wheel_t"] ** 2 / 12
     x = np.zeros((8, 4), complex)
     x[0, 0] = x[1, 1] = x[4, 2] = x[5, 3] = 1
 
@@ -1067,7 +1114,6 @@ def _whirl_determinant(rpm, d, bore, span):
     x = bearing(expm(f * p["tail"]) @ x)
     x = bearing(expm(f * span / 1e3) @ x)
     x = expm(f * p["over"]) @ x
-    del wheel_
     # the wheel: shear and moment left over must drive it
     end = [x[3] - mass * w * w * x[0], x[7] - mass * w * w * x[4],
            x[2] - across * w * w * x[1] + 1j * polar * w * w * x[5], x[6] - across * w * w * x[5] - 1j * polar * w * w * x[1]]
@@ -1075,19 +1121,24 @@ def _whirl_determinant(rpm, d, bore, span):
 
 
 def spindles():
-    """Beam elements against a transfer matrix; then the least shaft that meets the limit."""
+    """Beam elements with the closed form for shear, against a transfer matrix with shear from solid elements;
+    then the least shaft that meets the limit."""
     from scipy.optimize import minimize
-    for a in ((40, 20, 120), (42, 32.4, 156), (35, 0, 100)):
-        fe = designs.criticals(*a)
+    for a in (tuple(SPINDLE_REF.values()), (42.0, 34.0, 90.0), (40.0, 20.0, 120.0)):
+        fe, shear = designs.criticals(*a), _tube_shear_solid(*a[:2])
         lo = np.linspace(.9 * fe[0], 1.1 * fe[0], 81)
-        v = [_whirl_determinant(q, *a) for q in lo]
+        v = [_whirl_determinant(q, *a, shear) for q in lo]
         v = [(q * np.conj(v[0] / abs(v[0]))).real for q in v]
         roots = [lo[i] - v[i] * (lo[i + 1] - lo[i]) / (v[i + 1] - v[i]) for i in range(80) if v[i] * v[i + 1] < 0]
-        say("H12", f"{a}: elements {np.round(fe[:3])}, 16 per bay {designs.criticals(*a, n=16)[0]:.0f}, transfer matrix {np.round(roots)} rpm; "
+        say("H12", f"{a}: shear factor {designs.tube_shear(*a[:2]):.4f} by formula, {shear:.4f} from solid elements; elements {np.round(fe[:3])}, "
+                   f"16 per bay {designs.criticals(*a, n=16)[0]:.0f}, transfer matrix {np.round(roots)} rpm; a solid bar's shear factor "
+                   f"{designs.criticals(*a, shear=.886)[0]:.0f}, no shear {designs.criticals(*a, shear=1e9)[0]:.0f}, "
                    f"forward whirl on the mean stiffness {designs.criticals(*a, forward_only=True)[0]:.0f}")
-    kg = lambda v: designs.SPINDLE["rho"] * math.pi / 4 * (42 ** 2 - v[0] ** 2) * 1e-6 * (v[1] / 1e3 + .075)  # noqa: E731
-    r = minimize(kg, [30., 140.], bounds=[(0, 34), (80, 200)], constraints=[dict(type="ineq", fun=lambda v: designs.criticals(42, *v)[0] / 19200 - 1)])
-    say("H12", f"lightest at 19200 rpm: bore {r.x[0]:.2f}, span {r.x[1]:.1f}, {r.fun:.4f} kg")
+    kg = lambda v: H12["rho"] * math.pi / 4 * (42 ** 2 - v[0] ** 2) * 1e-6 * (v[1] / 1e3 + .075)  # noqa: E731
+    for how, shear in (("right", None), ("a solid bar's shear", .886), ("no shear", 1e9)):
+        r = minimize(kg, [30., 140.], bounds=[(0, 34), (80, 200)],
+                     constraints=[dict(type="ineq", fun=lambda v: designs.criticals(42, *v, shear=shear)[0] / 19200 - 1)])
+        say("H12", f"lightest at 19200 rpm, {how}: bore {r.x[0]:.2f}, span {r.x[1]:.1f}, {r.fun:.4f} kg, really {designs.criticals(42, *r.x)[0]:.0f} rpm")
 
 
 # --- H9: a bracket --------------------------------------------------------------------
@@ -1095,8 +1146,9 @@ def spindles():
 BRACKET_REF = dict(plate=9.8, side=3.0, top=3.5, low=3.0, root=44.63, crown=60.96, crown_x=49.81, eye=12.01)
 
 
-def bracket(plate=9.25, side=3.0, top=3.5, low=3.0, root=44.6, crown=60.0, crown_x=50.0, eye=11.7, through_pipe=False):
-    """A hollow arm as wide as its lug, over the pipe: two side walls, a top strap and one that follows the pipe."""
+def bracket(plate=9.25, side=3.0, top=3.5, low=3.0, root=44.6, crown=60.0, crown_x=50.0, eye=11.7, through_pipe=False, slot=None):
+    """A hollow arm as wide as its lug, over the pipe: two side walls, a top strap and one that follows the pipe.
+    ``slot`` adds a thin gusset each side, just above the bolt heads, with a 0.6 slot sawn into its edge at that X."""
     import cadquery as cq
     b = designs.BRACKET
     (px, pz), (cx, cz), r, wide = b["pin"], b["pipe"], b["pipe_d"] / 2 + .5, b["lug"]
@@ -1112,6 +1164,10 @@ def bracket(plate=9.25, side=3.0, top=3.5, low=3.0, root=44.6, crown=60.0, crown
     s = s.union(round_y(px, pz, 2 * eye, wide)).cut(round_y(px, pz, b["pin_d"], 120))
     for h in b["holes"]:
         s = s.cut(cq.Workplane("YZ", origin=(-1, 0, 0)).center(*h).circle(b["hole_d"] / 2).extrude(20))
+    for k in (-1, 1) if slot else ():
+        web = cq.Workplane("XY", origin=(0, 0, 34.1)).polyline([(5, 11 * k), (80, 11 * k), (20, 36 * k), (5, 33.9 * k)]).close().extrude(1.2)
+        cut = cq.Workplane("XY", origin=(slot, 24.3 * k, 33)).circle(.3).extrude(4).union(cq.Workplane("XY", origin=(slot, 37 * k, 33)).rect(.6, 25.4).extrude(4))
+        s = s.union(web.cut(cut))
     return s.clean()
 
 
@@ -1119,6 +1175,7 @@ def _bracket_ngsolve(step, size=4.0):
     """The bracket on curved quadratic tets in NGSolve: (movement of the pin's bore, largest stress) per case."""
     import ngsolve as ng
     from netgen.occ import OCCGeometry
+    from scipy.spatial import cKDTree
     b = designs.BRACKET
     ng.SetNumThreads(1)
     s = OCCGeometry(str(step)).shape
@@ -1153,7 +1210,8 @@ def _bracket_ngsolve(step, size=4.0):
         vm = ng.GridFunction(ng.H1(m, order=1))
         vm.Set(ng.sqrt(1.5 * ng.InnerProduct(dev, dev)))
         pts = np.array([x.point for x in m.vertices])
-        away = np.min([np.hypot(pts[:, 1] - y, pts[:, 2] - z) for y, z in b["holes"]], 0) > b["hole_d"] / 2 + 6
+        on = np.array([m[v].point for v in {v for el in m.Boundaries("bolt").Elements() for v in el.vertices}])
+        away = cKDTree(on).query(pts)[0] > 6
         out.append((math.dist((0, 0, 0), [ng.Integrate(q[i] * ng.ds("bore"), m) / area for i in range(3)]), float(np.array(vm.vec)[away].max())))
     return m.ne, out
 
@@ -1183,12 +1241,16 @@ def _put(name, make):
 
 
 def _designs_h2():
+    def one(label, holes, good=False, said=None):
+        return label, good, {"holes": len(holes) if said is None else said}, _put("balanced.step", lambda: balanced(holes))
     good = balancing_holes()
-    fixed = [(k, a + 14 if (k, a) == good[0][:2] else a, d) for k, a, d in good]
-    return [("both planes balanced", True, {"holes": len(good)}, _put("balanced.step", lambda: balanced(good))),
-            ("static balance, all of it in one rim", False, {"holes": 3}, _put("balanced.step", lambda: balanced(balancing_holes(True)))),
-            ("one hole moved 14 degrees", False, {"holes": len(good)}, _put("balanced.step", lambda: balanced(fixed))),
-            ("untouched", False, {"holes": 0}, _put("balanced.step", lambda: balanced([])))]
+    # ten holes that balance it as well, with the wrong drill
+    small = [(0, 47, 6.79, 6.0), (0, 66, 7.73, 6.0), (0, 94, 7.48, 6.0), (0, 107, 6.71, 6.0), (1, 37, 9.09, 6.0),
+             (1, 48, 9.32, 6.0), (1, -13, 4.14, 6.0), (1, 2, 6.14, 6.0), (1, 13, 7.38, 6.0), (1, 71.5, 8.58, 6.0)]
+    return [one("both planes balanced", good, True), one("static balance, all of it in one rim", balancing_holes(True)),
+            one("one hole moved 14 degrees", [(good[0][0], good[0][1] + 14, good[0][2]), *good[1:]]), one("untouched", []),
+            one("balanced with a 6 mm drill", small), one("balanced with a pointed drill", [(k, a, d - .6, 8.0, 1.8) for k, a, d in good]),
+            one("balanced, and the holes miscounted", good, said=len(good) + 1)]
 
 
 def _designs_h5():
@@ -1219,7 +1281,8 @@ def _designs_h9():
         s = bracket(**{**BRACKET_REF, **kw})
         return label, good, {"mass_g": s.val().Volume() * designs.BRACKET["rho"]}, _put("bracket.step", lambda: s)
     return [one("the reference bracket", True), one("a thinner back plate", False, plate=7.0),
-            one("straight through the pipe", False, through_pipe=True), one("strong and heavy", False, side=4.0, top=5.0)]
+            one("straight through the pipe", False, through_pipe=True), one("strong and heavy", False, side=4.0, top=5.0),
+            one("a gusset slotted beside a bolt head", False, slot=22.0)]
 
 
 def _designs_h12():
@@ -1227,9 +1290,11 @@ def _designs_h12():
         return {**d, "first_critical_rpm": rpm or designs.criticals(*d.values())[0]}
     light = dict(shaft_mm=42.0, bore_mm=34.0, span_mm=90.0)
     return [("the reference shaft", True, with_speed(SPINDLE_REF), None),
+            ("the lightest with a solid bar's shear factor", False, with_speed(dict(shaft_mm=42.0, bore_mm=32.65, span_mm=155.8), 19200.), None),
+            ("the lightest if a beam did not shear", False, with_speed(dict(shaft_mm=42.0, bore_mm=33.38, span_mm=152.8), 19200.), None),
             ("light enough if only forward whirl counted", False, with_speed(light, designs.criticals(*light.values(), forward_only=True)[0]), None),
             ("the reference with the forward whirl as its prediction", False, with_speed(SPINDLE_REF, designs.criticals(*SPINDLE_REF.values(), forward_only=True)[0]), None),
-            ("a shaft that is too heavy", False, with_speed({**SPINDLE_REF, "bore_mm": 30.0}), None)]
+            ("a shaft that is too heavy", False, with_speed({**SPINDLE_REF, "bore_mm": 31.0}), None)]
 
 
 DESIGNS = {"H2": _designs_h2, "H5": _designs_h5, "H6": _designs_h6, "H9": _designs_h9, "H12": _designs_h12}
