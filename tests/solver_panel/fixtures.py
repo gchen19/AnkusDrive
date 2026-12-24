@@ -114,9 +114,15 @@ def duct():
 # S6: a perforated strap
 STRAP = dict(L=200.0, b=20.0, t=2.0)
 
+
+# S13: a body in a stream along +X: hemispherical nose, straight barrel, flat base
+def pod():
+    return cq.Workplane("YZ").circle(10).extrude(30).union(cq.Workplane("XY").sphere(10))
+
+
 FILES = {"crank.step": crank, "conrod.step": conrod, "piston.step": piston, "shaft.step": shaft,
          "heatsink.step": heatsink, "moulded_box.step": moulded_box, "milled_block.step": milled_block,
-         "duct.step": duct}
+         "duct.step": duct, "pod.step": pod}
 
 
 def main():

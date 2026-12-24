@@ -287,7 +287,142 @@ def quench(h=1200.0, k=42.0, rho=7850.0, cp=500.0, t0=850.0, amb=40.0, t_end=30.
         print(f"  S4 {size} mm, dt {dt}: {len(p)} nodes, after {t_end:.0f} s max {amb + x.max():.2f} C, min {amb + x.min():.2f} C", flush=True)
 
 
-CASES = {"S1": crank_mechanism, "S2": shaft_stress, "S3": heatsink, "S4": quench, "S6": strap, "S10": lever, "S12": ridged_guide}
+def lifting_strip(e=210000.0, b=20.0, h=4.0, length=200.0, table=100.0, force=60.0):
+    """A clamped strip on a table that can only push: beam elements, the contact nodes found by trial."""
+    ei = e * b * h ** 3 / 12
+    for n in (40, 80, 160):
+        k, a = _beam(n, length / n, ei)
+        f = np.zeros(2 * n + 2)
+        f[-2] = -force
+        on = set(range(1, int(round(table / length * n)) + 1))
+        rest, gone = set(on), set()
+        for _ in range(4 * n):
+            free = np.setdiff1d(np.arange(2, 2 * n + 2), [2 * i for i in rest])
+            u = np.zeros(2 * n + 2)
+            u[free] = np.linalg.solve(k[np.ix_(free, free)], f[free])
+            r = k @ u - f
+            pulled = [i for i in rest if r[2 * i] < -1e-9]
+            sunk = [i for i in on - rest if u[2 * i] < -1e-12]
+            if not pulled and not sunk:
+                break
+            rest = (rest - {min(pulled, key=lambda i: r[2 * i])}) if pulled else rest | {min(sunk, key=lambda i: u[2 * i])}
+        lift = max(u[2 * i] for i in on)
+        print(f"  S14 {n} elements: tip {-u[-2]:.4f} mm, table reaction {sum(r[2 * i] for i in rest):.2f} N, "
+              f"touching at {sorted(length / n * i for i in rest)}, lifts {lift:.4f} mm")
+    print(f"  S14 by hand (propped at the edge): tip {7 / 12 * force * table ** 3 / ei:.4f} mm, reaction {2.5 * force:.1f} N; "
+          f"stuck to the table {force * table ** 3 / 3 / ei:.4f} mm")
+
+
+def _beam(n, l, ei, mass=0.0):
+    """Stiffness and mass matrices of n Euler beam elements in a row (deflection, slope per node)."""
+    k, m = np.zeros((2, 2 * n + 2, 2 * n + 2))
+    ke = ei / l ** 3 * np.array([[12, 6 * l, -12, 6 * l], [6 * l, 4 * l * l, -6 * l, 2 * l * l], [-12, -6 * l, 12, -6 * l], [6 * l, 2 * l * l, -6 * l, 4 * l * l]])
+    me = mass * l / 420 * np.array([[156, 22 * l, 54, -13 * l], [22 * l, 4 * l * l, 13 * l, -3 * l * l], [54, 13 * l, 156, -22 * l], [-13 * l, -3 * l * l, -22 * l, 4 * l * l]])
+    for i in range(0, 2 * n, 2):
+        k[i:i + 4, i:i + 4] += ke
+        m[i:i + 4, i:i + 4] += me
+    return k, m
+
+
+def channel_strut(web=60.0, fl=30.0, t=2.0, length=1000.0, e=210000.0, nu=0.3):
+    """Buckling of a channel held at both ends: quadratic shells in ccx, and Timoshenko's formula."""
+    corners = [(fl, 0.0), (0.0, 0.0), (0.0, web), (fl, web)]
+    for per, nz in ((4, 40), (6, 80)):
+        prof = [(p[0] + (q[0] - p[0]) * i / m, p[1] + (q[1] - p[1]) * i / m)
+                for p, q, m in zip(corners, corners[1:], (2 * per, 4 * per, 2 * per)) for i in range(m)] + [corners[3]]
+        nid = lambda i, k: k * 1000 + i + 1  # noqa: E731
+        deck = ["*NODE,NSET=ALL"] + [f"{nid(i, k)},{x},{y},{length * k / 2 / nz}" for k in range(2 * nz + 1)
+                                     for i, (x, y) in enumerate(prof) if not (k % 2 and i % 2)]
+        deck.append("*ELEMENT,TYPE=S8R,ELSET=E")
+        quads = [(i, k) for k in range(0, 2 * nz, 2) for i in range(0, len(prof) - 1, 2)]
+        for q, (i, k) in enumerate(quads):
+            around = ((0, 0), (2, 0), (2, 2), (0, 2), (1, 0), (2, 1), (1, 2), (0, 1))
+            deck.append(f"{q + 1}," + ",".join(str(nid(i + a, k + c)) for a, c in around))
+        ends = [[nid(i, k) for i in range(len(prof))] for k in (0, 2 * nz)]
+        deck += ["*NSET,NSET=N0", *map(str, ends[0]), "*NSET,NSET=N1", *map(str, ends[1]), "*MATERIAL,NAME=M", "*ELASTIC", f"{e},{nu}",
+                 "*SHELL SECTION,ELSET=E,MATERIAL=M", str(t), "*BOUNDARY", "N0,1,6", "N1,1,2", "N1,4,6"]
+        for x in ends[1][1:]:
+            deck += ["*EQUATION", "2", f"{x},3,1.,{ends[1][0]},3,-1."]
+        deck += ["*STEP", "*BUCKLE", "4,1e-3", "*CLOAD", f"{ends[1][0]},3,-1000.", "*END STEP"]
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "a.inp").write_text("\n".join(deck) + "\n", encoding="utf-8")
+            subprocess.run(["ccx", "a"], cwd=d, capture_output=True)
+            rows = [x.split() for x in Path(d, "a.dat").read_text(encoding="ascii").splitlines()]
+        loads = [1000 * float(r[1]) for r in rows if len(r) == 2 and r[0].isdigit()]
+        print(f"  S15 {len(quads)} shells: buckles at {[round(x) for x in loads[:3]]} N", flush=True)
+    area, sh = (web + 2 * fl) * t, 3 * fl * fl / (web + 6 * fl)
+    xc = fl * fl * t / area
+    ix, iy = t * web ** 3 / 12 + fl * t * web ** 2 / 2, t * 2 * fl ** 3 / 3 - area * xc ** 2
+    cw = t * fl ** 3 * web ** 2 / 12 * (3 * fl + 2 * web) / (6 * fl + web)
+    x0, q = xc + sh, e * (math.pi / (length / 2)) ** 2
+    r2 = (ix + iy) / area + x0 ** 2
+    px, pt = q * ix, (e / 2 / (1 + nu) * (web + 2 * fl) * t ** 3 / 3 + q * cw) / r2
+    b = 1 - x0 ** 2 / r2
+    print(f"  S15 by hand: yield at 700 MPa {700 * area:.0f} N, weak axis {q * iy:.0f}, "
+          f"torsion with bending {(px + pt - math.sqrt((px + pt) ** 2 - 4 * b * px * pt)) / 2 / b:.0f}")
+
+
+def autofrettage(ri=20.0, ro=40.0, sy=400.0, e=205000.0, nu=0.3, p=288.0):
+    """A thick tube of fixed length, pressed past yield and let go: ccx with plasticity, and the closed form."""
+    for n in (40, 80):
+        nid = lambda i, k: k * 1000 + i + 1  # noqa: E731
+        deck = ["*NODE,NSET=ALL"] + [f"{nid(i, k)},{ri + (ro - ri) * i / 2 / n},{0.125 * k},0" for k in range(3) for i in range(2 * n + 1) if not (k % 2 and i % 2)]
+        deck.append("*ELEMENT,TYPE=CAX8R,ELSET=E")
+        for q in range(n):
+            around = ((0, 0), (2, 0), (2, 2), (0, 2), (1, 0), (2, 1), (1, 2), (0, 1))
+            deck.append(f"{q + 1}," + ",".join(str(nid(2 * q + a, c)) for a, c in around))
+        deck += ["*MATERIAL,NAME=M", "*ELASTIC", f"{e},{nu}", "*PLASTIC", f"{sy},0.", f"{sy + 0.01},1.", "*SOLID SECTION,ELSET=E,MATERIAL=M",
+                 "*BOUNDARY", *(f"{nid(i, k)},2,2" for k in (0, 2) for i in range(2 * n + 1))]
+        for load in (p, 0.0):
+            deck += ["*STEP,INC=1000", "*STATIC", "0.05,1.,1e-6,0.05", "*DLOAD,OP=NEW", f"1,P4,{load}", "*NODE FILE,FREQUENCY=1000", "U",
+                     "*EL FILE,OUTPUT=2D,FREQUENCY=1000", "S,PEEQ", "*END STEP"]
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "a.inp").write_text("\n".join(deck) + "\n", encoding="utf-8")
+            subprocess.run(["ccx", "a"], cwd=d, capture_output=True)
+            hoop, radius, block = [], 0.0, None
+            for ln in Path(d, "a.frd").read_text(encoding="ascii").splitlines():
+                if ln.startswith(" -4"):
+                    block = ln.split()[1]
+                elif ln.startswith(" -1") and block in ("STRESS", "PE"):
+                    node, v = int(ln[3:13]), [float(ln[13 + 12 * j:25 + 12 * j]) for j in range((len(ln.rstrip()) - 13) // 12)]
+                    if block == "STRESS" and node == 1:
+                        hoop.append(v[2])
+                    if block == "PE" and v[0] > 1e-6:
+                        radius = max(radius, ri + (ro - ri) * ((node - 1) % 1000) / 2 / n)
+        print(f"  S16 {n} elements: hoop at the bore {hoop[0]:.1f} MPa under pressure, {hoop[-1]:.1f} after; yielded to {radius:.2f} mm", flush=True)
+    from scipy.optimize import brentq
+    k = 2 / math.sqrt(3) * sy
+    c = brentq(lambda x: k * (math.log(x / ri) + (1 - x * x / ro / ro) / 2) - p, ri, ro)
+    print(f"  S16 closed form: yielded to {c:.2f} mm, hoop {k - p:.1f} MPa, then {k - p - p * (ro ** 2 + ri ** 2) / (ro ** 2 - ri ** 2):.1f}")
+
+
+def shaken_strip(length=0.150, b=0.025, h=0.003, e=70e9, rho=2700.0, tip=0.050, damping=0.02, base=2 * 9.80665):
+    """A strip with a tip mass on a shaken clamp: the steady response of a beam model, all modes."""
+    from scipy.linalg import eigh
+    for n in (30, 60):
+        k, m = _beam(n, length / n, e * b * h ** 3 / 12, rho * b * h)
+        m[-2, -2] += tip
+        ride = np.zeros(2 * n + 2)
+        ride[::2] = 1
+        w2, v = eigh(k[2:, 2:], m[2:, 2:])
+        w, push = np.sqrt(w2), v.T @ (m @ ride)[2:] * base
+        f = np.linspace(0.9, 1.1, 8001) * w[0] / 2 / math.pi
+        q = push[:, None] / (w2[:, None] - (2 * math.pi * f) ** 2 + 2j * damping * w[:, None] * 2 * math.pi * f)
+        i = np.abs(v[-2] @ q).argmax()
+        u = np.r_[0, 0, v @ q[:, i]]
+        print(f"  S17 {n} elements: natural {w[0] / 2 / math.pi:.3f} Hz, peak at {f[i]:.3f}, tip {abs(u[-2]) * 1e3:.3f} mm, "
+              f"root stress {abs(k[1, :4] @ u[:4]) * h / 2 / (b * h ** 3 / 12) / 1e6:.2f} MPa")
+
+
+def rod_in_stream(d=0.010, length=0.100, e=3200e6, rho=1190.0, fluid=998.0):
+    """First bending mode of a clamped rod that carries its own volume of water with it."""
+    area, i = math.pi * d * d / 4, math.pi * d ** 4 / 64
+    dry, wet = (1.8751041 ** 2 / (2 * math.pi * length ** 2) * math.sqrt(e * i / (r * area)) for r in (rho, rho + fluid))
+    print(f"  S18 in water {wet:.1f} Hz, shedding meets it at {wet * d / 0.2:.2f} m/s (dry {dry:.1f} Hz, {dry * d / 0.2:.2f} m/s)")
+
+
+CASES = {"S1": crank_mechanism, "S2": shaft_stress, "S3": heatsink, "S4": quench, "S6": strap, "S10": lever, "S12": ridged_guide,
+         "S14": lifting_strip, "S15": channel_strut, "S16": autofrettage, "S17": shaken_strip, "S18": rod_in_stream}
 
 if __name__ == "__main__":
     for name in sys.argv[1:] or CASES:
