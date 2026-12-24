@@ -498,6 +498,10 @@ echo "== Worker / FreeCAD-side tests =="
 python3 tests/test_worker.py
 
 echo
+echo "== Heat, current and electrostatics in CAD solids (CalculiX; Elmer solves gated) =="
+python3 tests/test_body_conduction.py
+
+echo
 echo "== CLI: python3 -m ankusdrive ping/version/box/export/run/fem/setup (spawns the worker) =="
 # Each command is a subprocess of the same interpreter, so it runs where test_worker
 # does; the `setup` tests need no FreeCAD, the rest SKIP only where freecadcmd is absent.

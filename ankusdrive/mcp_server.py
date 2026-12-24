@@ -2144,14 +2144,14 @@ def fillet_edges(
 def boolean_op(op: str, base: str, tool: str, strict: bool = False) -> dict:
     """Boolean operation on two objects by handle.
 
-    op: 'cut' (base minus tool), 'fuse' (union), or 'common' (intersection).
+    op: 'cut' (base minus tool), 'fuse' (union), 'common' (intersection), or 'fragments'
+    (touching solids stay separate but mesh conformally: one material each; `solids`
+    [{solid, centroid, volume}] says which number is which part).
     strict: raise instead of warning on a degenerate cut.
 
     Returns {handle, volume, removed_volume (base - result mm3; negative on a
     fuse), volume_ratio (result/base, None if base empty)}, plus `warnings` ONLY
-    on a degenerate cut ("warnings" in result is the test): annihilation (result
-    ~0 — later features operate on nothing) or miss (result == base — nothing
-    removed). Warn-don't-fail by default; strict=True makes both errors.
+    on a degenerate cut: annihilation (result ~0) or miss (result == base).
     """
     return _call("boolean_op", op=op, base=base, tool=tool, strict=strict)
 
@@ -3506,13 +3506,12 @@ def fem_set_solver(
     name: str = "Solver",
     tunables: dict | None = None,
 ) -> dict:
-    """Add a solver to an analysis. kind: 'ccx' (CalculiX) or 'elmer'.
+    """Add a CalculiX ('ccx') solver to an analysis; needed defaults are filled in.
 
-    tunables: dict of solver-property values, e.g.
-      {"GeometricalNonlinearity": "linear", "ThermoMechSteadyState": True,
-       "MatrixSolverType": "default"}.
-    Sensible CCX defaults are filled in if omitted.
-    """
+    tunables: solver properties, e.g. {"GeometricalNonlinearity": "linear"}. Heat with thermal
+    stress: {"AnalysisType": "thermomech", "ThermoMechSteadyState": True}, or False with
+    "TimePeriod", "TimeInitialIncrement" and "TimeMaximumIncrement" (s), plus an
+    initial_temperature constraint. For temperatures alone `body_conduction_submit` is one call."""
     params = {"analysis": analysis, "kind": kind, "name": name}
     if tunables is not None:
         params["tunables"] = tunables
@@ -3525,18 +3524,19 @@ def fem_set_material(
     body: str,
     material: dict,
     name: str = "Material",
+    solids: list[int] | None = None,
 ) -> dict:
-    """Bind a material to a body in an analysis.
+    """Bind a material to a body in an analysis. `solids` (1-based) picks some solids of a
+    multi-solid body, one call per material; default all.
 
-    material is a dict with at minimum:
-      {"YoungsModulus": "210000 MPa", "PoissonRatio": "0.30",
-       "Density": "7900 kg/m^3", "Name": "Steel-Generic"}
-    Any extra keys are passed through to the FEM material card.
-    """
-    return _call(
-        "fem_set_material",
-        analysis=analysis, body=body, material=material, name=name,
-    )
+    material: at least {"Name": "Steel-Generic", "YoungsModulus": "210000 MPa",
+    "PoissonRatio": "0.30", "Density": "7900 kg/m^3"}; a thermal run also needs
+    "ThermalConductivity" ('167 W/m/K'), "SpecificHeat" ('896 J/kg/K') and
+    "ThermalExpansionCoefficient" ('23.6e-6 1/K')."""
+    params = {"analysis": analysis, "body": body, "material": material, "name": name}
+    if solids is not None:
+        params["solids"] = solids
+    return _call("fem_set_material", **params)
 
 
 @mcp.tool()
@@ -3555,30 +3555,23 @@ def fem_add_constraint(
     x_free: bool | None = None,
     y_free: bool | None = None,
     z_free: bool | None = None,
-    temperature: float | None = None,
+    temperature: float | str | None = None,
     flux_type: str | None = None,
     flux: float | None = None,
-    ambient_temp: float | None = None,
+    ambient_temp: float | str | None = None,
     film_coef: float | None = None,
     emissivity: float | None = None,
 ) -> dict:
-    """Add a constraint by face/edge tag (Slice 1).
+    """Add a constraint to faces or edges.
 
-    kind:
-      structural: 'fixed' | 'force' | 'pressure' | 'displacement'
-      thermal:    'temperature' | 'heatflux' | 'initial_temperature'
-    refs: list of {handle, tag} dicts; 'tag' may be a face tag (f_...) or
-          edge tag (e_...). Resolved against the live shape so refs survive
-          unrelated geometry edits. After step_open: {"region": name}.
-
-    For 'force': force (N), optional direction {handle, edge|tag}.
-    For 'pressure': pressure (MPa).
-    For 'displacement': x/y/z (mm) or x_free/y_free/z_free.
-    For 'temperature' / 'initial_temperature': temperature (°C / K).
-    For 'heatflux': flux_type ('DFlux'|'Convection'|'Radiation'), and
-      DFlux: flux (W/m²); Convection: ambient_temp (°C) + film_coef (W/m²K);
-      Radiation: ambient_temp + emissivity.
-    """
+    refs: [{handle, tag}], a face (f_...) or edge (e_...) tag, resolved on the live shape;
+    after step_open: {"region": name}. kind and what it takes:
+      'fixed'; 'force': force (N), optional direction {handle, edge|tag};
+      'pressure': pressure (MPa); 'displacement': x/y/z (mm) or x_free/y_free/z_free;
+      'temperature', 'initial_temperature' (refs []): temperature (°C, or '298 K');
+      'heatflux': flux_type 'DFlux' with flux (W/m²), 'Convection' with ambient_temp (°C)
+      and film_coef (W/m²K), or 'Radiation' with ambient_temp and emissivity (lowered, with
+      a warning, on faces that see each other, such as fins)."""
     params = {"analysis": analysis, "kind": kind, "refs": refs}
     if name is not None:
         params["name"] = name
@@ -3732,9 +3725,10 @@ def fem_buckling_results(analysis: str | None = None, job_id: str | None = None)
 def fem_thermal_results(
     analysis: str | None = None, top_n: int = 5, job_id: str | None = None,
 ) -> dict:
-    """Extract temperature field summary from a completed thermal run.
+    """Temperatures at the end of a completed thermal run.
     Pass `analysis`, or the `job_id` of a finished fem_run_submit solve.
-    Returns {temperatures_c: {min, max, mean}, top_n_hot_nodes: [...]}."""
+    Returns {temperatures_c: {min, max, mean}, top_n_hot_nodes: [...]}, plus {time_s,
+    history: [{t_s, min, max, mean}]} for a transient."""
     return _call("fem_thermal_results", top_n=top_n, **_fem_source(analysis, job_id))
 
 
@@ -3775,10 +3769,9 @@ def fem_mesh(
     char_length: max characteristic element length in mm. 0 = let Gmsh pick.
     min_length: min element length in mm. Default char_length/10, which keeps
     sliver edges in imported CAD from exploding the mesh; 0 removes the floor.
-    element_order: '1st' or '2nd' (quadratic). Use '2nd' for bending/modal accuracy —
-    linear tets (C3D4) shear-lock and overstiffen thin sections (a cantilever's first
-    natural frequency lands ~50% high with only 1-2 elements through the thickness;
-    2nd-order tets bring it within ~1% of beam theory). Default lets Gmsh choose.
+    element_order: '1st' or '2nd' (quadratic). Use '2nd' for bending/modal accuracy:
+    linear tets are far too stiff in thin sections (a cantilever's first frequency ~50%
+    high with 1-2 elements through the thickness, ~1% with '2nd'). Default lets Gmsh choose.
     Returns {handle, name, nodes, tets, min_length}.
     """
     params = {"analysis": analysis, "body": body, "char_length": char_length,
@@ -3804,18 +3797,12 @@ def _fem_source(analysis: str | None, job_id: str | None) -> dict:
 @mcp.tool()
 def fem_run(analysis: str, workdir: str | None = None) -> dict:
     """Run the CalculiX solver on an analysis. BLOCKS the MCP channel until the solve
-    finishes (up to 600 s).
+    finishes (up to 600 s): for small solves that take seconds. Use fem_run_submit for
+    anything that may take a minute (fine or 2nd-order meshes, many modes, nonlinear).
 
-    Which to reach for: fem_run for small solves — a coarse mesh, linear static, a few
-    thousand nodes — that finish in seconds, where a poll round-trip only adds latency.
-    fem_run_submit for anything that may take a minute or more (fine or 2nd-order
-    meshes, modal/buckling with many modes, nonlinear material or geometry), so the
-    channel stays free while ccx runs.
-
-    `workdir` defaults to `<TMPDIR>/ankusdrive_fem_<worker pid>`, which is removed when
-    the worker exits (close_workspace, restart_worker, server shutdown); name your own
-    workdir to keep the .inp/.frd/.dat. Raises if ccx exits non-zero (with its *ERROR
-    lines), or if a fem_run_submit solve is still running on this analysis or workdir.
+    `workdir` defaults to `<TMPDIR>/ankusdrive_fem_<worker pid>`, removed when the worker
+    exits; name your own to keep the .inp/.frd/.dat. Raises if ccx exits non-zero (with its
+    *ERROR lines), or if a fem_run_submit solve is still running on this analysis or workdir.
     Returns {workdir, status: 'ok', returncode, analysis_type,
     result_objects, analysis}."""
     params = {"analysis": analysis}
@@ -3826,16 +3813,12 @@ def fem_run(analysis: str, workdir: str | None = None) -> dict:
 
 @mcp.tool()
 def fem_run_submit(analysis: str, workdir: str | None = None) -> dict:
-    """Run the CalculiX solver on an analysis OFF the MCP channel — the submit→poll
-    form of fem_run, for solves long enough to stall the channel (see fem_run for which
-    to use).
+    """fem_run off the MCP channel (submit→poll), for solves long enough to stall it.
 
-    The solver input is written before this returns, so a missing solver, material or
-    mesh fails here, synchronously, exactly as fem_run would. ccx then runs in the
-    background. Poll job_status: once ccx exits, the results are imported into the
-    analysis on your NEXT poll (FreeCAD work runs on the worker's main thread, which a
-    poll gives a turn) — so keep polling until status is 'done'; a job nobody polls
-    never finishes. A ccx error fails the job with its *ERROR lines.
+    The input is written before this returns, so a missing solver, material or mesh fails
+    here, as fem_run would. Keep polling job_status until 'done': the results are imported
+    into the analysis on your NEXT poll after ccx exits, so a job nobody polls never
+    finishes. A ccx error fails the job with its *ERROR lines.
 
     When done, read results with fem_results / fem_result_probe / fem_modal_results /
     fem_buckling_results / fem_thermal_results passing either `analysis` or this
@@ -3872,29 +3855,21 @@ def fem_result_probe(
     field: str = "auto",
     job_id: str | None = None,
 ) -> dict:
-    """Probe FEM results at a specific location, instead of only the global
-    max + top-N that `fem_results` returns. Answers "what is the stress at this
-    point / on this face?" — the agent-friendly form for design iteration.
+    """FEM results at one place: "what is the stress at this point / on this face?"
+    (`fem_results` gives the global max). Pick exactly one mode:
+      * POINT: point=[x, y, z] (mm, model coordinates), interpolated inside the tet holding
+        it (method='interpolated'); outside the mesh, the nearest node and its distance_mm
+        (method='nearest_node').
+      * FACE: handle=<body handle> + face=<'f_*' tag or 'FaceN'>: {min, max, mean} over the
+        mesh nodes on that face.
 
-    Pick exactly one mode:
-      * POINT: point=[x, y, z] (mm, model coordinates). Interpolates the field
-        barycentrically inside the tet containing the point
-        (method='interpolated'); if the point is outside the mesh it falls back
-        to the nearest node and reports distance_mm (method='nearest_node').
-      * FACE: handle=<body handle> + face=<'f_*' tag or 'FaceN'>. Aggregates the
-        field over the mesh nodes on that CAD face, returning {min, max, mean}.
-
-    field: 'auto' (default — every field present in the result) | 'vonmises' |
-    'displacement' | 'temperature'.
-
+    field: 'auto' (every field present) | 'vonmises' | 'displacement' | 'temperature'.
     Pass `analysis`, or the `job_id` of a finished fem_run_submit solve.
 
-    Returns (point mode) {mode:'point', query_point, method, element_id?, node?,
-    distance_mm, vonmises_mpa?, displacement_mm?, displacement_vector?,
-    temperature_c?}; (face mode) {mode:'face', face, node_count,
-    vonmises_mpa?:{min,max,mean}, displacement_mm?:{...}, temperature_c?:{...},
-    warnings?: the mesh is too coarse at the face's peak stress}.
-    """
+    Returns {mode:'point', query_point, method, element_id?, node?, distance_mm,
+    vonmises_mpa?, displacement_mm?, displacement_vector?, temperature_c?} or {mode:'face',
+    face, node_count, vonmises_mpa?, displacement_mm?, temperature_c?, warnings?: the mesh is
+    too coarse at the face's peak stress}."""
     params: dict = {"field": field, **_fem_source(analysis, job_id)}
     if point is not None:
         params["point"] = point
@@ -4134,37 +4109,24 @@ def em_fullwave_submit(
     end_criteria: float | None = None,
     timeout: int = 600,
 ) -> dict:
-    """Full-wave FDTD EM solve on openEMS, asynchronous (OFF the MCP channel) — the
-    real-field twin of the analytic `waveguide_cutoff` / `dipole_resonance`
-    oracles. openEMS is GPL-3.0 and is run ONLY out-of-process via
-    ankusdrive/em_fullwave_gpl_runner.py; degrades to {ok:false, reason, install}
-    when no openEMS venv resolves.
+    """Full-wave FDTD solve (openEMS), asynchronous: the field behind `waveguide_cutoff` and
+    `dipole_resonance`. openEMS is GPL and runs in its own process.
 
-    `problem`='waveguide_sweep' (default): hollow rectangular guide, broad wall
-    `a_mm`/narrow wall `b_mm` (default a/2), length `length_mm` (default 120), TE10
-    port at each end. Sweep `f_start_ghz`..`f_stop_ghz` (default 4..10 GHz —
-    straddling the WR-90 cutoff 6.56 GHz) in `n_freq` points, `nrts` max timesteps,
-    `cells_per_wl` mesh density, `eps_r` fill, `end_criteria` energy stop (1e-6).
-    THE GATE IS `alpha_ratio`≈1: voltage probes along the guide read the SOLVED
-    field's decay rate below cutoff at `decay_f_ratio`·f_c (default 0.7) against
-    the exact α = sqrt((π/a)² − k²); it degrades under a coarse mesh or a truncated
-    `nrts`. `alpha_ratio` is null with a `decay_note` when the guide is too short
-    for the probe window. `fc_ratio` (half-power crossing vs c/2a) is only a
-    PORT-SETUP CHECK: openEMS's analytic port β zeroes every sub-cutoff sample, so
-    it reads the frequency grid, not the field. A degenerate mesh/length (port
-    blocks overlapping) returns {ok:false, error}.
-    `problem`='dipole_s11': centre-fed thin dipole (`length_mm`, `gap_mm`,
-    `radius_mm`, each resolved by its own mesh lines), sweep S11, report first
-    resonance. Mesh is `mesh_res_mm`, else λ(`mesh_f_ghz`, default f_stop) /
-    `cells_per_wl` (default 30) — pin it to vary the sweep window alone.
+    `problem`='waveguide_sweep' (default): a rectangular guide `a_mm` x `b_mm` (default a/2),
+    `length_mm` long (default 120) and filled with `eps_r`, TE10 ports at the ends, swept
+    `f_start_ghz`..`f_stop_ghz` (default 0.61..1.53 of the cutoff; must straddle it) in `n_freq` points.
+    `alpha_ratio` compares the solved field's decay below cutoff (at `decay_f_ratio`·f_c,
+    default 0.7) with the exact value; `fc_ratio` only checks the ports. ok:false when either
+    is off by more than 5%; alpha_ratio is null with a `decay_note` when the guide is too
+    short. `cells_per_wl`, `nrts` and `end_criteria` set mesh, time steps and energy stop.
+    `problem`='dipole_s11': a centre-fed dipole (`length_mm`, `gap_mm`, `radius_mm`), S11 in
+    50 ohm. Mesh is `mesh_res_mm`, else λ(`mesh_f_ghz`, default f_stop) / `cells_per_wl`.
 
-    Returns the degradation dict, or {job_id, status, cache_hit}; poll job_result
-    for {ok, fc_analytic_ghz, freq_ghz[], s21_db[], transmission_norm[],
-    alpha_fdtd, alpha_exact, alpha_ratio, decay_freq_ghz, decay_probe_z_mm[],
-    decay_fit_rms_np, fc_crossing_ghz, fc_ratio, evanescent_mean,
-    propagating_mean, mesh_res_mm, n_cells, wall_s} (waveguide) or
-    {freq_ghz[], s11_db[], resonance_ghz, resonance_s11_db, mesh_res_mm, n_cells}
-    (dipole)."""
+    Returns {job_id, status, cache_hit}, or {ok:false, reason, install} without openEMS; poll
+    job_result for {fc_analytic_ghz, freq_ghz[], s21_db[], alpha_fdtd, alpha_exact, alpha_ratio,
+    fc_ratio, mesh_res_mm, n_cells, ...} (waveguide) or {freq_ghz[], s11_db[], resonance_ghz
+    (deepest S11; null with a warning when the window holds no dip), resonance_s11_db,
+    reactance_zero_ghz, zin_at_resonance_ohm} (dipole)."""
     params = {"problem": problem, "a_mm": a_mm, "eps_r": eps_r, "timeout": timeout}
     for k, v in (("b_mm", b_mm), ("length_mm", length_mm),
                  ("f_start_ghz", f_start_ghz), ("f_stop_ghz", f_stop_ghz),
@@ -4303,34 +4265,19 @@ def thermal_transient_submit(
     n_steps: int = 120,
     element_order: str | None = None,
 ) -> dict:
-    """Transient thermal FEM via Elmer, asynchronous. Requires ElmerSolver (apt
-    `elmerfem-csc` / conda); when absent this returns {ok:false, reason, install}
-    rather than raising. Three modes:
+    """Transient cooling or heating by convection (Elmer FEM), asynchronous. For power, flux,
+    radiation, several materials or a steady answer use `body_conduction_submit`. Give one of:
 
-    - **Build the analytic-slab case** (no solver case prep needed): pass the
-      plane-wall transient — `half_thickness_mm`, `h_conv` (W/m²K), `duration_s`, and
-      either `k`+`rho`+`cp` (SI) or a `material` name, with optional `t_initial_c` /
-      `t_ambient_c` and mesh/step counts `n_elements` / `n_steps`. The handler writes
-      the 1-D conduction case (symmetry at the centre, convection at the surface), runs
-      ElmerSolver, and returns the centre/surface temperatures — the same plane-wall
-      BVP `thermal_transient_1d` solves analytically, so the two are directly
-      comparable (the kickoff's relative gate).
-    - **Solve a real FreeCAD solid — the geometry bridge**: pass a `body` handle plus
-      `convection_faces` (1-based indices into the solid's faces; those faces get the
-      `h_conv`/`t_ambient_c` convective BC, every other face is adiabatic), the
-      physics (`h_conv`, `duration_s`, `k`+`rho`+`cp` or `material`), and an optional
-      `char_length_mm` Gmsh element size and `element_order` ('1st'|'2nd'). The solid
-      is Gmsh-meshed and solved as a true 3-D body (ElmerGrid + ElmerSolver); the
-      result's {t_max_c, t_min_c} are the interior/convective-surface temperatures (for
-      a slab-like body, directly gateable against thermal_transient_1d). Prefer
-      `element_order='2nd'` for a sharp transient — quadratic tets resolve the wall
-      gradient accurately even on a coarse mesh.
-    - **Run a prepared `case_dir`** containing its own `.sif` + mesh.
+    - `half_thickness_mm`: a plane wall, the case `thermal_transient_1d` solves exactly.
+      Returns {t_center_c, t_surface_c}. `n_elements` / `n_steps` set the grid.
+    - `body` + `convection_faces` (1-based face indices; other faces are insulated), with
+      `char_length_mm` and `element_order` ('1st'|'2nd', the default). Returns {t_max_c, t_min_c, history, nodes, tets}; ok:false when the mesh is
+      too coarse for the time step.
+    - `case_dir` with its own `.sif` + mesh, run as it is. Returns {scalars_final}.
 
-    Returns the degradation dict, or {job_id, status, cache_hit}; poll job_result for
-    {ok, returncode, solver, case_dir, stdout_tail} plus, for the slab case,
-    {t_center_c, t_surface_c, n_steps_written}, for a body {t_max_c, t_min_c, nodes,
-    tets} (or {scalars_final} for a prepared case)."""
+    The first two need `h_conv` (W/m2K), `duration_s`, and `material` or `k`+`rho`+`cp` (SI).
+    Returns {job_id, status, cache_hit}, or {ok:false, reason, install} without ElmerSolver;
+    poll job_result."""
     params = {"sif": sif, "t_initial_c": t_initial_c, "t_ambient_c": t_ambient_c,
               "n_elements": n_elements, "n_steps": n_steps}
     for key, v in (("case_dir", case_dir), ("half_thickness_mm", half_thickness_mm),
@@ -4374,6 +4321,46 @@ def solve_deck_submit(
 
 
 @mcp.tool()
+def body_conduction_submit(
+    bodies: str | list,
+    conditions: list,
+    materials: str | dict | list,
+    physics: str = "thermal",
+    duration_s: float | None = None,
+    t_initial_c: float = 25.0,
+    n_steps: int = 60,
+    char_length_mm: float | None = None,
+    element_order: str = "2nd",
+) -> dict:
+    """Heat, DC current or electrostatics in real CAD solids (Elmer FEM), asynchronous: how hot
+    a heat sink or chip stack gets, a busbar's resistance, an electrode pair's capacitance.
+
+    bodies: a handle, or several touching ones (a chip on a TIM on a spreader): they are
+    joined with shared faces. materials: one for all, or a list, one per body (per solid of a
+    multi-solid body); each a material name or {material?, k, rho, cp, sigma (S/m), eps_r} (SI).
+    conditions: list of dicts, heat into the part positive; faces in none are insulated. `faces` is a list of 1-based
+    indices or face tags ({handle, face} when there are several bodies), or "rest".
+    - physics 'thermal': {faces, flux_w | flux_w_m2}, {faces, h (W/m2K) and/or emissivity,
+      t_ambient_c}, {faces, temperature_c}, {power_w, solids?} generated inside. Steady, or
+      transient from t_initial_c when duration_s is given; then a flux or power may carry
+      schedule [[t_s, factor], ...], linear between points.
+    - 'current': {faces, voltage_v} twice, or {faces, voltage_v: 0} and {faces, current_a}.
+    - 'electrostatic': {faces, voltage_v} twice; model the dielectric or air as the solid.
+
+    Returns {job_id, ...}, or {ok:false, reason, install} without Elmer; poll job_result for
+    {t_max_c, t_min_c, t_mean_c, conditions: [{condition (nth), area_mm2, t_mean_c, t_max_c}], history} |
+    {resistance_ohm, current_a, joule_w} | {capacitance_f, energy_j}, plus nodes, tets,
+    warnings. Halve char_length_mm to check convergence."""
+    params = {"bodies": bodies, "conditions": conditions, "materials": materials,
+              "physics": physics, "t_initial_c": t_initial_c, "n_steps": n_steps,
+              "element_order": element_order}
+    for key, v in (("duration_s", duration_s), ("char_length_mm", char_length_mm)):
+        if v is not None:
+            params[key] = v
+    return _call("body_conduction_submit", **params)
+
+
+@mcp.tool()
 def thermal_radiation_submit(
     t1_c: float | None = None,
     t2_c: float | None = None,
@@ -4386,29 +4373,23 @@ def thermal_radiation_submit(
     plate_thickness_m: float = 0.01,
     n_x: int = 80,
     k_plate: float = 400.0,
+    t_surround_c: float = 25.0,
 ) -> dict:
-    """Diffuse-gray radiation FEM via Elmer, asynchronous — the radiation sibling of
-    thermal_transient_submit. Requires ElmerSolver + the ViewFactors binary (apt
-    `elmerfem-csc` / conda); when absent this returns {ok:false, reason, install}
-    rather than raising. Two modes:
+    """Radiation between two parallel plates across a gap (Elmer FEM), asynchronous. For parts
+    radiating to a room use `body_conduction_submit` with emissivity.
 
-    - **Build the two-plate enclosure case** (no case prep): pass `t1_c`, `t2_c` (°C)
-      and the two surface emissivities `emissivity_1`/`emissivity_2` (default 0.8). The
-      handler writes a 2-D pair of parallel plates radiating across an unmeshed vacuum
-      gap, runs ViewFactors then ElmerSolver, and extracts the net radiative exchange —
-      directly gated against the exact two infinite parallel plates oracle
-      q = σ(T₁⁴−T₂⁴)/(1/ε₁+1/ε₂−1) (`oracle_ratio` ≈ 1). Mesh/geometry knobs: `width_m`,
-      `gap_m`, `plate_thickness_m`, `n_x`, `k_plate`.
-    - **Run a prepared `case_dir`** containing its `.sif` + mesh (ViewFactors is run
-      first when no factor file is present).
+    Pass `t1_c`, `t2_c`, `emissivity_1`, `emissivity_2`, `width_m` and `gap_m`: two long strips,
+    open at the sides to a black room at `t_surround_c`. Or a `case_dir` with its own `.sif` +
+    mesh, run as it is (ViewFactors first when no factor file is there).
 
-    Returns the degradation dict, or {job_id, status, cache_hit}; poll job_result for
-    {ok, returncode, solver, case_dir, stdout_tail} plus, for the plate case,
-    {flux_w_m2, q_net_w, two_plate_flux_w_m2, oracle_ratio, t1_c, t2_c, emissivity_1,
-    emissivity_2} (or {scalars_final} for a prepared case)."""
+    Returns {job_id, status, cache_hit}, or {ok:false, reason, install} without Elmer; poll
+    job_result for {flux_w_m2 (net, reaching plate 2), flux_out_1_w_m2 (leaving plate 1),
+    q_net_w, view_factor, two_plate_flux_w_m2 (infinite plates), oracle_ratio (against the
+    crossed-strings network, near 1)}, or {scalars_final} for a case_dir."""
     params = {"emissivity_1": emissivity_1, "emissivity_2": emissivity_2, "sif": sif,
               "width_m": width_m, "gap_m": gap_m,
-              "plate_thickness_m": plate_thickness_m, "n_x": n_x, "k_plate": k_plate}
+              "plate_thickness_m": plate_thickness_m, "n_x": n_x, "k_plate": k_plate,
+              "t_surround_c": t_surround_c}
     for key, v in (("t1_c", t1_c), ("t2_c", t2_c), ("case_dir", case_dir)):
         if v is not None:
             params[key] = v
@@ -4424,16 +4405,13 @@ def thermal_composite_wall(
     h_out: float | None = None,
     area_m2: float = 1.0,
 ) -> dict:
-    """Exact series thermal-resistance network of a plane composite wall (NO solver)
-    — the classic overall-U calculation and the conjugate-heat-transfer family's
-    closed-form oracle. `layers` is the in→out list of solid layers, each
-    {thickness_mm, k | material} (k in W/m·K, or a Materials-DB name); `h_in`/`h_out`
-    are optional convection film coefficients (W/m²K). Per unit area
-    R = 1/h_in + Σ tᵢ/kᵢ + 1/h_out, U = 1/R, q = U·(t_in − t_out), and every
-    surface/interface temperature follows exactly.
+    """Series thermal resistance of a plane composite wall, exact (NO solver). `layers` runs
+    in→out, each {thickness_mm, k | material} (W/m·K, or a Materials-DB name) or a contact or
+    TIM known by its resistance, {r_m2k_w}; `h_in`/`h_out` are optional film coefficients
+    (W/m²K).
 
-    Returns {u_w_m2k, r_total_m2k_w, q_w_m2, q_w, layer_resistances_m2k_w,
-    interface_temps_c (inner surface → outer surface), t_in_c, t_out_c, area_m2}."""
+    Returns {u_w_m2k, r_total_m2k_w, q_w_m2, q_w, layer_resistances_m2k_w, interface_temps_c
+    (inner surface → outer), t_in_c, t_out_c, area_m2}."""
     params = {"layers": layers, "t_in_c": t_in_c, "t_out_c": t_out_c,
               "area_m2": area_m2}
     for k, v in (("h_in", h_in), ("h_out", h_out)):
@@ -4634,18 +4612,17 @@ def em_skin_depth(
     frequency_hz: float,
     conductivity_s_m: float | None = None,
     conductor: str | None = None,
-    mu_r: float = 1.0,
+    mu_r: float | None = None,
 ) -> dict:
-    """Exact AC skin depth (NO solver) — δ = √(2/(ω·μ₀·μ_r·σ)) plus the per-square
-    surface resistance R_s = 1/(σ·δ); fields/current decay e^(−x/δ) into the
-    conductor (~95% of induction heating deposits within 1.5·δ). σ from an explicit
-    `conductivity_s_m` or a `conductor` name (copper, aluminum, silver, gold, brass,
-    steel-mild, stainless-304).
+    """AC skin depth δ = √(2/(ω·μ₀·μ_r·σ)) and surface resistance R_s = 1/(σ·δ), exact (NO
+    solver). Give `conductivity_s_m`, or a `conductor` (copper, aluminum, silver, gold, brass,
+    steel-mild, stainless-304), whose μ_r is used too unless `mu_r` is given.
 
-    Returns {skin_depth_m, skin_depth_mm, surface_resistance_ohm,
-    angular_frequency_rad_s, conductivity_s_m, mu_r}."""
-    params = {"frequency_hz": frequency_hz, "mu_r": mu_r}
-    for k, v in (("conductivity_s_m", conductivity_s_m), ("conductor", conductor)):
+    Returns {skin_depth_m, skin_depth_mm, surface_resistance_ohm, angular_frequency_rad_s,
+    conductivity_s_m, mu_r}, plus warnings for a ferromagnetic conductor."""
+    params = {"frequency_hz": frequency_hz}
+    for k, v in (("conductivity_s_m", conductivity_s_m), ("conductor", conductor),
+                 ("mu_r", mu_r)):
         if v is not None:
             params[k] = v
     return _call("em_skin_depth", **params)
@@ -4659,13 +4636,11 @@ def em_dc_resistance(
     conductor: str | None = None,
     voltage_v: float | None = None,
 ) -> dict:
-    """Exact DC resistance of a uniform conductor (NO solver) — R = L/(σ·A), the
-    closed-form anchor the Elmer em_conduction_submit gate reproduces to machine
-    precision. With `voltage_v` the Ohm/Joule pair is included (I = V/R, P = V·I).
-    σ from `conductivity_s_m` or a `conductor` name.
+    """DC resistance of a uniform conductor, R = L/(σ·A), exact (NO solver), with I and P when
+    `voltage_v` is given. σ from `conductivity_s_m` or a `conductor` name. For holes, notches
+    or bends use `body_conduction_submit` (physics='current').
 
-    Returns {resistance_ohm, conductivity_s_m, length_m, area_m2, current_a?,
-    joule_w?}."""
+    Returns {resistance_ohm, conductivity_s_m, length_m, area_m2, current_a?, joule_w?}."""
     params = {"length_mm": length_mm, "area_mm2": area_mm2}
     for k, v in (("conductivity_s_m", conductivity_s_m), ("conductor", conductor),
                  ("voltage_v", voltage_v)):
@@ -4681,45 +4656,22 @@ def em_field(
     distance_mm: float | None = None,
     turns_per_m: float | None = None,
     mu_r: float = 1.0,
+    length_mm: float | None = None,
+    radius_mm: float | None = None,
 ) -> dict:
-    """Exact magnetostatic field of the two canonical sources (NO solver):
-    `kind='wire'` is the long straight wire B = μ₀·I/(2π·r) at `distance_mm`
-    (Ampère's law); `kind='solenoid'` is the long-solenoid interior
-    B = μ₀·μ_r·n·I with `turns_per_m`.
+    """Magnetostatic field of two simple sources (NO solver): `kind='wire'`, a long straight
+    wire at `distance_mm`; `kind='solenoid'`, the centre of a coil with `turns_per_m`, its
+    `length_mm` and `radius_mm` (without them an infinitely long coil). `mu_r` > 1 fills the
+    bore with a linear core, an estimate when the rod is short; refused above 1.6 T, where
+    iron saturates.
 
-    Returns {b_t, b_mt, …} (the field in tesla and millitesla)."""
+    Returns {b_t, b_mt, …}."""
     params = {"kind": kind, "current_a": current_a, "mu_r": mu_r}
-    for k, v in (("distance_mm", distance_mm), ("turns_per_m", turns_per_m)):
+    for k, v in (("distance_mm", distance_mm), ("turns_per_m", turns_per_m),
+                 ("length_mm", length_mm), ("radius_mm", radius_mm)):
         if v is not None:
             params[k] = v
     return _call("em_field", **params)
-
-
-@mcp.tool()
-def em_conduction_submit(
-    voltage_v: float = 0.001,
-    length_m: float = 0.1,
-    width_m: float = 0.02,
-    conductivity_s_m: float | None = None,
-    conductor: str = "copper",
-    nx: int = 40,
-    ny: int = 8,
-) -> dict:
-    """DC current conduction via Elmer's StatCurrentSolver (P3 M6 frontier),
-    asynchronous. Requires ElmerSolver; when absent this returns {ok:false, reason,
-    install} rather than raising. Builds a rectangular strip with `voltage_v`
-    across its ends and reads the electrode current, total Joule heating and
-    Elmer's effective resistance — all machine-exact against R = L/(σ·A)
-    (`resistance_ratio` = 1.000000 live).
-
-    Returns the degradation dict or {job_id, status, cache_hit}; poll job_result
-    for {ok, current_a, joule_w, effective_resistance_ohm, resistance_exact_ohm,
-    current_exact_a, resistance_ratio, case_dir}."""
-    params = {"voltage_v": voltage_v, "length_m": length_m, "width_m": width_m,
-              "conductor": conductor, "nx": nx, "ny": ny}
-    if conductivity_s_m is not None:
-        params["conductivity_s_m"] = conductivity_s_m
-    return _call("em_conduction_submit", **params)
 
 
 @mcp.tool()
@@ -4727,27 +4679,24 @@ def em_induction_submit(
     frequency_hz: float = 50.0,
     conductivity_s_m: float | None = None,
     conductor: str = "copper",
-    mu_r: float = 1.0,
+    mu_r: float | None = None,
     depths: float = 5.3,
     nx: int = 100,
     ny: int = 2,
 ) -> dict:
-    """AC skin effect / induction via Elmer's harmonic 2-D magnetodynamics (P3 M6
-    frontier), asynchronous. Requires ElmerSolver; when absent this returns
-    {ok:false, reason, install} rather than raising. Builds a conductor slab
-    `depths` skin depths deep driven by the surface vector potential at
-    `frequency_hz`, solves the complex field, and fits the e-folding length of
-    BOTH the magnitude and the phase of A(x) — each must equal the exact
-    δ = √(2/(ω·μ₀·μ_r·σ)) (live: decay_ratio 0.999, phase_ratio 1.000). The Joule
-    deposition profile |J|² ∝ e^(−2x/δ) is the induction-heating answer.
+    """AC skin effect in a conductor slab, Elmer's harmonic magnetodynamics, asynchronous: solves
+    a slab `depths` skin depths deep at `frequency_hz` and fits how fast the field decays, in
+    magnitude and phase, against the exact δ. A named `conductor` brings its own μ_r unless
+    `mu_r` is given. For δ alone use `em_skin_depth`.
 
-    Returns the degradation dict or {job_id, status, cache_hit}; poll job_result
-    for {ok, skin_depth_exact_m, decay_length_m, phase_length_m, decay_ratio,
-    phase_ratio, case_dir}."""
-    params = {"frequency_hz": frequency_hz, "conductor": conductor, "mu_r": mu_r,
+    Returns {job_id, status, cache_hit}, or {ok:false, reason, install} without Elmer; poll
+    job_result for {ok, skin_depth_exact_m, mu_r, decay_length_m, phase_length_m, decay_ratio,
+    phase_ratio (both near 1), case_dir}."""
+    params = {"frequency_hz": frequency_hz, "conductor": conductor,
               "depths": depths, "nx": nx, "ny": ny}
-    if conductivity_s_m is not None:
-        params["conductivity_s_m"] = conductivity_s_m
+    for k, v in (("conductivity_s_m", conductivity_s_m), ("mu_r", mu_r)):
+        if v is not None:
+            params[k] = v
     return _call("em_induction_submit", **params)
 
 
@@ -4756,11 +4705,12 @@ def em_induction_heating_submit(
     frequency_hz: float = 1.0e4,
     conductivity_s_m: float | None = None,
     conductor: str = "copper",
-    mu_r: float = 1.0,
-    a_surface: float = 1.0e-3,
-    density_kg_m3: float = 8960.0,
-    cp_j_kgk: float = 385.0,
-    k_thermal: float = 400.0,
+    mu_r: float | None = None,
+    a_surface: float | None = None,
+    h_surface_a_m: float | None = None,
+    density_kg_m3: float | None = None,
+    cp_j_kgk: float | None = None,
+    k_thermal: float | None = None,
     heat_duration_s: float = 0.01,
     n_steps: int = 20,
     depths: float = 5.3,
@@ -4769,36 +4719,29 @@ def em_induction_heating_submit(
     case_dir: str | None = None,
     sif: str = "case.sif",
 ) -> dict:
-    """Coupled induction heating via Elmer (SIMULATION_NEXT B5), asynchronous —
-    completes `em_induction_submit` into a THERMAL answer: the harmonic
-    MagnetoDynamics solve runs once, MagnetoDynamicsCalcFields turns it into the
-    time-averaged Joule loss field, and a transient adiabatic HeatSolver
-    integrates it for `heat_duration_s`. Requires ElmerSolver; when absent this
-    returns {ok:false, reason, install} rather than raising.
+    """Induction heating of a thick conductor's surface (Elmer, coupled), asynchronous: the eddy
+    currents at `frequency_hz` heat a slab `depths` skin depths deep for `heat_duration_s`,
+    with no heat lost. The drive is `h_surface_a_m`, the peak field at the surface (for a
+    close coil, peak ampere-turns per metre), or `a_surface` (Wb/m, default 1e-3). σ, μ_r,
+    density, cp and k come from `conductor` unless given. Or run a prepared `case_dir`.
 
-    Two gates: joule_power_ratio — the solved eddy-current power vs the exact
-    deep-slab dissipation P″ = R_s·|H₀|²/2 = ω²σA₀²δ/4 (from the shipped
-    `em_skin_depth` chain; live 1.0003) — and energy_balance_ratio — the mean
-    temperature rise vs P·t/(m·cₚ) (live 1.005). Conductor σ from a name or
-    explicit `conductivity_s_m`; thermal ρ/cₚ/k explicit. Also accepts a prepared
-    `case_dir`.
-
-    Returns the degradation dict or {job_id, status, cache_hit}; poll job_result
-    for {ok, eddy_power_w_m, p_total_exact_w_m, joule_power_ratio (≈1),
-    t_mean_final_k, dt_mean_exact_k, energy_balance_ratio (≈1), skin_depth_m,
-    case_dir}."""
+    Returns {job_id, status, cache_hit}, or {ok:false, reason, install} without Elmer; poll
+    job_result for {ok, t_mean_final_k and t_surface_final_k (rises above the start),
+    eddy_power_w_m, joule_power_ratio and energy_balance_ratio (against closed forms, near 1),
+    skin_depth_m, properties, case_dir}."""
     params = {}
     if case_dir is not None:
         params.update({"case_dir": case_dir, "sif": sif})
     else:
         params.update({"frequency_hz": frequency_hz, "conductor": conductor,
-                       "mu_r": mu_r, "a_surface": a_surface,
-                       "density_kg_m3": density_kg_m3, "cp_j_kgk": cp_j_kgk,
-                       "k_thermal": k_thermal,
                        "heat_duration_s": heat_duration_s, "n_steps": n_steps,
                        "depths": depths, "nx": nx, "ny": ny})
-        if conductivity_s_m is not None:
-            params["conductivity_s_m"] = conductivity_s_m
+        for k, v in (("conductivity_s_m", conductivity_s_m), ("mu_r", mu_r),
+                     ("a_surface", a_surface), ("h_surface_a_m", h_surface_a_m),
+                     ("density_kg_m3", density_kg_m3), ("cp_j_kgk", cp_j_kgk),
+                     ("k_thermal", k_thermal)):
+            if v is not None:
+                params[k] = v
     return _call("em_induction_heating_submit", **params)
 
 

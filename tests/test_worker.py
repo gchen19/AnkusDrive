@@ -1453,6 +1453,8 @@ def test_fem_thermal_steady_state():
             refs=[{"handle": box_h, "tag": hot_face["tag"]}],
             temperature=100.0, name="HotT",
         )
+        w.call("fem_add_constraint", analysis=analysis_h, kind="initial_temperature",
+               refs=[], temperature=20.0)      # without it ccx refused, and this test skipped
 
     with Worker() as w:
         h = _build_cantilever_fem(

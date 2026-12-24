@@ -140,12 +140,13 @@ def test_radiation_write_case_and_parse_flux():
         assert os.path.isfile(os.path.join(d, "case.sif"))
         assert os.path.isfile(os.path.join(d, "rad", "mesh.header"))
         assert abs(meta["area_1_m2"] - 2.0) < 1e-12       # width 2 x depth 1
-        # parse: col 1 of the last row is the net flux (W); /area -> W/m^2
+        # parse: col 1 of the last row leaves plate 1, col 2 is minus what reaches plate 2 (W)
         with open(os.path.join(d, meta["scalars"]), "w", encoding="utf-8") as f:
-            f.write("  100.0 1 1\n  25510.0 1 1\n")        # net 25510 W over 2 m^2
+            f.write("  100.0 1 1\n  26000.0 -25510.0 1\n")  # net 25510 W over 2 m^2
         got = elmer.parse_radiation_flux(d, meta["scalars"], meta["area_1_m2"])
         assert abs(got["q_net_w"] - 25510.0) < 1e-9
         assert abs(got["flux_w_m2"] - 12755.0) < 1e-9
+        assert abs(got["flux_out_1_w_m2"] - 13000.0) < 1e-9
     with tempfile.TemporaryDirectory() as d:
         assert elmer.parse_radiation_flux(d) is None       # absent -> None, no raise
 
@@ -255,6 +256,21 @@ def test_radiation_matches_two_plate_oracle():
         ratio = got["flux_w_m2"] / orc["two_plate_flux_w_m2"]
         assert 0.98 <= ratio <= 1.02, (t1, t2, e1, e2, got["flux_w_m2"],
                                        orc["two_plate_flux_w_m2"], ratio)
+
+
+def test_radiation_falls_with_the_gap():
+    """100 mm strips at 400 and 25 C in a 25 C room: the exchange follows the crossed-strings
+    view factor sqrt(1 + (H/W)^2) - H/W. It used to be the infinite-plate value at any gap."""
+    if skip_heavy("Elmer thermal/radiation"):
+        return
+    if not solvers.is_available("elmer") or not _viewfactors_present():
+        print("    SKIP — ElmerSolver or ViewFactors not installed")
+        return
+    # by hand: near-black strips, so q = F * sigma * (T1^4 - T2^4), F = 0.4142 and 0.1623
+    black = 5.670374419e-8 * (673.15 ** 4 - 298.15 ** 4)
+    for gap, f in ((0.1, 0.414214), (0.3, 0.162278)):
+        got, _a = _run_radiation(400, 25, 0.999, 0.999, width_m=0.1, gap_m=gap)
+        assert abs(got["flux_w_m2"] / (f * black) - 1.0) < 0.02, (gap, got, f * black)
 
 
 def test_radiation_emissivity_lowers_flux():

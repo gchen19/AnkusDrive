@@ -43,10 +43,11 @@ from __future__ import annotations
 
 import math
 import os
+import re
 
 from .openfoam import _header, steady_laminar_common_files
 
-# SaveScalars column order fixed by body_transient_sif: operator 1 = max, 2 = min.
+# SaveScalars column order fixed by body_field_sif: operator 1 = max, 2 = min.
 _COL_MAX = 0
 _COL_MIN = 1
 
@@ -61,6 +62,338 @@ def elmergrid_cmd(unv_filename: str, mesh_name: str) -> list:
     if not unv_filename or not mesh_name:
         raise ValueError("unv_filename and mesh_name are required")
     return ["ElmerGrid", "8", "2", unv_filename, "-out", mesh_name, "-autoclean"]
+
+
+_STEFAN_BOLTZMANN = 5.670374419e-8
+_EPS0 = 8.8541878128e-12
+# what each field solve needs from a material, and what may drive it from a face
+_PHYSICS = {
+    "thermal": {"solver": ("Heat Equation", "HeatSolve", "HeatSolver"), "variable": "Temperature",
+                "drives": ("temperature_c", "h", "emissivity", "flux_w", "flux_w_m2", "power_w")},
+    "current": {"solver": ("Static Current Conduction", "StatCurrentSolve", "StatCurrentSolver"),
+                "variable": "Potential", "drives": ("voltage_v", "current_a")},
+    "electrostatic": {"solver": ("Electrostatics", "StatElecSolve", "StatElecSolver"),
+                      "variable": "Potential", "drives": ("voltage_v",)},
+}
+_CONDITION_KEYS = {"faces", "solids", "t_ambient_c", "schedule"}
+
+
+def check_conditions(physics: str, conditions: list, *, steady: bool = True) -> None:
+    """Refuse conditions the solve would ignore or could not answer: an unknown key, a
+    missing partner (h without t_ambient_c), a body nothing holds. Raises ValueError."""
+    if physics not in _PHYSICS:
+        raise ValueError(f"physics must be one of {sorted(_PHYSICS)}, got {physics!r}")
+    drives = _PHYSICS[physics]["drives"]
+    if not conditions:
+        raise ValueError(f"conditions is empty; give a list of {{faces, one of {list(drives)}}}")
+    for n, c in enumerate(conditions, 1):
+        unknown = set(c) - _CONDITION_KEYS - set(drives)
+        if unknown:
+            raise ValueError(f"condition {n}: unknown {sorted(unknown)}; a {physics} condition "
+                             f"takes faces and {list(drives)}")
+        for k in ("t_ambient_c", *drives):
+            if c.get(k) is not None and (isinstance(c[k], bool) or not isinstance(c[k], (int, float))):
+                raise ValueError(f"condition {n}: {k} must be a number, got {c[k]!r}")
+        given = [k for k in drives if c.get(k) is not None]
+        if not given:
+            raise ValueError(f"condition {n} drives nothing; give one of {list(drives)}")
+        if ("power_w" in given) == (c.get("faces") is not None):
+            raise ValueError(f"condition {n}: power_w is generated inside `solids` (default all), "
+                             "every other condition acts on `faces`")
+        fixed = {"temperature_c", "voltage_v", "power_w", "current_a"} & set(given)
+        if fixed and len(given) > 1:
+            raise ValueError(f"condition {n}: {sorted(fixed)[0]} cannot be combined with "
+                             f"{[k for k in given if k not in fixed] or given}")
+        if {"flux_w", "flux_w_m2"} <= set(given):
+            raise ValueError(f"condition {n}: give flux_w or flux_w_m2, not both")
+        if ({"h", "emissivity"} & set(given)) and c.get("t_ambient_c") is None:
+            raise ValueError(f"condition {n}: h and emissivity need t_ambient_c")
+        if c.get("t_ambient_c") is not None and not {"h", "emissivity"} & set(given):
+            raise ValueError(f"condition {n}: t_ambient_c does nothing without h or emissivity")
+        if c.get("solids") is not None and "power_w" not in given:
+            raise ValueError(f"condition {n}: solids goes with power_w only")
+        if c.get("h") is not None and not c["h"] > 0:
+            raise ValueError(f"condition {n}: h must be > 0")
+        if c.get("emissivity") is not None and not 0 < c["emissivity"] <= 1:
+            raise ValueError(f"condition {n}: emissivity must be in (0, 1]")
+        for k in ("temperature_c", "t_ambient_c"):
+            if c.get(k) is not None and not c[k] > -273.15:
+                raise ValueError(f"condition {n}: {k} is below absolute zero")
+        if c.get("schedule") and (steady or fixed & {"temperature_c"}
+                                  or not {"flux_w", "flux_w_m2", "power_w"} & set(given)):
+            raise ValueError(f"condition {n}: schedule scales a flux or power over time, so it "
+                             "needs duration_s and flux_w, flux_w_m2 or power_w")
+    if physics == "thermal":
+        if steady and not any(c.get(k) is not None for c in conditions
+                              for k in ("temperature_c", "h", "emissivity")):
+            raise ValueError("a steady solve needs somewhere for the heat to go: a condition with "
+                             "h, emissivity or temperature_c")
+        return
+    volts = {float(c["voltage_v"]) for c in conditions if c.get("voltage_v") is not None}
+    drive = [c for c in conditions if c.get("current_a") is not None]
+    if not volts or (len(volts) == 1 and not drive):
+        raise ValueError("give two different voltages" + (
+            ", or one voltage and a current_a" if physics == "current" else ""))
+
+
+def _schedule_integral(pts: list, t: float) -> float:
+    """Integral from 0 to ``t`` of the piecewise-linear table, held constant outside it."""
+    pts = [(min(pts[0][0], 0.0), pts[0][1])] + pts + [(max(pts[-1][0], t), pts[-1][1])]
+    total = 0.0
+    for (t0, f0), (t1, f1) in zip(pts, pts[1:]):
+        lo, hi = max(t0, 0.0), min(t1, t)
+        if hi > lo:
+            slope = (f1 - f0) / (t1 - t0)
+            total += (hi - lo) * (f0 + slope * ((lo + hi) / 2.0 - t0))
+    return total
+
+
+def _scaled(value: float, schedule, dt: float | None, n_steps: int) -> str:
+    """A deck value, constant or multiplied by a [[t_s, factor], ...] table.
+
+    Each step gets the table's mean over the half steps either side of it: a second-order
+    scheme given a bare on/off step is out by half a step of heat, given the mean it is not."""
+    if not schedule:
+        return f"{value:.10g}"
+    pts = [(float(t), float(f)) for t, f in schedule]
+    if any(b[0] < a[0] for a, b in zip(pts, pts[1:])):
+        raise ValueError("schedule times must not decrease")
+    rows = [f"    0 {value * pts[0][1]:.10g}"]
+    for n in range(1, n_steps + 1):
+        a, b = (n - 0.5) * dt, (n + 0.5) * dt
+        mean = (_schedule_integral(pts, b) - _schedule_integral(pts, a)) / dt
+        rows.append(f"    {n * dt:.12g} {value * mean:.10g}")
+    return "Variable Time\n  Real\n" + "\n".join(rows) + "\n  End"
+
+
+def body_field_sif(
+    physics: str,
+    *,
+    materials: list,
+    conditions: list,
+    dt: float | None = None,
+    n_steps: int = 1,
+    t_initial_c: float = 25.0,
+    mesh_name: str = "bodymesh",
+    scalars: str = "scalars.dat",
+    coordinate_scaling: float = 0.001,
+) -> str:
+    """The ``.sif`` deck of a conduction-type solve on a bridged 3-D body mesh.
+
+    ``materials`` has one {k, rho, cp | sigma | eps_r} per mesh body. A condition carries the
+    boundary ``tags`` it acts on with their ``area_m2`` (or, for power_w, ``solids`` with their
+    ``volume_m3``) and what it applies; faces in no condition are insulated. ``dt`` makes a
+    thermal solve transient. Radiation is solved in kelvin, everything else in °C:
+    :func:`deck_offset_k` says which. SaveScalars writes max then min of the field first."""
+    spec = _PHYSICS[physics]
+    equation, library, routine = spec["solver"]
+    var = spec["variable"]
+    thermal = physics == "thermal"
+    off = deck_offset_k(conditions)
+    power = {}
+    for c in conditions:
+        if c.get("power_w") is not None:
+            for s in c["solids"]:
+                power.setdefault(s, []).append(c)
+
+    out = [f"""Header
+  Mesh DB "." "{mesh_name}"
+End
+Constants
+  Stefan Boltzmann = {_STEFAN_BOLTZMANN:.10g}
+  Permittivity Of Vacuum = {_EPS0:.10g}
+End
+Simulation
+  Coordinate System = Cartesian 3D
+  Coordinate Scaling = {coordinate_scaling:.10g}"""]
+    if dt:
+        out.append(f"""  Simulation Type = Transient
+  Timestepping Method = BDF
+  BDF Order = 2
+  Timestep Sizes = {dt:.10g}
+  Timestep Intervals = {int(n_steps)}""")
+    else:
+        out.append("  Simulation Type = Steady State")
+    out.append("  Steady State Max Iterations = 1\n  Output Intervals = 0\nEnd")
+
+    for i, m in enumerate(materials, 1):
+        out.append(f"Body {i}\n  Equation = 1\n  Material = {i}"
+                   + ("\n  Initial Condition = 1" if thermal else "")
+                   + (f"\n  Body Force = {i}" if i in power else "") + "\nEnd")
+        lines = [f"Material {i}"]
+        if thermal:
+            lines += [f"  Density = {m.get('rho') or 1.0:.10g}",
+                      f"  Heat Conductivity = {m['k']:.10g}",
+                      f"  Heat Capacity = {m.get('cp') or 1.0:.10g}"]
+        elif physics == "current":
+            lines.append(f"  Electric Conductivity = {m['sigma']:.10g}")
+        else:
+            lines.append(f"  Relative Permittivity = {m['eps_r']:.10g}")
+        out.append("\n".join(lines) + "\nEnd")
+        if i in power:
+            if len(power[i]) > 1:
+                raise ValueError(f"solid {i} has two power_w conditions; give their sum")
+            c = power[i][0]                      # Elmer's Heat Source is W/kg
+            q = c["power_w"] / c["volume_m3"] / (m.get("rho") or 1.0)
+            out.append(f"Body Force {i}\n  Heat Source = {_scaled(q, c.get('schedule'), dt, n_steps)}\nEnd")
+    if thermal:
+        out.append(f"Initial Condition 1\n  Temperature = {t_initial_c + off:.10g}\nEnd")
+
+    nonlinear = ("""  Nonlinear System Max Iterations = 50
+  Nonlinear System Convergence Tolerance = 1.0e-7
+  Nonlinear System Newton After Iterations = 3""" if off
+                 else "  Nonlinear System Max Iterations = 1")
+    extra = {"thermal": nonlinear, "current": "  Calculate Joule Heating = True",
+             "electrostatic": "  Calculate Electric Energy = True"}[physics]
+    faces = [c for c in conditions if c.get("power_w") is None]
+    means = f"\n  Variable 5 = {var}\n  Operator 5 = boundary int mean" if faces else ""
+    maxima = "".join(f"""
+  Variable {n + 5} = {var}
+  Operator {n + 5} = boundary max
+  Mask Name {n + 5} = condition{n}""" for n in range(1, len(faces) + 1)) if thermal else ""
+    out.append(f"""Solver 1
+  Equation = {equation}
+  Procedure = "{library}" "{routine}"
+  Variable = {var}
+  Linear System Solver = Iterative
+  Linear System Iterative Method = BiCGStab
+  Linear System Preconditioning = ILU0
+  Linear System Max Iterations = 5000
+  Linear System Convergence Tolerance = {1.0e-8 if thermal else 1.0e-10:.1e}
+{extra}
+  Steady State Convergence Tolerance = 1.0e-8
+End
+Solver 2
+  Equation = SaveScalars
+  Procedure = "SaveData" "SaveScalars"
+  Filename = "{scalars}"
+  Variable 1 = {var}
+  Operator 1 = max
+  Variable 2 = {var}
+  Operator 2 = min
+  Variable 3 = {var}
+  Operator 3 = int mean
+  Variable 4 = Time{means}{maxima}
+End
+Equation 1
+  Active Solvers(2) = 1 2
+End""")
+
+    for n, c in enumerate(faces, 1):
+        tags = [int(t) for t in c.get("tags") or []]
+        if not tags or min(tags) < 1:
+            raise ValueError("a condition needs 1-based face tags (non-empty)")
+        bc = [f"Boundary Condition {n}",
+              f"  Target Boundaries({len(tags)}) = {' '.join(map(str, tags))}",
+              "  Save Scalars = Logical True", f"  condition{n} = Logical True"]
+        if c.get("temperature_c") is not None:
+            bc.append(f"  Temperature = {c['temperature_c'] + off:.10g}")
+        if c.get("voltage_v") is not None:
+            bc.append(f"  Potential = {c['voltage_v']:.10g}")
+        if c.get("current_a") is not None:
+            bc.append(f"  Current Density = {c['current_a'] / c['area_m2']:.10g}")
+        if c.get("h") is not None:
+            bc.append(f"  Heat Transfer Coefficient = {c['h']:.10g}")
+        if c.get("emissivity") is not None:
+            bc += ["  Radiation = Idealized", f"  Emissivity = {c['emissivity']:.10g}"]
+        if c.get("t_ambient_c") is not None:
+            bc.append(f"  External Temperature = {c['t_ambient_c'] + off:.10g}")
+        flux = c.get("flux_w_m2")
+        if c.get("flux_w") is not None:
+            flux = c["flux_w"] / c["area_m2"]
+        if flux is not None:
+            bc.append(f"  Heat Flux = {_scaled(flux, c.get('schedule'), dt, n_steps)}")
+        out.append("\n".join(bc) + "\nEnd")
+    return "\n".join(out) + "\n"
+
+
+def deck_offset_k(conditions: list) -> float:
+    """What the deck adds to °C: 273.15 when a face radiates (T⁴ needs kelvin), else 0."""
+    return 273.15 if any(c.get("emissivity") is not None for c in conditions) else 0.0
+
+
+def parse_field_scalars(case_dir: str, physics: str, conditions: list,
+                        scalars: str = "scalars.dat") -> dict | None:
+    """Reduce the SaveScalars output of :func:`body_field_sif` to answers.
+
+    thermal: t_max_c/t_min_c/t_mean_c at the end, each face condition's mean and max, and the
+    history of a transient. current / electrostatic: resistance and joule power, or energy and
+    capacitance, from the dissipated or stored energy, which converges twice as fast as a flux
+    integrated over an electrode. None when the solver wrote nothing readable."""
+    path = os.path.join(case_dir, scalars)
+    if not (os.path.isfile(path) and os.path.isfile(path + ".names")):
+        return None
+    cols = {}
+    for line in open(path + ".names", encoding="utf-8"):
+        idx, _, name = line.strip().partition(":")
+        if idx.isdigit():
+            cols[name.strip().lower()] = int(idx) - 1
+    try:
+        rows = [[float(v) for v in r.split()] for r in open(path, encoding="utf-8") if r.strip()]
+    except ValueError:
+        return None
+    if not rows or not cols:
+        return None
+    last = rows[-1]
+
+    def find(pattern):
+        return next((last[i] for n, i in cols.items() if re.search(pattern, n) and i < len(last)), None)
+
+    faces = [c for c in conditions if c.get("power_w") is None]
+    if physics == "thermal":
+        off = deck_offset_k(conditions)
+        out = {"t_max_c": last[_COL_MAX] - off, "t_min_c": last[_COL_MIN] - off,
+               "t_mean_c": last[2] - off, "n_steps_written": len(rows)}
+        out["conditions"] = []
+        numbers = [i for i, c in enumerate(conditions, 1) if c.get("power_w") is None]
+        for n, c in enumerate(faces, 1):
+            mean = find(rf"^boundary int mean:.* over bc {n}$")
+            peak = find(rf"^boundary max:.* over bc condition{n}$")
+            out["conditions"].append({
+                "condition": numbers[n - 1],
+                "area_mm2": round(c["area_m2"] * 1e6, 4),
+                "t_mean_c": None if mean is None else mean - off,
+                "t_max_c": None if peak is None else peak - off})
+        t = next((i for n, i in cols.items() if "time" in n), None)
+        if len(rows) > 1 and t is not None:
+            keep = rows[::max(1, len(rows) // 50)]
+            keep += [] if keep[-1] is last else [last]
+            out["history"] = [{"t_s": float(f"{r[t]:.6g}"), "t_max_c": round(r[_COL_MAX] - off, 4),
+                               "t_min_c": round(r[_COL_MIN] - off, 4)} for r in keep]
+        return out
+
+    volts = sorted({float(c["voltage_v"]) for c in faces if c.get("voltage_v") is not None})
+    if physics == "electrostatic":
+        energy = find("res: electric energy")
+        out = {"energy_j": energy}
+        if energy is not None and len(volts) == 2:
+            out["capacitance_f"] = 2.0 * energy / (volts[1] - volts[0]) ** 2
+        return out
+    joule = find("res: total joule heating")
+    out = {"joule_w": joule, "v_max": last[_COL_MAX], "v_min": last[_COL_MIN]}
+    amps = [float(c["current_a"]) for c in faces if c.get("current_a") is not None]
+    if joule and len(volts) == 2 and not amps:
+        out["resistance_ohm"] = (volts[1] - volts[0]) ** 2 / joule
+        out["current_a"] = joule / (volts[1] - volts[0])
+    elif joule and len(volts) == 1 and len(amps) == 1:
+        out["resistance_ohm"] = joule / amps[0] ** 2
+        out["current_a"] = amps[0]
+    return out
+
+
+def temperature_overshoot(result: dict, conditions: list, t_initial_c: float) -> float:
+    """How far a transient left the range physics allows, as a share of that range.
+
+    Without a source no point can be hotter than the hottest of the initial, ambient and fixed
+    temperatures, nor colder than the coldest; a mesh too coarse for the time step breaks that."""
+    temps = [t_initial_c] + [c[k] for c in conditions for k in ("temperature_c", "t_ambient_c")
+                             if c.get(k) is not None]
+    lo, hi = min(temps), max(temps)
+    heat = [(c.get("flux_w") or c.get("flux_w_m2") or c.get("power_w") or 0.0) for c in conditions]
+    over = 0.0 if any(q > 0 for q in heat) else result["t_max_c"] - hi
+    under = 0.0 if any(q < 0 for q in heat) else lo - result["t_min_c"]
+    span = max(hi - lo, abs(result["t_max_c"] - result["t_min_c"]), 1e-9)
+    return max(over, under, 0.0) / span
 
 
 def body_transient_sif(
@@ -78,80 +411,16 @@ def body_transient_sif(
     scalars: str = "scalars.dat",
     coordinate_scaling: float = 0.001,
 ) -> str:
-    """The ``.sif`` deck for a transient conduction solve on a bridged 3-D body mesh.
-
-    Cartesian 3D with ``Coordinate Scaling`` (FreeCAD meshes in mm → 0.001), uniform
-    ``t_initial_c`` initial field, material (``k``, ``rho``, ``cp``), and a single
-    convective boundary (``h_conv``, ``t_ambient_c``) over ``convection_tags`` — the
-    FreeCAD **face indices** (1-based), since the UNV face groups become exactly those
-    boundary tags. Every untagged face is natural (adiabatic). BDF(2), ``n_steps``
-    steps of ``dt``; a SaveScalars solver writes max then min of Temperature to
-    ``scalars`` (parse with :func:`parse_minmax_scalars`). Returns the deck text."""
+    """:func:`body_field_sif` for one material cooled through ``convection_tags``."""
     if min(k, rho, cp, h_conv) <= 0:
         raise ValueError("k, rho, cp, h_conv must be > 0")
     if dt <= 0 or n_steps < 1:
         raise ValueError("dt must be > 0 and n_steps >= 1")
-    tags = [int(t) for t in (convection_tags or [])]
-    if not tags or any(t < 1 for t in tags):
-        raise ValueError("convection_tags must be 1-based face indices (non-empty)")
-    tag_txt = " ".join(str(t) for t in tags)
-    return f"""Header
-  Mesh DB "." "{mesh_name}"
-End
-Simulation
-  Coordinate System = Cartesian 3D
-  Coordinate Scaling = {coordinate_scaling:.10g}
-  Simulation Type = Transient
-  Timestepping Method = BDF
-  BDF Order = 2
-  Timestep Sizes = {dt:.10g}
-  Timestep Intervals = {int(n_steps)}
-  Steady State Max Iterations = 1
-  Output Intervals = 0
-End
-Body 1
-  Equation = 1
-  Material = 1
-  Initial Condition = 1
-End
-Initial Condition 1
-  Temperature = {t_initial_c:.10g}
-End
-Material 1
-  Density = {rho:.10g}
-  Heat Conductivity = {k:.10g}
-  Heat Capacity = {cp:.10g}
-End
-Solver 1
-  Equation = Heat Equation
-  Procedure = "HeatSolve" "HeatSolver"
-  Variable = Temperature
-  Linear System Solver = Iterative
-  Linear System Iterative Method = BiCGStab
-  Linear System Preconditioning = ILU0
-  Linear System Max Iterations = 500
-  Linear System Convergence Tolerance = 1.0e-10
-  Nonlinear System Max Iterations = 1
-  Steady State Convergence Tolerance = 1.0e-8
-End
-Solver 2
-  Equation = SaveScalars
-  Procedure = "SaveData" "SaveScalars"
-  Filename = "{scalars}"
-  Variable 1 = Temperature
-  Operator 1 = max
-  Variable 2 = Temperature
-  Operator 2 = min
-End
-Equation 1
-  Active Solvers(2) = 1 2
-End
-Boundary Condition 1
-  Target Boundaries({len(tags)}) = {tag_txt}
-  Heat Transfer Coefficient = {h_conv:.10g}
-  External Temperature = {t_ambient_c:.10g}
-End
-"""
+    return body_field_sif(
+        "thermal", materials=[{"k": k, "rho": rho, "cp": cp}],
+        conditions=[{"tags": convection_tags, "h": h_conv, "t_ambient_c": t_ambient_c}],
+        dt=dt, n_steps=n_steps, t_initial_c=t_initial_c, mesh_name=mesh_name, scalars=scalars,
+        coordinate_scaling=coordinate_scaling)
 
 
 def write_body_transient_case(
@@ -219,51 +488,18 @@ def mesh_boundary_count(case_dir: str, mesh_name: str) -> int:
         return 0
 
 
-def boundary_name_map(case_dir: str, mesh_name: str) -> dict:
-    """The boundary numbers ElmerGrid actually assigned to the UNV face groups,
-    parsed from ``<mesh_name>/mesh.names`` (``$ Face1 = 6`` lines under the
-    "names for boundaries" section).
+def mesh_name_map(case_dir: str, mesh_name: str) -> dict:
+    """{group name: number} ElmerGrid gave the UNV's face and solid groups, from mesh.names.
 
-    ElmerGrid v26 RENUMBERS the groups during UNV import (Face4 → boundary 1,
-    …), so a SIF that targets ``Face i`` as ``boundary i`` binds the convective
-    BC to arbitrary faces — the corner-cooled-cube failure found live on the
-    #205 Windows verification. Older ElmerGrids (the apt v9 the Linux lane uses)
-    preserve group order and write no mesh.names — then this returns {} and the
-    legacy tag-order contract stands. Keys are group names, values boundary
-    numbers."""
-    import re
+    ElmerGrid v26 renumbers the groups on import (Face4 becomes boundary 1), so a deck that
+    targets Face i as boundary i cools the wrong faces. Older ElmerGrids keep the order and
+    write no mesh.names; then this is {} and the order stands."""
     path = os.path.join(case_dir, mesh_name, "mesh.names")
     if not os.path.isfile(path):
         return {}
-    out = {}
-    in_boundaries = False
-    for line in open(path, encoding="utf-8", errors="replace"):
-        if "names for boundaries" in line:
-            in_boundaries = True
-            continue
-        if line.startswith("!"):
-            in_boundaries = False if "names for" in line else in_boundaries
-            continue
-        m = re.match(r"\$\s*(\w+)\s*=\s*(\d+)", line)
-        if m and in_boundaries:
-            out[m.group(1)] = int(m.group(2))
-    return out
-
-
-def retarget_convection_boundaries(case_dir: str, sif: str, tags: list) -> None:
-    """Rewrite the (single) convection BC's ``Target Boundaries`` list in the
-    already-written SIF with the boundary numbers ElmerGrid actually assigned
-    (see ``boundary_name_map``)."""
-    import re
-    path = os.path.join(case_dir, sif)
-    text = open(path, encoding="utf-8").read()
-    tag_txt = " ".join(str(t) for t in sorted(tags))
-    new = f"Target Boundaries({len(tags)}) = {tag_txt}"
-    text, n = re.subn(r"Target Boundaries\(\d+\)\s*=\s*[\d ]+", new, text)
-    if n != 1:
-        raise RuntimeError(f"expected exactly one Target Boundaries line, found {n}")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(text)
+    pairs = re.findall(r"^\$\s*(\w+)\s*=\s*(\d+)", open(path, encoding="utf-8", errors="replace").read(),
+                       re.M)
+    return {name: int(n) for name, n in pairs}
 
 
 def parse_minmax_scalars(case_dir: str, scalars: str = "scalars.dat") -> dict | None:

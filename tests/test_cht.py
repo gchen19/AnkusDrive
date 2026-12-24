@@ -64,6 +64,16 @@ def test_composite_wall_material_lookup_and_area():
     assert r["q_w_m2"] > 1e5, "aluminum wall must conduct strongly"
 
 
+def test_composite_wall_refuses_a_layer_it_would_half_use():
+    for layer in ({"thickness_mm": 3, "k": 10, "r_m2k_w": 2e-5}, {"thickness_mm": 3, "k": 10, "rth": 2e-5}):
+        try:
+            cht.composite_wall([layer], t_in_c=90, t_out_c=30)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {layer}")
+    assert cht.composite_wall([{"name": "TIM", "r_m2k_w": 2e-5}], t_in_c=90, t_out_c=30)["q_w_m2"] == 3e6
+
+
 def test_composite_wall_validation():
     for bad in (
         lambda: cht.composite_wall([], 20, 0),

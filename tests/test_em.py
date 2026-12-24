@@ -17,6 +17,7 @@ Run:  python3 tests/test_em.py
 """
 import math
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -28,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ankusdrive import solvers  # noqa: E402
 from ankusdrive.analysis import em  # noqa: E402
+from ankusdrive.analysis import meshbridge as mb  # noqa: E402
 from tests.heavy_solve import skip_heavy  # noqa: E402
 
 
@@ -90,6 +92,45 @@ def test_wire_and_solenoid_fields_are_exact():
     assert abs(em.solenoid_field(1000.0, 1.0, mu_r=2.0)["b_t"] - 2 * s["b_t"]) < 1e-15
 
 
+def test_short_and_cored_solenoids():
+    # 500 turns over 25 mm, r = 10 mm, 2 A. Reference: 500 loops summed on the axis,
+    # each mu0 I r^2 / (2 (r^2 + z^2)^1.5)
+    n, L, r, i = 500, 0.025, 0.010, 2.0
+    loops = sum(4e-7 * math.pi * i * r * r / 2 / (r * r + ((k + 0.5) / n * L - L / 2) ** 2) ** 1.5
+                for k in range(n))
+    b = em.solenoid_field(n / L, i, length_mm=25, radius_mm=10)["b_t"]
+    assert abs(b / loops - 1.0) < 1e-3, (b, loops)
+    # an open rod is limited by its own ends: a sphere (N = 1/3) can gain 3 at most
+    ball = em.solenoid_field(n / L, i, mu_r=1e6, length_mm=20, radius_mm=10)
+    assert abs(ball["core_gain"] - 3.0) < 1e-3, ball
+    for bad in (lambda: em.solenoid_field(n / L, i, mu_r=2000),           # 100 T of iron
+                lambda: em.solenoid_field(n / L, i, length_mm=25)):       # half a size
+        try:
+            bad()
+        except ValueError:
+            continue
+        raise AssertionError("expected ValueError")
+
+
+def test_named_conductor_brings_its_whole_card():
+    # mild steel at 10 kHz: delta = sqrt(2/(w mu0 mu_r sigma)) with the card's mu_r = 100
+    r = em.skin_depth(1e4, conductor="steel-mild")
+    want = math.sqrt(2 / (2 * math.pi * 1e4 * 4e-7 * math.pi * 100 * 6.99e6))
+    assert abs(r["skin_depth_m"] / want - 1.0) < 1e-9 and r["warnings"], r
+    assert em.skin_depth(1e4, conductor="steel-mild", mu_r=1)["mu_r"] == 1
+    # aluminium heats as aluminium: dT = w^2 sigma A0^2 delta t / (4 rho cp L), L = 5.3 delta
+    with tempfile.TemporaryDirectory() as d:
+        b = em.write_induction_heating_case(d, conductor="aluminum", heat_duration_s=0.01)
+        w = 2 * math.pi * 1e4
+        dt = w * w * 3.77e7 * 1e-6 / 4 * 0.01 / (2700 * 897 * 5.3)
+        assert abs(b["dt_mean_exact_k"] / dt - 1.0) < 1e-6, (b, dt)
+        # the same drive said as a surface field: H0 = A0 sqrt(2) / (mu0 delta)
+        h0 = 1e-3 * math.sqrt(2) / (4e-7 * math.pi * b["oracle"]["skin_depth_m"])
+        c = em.write_induction_heating_case(d, conductor="aluminum", heat_duration_s=0.01,
+                                            h_surface_a_m=h0)
+        assert abs(c["p_area_w_m2"] / b["p_area_w_m2"] - 1.0) < 1e-9
+
+
 def test_fit_decay_length_recovers_synthetic_delta():
     delta = 0.0093459
     pts = [(x, 1e-3 * complex(math.cos(-x / delta), math.sin(-x / delta))
@@ -143,10 +184,11 @@ def test_rect_mesh_has_true_boundary_parents():
 
 
 def test_dc_and_skin_sif_structure():
-    dc = em.dc_strip_sif(conductivity_s_m=5.8e7, voltage_v=0.001)
+    dc = mb.body_field_sif("current", materials=[{"sigma": 5.8e7}], conditions=[
+        {"tags": [1], "voltage_v": 0.001}, {"tags": [2], "current_a": 2.0, "area_m2": 4e-4}])
     for token in ("StatCurrentSolver", "Electric Conductivity = 58000000",
                   "Calculate Joule Heating = True", "Potential = 0.001",
-                  "Mask Name 1 = electrodemask"):
+                  "Current Density = 5000"):
         assert token in dc, f"missing {token!r}"
     sk = em.skin_slab_sif(frequency_hz=50.0, conductivity_s_m=5.8e7, mu_r=1.0)
     for token in ("MagnetoDynamics2DHarmonic", "Frequency = 50",
@@ -156,10 +198,6 @@ def test_dc_and_skin_sif_structure():
 
 
 def test_case_writers_and_oracles():
-    with tempfile.TemporaryDirectory() as d:
-        built = em.write_dc_strip_case(d)
-        assert os.path.isfile(os.path.join(d, "case.sif"))
-        assert abs(built["oracle"]["resistance_ohm"] - 0.1 / (5.8e7 * 0.02)) < 1e-15
     with tempfile.TemporaryDirectory() as d:
         built = em.write_skin_effect_case(d)
         # the slab spans `depths` skin depths
@@ -174,29 +212,34 @@ def test_case_writers_and_oracles():
 
 # --- solver-backed gates ------------------------------------------------------------
 
-def test_dc_strip_is_machine_exact():
-    """StatCurrentSolver on the strip: electrode current, Joule power and Elmer's
-    own effective resistance all land on R = L/(σ·A) to ~1e-6 (verified live)."""
+def test_dc_conduction_is_machine_exact():
+    """StatCurrentSolver through the body deck on the meshed 20 mm cube: resistance, current
+    and Joule power land on R = L/(σ·A) for both ways of driving it."""
     if skip_heavy("Elmer EM"):
         return
-    if not solvers.is_available("elmer"):
-        print("    SKIP — ElmerSolver not installed")
+    grid = solvers.is_available("elmer") and solvers.sibling_bin(
+        solvers.find_solver("elmer")["path"], "ElmerGrid", "elmer")
+    if not grid or not solvers.solver_file_exists("elmer", grid):
+        print("    SKIP — ElmerSolver/ElmerGrid not installed")
         return
-    with tempfile.TemporaryDirectory() as d:
-        built = em.write_dc_strip_case(d)
-        proc = subprocess.run(solvers.solver_argv("elmer", [solvers.find_solver("elmer")["path"], built["sif"]], d),
-                              cwd=d, capture_output=True, text=True)
-        assert proc.returncode == 0, proc.stdout[-800:]
-        parsed = em.parse_dc_scalars(d, built["scalars"])
-        assert parsed, "no scalars written"
-        orc = built["oracle"]
-        for got, want, name in (
-                (parsed["current_a"], orc["current_a"], "current"),
-                (parsed["effective_resistance_ohm"], orc["resistance_ohm"], "R"),
-                (parsed["joule_w"], orc["joule_w"], "joule")):
-            assert abs(got / want - 1.0) < 1e-4, (name, got, want)
-        print(f"    DC strip: I {parsed['current_a']:.6g} A, "
-              f"R {parsed['effective_resistance_ohm']:.6g} ohm — machine-exact")
+    fixture = Path(__file__).resolve().parent / "fixtures" / "box20_coarse.unv"
+    want = 0.02 / (5.8e7 * 4e-4)
+    for drive in ({"voltage_v": 0.001}, {"current_a": 100.0, "area_m2": 4e-4}):
+        conditions = [{"tags": [1], **drive}, {"tags": [2], "voltage_v": 0.0}]
+        with tempfile.TemporaryDirectory() as d:
+            shutil.copy(fixture, os.path.join(d, "body.unv"))
+            for argv in ([grid] + mb.elmergrid_cmd("body.unv", "bodymesh")[1:],
+                         [solvers.find_solver("elmer")["path"], "case.sif"]):
+                names = mb.mesh_name_map(d, "bodymesh")
+                deck = [dict(c, tags=[names.get(f"Face{t}", t) for t in c["tags"]]) for c in conditions]
+                with open(os.path.join(d, "case.sif"), "w", encoding="utf-8") as f:
+                    f.write(mb.body_field_sif("current", materials=[{"sigma": 5.8e7}], conditions=deck))
+                proc = subprocess.run(solvers.solver_argv("elmer", argv, d), cwd=d,
+                                      capture_output=True, text=True)
+                assert proc.returncode == 0, proc.stdout[-800:]
+            got = mb.parse_field_scalars(d, "current", conditions)
+        assert abs(got["resistance_ohm"] / want - 1.0) < 1e-4, (drive, got, want)
+        assert abs(got["joule_w"] / (got["current_a"] ** 2 * want) - 1.0) < 1e-4, (drive, got)
 
 
 def test_skin_effect_decays_at_the_exact_skin_depth():
