@@ -102,7 +102,7 @@ def pipe_pressure_drop(
     f·(L/D)·(ρV²/2) identical to Hagen–Poiseuille Δp = 128·μ·L·Q/(π·D⁴); turbulent
     (Re>4000) uses the smooth-pipe Blasius f = 0.316·Re^−0.25 up to Re = 1e5, and
     Colebrook–White above it or when a wall ``roughness_mm`` is given; the transitional
-    band returns the laminar f and, as ``pressure_drop_turbulent_pa``, the Blasius bound.
+    band returns the laminar f and, as ``pressure_drop_turbulent_pa``, the turbulent bound.
     ``warnings`` flags a gas whose drop or speed makes it compressible.
 
     Fidelity contract: laminar is exact; the turbulent branch is a correlation
@@ -154,8 +154,11 @@ def pipe_pressure_drop(
     dp = f * (L / D) * (rho * V * V / 2.0)
     tau_w = dp * D / (4.0 * L)                         # τ_w = Δp·D/(4L)
     dp_hp = 128.0 * mu * L * Q / (math.pi * D ** 4)    # exact laminar reference
-    dp_turbulent = (0.316 * Re ** -0.25 * (L / D) * (rho * V * V / 2.0)
-                    if regime == "transitional" else None)
+    dp_turbulent = None
+    if regime == "transitional":                       # Colebrook starts at 4000
+        f_turbulent = max(0.316 * Re ** -0.25,
+                          colebrook_friction_factor(4000.0, rel_rough) if rel_rough else 0.0)
+        dp_turbulent = f_turbulent * (L / D) * (rho * V * V / 2.0)
     warnings = []
     if regime == "transitional":
         warnings.append(

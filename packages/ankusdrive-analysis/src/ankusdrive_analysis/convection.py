@@ -102,7 +102,8 @@ def _fluid_film_properties(fluid: str, t_k: float) -> dict:
     if not (fp.get("ok") and fp.get("coolprop_available") and fp.get("valid_range_ok")):
         return {}
     return {"k_w_mk": fp["conductivity"], "nu_m2_s": fp["kinematic_viscosity"],
-            "pr": fp["prandtl"], "beta_per_k": fp.get("expansion_per_k")}
+            "pr": fp["prandtl"], "beta_per_k": fp.get("expansion_per_k"),
+            "warnings": fp["warnings"]}
 
 
 def _churchill_chu(ra: float, pr: float, lead: float, pr_const: float) -> float:
@@ -143,8 +144,8 @@ def h_estimate(
       laminar, (0.037·Re^(4/5) − 871)·Pr^(1/3) mixed past Re_c = 5·10⁵;
       'cylinder_crossflow' — Hilpert Nu = C·Re^m·Pr^(1/3) by Re band;
       'duct' (length = hydraulic diameter, ``t_ambient_c`` = bulk fluid temperature) —
-      Gnielinski, or below Re = 2300 the developed 3.66 plus Hausen's entry term when
-      ``length_mm`` is given
+      Gnielinski, or below Re = 2300 the developed 3.66, each with the higher h of its
+      entry length when ``length_mm`` is given
 
     Properties are those of ``fluid`` at the film temperature and 1 atm (CoolProp's name;
     air also has built-in fits) unless overridden with ``k_w_mk``, ``nu_m2_s``, ``pr`` and,
@@ -177,6 +178,8 @@ def h_estimate(
         raise ValueError("t_surface_c and t_ambient_c must be above absolute zero (-273.15 C)")
     if length_mm is not None and length_mm <= 0:
         raise ValueError("length_mm must be > 0")
+    if length_mm is not None and geometry not in ("fin_channel", "duct"):
+        raise ValueError(f"{geometry!r} takes no length_mm: its length is characteristic_mm")
     if geometry == "fin_channel" and length_mm is None:
         raise ValueError("fin_channel needs length_mm, the height of the fins along gravity")
     if not 0.0 <= emissivity <= 1.0:
@@ -208,11 +211,14 @@ def h_estimate(
             f"fluid {fluid!r} needs explicit film properties: {', '.join(missing)}")
     kf, nu_f, pr_f = props["k_w_mk"], props["nu_m2_s"], props["pr"]
 
-    warnings: list[str] = []
+    warnings: list[str] = list(props.get("warnings", ()))
     reynolds = rayleigh = None
     if natural:
-        dt = abs(t_surface_c - t_ambient_c)
-        rayleigh = _GRAVITY * props["beta_per_k"] * dt * L ** 3 * pr_f / (nu_f * nu_f)
+        dt, beta = abs(t_surface_c - t_ambient_c), props["beta_per_k"]
+        if beta < 0:
+            warnings.append(f"{fluid} contracts on heating at this film temperature (water below "
+                            "4 C): warm fluid sinks, and h is a rough estimate")
+        rayleigh = _GRAVITY * abs(beta) * dt * L ** 3 * pr_f / (nu_f * nu_f)
         if dt == 0:
             warnings.append("ΔT = 0 — Ra = 0, conduction-limit Nusselt")
         if geometry == "vertical_plate":
@@ -224,7 +230,7 @@ def h_estimate(
             nusselt = (576.0 / x ** 2 + 2.87 / math.sqrt(x)) ** -0.5
         elif geometry != "horizontal_cylinder":
             # a cold plate facing down sheds its plume as a hot one facing up does
-            if (geometry == "horizontal_plate_up") == (t_surface_c >= t_ambient_c):
+            if (geometry == "horizontal_plate_up") == ((t_surface_c - t_ambient_c) * beta >= 0):
                 correlation, low, high = "lloyd_moran_hot_side_up", 1e4, 1e11
                 nusselt = (0.54 * rayleigh ** 0.25 if rayleigh <= 1e7
                            else 0.15 * rayleigh ** (1.0 / 3.0))
@@ -254,6 +260,8 @@ def h_estimate(
                 f = (0.790 * math.log(reynolds) - 1.64) ** -2
                 nusselt = (f / 8.0 * (reynolds - 1000.0) * pr_f
                            / (1.0 + 12.7 * math.sqrt(f / 8.0) * (pr_f ** (2.0 / 3.0) - 1.0)))
+                if length_mm is not None:
+                    nusselt *= 1.0 + (characteristic_mm / length_mm) ** (2.0 / 3.0)
                 if reynolds < 3000.0:
                     warnings.append(f"Re = {reynolds:.0f} is transitional: h is uncertain")
                 if reynolds > 5e6 or not 0.5 <= pr_f <= 2000.0:

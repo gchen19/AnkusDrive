@@ -173,6 +173,28 @@ def test_duct_horizontal_plate_and_fin_channel():
     assert abs(tight["nusselt"] / (tight["rayleigh"] * 1.5 / 100 / 24) - 1) < 0.01, tight
 
 
+def test_water_near_freezing_steam_and_duct_entry():
+    # below 4 C water contracts on heating: warm water sinks, so "up" and "down" swap, and
+    # Ra must stay positive (a negative one raised a complex-number error, or gave h = 0)
+    kw = dict(fluid="x", k_w_mk=0.56, nu_m2_s=1.7e-6, pr=12.6)
+    for g in ("vertical_plate", "horizontal_cylinder"):
+        cold = cv.h_estimate(g, 100, 3, 1, beta_per_k=-4e-5, **kw)
+        warm = cv.h_estimate(g, 100, 3, 1, beta_per_k=4e-5, **kw)
+        assert cold["h_conv_w_m2k"] == warm["h_conv_w_m2k"] > 0, (cold, warm)
+        assert warm["valid_range_ok"] and not cold["valid_range_ok"], cold
+    assert (cv.h_estimate("horizontal_plate_up", 100, 3, 1, beta_per_k=-4e-5, **kw)["nusselt"]
+            == cv.h_estimate("horizontal_plate_down", 100, 3, 1, beta_per_k=4e-5, **kw)["nusselt"])
+    from ankusdrive.analysis import fluids
+    if fluids._HAVE_COOLPROP:                        # at 1 atm this film is steam, not water
+        boil = cv.h_estimate("horizontal_cylinder", 20, 150, 90, fluid="water")
+        assert not boil["valid_range_ok"] and "steam" in boil["warnings"][0], boil
+    # turbulent entry length: 1 + (D/L)^(2/3) = 1.25 at L = 8 D
+    duct = dict(velocity_m_s=1.0, fluid="x", k_w_mk=0.6, nu_m2_s=2e-7, pr=5.0)
+    ratio = (cv.h_estimate("duct", 20, 60, 40, length_mm=160, **duct)["nusselt"]
+             / cv.h_estimate("duct", 20, 60, 40, **duct)["nusselt"])
+    assert abs(ratio - 1.25) < 1e-3, ratio
+
+
 def test_geometry_velocity_mismatch_raises():
     for bad in (
         lambda: cv.h_estimate("vertical_plate", 100, 60, 20, velocity_m_s=2.0),
@@ -181,6 +203,7 @@ def test_geometry_velocity_mismatch_raises():
         lambda: cv.h_estimate("vertical_plate", 0, 60, 20),        # zero length
         lambda: cv.h_estimate("vertical_plate", 100, -300, 20),    # below absolute zero
         lambda: cv.h_estimate("vertical_plate", 100, 60, 20, emissivity=1.5),
+        lambda: cv.h_estimate("vertical_plate", 100, 60, 20, length_mm=50),  # not used there
     ):
         try:
             bad()

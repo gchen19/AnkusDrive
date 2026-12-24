@@ -21333,10 +21333,19 @@ def _openfoam_submit(p, kind):
     app = p.get("application") or os.path.basename(info["path"])
     env_bashrc = solvers.openfoam_bashrc() if is_openfoam else None
     if is_openfoam:
-        steps = _deck_foam_steps(case_dir, [app] if p.get("application") else None)
-        app = steps[-1][0]
-        if os.path.isdir(os.path.join(case_dir, "constant", "polyMesh")):
-            steps = steps[-1:]                       # never re-mesh a meshed case
+        steps = _deck_foam_steps(case_dir, [app] if p.get("application") else None)[-1:]
+        app = steps[0][0]
+
+        def has(*rel):
+            return os.path.exists(os.path.join(case_dir, *rel))
+
+        if not has("constant", "polyMesh"):          # never re-mesh a meshed case
+            if has("system", "snappyHexMeshDict"):   # blockMesh alone would leave the body out
+                raise ValueError(
+                    "the case has a snappyHexMeshDict and no mesh: mesh it first, or name every "
+                    "step with solve_deck_submit(solver='openfoam', commands=[...])")
+            if has("system", "blockMeshDict") and app != "blockMesh":
+                steps.insert(0, ["blockMesh"])
     key = _solve_key(p, f"cfd_{kind}_flow",
                            {"case_dir": os.path.abspath(case_dir), "app": app})
 
@@ -21732,12 +21741,9 @@ def _cfd_body_submit(p):
                "walls": [t for j, f in enumerate(faces, start=1)
                          if j != inlet_i and j not in outlet_names for t in face_tris(f)]}
 
-    # hydraulic diameters 4A/P of the openings; Re is highest where that is smallest
+    # hydraulic diameters 4A/P of the openings
     port_dh = {i: 4e-3 * faces[i - 1].Area / faces[i - 1].Length for i in (inlet_i, *outlets)}
-    flow = velocity * area
-    reynolds = max([velocity * port_dh[inlet_i] / nu] + (
-        [flow / (faces[outlets[0] - 1].Area * 1e-6) * port_dh[outlets[0]] / nu]
-        if len(outlets) == 1 else []))
+    port_area = {i: faces[i - 1].Area * 1e-6 for i in port_dh}
 
     bb = shape.BoundBox
     base_cell = p.get("base_cell_mm")
@@ -21796,7 +21802,6 @@ def _cfd_body_submit(p):
             "kind": "internal",
             "mode": "body",
             "turbulence": turbulence,
-            "reynolds": round(reynolds, 3),
             "case_dir": case_dir,
             "stdout_tail": tail,
         }
@@ -21805,12 +21810,26 @@ def _cfd_body_submit(p):
         ports = _of.parse_ports(case_dir, rho_kg_m3=rho, inlet="inlet",
                                 outlets=list(outlet_names.values()))
         off = ports and abs(ports["imbalance_pct"]) > 1.0
+        speed = {inlet_i: velocity}
+        if ports:
+            speed.update({i: abs(ports["outlets"][name]["flow_m3_s"]) / port_area[i]
+                          for i, name in outlet_names.items()})
+        reynolds = max(v * port_dh[i] / nu for i, v in speed.items())
+        cells_across = across
+        # a throat between the openings: its width goes as 1/sqrt(speed) and its Re as
+        # sqrt(speed), and the peak of a developed profile is twice its mean
+        fast = max(speed, key=speed.get)
+        squeeze = ((ports and ports["peak_speed_m_s"]) or 0.0) / (2.0 * speed[fast])
+        if squeeze > 1.5:
+            reynolds = max(reynolds, speed[fast] * port_dh[fast] / nu * squeeze ** 0.5)
+            cells_across = min(across, port_dh[fast] / (0.5 * cell) / squeeze ** 0.5)
+        out["reynolds"] = round(reynolds, 3)
         out["trust"] = _cfd_audit(
             case_dir, env_bashrc, want_yplus=turbulence != "laminar",
             wall_treatment="wall_function", settled_pct=ports and ports["settled_pct"],
             reasons=[_regime_reason(reynolds, turbulence),
-                     f"only {across:.2g} cells across the narrowest opening: lower base_cell_mm"
-                     if across < 4.0 else None,
+                     f"only {cells_across:.2g} cells across the narrowest passage: lower base_cell_mm"
+                     if cells_across < 4.0 else None,
                      f"outflow differs from inflow by {ports['imbalance_pct']:.2g} %" if off else None])
         if not ports:
             out["ok"] = False
