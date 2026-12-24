@@ -145,6 +145,65 @@ def test_cnc_defects(w):
     _near("web between two bores", web["wall_thickness_stats"]["min_mm"], 0.5, 0.02)
 
 
+CUT = '''
+import FreeCAD as App
+import Part
+V = App.Vector
+def upright(p, r):
+    return p.makeFillet(r, [e for e in p.Edges if abs(e.tangentAt(e.FirstParameter).z) > 0.9])
+def floor_filleted():
+    p = upright(Part.makeBox(90, 30, 15, V(5, 15, 15)), 6)
+    return p.makeFillet(3, [e for e in p.Edges if e.BoundBox.ZMax < 15.01])
+o = App.ActiveDocument.addObject("Part::Feature", "C")
+o.Shape = Part.makeBox(100, 60, 30).cut(%s)
+App.ActiveDocument.recompute()
+'''
+
+
+def test_curved_cuts(w):
+    def look(tool, **k):
+        part = w.call("run_script", code=CUT % tool)["registered"][-1]["handle"]
+        return w.call("cnc_machinability_check", model=part, **k)
+    res = look("Part.makeSphere(12, V(50, 30, 32))")
+    _ok("a dished pocket passes", res["pass"], res["findings"])
+    res = look("Part.makeSphere(8, V(50, 30, 24))")
+    _ok("a ball socket behind a narrow mouth is an undercut", "undercut" in _codes(res), res["findings"])
+    res = look("floor_filleted()")
+    _ok("a floor fillet's length is not depth", res["pass"], res["findings"])
+    _near("the corner stands 15 - 3 on a 12 mm cutter", res["max_l_over_d_seen"], 1.0, 0.01)
+    # corners of 1.2 mm radius, 25 deep
+    res = look("upright(Part.makeBox(60, 30, 25, V(20, 15, 5)), 1.2)")
+    _near("pocket corner", res["max_l_over_d_seen"], 25 / 2.4, 0.01)
+    _ok("and it is flagged", "deep_pocket" in _codes(res), res["findings"])
+
+
+def test_inputs_are_used_or_refused(w):
+    bores = _op(w, "cut", _box(w, 70, 40, 25), _cyl(w, 8, 20, (20, 20, 8)), _cyl(w, 8, 20, (36.7, 20, 8)))
+    for limit, want in ((None, False), (0.5, True), (0, True)):
+        kw = {} if limit is None else {"min_wall_mm": limit}
+        _ok(f"0.7 mm web against {limit}", w.call("cnc_machinability_check", model=bores, **kw)["pass"] is want
+            and w.call("dfm_check", handle=bores, process="cnc", **kw)["pass"] is want)
+    _ok("an empty face list does not hide the part",
+        w.call("dfm_check", handle=bores, faces=[])["n_faces"] == 10)
+    bend = {"id": "b", "angle_deg": 90, "inner_radius_mm": 0.5, "outer_length_mm": 30}
+    sheet = {"thickness_mm": 2, "material": "AL6061-T6", "bends": [bend]}
+    _ok("a sheet block alone is graded", not w.call("dfm_check", sheet=sheet)["pass"])
+    _ok("and beside a handle", w.call("dfm_check", handle=bores, sheet=sheet)["process"] == "sheet")
+    for kw in ({}, {"handle": bores, "process": "cnc", "sheet": sheet}):
+        try:
+            w.call("dfm_check", **kw)
+            _ok(f"refused: {sorted(kw)}", False)
+        except Exception as e:      # noqa: BLE001 - the worker's own error type
+            _ok(f"refused: {sorted(kw)}", "handle" in str(e) or "sheet" in str(e), e)
+    thin = w.call("sheet_base", thickness_mm=0.6, profile=[[0, 0], [70, 0], [70, 40], [0, 40]],
+                  material="SS304")["handle"]
+    _ok("a 0.6 mm sheet is a gauge, not a thin wall", w.call("dfm_check", handle=thin)["pass"])
+    _ok("unless a limit is asked for", not w.call("dfm_check", handle=thin, min_wall_mm=0.8)["pass"])
+    # a 1 mm rib on a 2 mm plate is exactly 2:1, which is allowed
+    plate = _op(w, "fuse", _box(w, 60, 40, 2), _box(w, 1, 40, 12, (30, 0, 1.5)))
+    _ok("exactly 2:1 passes", w.call("moldability_check", model=plate, material="ABS")["pass"])
+
+
 def test_the_cad_frame_does_not_matter(w):
     part = _block(w)
     a = w.call("cnc_time_estimate", model=part, material="AL6061-T6")
@@ -177,7 +236,8 @@ def test_setup_is_paid_once_per_batch(w):
 def main():
     with Worker() as w:
         for fn in (test_moulded_tray, test_moldability_reads_the_wall_not_the_part, test_rules_follow_the_process,
-                   test_printing_a_tee, test_cnc_defects, test_the_cad_frame_does_not_matter,
+                   test_printing_a_tee, test_cnc_defects, test_curved_cuts,
+                   test_inputs_are_used_or_refused, test_the_cad_frame_does_not_matter,
                    test_setup_is_paid_once_per_batch):
             print(fn.__name__)
             w.call("new_document", name=fn.__name__)

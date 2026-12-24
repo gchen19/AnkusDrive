@@ -110,6 +110,11 @@ def dfm_check(
     min_wall_violations, findings, score, pass, sheet?}."""
     min_wall_mm = min_wall(process, min_wall_mm)
 
+    graded = ("draft_deg", "wall_mm") if process in MOULDED else ("wall_mm",)
+    if faces and sheet is None and not any(f.get(k) is not None for f in faces for k in graded):
+        raise ValueError(f"nothing to grade: for {process} each face needs "
+                         f"{' or '.join(graded)}")
+
     draft_violations: list = []
     undercut_faces: list = []
     min_wall_violations: list = []

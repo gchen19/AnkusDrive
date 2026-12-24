@@ -333,10 +333,12 @@ def machinability_screen(
         width, depth = float(g["width_mm"]), float(g["depth_mm"])
         ld = depth / width
         max_ld = ld if max_ld is None else max(max_ld, ld)
-        if ld > max_l_over_d or width < 2.0 * min_tool_radius_mm - 1e-6:
+        fits = width >= 2.0 * min_tool_radius_mm - 1e-6
+        if ld > max_l_over_d or not fits:
             findings.append({
                 "code": "narrow_slot", "severity": "fail", "feature": str(g["name"]),
-                "value": round(ld, 2), "limit": max_l_over_d,
+                "value": round(ld, 2) if fits else round(width, 4),
+                "limit": max_l_over_d if fits else 2.0 * min_tool_radius_mm,
                 "detail": f"{width:g} mm wide, {depth:g} mm deep slot: the cutter is at "
                           f"most Ø{width:g}, L/D {ld:.1f} (limit {max_l_over_d:g}, "
                           f"smallest cutter Ø{2 * min_tool_radius_mm:g})",

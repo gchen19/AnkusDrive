@@ -16203,11 +16203,17 @@ def _h_dfm_check(p):
     from ankusdrive.analysis import dfx
     p = dict(p)
     handle = p.pop("model", None) or p.pop("handle", None)
-    if handle and p.get("faces") is None:
-        if p.get("process") is None and handle in _sheet_models:
+    if not (handle or p.get("faces") or p.get("sheet")):
+        raise ValueError("dfm_check needs a `handle`, `faces`, or a `sheet` block")
+    if handle and not p.get("faces"):
+        if p.get("process") is None and (handle in _sheet_models or p.get("sheet")):
             p["process"] = "sheet"
+        if p.get("sheet") and p["process"] != "sheet":
+            raise ValueError(f"a `sheet` block is graded for process 'sheet', not "
+                             f"{p['process']!r}")
         return _dfm_on_part(handle, p, "dfm_check")
-    p["process"] = p.get("process") or "injection"
+    p["process"] = p.get("process") or ("injection" if p.get("faces") else "sheet")
+    p["faces"] = p.get("faces") or []
     return dfx.dfm_check(**p)
 
 
@@ -16497,8 +16503,8 @@ def _cnc_internal_radii(shape, faces, stock):
     Two sources, both of which cap the tool a machinist can use:
 
     * a CONCAVE cylindrical face — a bored hole or a filleted pocket corner. Its
-      surface radius is the largest cutter that fits and its axial extent is how far
-      that cutter has to reach, so depth/(2·radius) is the classic L/D number.
+      surface radius is the largest cutter that fits and its extent along the approach
+      is how far that cutter has to reach, so depth/(2·radius) is the classic L/D number.
       Concavity is read from the normal: an internal cylinder's outward normal
       points back toward its own axis.
     * a SHARP straight internal corner between two planar faces — radius 0. A
@@ -16548,7 +16554,14 @@ def _cnc_internal_radii(shape, faces, stock):
             continue
         if App.Vector(n).normalize().dot(App.Vector(radial).normalize()) >= 0:
             continue                              # convex boss, not a bore/fillet
-        depth = abs(float(pr[3]) - float(pr[2]))
+        # A floor fillet or a half-round channel is cut across its axis: its length is
+        # travel, not reach.
+        bb = face.BoundBox
+        depth = min(({"x": bb.XLength, "y": bb.YLength, "z": bb.ZLength}[d[1]]
+                     for d in faces[i]["reachable"]
+                     if abs(axis.dot(App.Vector(*_PULL_AXES[d]))) < 1.0 - 1e-6),
+                    default=math.inf)
+        depth = min(depth, abs(float(pr[3]) - float(pr[2])))
         out.append({"name": f"Face{i + 1}", "radius_mm": round(radius, 4),
                     "depth_mm": round(depth, 4)})
 
@@ -16561,7 +16574,8 @@ def _cnc_internal_radii(shape, faces, stock):
             owners.setdefault(e.hashCode(), []).append((e, k))
     step = max(shape.BoundBox.DiagonalLength * 1e-5, 1e-6)
     for j, edge in enumerate(shape.Edges):
-        if _surface_kind_of_curve(edge) != "line":
+        # The pole of a sphere or cone is an edge with no curve at all.
+        if edge.Degenerated or _surface_kind_of_curve(edge) != "line":
             continue
         neighbours = [k for e, k in owners.get(edge.hashCode(), ()) if e.isSame(edge)]
         if len(neighbours) != 2:
@@ -16655,7 +16669,8 @@ def _cnc_screen(shape, p):
     from ankusdrive.analysis import machining
     part = _cnc_part(shape)
     faces = part["faces"]
-    min_wall_mm = float(p.get("min_wall_mm") or machining.MIN_WALL_MM)
+    min_wall_mm = p.get("min_wall_mm")          # 0 is a value: no limit
+    min_wall_mm = float(machining.MIN_WALL_MM if min_wall_mm is None else min_wall_mm)
     res = machining.machinability_screen(
         faces=faces,
         internal_radii=_cnc_internal_radii(part["shape"], faces, part["stock"]),
@@ -16829,6 +16844,11 @@ def _h_slice_gcode_submit(p):
             out.update(stats)
             out["warnings"] = _slicing.slicer_warnings(
                 (proc.stdout or "") + (proc.stderr or "")) + stats["warnings"]
+            if supports and not stats["support_cm3"]:
+                out["warnings"].append(
+                    "supports were asked for and none placed: the slicer leaves bridges "
+                    "of any length unsupported unless "
+                    "extra_args=['--dont-support-bridges=0']")
             if analytic:
                 out["analytic"] = analytic
                 if analytic["deposited_volume_mm3"] > 0 and stats["filament_cm3"]:
@@ -16926,6 +16946,11 @@ def _dfm_on_part(handle, p, tool):
     axis = p.get("pull_axis") or "+z"
     pull = _pull_vector(axis)
     limit = dfx.min_wall(process, p.get("min_wall_mm"))
+    sheet = None
+    if process == "sheet":
+        sheet = p.get("sheet") or _sheet_screen(handle, p)
+        if p.get("min_wall_mm") is None:    # thin sheet is a gauge, not a thin wall
+            limit = min(limit, float(sheet["thickness_mm"]))
     facets = _facets_of(shape)
     thin, thick = facets.thinnest(limit), facets.sections()
     if process == "cnc":
@@ -16943,15 +16968,12 @@ def _dfm_on_part(handle, p, tool):
     faces = [{"name": f"Face{i + 1}"} for i in range(len(shape.Faces))]
     for i, (wall, at) in thin.items():
         faces[i].update(wall_mm=round(wall, 4), at_mm=_at_mm(at))
-    sheet = None
     if process in dfx.MOULDED:
         for i, draft in _drafts(shape, facets, pull).items():
             faces[i]["draft_deg"] = round(draft, 4)
         for i, (share, at) in facets.trapped(tuple(pull)).items():
             faces[i].update(draft_deg=-max(faces[i]["draft_deg"], 1e-4),
                             blocked_fraction=round(share, 3), blocked_at_mm=_at_mm(at))
-    elif process == "sheet":
-        sheet = p.get("sheet") or _sheet_screen(handle, p)
     res = dfx.dfm_check(faces=faces, pull_axis=str(axis), process=process,
                         min_wall_mm=limit,
                         min_draft_deg=float(p.get("min_draft_deg", 1.0)), sheet=sheet)
@@ -17108,11 +17130,12 @@ def _h_moldability_check(p):
     facets = _facets_of(shape)
     sections = facets.sections()
     thick = sections.pop(None)
-    walls = [round(w, 4) for w, _ in sections.values()] + [round(thick[0], 4)]
+    # To the micron: finer is ray-casting noise, which tips an exact 2:1 step over 2.
+    walls = [round(w, 3) for w, _ in sections.values()] + [round(thick[0], 3)]
     thin = min(((w, i, at) for i, (w, at) in facets.thinnest().items()),
                key=lambda t: t[0], default=None)
     if thin:
-        walls.append(round(thin[0], 4))
+        walls.append(round(thin[0], 3))
 
     res = molding.moldability_screen(
         wall_samples=(walls or None),

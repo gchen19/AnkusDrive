@@ -1404,7 +1404,8 @@ def check(model, flat=None, interferences=None, **kw):
                            hole_to_hole_mm="1*t")
     result["not_checked"] = ["tool access and bend sequence", "springback",
                              "press-brake tonnage and bed length",
-                             "distance between parallel bends"]
+                             "distance between parallel bends",
+                             "width of slots, and notches open to an edge"]
     result["k_factors"] = [{"bend": b["name"], "k": b["k_factor"],
                             "source": b["k_source"]} for b in flat["bends"]]
     return result

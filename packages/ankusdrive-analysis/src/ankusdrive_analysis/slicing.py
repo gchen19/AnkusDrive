@@ -96,7 +96,7 @@ def slice_estimate(
         volumetric_flow  = nozzle_mm * layer_height_mm * print_speed_mm_s  (mm^3/s)
         print_time_min   = deposited_volume_mm3 / volumetric_flow / 60
 
-    **Pass the part's surface ``area_mm2``** (measure or get_object gives it) and the
+    **Pass the part's surface ``area_mm2``** (mass_properties gives it) and the
     solid share is computed instead of guessed: a shell three perimeters thick over the
     whole surface, ``min(volume, area · 3 · 1.125 · nozzle)``, printed at 0.6 of
     ``print_speed_mm_s`` and the infill at 1.6 of it, as slicer profiles do. That is

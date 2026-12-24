@@ -147,6 +147,8 @@ def test_draft_is_a_moulding_rule():
     for process in ("cnc", "sheet", "fdm", "sla", "sls"):
         r = dfx.dfm_check(faces, process=process)
         assert r["pass"] and r["findings"] == [], (process, r)
+    # a pass that graded nothing is no pass
+    assert "wall_mm" in _raises(dfx.dfm_check, [{"name": "a", "draft_deg": -3.0}], process="cnc")
     # and a casting's wall depends on the alloy and the sand: it must be given
     assert "min_wall_mm" in _raises(dfx.dfm_check, faces, process="casting")
     assert len(dfx.dfm_check(faces, process="casting", min_wall_mm=4.0)["draft_violations"]) == 4
@@ -159,6 +161,10 @@ def test_nonsense_inputs_are_refused():
     _raises(machine_elements.seal_check, 3.53, 0.0, 4.75)
     # +0.1/+0.1 is a zero-width band; the caller meant +-0.1
     assert "tol=" in _raises(tolerance.stackup, [{"nominal": 10, "plus": 0.1, "minus": 0.1}])
+    # a misspelt or doubled tolerance is not an exact dimension
+    assert "tolerance" in _raises(tolerance.stackup, [{"nominal": 10, "tolerance": 0.1}])
+    _raises(tolerance.stackup, [{"nominal": 10, "tol": 0.5, "plus": 0.1}])
+    assert tolerance.stackup([{"nominal": 10, "tol": 0}])["worstcase"]["spread"] == 0.0
 
 
 def test_billet_is_what_is_bought():
