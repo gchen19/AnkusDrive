@@ -33,33 +33,52 @@ import numpy as np
 _HARD = "0.9999 0.9999 0.001 0.5 2"      # solimp: as close to rigid as the solver allows
 _STIFFEN = 1e-3                          # and equality rows closer still, once they are built
 _MAX_STEPS = 400_000
+_MAX_RETRY = 40_000                      # steps a self-chosen finer step may cost
 _JT = {"revolute": "hinge", "prismatic": "slide", "ball": "ball", "free": "free",
        "fixed": None}
 
 
 # --- drive laws -----------------------------------------------------------------------
 
-def _natural_spline(ts, ys):
-    """Second derivatives of the natural cubic spline through (ts, ys)."""
-    n = len(ts)
-    m2 = np.zeros(n)
-    if n < 3:
-        return m2
-    h = np.diff(ts)
-    a = np.zeros((n - 2, n - 2))
-    rhs = 6.0 * np.diff(np.diff(ys) / h)
-    for i in range(n - 2):
-        a[i, i] = 2.0 * (h[i] + h[i + 1])
-        if i:
-            a[i, i - 1] = a[i - 1, i] = h[i]
-    m2[1:-1] = np.linalg.solve(a, rhs)
-    return m2
+def _spline(ts, ys, still=(False, False)):
+    """Second derivatives of the cubic spline through (ts, ys): an end has zero slope where
+    ``still``, else zero curvature."""
+    n, h = len(ts), np.diff(ts)
+    slope = np.diff(ys) / h
+    a, rhs = np.eye(n), np.zeros(n)
+    for i in range(1, n - 1):
+        a[i, i - 1:i + 2] = h[i - 1], 2.0 * (h[i - 1] + h[i]), h[i]
+        rhs[i] = 6.0 * (slope[i] - slope[i - 1])
+    if still[0]:
+        a[0, :2], rhs[0] = (2.0 * h[0], h[0]), 6.0 * slope[0]
+    if still[1]:
+        a[-1, -2:], rhs[-1] = (h[-1], 2.0 * h[-1]), -6.0 * slope[-1]
+    return np.linalg.solve(a, rhs)
+
+
+def _curvature(ts, ys):
+    """Second derivative at the start and end of each segment. A part that rests is held still,
+    not splined through: two equal rows at either end of the table, or three within it (two
+    could be the samples either side of a crest)."""
+    n = len(ts) - 1
+    flat = [ys[i] == ys[i + 1] for i in range(n)]
+    rest = [flat[i] and (i in (0, n - 1) or flat[i - 1] or flat[i + 1]) for i in range(n)]
+    m0, m1, i = np.zeros(n), np.zeros(n), 0
+    while i < n:
+        j = i
+        while j < n and not rest[j]:
+            j += 1
+        if j > i:
+            m = _spline(ts[i:j + 1], ys[i:j + 1], (i > 0, j < n))
+            m0[i:j], m1[i:j] = m[:-1], m[1:]
+        i = j + 1
+    return m0, m1
 
 
 def make_law(law) -> "callable":
     """``law`` -> f(t) = (value, d/dt, d2/dt2). A number is constant; ``{"table":
-    [[t, y], ...], "smooth": bool}`` interpolates (a natural cubic spline when smooth,
-    else straight lines) and holds its end values; ``{"amplitude", "freq_hz",
+    [[t, y], ...], "smooth": bool}`` interpolates (a cubic spline that keeps rests when
+    smooth, else straight lines) and holds its end values; ``{"amplitude", "freq_hz",
     "phase_deg", "offset"}`` is offset + A*sin(2*pi*f*t + phase)."""
     if isinstance(law, (int, float)):
         c = float(law)
@@ -73,19 +92,20 @@ def make_law(law) -> "callable":
     ys = np.array([float(p[1]) for p in law["table"]])
     if len(ts) < 2 or np.any(np.diff(ts) <= 0):
         raise ValueError("a drive table needs at least two [t, value] rows with t increasing")
-    m2 = _natural_spline(ts, ys) if law.get("smooth") else np.zeros(len(ts))
+    m0, m1 = _curvature(ts, ys) if law.get("smooth") else np.zeros((2, len(ts) - 1))
 
     def f(t):
-        if t <= ts[0]:
+        # at an end row itself the slope is the table's; only outside it is the value held
+        if t < ts[0] - 1e-9:
             return float(ys[0]), 0.0, 0.0
-        if t >= ts[-1]:
+        if t > ts[-1] + 1e-9:
             return float(ys[-1]), 0.0, 0.0
-        i = int(np.searchsorted(ts, t, side="right")) - 1
+        i = min(max(int(np.searchsorted(ts, t, side="right")) - 1, 0), len(ts) - 2)
         h = ts[i + 1] - ts[i]
         a, b = (ts[i + 1] - t) / h, (t - ts[i]) / h
-        y = a * ys[i] + b * ys[i + 1] + ((a**3 - a) * m2[i] + (b**3 - b) * m2[i + 1]) * h * h / 6
-        dy = (ys[i + 1] - ys[i]) / h + ((1 - 3 * a * a) * m2[i] + (3 * b * b - 1) * m2[i + 1]) * h / 6
-        return float(y), float(dy), float(a * m2[i] + b * m2[i + 1])
+        y = a * ys[i] + b * ys[i + 1] + ((a**3 - a) * m0[i] + (b**3 - b) * m1[i]) * h * h / 6
+        dy = (ys[i + 1] - ys[i]) / h + ((1 - 3 * a * a) * m0[i] + (3 * b * b - 1) * m1[i]) * h / 6
+        return float(y), float(dy), float(a * m0[i] + b * m1[i])
     return f
 
 
@@ -148,15 +168,13 @@ def model_xml(spec: dict, dt: float, gravity) -> str:
         elif _JT[jt]:
             at = [f'name="J{i}" type="{_JT[jt]}" damping="{float(lk.get("damping", 0)):.9g}" '
                   f'frictionloss="{float(lk.get("dry_friction", 0)):.9g}" '
-                  f'solreffriction="{2.5 * dt:.9g} 1" solreflimit="{4 * dt:.9g} 1"']
+                  f'solreffriction="{2.5 * dt:.9g} 1" solimpfriction="{_HARD}" solreflimit="{4 * dt:.9g} 1"']
             if jt != "ball":
                 at.append(f'axis="{_v(lk.get("joint_axis", [0, 0, 1]))}" '
                           f'stiffness="{float(lk.get("stiffness", 0)):.9g}" '
                           f'springref="{float(lk.get("spring_rest", 0)):.9g}"')
                 if lk.get("limits") is not None:
                     lo, hi = lk["limits"]
-                    if not lo < hi:
-                        raise ValueError(f"link {i}: limits must be [low, high] with low < high")
                     at.append(f'limited="true" range="{float(lo):.9g} {float(hi):.9g}"')
             out.append(f"<joint {' '.join(at)}/>")
         if lk.get("inertia_kg_m2"):
@@ -229,7 +247,7 @@ class _Sim:
 
     def __init__(self, spec, dt, gravity):
         import mujoco
-        self.mj, self.spec, self.dt = mujoco, spec, dt
+        self.mj, self.spec, self.dt, self.end = mujoco, spec, dt, math.inf
         self.m = m = mujoco.MjModel.from_xml_string(model_xml(spec, dt, gravity))
         self.d = mujoco.MjData(m)
         self.links, self.n = spec["links"], len(spec["links"])
@@ -259,6 +277,8 @@ class _Sim:
                                 "cap": dr.get("max_force"), "saturated": 0})
         self.springs = [dict(s, a=m.body(_bname(s["link_a"])).id, b=m.body(_bname(s["link_b"])).id)
                         for s in spec.get("springs") or []]
+        # a body free to tumble gains energy under the one-stage step: its spin axis moves
+        self.tumbles = bool((m.jnt_type < 2).any())
         self.jp, self.jr = np.zeros((3, m.nv)), np.zeros((3, m.nv))
 
     # -- geometry helpers
@@ -340,12 +360,20 @@ class _Sim:
         for i, lk in enumerate(self.links):
             if self.va[i] is not None:
                 v[self.va[i]] = float(lk.get("initial_rate", 0.0))
+            elif self.joint[i] is not None:                # free or ball: vectors, link axes
+                w, at = np.array(lk.get("initial_spin", [0, 0, 0]), float), int(m.jnt_dofadr[self.joint[i]])
+                if lk.get("joint_type") == "free":         # given for the centre, kept at the origin
+                    R = d.xmat[self.body[i]].reshape(3, 3)
+                    v[at:at + 3] = R @ (np.array(lk.get("initial_velocity", [0, 0, 0]), float)
+                                        - np.cross(w, lk.get("com_m", [0, 0, 0])))
+                    at += 3
+                v[at:at + 3] = w
         A, rhs = self._velocity_constraints(0.0)
         if len(A):
             M = np.zeros((m.nv, m.nv))
             mj.mj_fullM(m, d, M) if _fullm_takes_data(mj) else mj.mj_fullM(m, M, d.qM)
-            Mi = np.linalg.pinv(M, hermitian=True)
-            v = v + Mi @ A.T @ np.linalg.pinv(A @ Mi @ A.T, rcond=1e-9, hermitian=True) @ (rhs - A @ v)
+            Mi = _pinv(M, 1e-14)
+            v = v + Mi @ A.T @ _pinv(A @ Mi @ A.T, 1e-9) @ (rhs - A @ v)
             miss = float(np.abs(A @ v - rhs).max())
             self.locked = miss > 1e-6 * max(1.0, float(np.abs(rhs).max(initial=0.0)))
         else:
@@ -368,8 +396,7 @@ class _Sim:
                 r = np.zeros(m.nv)
                 r[dr["v"]] = 1.0
                 rows.append(r)
-                f = dr["f"](t)
-                rhs.append(f[0] if dr["mode"] == "velocity" else f[1])
+                rhs.append(self.target(dr, t)[0 if dr["mode"] == "velocity" else 1])
         return np.array(rows).reshape(-1, m.nv), np.array(rhs)
 
     def _mobility(self):
@@ -406,13 +433,14 @@ class _Sim:
             u = u / max(L, 1e-12)
             rate = float(u @ (self._vel(s["b"], xb) - self._vel(s["a"], xa)))
             x = L - s["free_length_m"]
-            k = s["stiffness_n_m"] if not (s.get("tension_only") and x < 0) else 0.0
-            f = k * x + s.get("damping_n_s_m", 0.0) * rate
+            slack = s.get("tension_only") and x < 0            # a slack cable has no damper either
+            k, c = (0.0, 0.0) if slack else (s["stiffness_n_m"], s.get("damping_n_s_m", 0.0))
+            f = k * x + c * rate
             push(s["a"], xa, f * u)
             push(s["b"], xb, -f * u)
             self.spring_state.append((L, f))
             self.spring_pe += 0.5 * k * x * x
-            self.spring_loss += s.get("damping_n_s_m", 0.0) * rate * rate
+            self.spring_loss += c * rate * rate
         self.load_power = 0.0
         for ld in self.spec.get("loads") or []:
             if ld.get("t_start_s", 0.0) <= t < ld.get("t_end_s", math.inf):
@@ -431,6 +459,52 @@ class _Sim:
         cv = self.d.cvel[b]
         return cv[3:] + np.cross(cv[:3], x - self.d.subtree_com[self.m.body_rootid[b]])
 
+    def target(self, dr, t):
+        """(value, rate, acceleration) a drive aims at. A position drive takes the differences the
+        stepper itself makes, and a velocity table the slope over the step: with the law's own
+        derivatives every corner of a table left a kick in the torque, whatever the step."""
+        y, dy, ddy = dr["f"](t)
+        dt = self.dt
+        if self.tumbles or dr["mode"] == "torque" or dr["mode"] == "velocity" and t > self.end - dt / 2:
+            return y, dy, ddy
+        if dr["mode"] == "velocity":
+            return y, (dr["f"](t + dt)[0] - y) / dt if isinstance(dr["law"], dict) and "table" in dr["law"] else dy, 0.0
+        before = dr["f"](t - dt)[0] if t > dt / 2 else y - dt * dy + dt * dt / 2 * ddy
+        after = dr["f"](t + dt)[0] if t < self.end - dt / 2 else y + dt * dy + dt * dt / 2 * ddy
+        return y, (y - before) / dt, (after - 2 * y + before) / (dt * dt)
+
+    def solve(self, t):
+        """:meth:`_solve` with the drives re-engaged and any driving torque set."""
+        d = self.d
+        d.qfrc_applied[:] = 0.0
+        for dr in self.drives:
+            if dr["eq"] is not None:
+                d.eq_active[dr["eq"]] = 1
+                continue
+            f = dr["f"](t)[0]
+            if dr["cap"] is not None and abs(f) > dr["cap"]:
+                f = math.copysign(dr["cap"], f)
+                dr["saturated"] += 1
+            d.qfrc_applied[dr["v"]] = f
+        self._solve(t)
+
+    def midpoint(self, t):
+        """One step with the accelerations of its middle."""
+        mj, m, d, dt = self.mj, self.m, self.d, self.dt
+        q, v, sat = d.qpos.copy(), d.qvel.copy(), [dr["saturated"] for dr in self.drives]
+        d.qacc_warmstart[:] = d.qacc
+        d.qvel[:] = v + dt / 2 * d.qacc
+        mj.mj_integratePos(m, d.qpos, v, dt / 2)
+        half = d.qvel.copy()
+        self.solve(t + dt / 2)
+        for dr, s in zip(self.drives, sat):
+            dr["saturated"] = s
+        d.qacc_warmstart[:] = d.qacc
+        d.qvel[:] = v + dt * d.qacc
+        d.qpos[:] = q
+        mj.mj_integratePos(m, d.qpos, half, dt)
+        d.time += dt
+
     def _solve(self, t):
         """Accelerations and constraint forces at the current state."""
         mj, m, d, dt = self.mj, self.m, self.d, self.dt
@@ -444,7 +518,10 @@ class _Sim:
             self._external(t)
             first = {}
             for r in range(d.nefc):
-                if d.efc_type[r] == mj.mjtConstraint.mjCNSTR_EQUALITY:
+                if d.efc_type[r] == mj.mjtConstraint.mjCNSTR_FRICTION_DOF:
+                    d.efc_R[r] *= _STIFFEN                 # a brake that holds must not creep
+                    d.efc_D[r] /= _STIFFEN
+                elif d.efc_type[r] == mj.mjtConstraint.mjCNSTR_EQUALITY:
                     first.setdefault(int(d.efc_id[r]), r)
                     # MuJoCo caps solimp at 0.9999 and scales the give to the lightest part: a
                     # small pinion turning a heavy arm would run 2 % off its drive's speed.
@@ -462,9 +539,9 @@ class _Sim:
                 self._set_rows(r, J)
                 d.efc_aref[r:r + 3] = -jd @ d.qvel - 2 * a * (J @ d.qvel) - a * a * c
             for dr in self.drives:
-                y, dy, ddy = dr["f"](t)
                 if dr["mode"] == "torque":
                     continue
+                y, dy, ddy = self.target(dr, t)
                 if dr["eq"] not in first:                     # released: at its force limit
                     continue
                 r = first[dr["eq"]]
@@ -503,10 +580,18 @@ def _fullm_takes_data(mj):
     return "MjData" in (mj.mj_fullM.__doc__ or "")
 
 
+def _pinv(s, rcond):
+    """Generalised inverse of a symmetric matrix scaled to a unit diagonal: a 1 g part on a
+    1 t one is not a rank deficiency."""
+    q = 1.0 / np.sqrt(np.maximum(np.diag(s), 1e-300))
+    q[np.diag(s) <= 0] = 0.0
+    return q[:, None] * np.linalg.pinv(q[:, None] * s * q, rcond=rcond, hermitian=True) * q
+
+
 def auto_dt(spec, duration_s) -> float:
     """A step fine enough for the fastest thing prescribed: 0.35 degree of the fastest
-    turning drive, 1/250 of the stiffest spring's period, at most 1 ms."""
-    dt = 1e-3
+    turning drive, 1/500 of the stiffest spring's period, 1/1000 of the run, at most 1 ms."""
+    dt = min(1e-3, duration_s / 1000)
     links = spec["links"]
     for dr in spec.get("drivers") or []:
         if dr["mode"] == "torque":
@@ -521,7 +606,17 @@ def auto_dt(spec, duration_s) -> float:
     for s in spec.get("springs") or []:
         m = min([links[i]["mass_kg"] for i in (s["link_a"], s["link_b"]) if i >= 0] or [1.0])
         if s["stiffness_n_m"] > 0:
-            dt = min(dt, 2 * math.pi * math.sqrt(m / s["stiffness_n_m"]) / 250)
+            dt = min(dt, 2 * math.pi * math.sqrt(m / s["stiffness_n_m"]) / 500)
+    for lk in links:
+        jt, k = lk.get("joint_type", "revolute"), float(lk.get("stiffness", 0))
+        if k > 0 and jt in ("revolute", "prismatic"):
+            m = lk["mass_kg"]
+            if jt == "revolute":                               # its own inertia about the joint
+                ax = np.array(lk.get("joint_axis", [0, 0, 1]), float) / np.linalg.norm(lk.get("joint_axis", [0, 0, 1]))
+                xx, yy, zz, xy, xz, yz = lk.get("inertia_kg_m2") or [*_box_inertia(m, lk["half_extents_m"]), 0, 0, 0]
+                m = (ax @ np.array([[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]]) @ ax
+                     + m * float(np.sum(np.cross(ax, lk.get("com_m", [0, 0, 0])) ** 2)))
+            dt = min(dt, 2 * math.pi * math.sqrt(max(m, 1e-15) / k) / 500)
     if spec.get("self_collision") or spec.get("obstacles"):
         dt = min(dt, 5e-4)
     return max(dt, duration_s / _MAX_STEPS, 1e-7)
@@ -530,6 +625,7 @@ def auto_dt(spec, duration_s) -> float:
 def _integrate(spec, duration_s, dt, gravity, samples):
     sim = _Sim(spec, dt, gravity)
     mj, m, d = sim.mj, sim.m, sim.d
+    sim.end = duration_s                         # what a drive's table does later is not this run's load
     sim.assemble()
     n = max(int(math.ceil(duration_s / dt - 1e-9)), 1)
     if n > _MAX_STEPS:
@@ -565,15 +661,11 @@ def _integrate(spec, duration_s, dt, gravity, samples):
     wrench = np.zeros(6)
     for step in range(n + 1):
         t = step * dt
-        d.qfrc_applied[:] = 0.0
-        for dr in sim.drives:
-            if dr["eq"] is not None:
-                d.eq_active[dr["eq"]] = 1
-            else:
-                d.qfrc_applied[dr["v"]] = dr["f"](t)[0]
-        sim._solve(t)
+        sim.solve(t)
         if not np.all(np.isfinite(d.qacc)):
-            raise RuntimeError(f"the motion diverged at t={t:.5g} s; use a smaller dt_s")
+            raise RuntimeError(f"the motion diverged at t={t:.5g} s: "
+                               + ("a drive moves a loop past where it can reach" if sim.points and sim.drives
+                                  else "use a smaller dt_s"))
         # --- loads
         mj.mj_rnePostConstraint(m, d)
         p_drive = 0.0
@@ -667,7 +759,9 @@ def _integrate(spec, duration_s, dt, gravity, samples):
                 w, x, y, z = d.xquat[sim.body[i]]
                 orn[i].append([round(float(q), 6) for q in (x, y, z, w)])
             series.append(row + tq)
-        if step < n:
+        if step < n and sim.tumbles:
+            sim.midpoint(t)
+        elif step < n:
             mj.mj_Euler(m, d)
     miss = (E - e0) - (work - loss)
     scale = max(escale[1] - escale[0], escale[2], eflow, 1e-12)
@@ -676,7 +770,7 @@ def _integrate(spec, duration_s, dt, gravity, samples):
             "creact": creact, "lo": lo, "hi": hi, "qlo": qlo, "qhi": qhi, "vpk": vpk,
             "tail": tail / max(ntail, 1), "gap": gap, "start_pose": start_pose,
             "hits": [h for v in hits.values() for h in v], "limits": limit_hit, "series": series,
-            "traj": traj, "orn": orn, "energy_pct": 100 * abs(miss) / scale, "work": work, "loss": loss,
+            "traj": traj, "orn": orn, "energy_pct": 100 * abs(miss) / scale, "work": work, "loss": loss, "kinetic": escale[2],
             "contact": contact_seen or bool(limit_hit), "spring_pk": spring_pk, "gear_miss": gear_miss,
             "final": [float(d.qvel[v]) if v is not None else None for v in sim.va],
             "final_q": np.array([d.qpos[q] if q is not None else 0.0 for q in sim.qa]),
@@ -696,6 +790,12 @@ def validate(spec: dict) -> None:
             raise ValueError(f"link {i}: give box_mm, a CAD handle, or an inertia")
         if not -1 <= int(lk.get("parent", -1)) < n or int(lk.get("parent", -1)) == i:
             raise ValueError(f"link {i}: parent {lk.get('parent')} is not another link's index (or -1)")
+        if lk.get("limits") is not None:
+            (a, b), q = lk["limits"], float(lk.get("initial", 0.0))
+            if not a < b:
+                raise ValueError(f"link {i}: limits must be [low, high] with low < high")
+            if not a - 1e-9 <= q <= b + 1e-9:
+                raise ValueError(f"link {i} starts outside its limits; set its initial position within them")
         if lk.get("joint_type") == "free" and int(lk.get("parent", -1)) != -1:
             raise ValueError(f"link {i}: a free part has no parent; use parent -1")
         j, seen = i, set()
@@ -704,6 +804,11 @@ def validate(spec: dict) -> None:
                 raise ValueError(f"link {i}: its parents form a cycle; close loops with loop_closures")
             seen.add(j)
             j = int(links[j].get("parent", -1))
+    if all(lk.get("joint_type") == "fixed" for lk in links) and not (spec.get("base") or {}).get("mass_kg"):
+        raise ValueError("every joint is fixed: nothing can move")
+    named = [lk["name"] for lk in links if lk.get("name")]
+    if len(named) != len(set(named)):
+        raise ValueError("two links have the same name; results are reported by name")
     for key, fields in (("loop_closures", ("link_a", "link_b")), ("gears", ("link_a", "link_b")),
                         ("springs", ("link_a", "link_b")), ("drivers", ("link",)), ("loads", ("link",))):
         for k, it in enumerate(spec.get(key) or []):
@@ -721,8 +826,41 @@ def validate(spec: dict) -> None:
             raise ValueError(f"gears[{k}] joins two revolute or prismatic joints")
         if float(g["ratio"]) == 0:
             raise ValueError(f"gears[{k}].ratio is 0")
+    for k, dr in enumerate(spec.get("drivers") or []):
+        if dr.get("max_force") is not None and not dr["max_force"] > 0:
+            raise ValueError(f"drivers[{k}]: max_force must be > 0")
+    if not float(spec.get("friction", 0.3)) >= 0 or not float(spec.get("contact_time_s", 0.002)) > 0:
+        raise ValueError("friction must be >= 0 and contact_time_s > 0")
     if len(driven) != len(set(driven)):
         raise ValueError("two drivers on one link")
+
+
+def _check_step(spec, duration_s, dt, gravity, r) -> dict:
+    """The same run at half the step (at twice the step when half would be too many)."""
+    other = dt / 2 if 2 * r["n"] <= _MAX_STEPS else 2 * dt
+    f = _integrate(spec, duration_s, other, gravity, 1)
+    size = max(float((f["hi"] - f["lo"]).max()), 1e-6)
+    idle = 1e-6 * r["kinetic"] + 1e-12                    # a drive with nothing to push has only noise
+    out = {"dt_s": other,
+           "drive_peak_change_pct": round(max([100 * abs(f["peak"][k] - r["peak"][k]) / max(f["peak"][k], idle)
+                                               for k in f["peak"]] or [0.0]), 3),
+           "end_position_change_pct": round(100 * float(np.abs(f["final_com"] - r["final_com"]).max()) / size, 3)}
+    return {**out, "pass": out["drive_peak_change_pct"] <= 2 and out["end_position_change_pct"] <= 2}
+
+
+def _drive_stops(spec, names, duration_s) -> list:
+    """Warnings for position tables that end, or begin after a wait, at speed."""
+    out = []
+    for dr in spec.get("drivers") or []:
+        if dr["mode"] != "position" or "table" not in (dr["law"] if isinstance(dr["law"], dict) else {}):
+            continue
+        f, ts = make_law(dr["law"]), [float(p[0]) for p in dr["law"]["table"]]
+        top = max(abs(f(t)[1]) for t in np.linspace(ts[0], ts[-1], 200))
+        for t, inside in ((ts[0], ts[0] > 1e-9), (ts[-1], ts[-1] < duration_s - 1e-9)):
+            if inside and t < duration_s and abs(f(t)[1]) > 0.01 * max(top, 1e-12):
+                out.append(f"The table of {names[dr['link']]} jumps between rest and full speed at t={t:g} s: the drive "
+                           "load there is a shock with no real size. Repeat that row a moment later or earlier to ease it")
+    return out
 
 
 def run(spec: dict, duration_s: float = 1.0, dt_s: float | None = None,
@@ -733,7 +871,7 @@ def run(spec: dict, duration_s: float = 1.0, dt_s: float | None = None,
       about the COM, hulls_m (lists of points, link frame; the convex hull of each makes contact), parent
       (-1 = base), joint_type revolute|prismatic|ball|free|fixed, joint_axis, joint_pos_m
       (parent frame), com_m, initial, initial_rate, limits [lo, hi], damping, dry_friction,
-      stiffness, spring_rest}]
+      stiffness, spring_rest; free and ball: initial_spin, initial_velocity of the COM, link axes}]
     * ``loop_closures``: [{link_a, link_b, at_a_m, at_b_m, axis?}]. A pin through both
       points; ``axis`` also keeps the two parts' pin lines aligned (a spatial hinge).
     * ``drivers``: [{link, mode velocity|position|torque, law (see make_law), max_force}]
@@ -746,34 +884,57 @@ def run(spec: dict, duration_s: float = 1.0, dt_s: float | None = None,
 
     Returns the payload documented on the ``mechanism_simulate_submit`` tool."""
     validate(spec)
+    if dt_s is not None and not dt_s > 0:
+        raise ValueError("dt_s must be > 0")
+    names = [lk.get("name") or f"link_{i}" for i, lk in enumerate(spec["links"])]
+    stops = _drive_stops(spec, names, duration_s)
     dt = float(dt_s) if dt_s else auto_dt(spec, duration_s)
-    dt = duration_s / max(1, math.ceil(duration_s / dt - 1e-9))      # end exactly on duration_s
-    r = _integrate(spec, duration_s, dt, gravity, samples)
-    names, links = r["names"], spec["links"]
-    warnings = []
-    dt_check = None
-    if check_dt and 2 * r["n"] <= _MAX_STEPS:
-        f = _integrate(spec, duration_s, dt / 2, gravity, 1)
-        size = max(float((f["hi"] - f["lo"]).max()), 1e-6)
-        dt_check = {"dt_s": dt / 2,
-                    "drive_peak_change_pct": round(max([100 * abs(f["peak"][k] - r["peak"][k]) / max(f["peak"][k], 1e-12)
-                                                        for k in f["peak"]] or [0.0]), 3),
-                    "end_position_change_pct": round(100 * float(np.abs(f["final_com"] - r["final_com"]).max()) / size, 3)}
-        dt_check["pass"] = dt_check["drive_peak_change_pct"] <= 2 and dt_check["end_position_change_pct"] <= 2
-        if not dt_check["pass"]:
-            warnings.append("Halving the time step changes the answer by more than 2 %"
-                            + (" (normal after an impact: read contact results as indicative)" if r["contact"]
-                               else ": use a smaller dt_s"))
+    while True:
+        dt = duration_s / max(1, math.ceil(duration_s / dt - 1e-9))      # end exactly on duration_s
+        finer = dt_s is None and 4 * duration_s / dt <= _MAX_RETRY
+        try:
+            r = _integrate(spec, duration_s, dt, gravity, samples)
+            dt_check = _check_step(spec, duration_s, dt, gravity, r) if check_dt else None
+        except RuntimeError:                                             # diverged
+            if not finer:
+                raise
+            dt /= 4
+            continue
+        good = r["energy_pct"] <= 1.0 and (dt_check is None or dt_check["pass"])
+        # what sets the pace is not always visible beforehand: a spin that builds up, a light rod
+        if good or not finer or r["contact"] or r["sim"].locked or stops:
+            break
+        dt /= 4
+    links = spec["links"]
+    warnings = list(stops)
+    if dt_check and not dt_check["pass"]:
+        warnings.append("Halving the time step changes the answer by more than 2 %"
+                        + (" (normal after an impact: read contact results as indicative)" if r["contact"]
+                           else "" if stops else ": use a smaller dt_s"))
     sim = r["sim"]
     nd = sum(dr["mode"] != "torque" for dr in sim.drives)
     if sim.locked:
-        warnings.append("The drives and gears cannot all be met: the mechanism is locked or over-constrained")
+        warnings.append("The drives and gears cannot all be met: the mechanism is locked, over-constrained, or "
+                        "starts at a dead centre (give the driven joint its initial position)")
     if r["gear_miss"] > 1e-3 * max(float(r["vpk"].max()), 1e-9):
         warnings.append("A gear ratio was not held: conflicting gears or drives fight each other")
+    for k, g in enumerate(spec.get("gears") or []):
+        a, b = int(g["link_a"]), int(g["link_b"])
+        pa, pb = int(links[a].get("parent", -1)), int(links[b].get("parent", -1))
+        if pa != pb and pa != b and pb != a:
+            warnings.append(f"gears[{k}] ties {names[a]} and {names[b]} by their joint angles, but they are hung on "
+                            "different links. For gears on a turning carrier hang both on the carrier")
+    for dr in sim.drives:
+        lk, law0 = links[dr["link"]], dr["f"](0.0)[0]
+        given = {"position": lk.get("initial"), "velocity": lk.get("initial_rate")}.get(dr["mode"])
+        if given and abs(given - law0) > 1e-9 * max(1.0, abs(given)):
+            warnings.append(f"{names[dr['link']]} starts where its drive says, not at the initial value given")
     if sim.mobility > nd and spec.get("drivers"):
         warnings.append(f"{sim.mobility} degrees of freedom and {nd} prescribed: the rest move under "
                         "gravity and inertia alone")
-    if r["contact"]:
+    if r["limits"]:
+        warnings.append("A stop is rigid and does not bounce: the load as it is hit depends on the time step")
+    if r["hits"]:
         warnings.append("Contact forces come from a rigid-body penalty model (contact_time_s): use them to see "
                         "what touches and when. For impact stress use impact_dynamics_submit")
     for k, dr in enumerate(sim.drives):
@@ -787,7 +948,8 @@ def run(spec: dict, duration_s: float = 1.0, dt_s: float | None = None,
     loop = max([np.linalg.norm(p) for pt in sim.points for p in (pt[2], pt[4])] + [1e-3])
     energy_ok = None if r["contact"] else bool(r["energy_pct"] <= 1.0)
     if energy_ok is False:
-        warnings.append(f"Energy balance is off by {r['energy_pct']:.2g} %: use a smaller dt_s")
+        warnings.append(f"Energy balance is off by {r['energy_pct']:.2g} %"
+                        + ("" if stops or sim.locked else ": use a smaller dt_s"))
     gates = {"loops_closed": bool(r["gap"] <= 1e-3 * loop), "energy_balance": energy_ok,
              "time_step": None if dt_check is None else dt_check["pass"], "not_locked": not sim.locked}
     if not gates["loops_closed"]:
