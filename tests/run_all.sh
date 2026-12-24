@@ -337,6 +337,10 @@ echo "== CNC machinability + machining time (issue #231 — pure core) =="
 python3 tests/test_machining.py
 
 echo
+echo "== Tool, screw, part and hand access (pure core; needs numpy) =="
+python3 tests/test_access.py
+
+echo
 echo "== FDM slice-estimate toys (pure-Python; no FreeCAD) =="
 python3 tests/test_slicing.py
 
@@ -559,6 +563,10 @@ python3 tests/test_machining_worker.py
 echo
 echo "== Design-for-X screens on planted defects and clean twins (worker) =="
 python3 tests/test_dfx_worker.py
+
+echo
+echo "== Tool, screw, part and hand access on assemblies (worker) =="
+python3 tests/test_access_worker.py
 
 echo
 echo "== Release packages (issue #233 — vendor/RFQ bundle, lifecycle/ECO/title-block gates, byte-identical re-release) =="

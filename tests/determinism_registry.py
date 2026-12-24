@@ -162,6 +162,8 @@ NOT_YET_CLASSIFIED = {
     # ray casts and a sphere/solid boolean — so they park here with the other
     # geometry-reading screens rather than claiming a kwargs-only sweep entry.
     'cnc_machinability_check', 'cnc_time_estimate',
+    # reads live solids; its core (ankusdrive/access.py) is tested in tests/test_access.py
+    'access_check',
     # release packages (issue #233): the bundle is DETERMINISTIC by contract — the
     # same item at the same revision produces byte-identical files, proven directly
     # by the checksum-diff gate in tests/test_release_package_worker.py (and the
