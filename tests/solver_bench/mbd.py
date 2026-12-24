@@ -112,7 +112,7 @@ def impossible(m):
 
 def crank_limit(m):
     r = ask(m, "mechanism_kinematics", mechanism="fourbar", ground=100, crank=50, coupler=60, rocker=70)
-    return {"turns": float(r["grashof"]["input_crank_fully_rotates"]), "max_deg": r.get("crank_range_deg", [0, 0])[1]}
+    return {"turns": float(r["grashof"]["input_crank_fully_rotates"]), "max_deg": r.get("crank_range_deg", [0, None])[1]}
 
 
 def offset_crank(m):
