@@ -152,6 +152,19 @@ def test_gear_pair_ratio_and_reflected_inertia():
     assert abs(r["joint_velocity"]["in"] / want - 1) < 2e-3, (r["joint_velocity"], want)
 
 
+def test_a_small_pinion_holds_its_speed_against_a_heavy_arm():
+    """1400:1 in inertia. The drive is ideal, so its speed must not sag with the load."""
+    def link(mass, com, at):
+        return {"mass_kg": mass, "half_extents_m": [0.01, 0.005, 0.01], "com_m": com, "parent": -1,
+                "joint_type": "revolute", "joint_axis": [0, -1, 0], "joint_pos_m": at}
+    r = _mm().run({"links": [link(0.1, [0, 0, 0], [0, 0, 0]), link(0.5, [0.15, 0, 0], [0.08, 0, 0])],
+                   "gears": [{"link_a": 0, "link_b": 1, "ratio": 3}],
+                   "drivers": [{"link": 0, "mode": "velocity", "law": math.radians(60)}]}, 0.5)
+    assert abs(r["joints"][0]["peak_rate_deg_s"] - 60) < 0.01, r["joints"][0]
+    assert abs(r["drives"][0]["peak"] - 0.5 * G * 0.15 / 3) < 2e-3, r["drives"][0]
+    assert r["gated"] and not r["warnings"], r["warnings"]
+
+
 def test_conflicting_gears_do_not_pass():
     spec = _shafts([{"link_a": 0, "link_b": 1, "ratio": q} for q in (3.0, 2.0, 1.0)],
                    dict(link=0, mode="velocity", law=10.0, max_force=50.0))

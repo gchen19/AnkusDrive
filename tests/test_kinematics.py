@@ -140,5 +140,32 @@ def main():
     print(f"== {len(tests)}/{len(tests)} passed  ({total:.1f}s) ==")
 
 
+def test_spatial_and_unknown_joints():
+    # RSSR: four links, two revolutes, two balls: 6*3 - 2*5 - 2*3 = 2 (one is the rod's own spin)
+    assert kin.gruebler_dof(4, ["revolute", "ball", "ball", "revolute"], planar=False) == 2
+    assert kin.gruebler_dof(3, ["fixed", "revolute"]) == 1
+    for bad, planar in ((["banana"], True), (["spherical"], True), (["banana"], False)):
+        try:
+            kin.gruebler_dof(2, bad, planar=planar)
+        except ValueError:
+            continue
+        raise AssertionError(f"{bad} accepted")
+
+
+def test_offset_slider_dead_centres():
+    r = kin.slider_crank(crank_mm=50, conrod_mm=120, wrist_offset_mm=40)
+    assert abs(r["x_tdc_mm"] - math.sqrt(170 ** 2 - 1600)) < 1e-5, r
+    assert abs(r["x_bdc_mm"] - math.sqrt(70 ** 2 - 1600)) < 1e-5, r
+    assert abs(r["stroke_mm"] - (r["x_tdc_mm"] - r["x_bdc_mm"])) < 2e-6, r
+
+
+def test_crank_range_agrees_with_the_position_solver():
+    links = dict(crank=50, coupler=60, rocker=70, ground=100)
+    lo, hi = kin.crank_range(**links)
+    assert lo == 0.0 and abs(hi - math.degrees(math.acos(-0.44))) < 1e-3, (lo, hi)
+    assert kin.fourbar_position(100, 50, 60, 70, hi - 0.01) is not None
+    assert kin.fourbar_position(100, 50, 60, 70, hi + 0.01) is None
+    assert kin.crank_range(crank=25, coupler=60, rocker=70, ground=100) == [0.0, 180.0]
+
 if __name__ == "__main__":
     main()

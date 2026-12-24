@@ -31,6 +31,7 @@ import math
 import numpy as np
 
 _HARD = "0.9999 0.9999 0.001 0.5 2"      # solimp: as close to rigid as the solver allows
+_STIFFEN = 1e-3                          # and equality rows closer still, once they are built
 _MAX_STEPS = 400_000
 _JT = {"revolute": "hinge", "prismatic": "slide", "ball": "ball", "free": "free",
        "fixed": None}
@@ -445,6 +446,10 @@ class _Sim:
             for r in range(d.nefc):
                 if d.efc_type[r] == mj.mjtConstraint.mjCNSTR_EQUALITY:
                     first.setdefault(int(d.efc_id[r]), r)
+                    # MuJoCo caps solimp at 0.9999 and scales the give to the lightest part: a
+                    # small pinion turning a heavy arm would run 2 % off its drive's speed.
+                    d.efc_R[r] *= _STIFFEN
+                    d.efc_D[r] /= _STIFFEN
             self.rows = first
             for e, ba, pa, bb, pb, _k in self.points:
                 r = first[e]
