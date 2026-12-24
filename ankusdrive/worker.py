@@ -16029,7 +16029,7 @@ def _h_dipole_resonance(p):
 @handler("monopole_sphere")
 def _h_monopole_sphere(p):
     """Exact pulsating (monopole) sphere radiated power + far-field pressure — the
-    closed-form twin the Bempp exterior-Helmholtz BEM radiation solve
+    closed-form twin the boundary-element radiation solve
     (acoustic_radiation_submit) is gated against. W = (ρc/2)|U|²(4πa²)(ka)²/(1+(ka)²)
     and |p(r)| = ρc|U|·ka/√(1+(ka)²)·(a/r), both EXACT. See
     ankusdrive.analysis.acoustics_bem. Returns {a_m, freq_hz, k_per_m, ka, u_amp, rho,
@@ -16043,7 +16043,7 @@ def _h_monopole_sphere(p):
 @handler("rigid_sphere_scattering")
 def _h_rigid_sphere_scattering(p):
     """Exact rigid-sphere plane-wave scattering far-field form function (Mie series)
-    — the closed-form twin the Bempp exterior-Helmholtz BEM scattering solve
+    — the closed-form twin the boundary-element scattering solve
     (acoustic_radiation_submit, problem='scattering') is gated against. f∞(θ) =
     (2/ika)Σₙ(2n+1)[−j'ₙ(ka)/h'ₙ(ka)]Pₙ(cosθ), an exact modal sum; θ=180° is
     backscatter. See ankusdrive.analysis.acoustics_bem. Returns {ka, theta_deg, a_m,
@@ -17763,174 +17763,110 @@ def _h_granular_oracle(p):
 
 
 
-# --- exterior acoustics: Bempp boundary-element method (MIT, dep-isolated) -----
-# Bempp is MIT — the SAME permissive footing as AnkusDrive — so the subprocess here
-# is NOT a license boundary. It is a DEPENDENCY-CLASH boundary: Bempp needs
-# meshio>=4 (cells_dict), but AnkusDrive's shared venv pins meshio==3.0 for solidspy
-# (ankusdrive_analysis/topology.py). Rather than break topology optimisation, Bempp
-# lives in a DEDICATED venv (.venv-bempp) and is invoked OUT-OF-PROCESS via
-# ankusdrive/bempp_runner.py (sentinel-delimited JSON over a pipe), resolved exactly
-# like _optics_gpl_python resolves KrakenOS. The two analytic oracles
-# (monopole_sphere / rigid_sphere_scattering) are FreeCAD-free and run in-process
-# above; the BEM solve runs out-of-process.
+# --- exterior acoustics: boundary elements (analysis/acoustics_bem.py) ----------
 
-_BEMPP_PY = None  # cache: None=unprobed, False=absent, str=python exe that imports bempp_cl
-
-
-def _bempp_python():
-    """The Python interpreter to run the Bempp BEM engine under — the one whose
-    environment can import bempp_cl (a dedicated .venv-bempp with meshio>=5), NOT
-    this worker's interpreter (which pins meshio==3 for solidspy); override
-    ANKUSDRIVE_BEMPP_PYTHON.
-    Resolved by solvers.solver_python("bempp") — the same resolver discovery
-    (solve_capabilities / doctor) reports from, so the two cannot disagree (issue
-    #351): the override, then the venv owning the module, then the dedicated venv
-    beside the repo, each probed with find_spec IN that interpreter (never an
-    import, so the copyleft boundary holds), then this interpreter. Cached.
-    Returns the exe path, or None."""
-    global _BEMPP_PY
-    if _BEMPP_PY is not None:
-        return _BEMPP_PY or None
-    from ankusdrive import solvers as _solvers
-    _BEMPP_PY = _solvers.solver_python("bempp") or False
-    return _BEMPP_PY or None
-
-
-def _run_bempp(problem, python_exe, timeout=900):
-    """Invoke the Bempp BEM engine OUT-OF-PROCESS via ankusdrive/bempp_runner.py (a
-    standalone script that imports no ankusdrive code) and return its JSON result.
-    AnkusDrive never imports bempp_cl in-process; this fork/exec + pipe-IPC keeps the
-    meshio dependency clash off the shared venv. Raises RuntimeError if the
-    subprocess emits no sentinel-delimited JSON."""
-    import json as _json
-    import subprocess
-
-    from ankusdrive import solvers
-    runner = solvers.stage_runner("bempp", os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "bempp_runner.py"))
-    proc = subprocess.run(
-        solvers.solver_argv("bempp", [python_exe, runner], stdin=True),
-        input=_json.dumps(problem), capture_output=True, text=True, timeout=timeout)
-    _, _, rest = proc.stdout.partition("@@JSON@@")
-    body, _, _ = rest.partition("@@END@@")
-    if not body:
-        raise RuntimeError(
-            f"bempp_runner produced no JSON (rc={proc.returncode}); "
-            f"stderr tail: {proc.stderr[-400:]}")
-    return _json.loads(body)
-
-
-def _surface_mesh_arrays(shape, linear_deflection=0.0):
-    """Tessellate a FreeCAD shape to a triangular surface mesh and return
-    (vertices 3×nv, elements 3×ne, 0-based) — the arrays bempp_runner builds a Grid
-    from. Runs on the worker thread (FreeCAD lives here); the BEM solve consumes the
-    arrays out-of-process so no FreeCAD type crosses the pipe."""
-    tol = linear_deflection or 0.0
-    if tol <= 0:
-        # default deflection: a fraction of the bounding-box diagonal
-        bb = shape.BoundBox
-        tol = 0.02 * (bb.DiagonalLength or 1.0)
-    tri = shape.tessellate(tol)
-    verts = [[v.x, v.y, v.z] for v in tri[0]]
-    faces = list(tri[1])
-    vx = [[v[0] for v in verts], [v[1] for v in verts], [v[2] for v in verts]]
-    ex = [[f[0] for f in faces], [f[1] for f in faces], [f[2] for f in faces]]
-    return vx, ex
+def _skin_triangles(shape, edge_mm):
+    """The outer skin of a solid as an even triangle mesh (n x 3 x 3, mm), Gmsh, main thread.
+    A tessellation will not do: a box is 12 triangles however short the wavelength."""
+    import numpy as np
+    doc = _active_doc()
+    skin = doc.addObject("Part::Feature", "SkinShape")
+    mesh = ObjectsFem.makeMeshGmsh(doc, "SkinMesh")
+    try:
+        skin.Shape = Part.makeCompound([s.OuterShell for s in shape.Solids])
+        mesh.Shape = skin
+        mesh.ElementDimension = "2D"
+        mesh.ElementOrder = "1st"
+        mesh.CharacteristicLengthMax = edge_mm
+        mesh.CharacteristicLengthMin = edge_mm / 10
+        doc.recompute()
+        _create_fem_mesh(mesh)
+        fm = mesh.FemMesh
+        at = {i: tuple(v) for i, v in fm.Nodes.items()}
+        return np.array([[at[i] for i in fm.getElementNodes(f)] for f in fm.Faces])
+    finally:
+        doc.removeObject(mesh.Name)
+        doc.removeObject(skin.Name)
+        doc.recompute()
 
 
 @handler("acoustic_radiation_submit")
 def _h_acoustic_radiation_submit(p):
-    """Exterior-acoustics boundary-element solve on Bempp, OFF the MCP channel
-    (asynchronous) — the real-field twin of the analytic monopole_sphere /
-    rigid_sphere_scattering oracles. Bempp is MIT but needs meshio>=4 (clashing with
-    solidspy's meshio==3 in the shared venv), so it is run ONLY in a subprocess via
-    bempp_runner under a dedicated .venv-bempp; degrades to {ok:false, reason,
-    install} when no bempp venv resolves, never raising.
+    """Exterior acoustics by boundary elements, off the MCP channel (asynchronous).
 
-    Problems (`problem`):
-      'radiation' (default): a pulsating (monopole) sphere of radius `a_m` vibrating
-        with uniform surface normal velocity `u_amp` at `freq_hz` radiates into air
-        (`rho`, `c`). Solve the exterior Neumann problem for the surface pressure,
-        recover the radiated power W and the far-field |p(r_m)|. Knobs: a_m, freq_hz,
-        u_amp, r_m, h (mesh size, fraction of a). The result's radiated_power_w and
-        farfield_pressure_x_r vs the monopole_sphere oracle (ratio≈1) is the gate.
-      'scattering': a rigid (sound-hard) sphere of radius `a_m` insonified by a unit
-        plane wave; sweep `ka_list`, report the far-field form function at `theta_deg`
-        angles. Gated against the rigid_sphere_scattering Mie oracle.
-      'mesh_solve': a 'radiation' solve on a REAL FreeCAD model (`model`/`handle`),
-        tessellated to a surface mesh here on the worker thread and fed to the BEM
-        engine — the path that consumes the actual exported geometry.
-
-    Returns the degradation dict, or {job_id, status, cache_hit}; poll job_result for
-    {ok, ka, radiated_power_w, farfield_pressure_x_r, surface_pressure_abs_mean,
-    n_elements, wall_s} (radiation/mesh_solve) or {results:[{ka, form_function_abs{},
-    backscatter_abs}]} (scattering)."""
-    python_exe = _bempp_python()
-    if python_exe is None:
-        from ankusdrive import solvers
-        info = solvers.find_solver("bempp")
-        return {"ok": False, "solver": "bempp", "reason": "solver not installed",
-                "install": info.get("install_hint") or solvers.install_hint("bempp")}
-
+    `problem`: 'radiation' a pulsating sphere (a_m, h) or, with 'mesh_solve', the outer skin
+    of a CAD `model`, at `freq_hz` with normal velocity `u_amp`; 'scattering' a rigid sphere
+    in a plane wave over `ka_list` and `theta_deg`. See analysis/acoustics_bem.py."""
     from ankusdrive import jobs
+    from ankusdrive.analysis import acoustics_bem as _bem
     kind = p.get("problem", "radiation")
-    if kind == "radiation":
-        problem = {
-            "problem": "radiation",
-            "a_m": float(p.get("a_m", 0.1)),
-            "freq_hz": float(p.get("freq_hz", 2000.0)),
-            "u_amp": float(p.get("u_amp", 1.0)),
-            "r_m": float(p.get("r_m", p.get("a_m", 0.1) * 10.0)),
-            "rho": float(p.get("rho", 1.204)),
-            "c": float(p.get("c", 343.0)),
-            "h": float(p.get("h", 0.25)),
-        }
-        meta = {"problem": kind}
-    elif kind == "scattering":
-        problem = {
-            "problem": "scattering",
-            "a_m": float(p.get("a_m", 1.0)),
-            "ka_list": [float(x) for x in p.get("ka_list", [1.0, 2.0, 3.0, 4.0])],
-            "theta_deg": [float(t) for t in p.get("theta_deg", [180.0])],
-            "h_per_wl": float(p.get("h_per_wl", 10.0)),
-        }
-        meta = {"problem": kind}
-    elif kind == "mesh_solve":
-        handle = p.get("model") or p.get("handle")
-        if not handle:
-            raise ValueError("acoustic_radiation_submit mesh_solve needs a `model` handle")
-        _, shape = _shape_of(handle)
-        # tessellate on the worker thread (FreeCAD lives here); units mm → m
-        verts, elems = _surface_mesh_arrays(
-            shape, linear_deflection=float(p.get("linear_deflection", 0.0)))
-        scale = float(p.get("scale_to_m", 1e-3))      # FreeCAD mm → SI metres
-        verts = [[x * scale for x in row] for row in verts]
-        problem = {
-            "problem": "mesh_solve",
-            "vertices": verts, "elements": elems,
-            "a_m": float(p.get("a_m", 0.1)),
-            "freq_hz": float(p.get("freq_hz", 2000.0)),
-            "u_amp": float(p.get("u_amp", 1.0)),
-            "r_m": float(p.get("r_m", p.get("a_m", 0.1) * 10.0)),
-            "rho": float(p.get("rho", 1.204)),
-            "c": float(p.get("c", 343.0)),
-        }
-        meta = {"problem": kind, "n_vertices": len(verts[0]), "n_faces": len(elems[0])}
+    if p.get("model") and kind != "mesh_solve":
+        raise ValueError("`model` is solved by problem='mesh_solve'")
+    if kind == "scattering":
+        a = float(p.get("a_m") or 1.0)
+        ka_list = [float(x) for x in p.get("ka_list") or [1.0, 2.0, 3.0, 4.0]]
+        theta = [float(t) for t in p.get("theta_deg") or [180.0]]
+        per_wl = float(p.get("h_per_wl", 10.0))
+
+        def _solve():
+            return {"a_m": a, "h_per_wl": per_wl,
+                    "results": [_bem.scattering(a, ka, theta, per_wl) for ka in ka_list]}
+        meta = {}
+    elif kind in ("radiation", "mesh_solve"):
+        rho, c = float(p.get("rho", 1.204)), float(p.get("c", 343.0))
+        freq, u_amp = float(p.get("freq_hz", 2000.0)), float(p.get("u_amp", 1.0))
+        if min(rho, c, freq) <= 0:
+            raise ValueError("rho, c and freq_hz must be > 0")
+        wl = c / freq
+        if kind == "radiation":
+            a = float(p.get("a_m") or 0.1)
+            edge = min(float(p.get("h") or 0.2) * a, wl / 6)
+            area, centre, half = 4 * math.pi * a * a, (0.0, 0.0, 0.0), a
+        else:
+            handle = p.get("model") or p.get("handle")
+            if not handle:
+                raise ValueError("acoustic_radiation_submit mesh_solve needs a `model` handle")
+            _, shape = _shape_of(handle)
+            if not shape.Solids:
+                raise ValueError(f"{handle} has no solid body")
+            scale = float(p.get("scale_to_m", 1e-3))          # FreeCAD mm to SI metres
+            bb = shape.BoundBox
+            a = max(bb.XLength, bb.YLength, bb.ZLength) / 2 * scale
+            area = sum(s.OuterShell.Area for s in shape.Solids) * scale ** 2
+            centre, half = [v * scale for v in bb.Center], bb.ZLength / 2 * scale
+            edge = min(float(p["h"]) * a if p.get("h") else math.sqrt(area / 350), wl / 6)
+        r_m = float(p.get("r_m") or 10.0 * a)
+        if r_m <= half:
+            raise ValueError(f"r_m = {r_m:g} m is inside the body: it is measured from its centre along +z")
+
+        def too_big(n):
+            fits = c / 6 / math.sqrt(area / 0.38 / _bem.MAX_ELEMENTS)
+            return ValueError(
+                f"{freq:g} Hz on this body needs about {n:.0f} surface elements; the limit is {_bem.MAX_ELEMENTS}, "
+                f"which reaches about {fits:.3g} Hz (small faces and fillets lower that: remove them)")
+        if area / (0.43 * edge * edge) > 1.3 * _bem.MAX_ELEMENTS:
+            raise too_big(area / (0.43 * edge * edge))
+        tri = _bem.geodesic_sphere(a, edge) if kind == "radiation" else _skin_triangles(shape, edge / scale) * scale
+        if len(tri) > _bem.MAX_ELEMENTS:
+            raise too_big(len(tri))
+        meta = {"n_faces": len(tri)}
+
+        def _solve():
+            out = _bem.radiation(tri, freq, u_amp, [centre[0], centre[1], centre[2] + r_m], rho, c)
+            return {"a_m": a, "freq_hz": freq, "ka": round(2 * math.pi * a / wl, 6), "rho": rho, "c": c,
+                    "u_amp": u_amp, "r_m": r_m, "elements_per_wavelength": round(wl / edge, 1),
+                    "farfield_pressure_x_r": out["farfield_pressure_abs"] * r_m, **out}
     else:
         raise ValueError(f"unknown acoustic_radiation problem {kind!r} "
                          "(want 'radiation', 'scattering' or 'mesh_solve')")
 
-    timeout = int(p.get("timeout", 900))
-    # mesh_solve carries the (large) vertex arrays in the cache key only by a hash
-    key = _solve_key(p, "acoustic_bem", problem)
-
     def _work():
-        out = _run_bempp(problem, python_exe, timeout=timeout)
-        out["backend"] = "bempp-cl (subprocess-isolated, MIT; meshio>=5 venv)"
-        return out
+        t0 = time.time()
+        out = _solve()
+        return {"ok": True, "problem": kind, "backend": "boundary elements (numpy)", **out,
+                "wall_s": round(time.time() - t0, 2)}
 
-    return jobs.submit("acoustic_bem", _work, key=key, meta=meta)
-
+    return jobs.submit("acoustic_bem", _work, key=_solve_key(p, "acoustic_bem", {}), meta={"problem": kind, **meta})
 
 
 # --- multibody dynamics / kinematics (family 8) -------------------------------

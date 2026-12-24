@@ -4066,49 +4066,39 @@ def fit_class(basic_size: float, fit: str = "H7/g6") -> dict:
 @mcp.tool()
 def acoustic_radiation_submit(
     problem: str = "radiation",
-    a_m: float = 0.1,
+    a_m: float | None = None,
     freq_hz: float = 2000.0,
     u_amp: float = 1.0,
     r_m: float | None = None,
     rho: float = 1.204,
     c: float = 343.0,
-    h: float = 0.25,
+    h: float | None = None,
     ka_list: list[float] | None = None,
     theta_deg: list[float] | None = None,
     h_per_wl: float = 10.0,
     model: str | None = None,
     scale_to_m: float = 1e-3,
-    linear_deflection: float = 0.0,
-    timeout: int = 900,
 ) -> dict:
-    """Exterior-acoustics boundary-element solve on Bempp, asynchronous (OFF the MCP
-    channel) — the real-field twin of the analytic `monopole_sphere` /
-    `rigid_sphere_scattering` oracles. Bempp is MIT but needs meshio>=4 (clashing
-    with solidspy's meshio==3 in the shared venv), so it is run ONLY out-of-process
-    via ankusdrive/bempp_runner.py under a dedicated .venv-bempp; degrades to
-    {ok:false, reason, install} when no bempp venv resolves.
+    """Exterior acoustics by boundary elements, asynchronous (seconds; no solver to
+    install). The mesh follows the wavelength, at least 6 elements each; past 4000
+    elements it is refused with the highest frequency that fits.
 
-    `problem`='radiation' (default): a pulsating (monopole) sphere of radius `a_m`,
-    uniform surface velocity `u_amp` at `freq_hz`, into air (`rho`,`c`), mesh size
-    `h` (fraction of a). The result's `radiated_power_w` / `farfield_pressure_x_r`
-    vs the monopole_sphere oracle (ratio≈1) IS the gate. `problem`='scattering': a
-    rigid sphere insonified by a unit plane wave; sweep `ka_list`, report the
-    far-field form function at `theta_deg` angles (`h_per_wl` elements/wavelength) —
-    gated against the rigid_sphere_scattering Mie oracle. `problem`='mesh_solve': a
-    radiation solve on a REAL FreeCAD `model` (handle), tessellated to a surface
-    mesh here and fed to the BEM engine (`scale_to_m` mm→m, `linear_deflection`
-    mesh tolerance).
+    `problem`='mesh_solve': sound radiated by a CAD `model` (handle) whose whole outer
+    skin moves with normal velocity amplitude `u_amp` at `freq_hz`, in a fluid of `rho`,
+    `c`. 'radiation' (default): the same for a sphere of radius `a_m` (0.1), the check
+    against monopole_sphere. 'scattering': a rigid sphere in a unit plane wave over
+    `ka_list` (to about 16), far-field form function at `theta_deg`, the check against
+    rigid_sphere_scattering. `h`: element edge as a fraction of the (half) size;
+    `r_m`: field point distance from the centre along +z (default 10 half sizes).
 
-    Returns the degradation dict, or {job_id, status, cache_hit}; poll job_result
-    for {ok, ka, radiated_power_w, farfield_pressure_x_r, surface_pressure_abs_mean,
-    n_elements, wall_s} (radiation/mesh_solve) or {results:[{ka, form_function_abs{},
-    backscatter_abs, n_elements}]} (scattering)."""
-    params = {"problem": problem, "a_m": a_m, "freq_hz": freq_hz, "u_amp": u_amp,
-              "rho": rho, "c": c, "h": h, "h_per_wl": h_per_wl,
-              "scale_to_m": scale_to_m, "linear_deflection": linear_deflection,
-              "timeout": timeout}
-    for k, v in (("r_m", r_m), ("ka_list", ka_list), ("theta_deg", theta_deg),
-                 ("model", model)):
+    Poll job_result for {ok, ka, radiated_power_w, farfield_pressure_abs (at r_m),
+    farfield_pressure_x_r, surface_pressure_abs_mean, n_elements,
+    elements_per_wavelength, wall_s} or, for scattering, {results:[{ka,
+    form_function_abs:{angle: value}, backscatter_abs, n_elements}]}."""
+    params = {"problem": problem, "freq_hz": freq_hz, "u_amp": u_amp, "rho": rho, "c": c,
+              "h_per_wl": h_per_wl, "scale_to_m": scale_to_m}
+    for k, v in (("a_m", a_m), ("h", h), ("r_m", r_m), ("ka_list", ka_list),
+                 ("theta_deg", theta_deg), ("model", model)):
         if v is not None:
             params[k] = v
     return _call("acoustic_radiation_submit", **params)

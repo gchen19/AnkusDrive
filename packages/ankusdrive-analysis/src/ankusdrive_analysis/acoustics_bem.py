@@ -1,8 +1,7 @@
-"""Exterior-acoustics closed-form oracles — the analytic anchors the Bempp BEM
-exterior-Helmholtz path (``acoustic_radiation_submit``, run out-of-process on the
-``bempp-cl`` engine via ``ankusdrive/bempp_runner.py``) is gated against.
+"""Exterior acoustics: the boundary-element solver behind ``acoustic_radiation_submit``
+(numpy, :func:`radiation` and :func:`scattering`) and the closed forms it is checked against.
 
-Pure-Python, FreeCAD-free. Two two-sided toys, each the closed-form twin of a
+FreeCAD-free. Two two-sided toys, each the closed-form twin of a
 boundary-element solve of the exterior Helmholtz equation (the pairing
 ``beam_modal`` ↔ ``fem_modal`` already has for the linear structural path):
 
@@ -111,8 +110,8 @@ def monopole_sphere(
 ) -> dict:
     """Radiated power and far-field pressure of a pulsating (monopole) sphere of
     radius ``a_m`` vibrating with uniform surface normal velocity amplitude
-    ``u_amp`` at ``freq_hz`` (no solver) — the closed-form twin the Bempp exterior
-    BEM radiation solve (``acoustic_radiation_submit``) is gated against.
+    ``u_amp`` at ``freq_hz`` (no solver) — the closed-form twin the
+    boundary-element solve (``acoustic_radiation_submit``) is gated against.
 
     EXACT: with k = 2πf/c and ka the compactness, the time-averaged radiated sound
     power is W = (ρc/2)·|U|²·(4πa²)·(ka)²/(1+(ka)²) and the far-field pressure
@@ -181,7 +180,7 @@ def rigid_sphere_scattering(
     a_m: float | None = None,
 ) -> dict:
     """Far-field form function of a rigid (sound-hard) sphere scattering a unit
-    plane wave (no solver) — the EXACT modal-sum twin the Bempp exterior scattering
+    plane wave (no solver) — the EXACT modal-sum twin the scattering
     BEM solve (``acoustic_radiation_submit``, problem='scattering') is gated
     against. ``ka`` is the compactness; ``theta_deg`` the scattering angle measured
     from the forward (incidence) direction, so θ=180° is exact backscatter.
@@ -259,11 +258,173 @@ def rigid_sphere_scattering(
     }
 
 
-# convenience: complex spherical Hankel h_n^(1) for callers that want it
-def _sph_hn1(nmax: int, x: float) -> list[complex]:
-    jn = _sph_jn(nmax, x)
-    yn = _sph_yn(nmax, x)
-    return [complex(jn[n], yn[n]) for n in range(nmax + 1)]
+# --- boundary elements --------------------------------------------------------
+# Constant triangles, collocation at the centroids, e^{-iwt}, normals into the fluid. The
+# boundary integral alone has false solutions at the inside volume's resonances; asking the
+# same integral to vanish at points inside the body as well (CHIEF) removes them.
+
+MAX_ELEMENTS = 4000                  # dense complex matrix: 256 MB, some 20 s to solve
+
+_TRI7 = ((1 / 3, 1 / 3, 0.225),
+         *((a, b, w) for g, w in ((0.470142064105115, 0.132394152788506), (0.101286507323456, 0.125939180544827))
+           for a, b in ((g, g), (1 - 2 * g, g), (g, 1 - 2 * g))))
 
 
-__all__ = ["monopole_sphere", "rigid_sphere_scattering", "RHO_AIR", "C_AIR"]
+def geodesic_sphere(radius: float, edge: float):
+    """Triangles (n x 3 x 3) of a sphere with edges near ``edge``, sized to its true area."""
+    import numpy as np
+    phi = (1 + 5 ** 0.5) / 2
+    ico = np.array([(-1, phi, 0), (1, phi, 0), (-1, -phi, 0), (1, -phi, 0), (0, -1, phi), (0, 1, phi),
+                    (0, -1, -phi), (0, 1, -phi), (phi, 0, -1), (phi, 0, 1), (-phi, 0, -1), (-phi, 0, 1)])
+    faces = ((0, 11, 5), (0, 5, 1), (0, 1, 7), (0, 7, 10), (0, 10, 11), (1, 5, 9), (5, 11, 4), (11, 10, 2),
+             (10, 7, 6), (7, 1, 8), (3, 9, 4), (3, 4, 2), (3, 2, 6), (3, 6, 8), (3, 8, 9), (4, 9, 5),
+             (2, 4, 11), (6, 2, 10), (8, 6, 7), (9, 8, 1))
+    f = max(3, math.ceil(1.1 * radius / edge))
+    bary = [t for i in range(f) for j in range(f - i)
+            for t in ([((i, j), (i + 1, j), (i, j + 1))]
+                      + ([((i + 1, j), (i + 1, j + 1), (i, j + 1))] if i + j < f - 1 else []))]
+    tri = np.array([[a + (b - a) * u / f + (c - a) * v / f for u, v in t]
+                    for a, b, c in (ico[list(q)] for q in faces) for t in bary])
+    tri /= np.linalg.norm(tri, axis=2, keepdims=True)
+    area = 0.5 * np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1).sum()
+    return tri * radius * math.sqrt(4 * math.pi / area)
+
+
+def _quad_points(tri, splits: int):
+    """(points n x q x 3, weights q summing to 1) of a 7-point rule on 4**splits sub-triangles."""
+    import numpy as np
+    cells = [np.eye(3)]
+    for _ in range(splits):
+        cells = [np.array(t) for c in cells for m in [(c + np.roll(c, -1, axis=0)) / 2]
+                 for t in ((c[0], m[0], m[2]), (m[0], c[1], m[1]), (m[2], m[1], c[2]), (m[0], m[1], m[2]))]
+    bary = np.array([a * c[0] + b * c[1] + (1 - a - b) * c[2] for c in cells for a, b, _ in _TRI7])
+    w = np.array([q[2] for _ in cells for q in _TRI7]) / len(cells)
+    return np.einsum("qv,nvx->nqx", bary, tri), w
+
+
+def solve_exterior(triangles, k: float, dpdn):
+    """Surface pressure (one complex value per triangle) outside a closed body whose normal
+    pressure gradient ``dpdn`` is given. Returns (p, field, areas) with ``field(points)`` the
+    pressure anywhere in the fluid."""
+    import numpy as np
+    tri = np.asarray(triangles, float)
+    n = len(tri)
+    if n > MAX_ELEMENTS:
+        raise ValueError(f"{n} surface elements is over the {MAX_ELEMENTS} limit")
+    c = tri.mean(axis=1)
+    cr = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    area = 0.5 * np.linalg.norm(cr, axis=1)
+    nrm = cr / (2 * area)[:, None]
+    if np.einsum("ij,ij->", c - c.mean(axis=0), cr) < 0:     # wound inside out
+        nrm = -nrm
+    q = np.broadcast_to(np.asarray(dpdn, complex), (n,))
+    size = np.linalg.norm(tri - np.roll(tri, 1, axis=1), axis=2).max(axis=1)
+    rules = [(*_quad_points(tri, s), d) for s, d in ((2, 1.5), (0, 6.0))]   # finer when nearer
+
+    def kernels(x, y, ny, w):
+        r = y - x
+        R = np.linalg.norm(r, axis=-1)
+        R[R == 0] = 1.0                                      # an element's own terms come below
+        G = np.exp(1j * k * R) / (4 * np.pi * R) * w
+        return G.sum(-1), (G * (1j * k * R - 1) / (R * R) * np.einsum("...i,...i->...", r, ny)).sum(-1)
+
+    def integrals(x):
+        """The integrals of G and dG/dn over every element, seen from the points x (m x 3)."""
+        S, D = kernels(x[:, None, None, :], c[None, :, None, :], nrm[None, :, None, :], area[None, :, None])
+        dist = np.linalg.norm(x[:, None] - c[None], axis=2) / size
+        done = np.zeros(dist.shape, bool)
+        for pts, w, reach in rules:
+            i, j = np.nonzero((dist < reach) & ~done)
+            done[i, j] = True
+            for lo in range(0, len(i), 4000):
+                a, b = i[lo:lo + 4000], j[lo:lo + 4000]
+                S[a, b], D[a, b] = kernels(x[a][:, None], pts[b], nrm[b][:, None], area[b][:, None] * w)
+        return S, D
+
+    # a flat element's own integral of G in closed form: rho(theta) runs from centroid to edge
+    gx, gw = np.polynomial.legendre.leggauss(16)
+    ring = np.zeros(n, complex)
+    for e in range(3):
+        a, b = tri[:, e] - c, tri[:, (e + 1) % 3] - c
+        d = b - a
+        L = np.linalg.norm(d, axis=1)
+        foot = np.linalg.norm(np.cross(a, b), axis=1) / L
+        t1, t2 = (np.arctan2(np.einsum("ij,ij->i", v, d) / L, foot) for v in (a, b))
+        th = (t1 + t2)[:, None] / 2 + (t2 - t1)[:, None] / 2 * gx
+        ring += (np.exp(1j * k * foot[:, None] / np.cos(th)) * (t2 - t1)[:, None] / 2 * gw).sum(1) / (2 * np.pi)
+
+    # points inside, away from the skin, spread at random between pairs of elements
+    rng = np.random.default_rng(1)
+    i, j, t = rng.integers(0, n, 1500), rng.integers(0, n, 1500), rng.random(1500)[:, None]
+    inner = c[i] * (1 - t) + c[j] * t
+    r = c[None] - inner[:, None]
+    R = np.maximum(np.linalg.norm(r, axis=2), 1e-9 * size.max())
+    winding = (np.einsum("ijk,jk->ij", r, nrm) * area / R ** 3).sum(1) / (4 * np.pi)
+    inner = inner[(np.abs(winding - 1) < 0.1) & ((R / size).min(1) > 1.0)][:150]
+
+    m = n + len(inner)
+    A, rhs = np.empty((m, n), complex), np.empty(m, complex)
+    x = np.concatenate([c, inner])
+    step = max(1, 200000 // n)
+    for lo in range(0, m, step):
+        ix = np.arange(lo, min(m, lo + step))
+        S, D = integrals(x[ix])
+        me = ix[ix < n]
+        S[me - lo, me] = 0.5j / k * (1 - ring[me])
+        D[me - lo, me] = -0.5
+        A[ix], rhs[ix] = -D, -S @ q
+    p = np.linalg.solve(A.conj().T @ A, A.conj().T @ rhs)
+
+    def field(points):
+        S, D = integrals(np.atleast_2d(np.asarray(points, float)))
+        return D @ p - S @ q
+
+    return p, field, area
+
+
+def radiation(triangles, freq_hz: float, u_amp: float, field_point, rho: float = RHO_AIR, c: float = C_AIR) -> dict:
+    """Sound power and field of a closed surface breathing with normal velocity ``u_amp``."""
+    import numpy as np
+    k = 2 * math.pi * freq_hz / c
+    p, field, area = solve_exterior(triangles, k, 1j * k * rho * c * u_amp)
+    # power through a far sphere: at low frequency the surface pressure is nearly all reactive
+    tri = np.asarray(triangles, float)
+    mid = (tri.max(axis=(0, 1)) + tri.min(axis=(0, 1))) / 2
+    a = np.linalg.norm(tri - mid, axis=2).max()
+    m = 8 + math.ceil(k * a)
+    z, wz = np.polynomial.legendre.leggauss(m)
+    ph = np.arange(2 * m) * math.pi / m
+    ring = np.sqrt(1 - z * z)[:, None]
+    dirs = np.stack([ring * np.cos(ph), ring * np.sin(ph), np.repeat(z[:, None], 2 * m, axis=1)], axis=2)
+    r = 1e4 * a * max(1.0, k * a)
+    far = np.concatenate([field(mid + r * d) for d in dirs]).reshape(m, 2 * m)
+    power = float(wz @ (np.abs(far) ** 2).sum(axis=1)) * math.pi / m * r * r / (2 * rho * c)
+    return {"radiated_power_w": power,
+            "farfield_pressure_abs": float(abs(field(field_point)[0])),
+            "surface_pressure_abs_mean": float(np.abs(p) @ area / area.sum()),
+            "n_elements": len(area)}
+
+
+def scattering(a_m: float, ka: float, theta_deg, h_per_wl: float = 10.0) -> dict:
+    """Far-field form function |f| of a rigid sphere in a unit plane wave, by the boundary
+    elements above: the check of the solver against :func:`rigid_sphere_scattering`."""
+    import numpy as np
+    k = ka / a_m
+    wl = 2 * math.pi / k
+    edge = max(min(wl / h_per_wl, 0.3 * a_m), 1.1 * a_m / math.floor(math.sqrt(MAX_ELEMENTS / 20)))
+    if edge > wl / 5:
+        raise ValueError(f"ka = {ka:g} needs more than {MAX_ELEMENTS} surface elements; the limit is about ka = 16. "
+                         "rigid_sphere_scattering gives the exact answer at any ka")
+    tri = geodesic_sphere(a_m, edge)
+    c = tri.mean(axis=1)
+    nz = c[:, 2] / np.linalg.norm(c, axis=1)
+    _, field, area = solve_exterior(tri, k, -1j * k * nz * np.exp(1j * k * c[:, 2]))
+    r = 1e4 * a_m * max(1.0, ka)                              # phase only: |f| = 2 r |p| / a
+    th = np.radians(np.asarray(theta_deg, float))
+    f = 2 * r / a_m * np.abs(field(r * np.stack([np.sin(th), 0 * th, np.cos(th)], axis=1)))
+    return {"ka": round(ka, 6), "form_function_abs": {f"{t:g}": float(v) for t, v in zip(theta_deg, f)},
+            "backscatter_abs": next((float(v) for t, v in zip(theta_deg, f) if t == 180), None),
+            "n_elements": len(area), "elements_per_wavelength": round(wl / edge, 1)}
+
+
+__all__ = ["monopole_sphere", "rigid_sphere_scattering", "radiation", "scattering", "RHO_AIR", "C_AIR"]
