@@ -175,6 +175,23 @@ def test_collision_through_motion_two_sided():
     assert 0.1 < cols[0]["t_s"] < 0.25, cols[0]
 
 
+def test_friction_slides_and_holds():
+    """A free block on a 20 degree slope: it accelerates at g(sin a - mu cos a) when mu is
+    below tan a, and stays put when it is above. A soft contact creeps here unless told not to."""
+    a = math.radians(20)
+    down = (G * math.sin(a), 0, -G * math.cos(a))
+
+    def travel(mu, t):
+        spec = dict(links=[dict(name="block", mass_kg=1.0, half_extents_m=[.05, .05, .02], parent=-1,
+                                joint_type="free", joint_pos_m=[0, 0, .02])],
+                    obstacles=[dict(name="slope", half_extents_m=[5, 1, .05], pos_m=[2, 0, -.05])], friction=mu)
+        x = _mm().run(spec, t, gravity=down, poses=True, check_dt=False)["trajectories"]["block"]
+        return x[-1][0] - x[0][0]
+    slide = 0.5 * G * (math.sin(a) - 0.2 * math.cos(a))
+    assert abs(travel(0.2, 1.0) / slide - 1) < 0.01, slide
+    assert abs(travel(0.6, 2.0)) < 5e-5
+
+
 def test_poses_track_a_driven_revolution():
     """A link spinning about its own axis has a fixed centre: only ``orientations`` shows it."""
     w = 2.0

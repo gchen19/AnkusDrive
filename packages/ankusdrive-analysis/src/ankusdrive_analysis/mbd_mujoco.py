@@ -127,6 +127,7 @@ def model_xml(spec: dict, dt: float, gravity) -> str:
     mu = float(spec.get("friction", 0.3))
     ctau = float(spec.get("contact_time_s", 0.002))
     meshes, excl = [], []
+    base = spec.get("base") or {}
 
     def body(i):
         lk = links[i]
@@ -136,7 +137,10 @@ def model_xml(spec: dict, dt: float, gravity) -> str:
         jt = lk.get("joint_type", "revolute")
         if jt not in _JT:
             raise ValueError(f"link {i}: unknown joint_type {jt!r}; use {sorted(_JT)}")
-        out = [f'<body name="{name}" pos="{_v(lk.get("joint_pos_m", [0, 0, 0]))}" '
+        pos = [float(c) for c in lk.get("joint_pos_m", [0, 0, 0])]
+        if jt == "free":                       # MuJoCo keeps these at the top level, not in the base
+            pos = [p + float(b) for p, b in zip(pos, base.get("pos_m", [0, 0, 0]))]
+        out = [f'<body name="{name}" pos="{_v(pos)}" '
                f'quat="{_v(_wxyz(lk.get("link_orn_quat", [0, 0, 0, 1])))}">']
         if jt == "free":
             out.append(f'<freejoint name="J{i}"/>')
@@ -166,14 +170,14 @@ def model_xml(spec: dict, dt: float, gravity) -> str:
         out += [body(k) for k in kids.get(i, [])]
         return "\n".join(out) + "</body>"
 
-    base = spec.get("base") or {}
     root = [f'<body name="base" pos="{_v(base.get("pos_m", [0, 0, 0]))}">']
     if base.get("mass_kg", 0) > 0:
         root.append('<freejoint name="Jbase"/>')
         root.append(f'<inertial pos="0 0 0" mass="{base["mass_kg"]:.12g}" '
                     f'diaginertia="{_v(_box_inertia(base["mass_kg"], base["half_extents_m"]))}"/>')
-    root += [body(k) for k in kids.get(-1, [])] + ["</body>"]
-    world = []
+    tops = {k: links[k].get("joint_type") == "free" for k in kids.get(-1, [])}
+    root += [body(k) for k, free in tops.items() if not free] + ["</body>"]
+    world = [body(k) for k, free in tops.items() if free]
     for j, ob in enumerate(spec.get("obstacles") or []):
         meshes.extend(_mesh_xml(f"O{j}", ob))
         world.append(f'<body name="OB{j}" pos="{_v(ob.get("pos_m", [0, 0, 0]))}">'
@@ -205,7 +209,7 @@ def model_xml(spec: dict, dt: float, gravity) -> str:
         pairs = "".join(f'<exclude body1="L{a}" body2="L{b}"/>' for a in range(n) for b in range(a))
     return (f'<mujoco><compiler angle="radian" inertiafromgeom="false" balanceinertia="false"/>'
             f'<option timestep="{dt:.12g}" gravity="{_v(gravity)}" integrator="Euler" '
-            f'solver="Newton" iterations="200" tolerance="1e-14" jacobian="dense" cone="elliptic">'
+            f'solver="Newton" iterations="200" tolerance="1e-14" jacobian="dense" cone="elliptic" impratio="100">'
             f'<flag energy="enable" eulerdamp="disable"/></option>'
             f'<asset>{"".join(meshes)}</asset><worldbody>{"".join(world)}{"".join(root)}</worldbody>'
             f'<contact>{pairs}</contact><equality>{"".join(eq)}</equality></mujoco>')
@@ -525,7 +529,8 @@ def _integrate(spec, duration_s, dt, gravity, samples):
     n = max(int(math.ceil(duration_s / dt - 1e-9)), 1)
     if n > _MAX_STEPS:
         raise ValueError(f"{n} steps is over the {_MAX_STEPS} limit: raise dt_s or shorten duration_s")
-    every = max(1, n // max(int(samples), 1))
+    k = max(min(int(samples), n), 1)
+    marks = {round(i * n / k) for i in range(k + 1)}            # the last sample is the end of the run
     nl = sim.n
     start_pose = [float(d.qpos[q]) if q is not None else None for q in sim.qa]
     peak = {k: 0.0 for k in range(len(sim.drives))}
@@ -649,7 +654,7 @@ def _integrate(spec, duration_s, dt, gravity, samples):
             eflow += 0.5 * (abs(p_in) + abs(p_prev[0])) * dt
             p_prev = (p_in, p_loss)
             escale = [min(escale[0], E), max(escale[1], E), max(escale[2], float(d.energy[1]))]
-        if step % every == 0 and len(series) <= samples:
+        if step in marks:
             row = [t]
             for i in range(nl):
                 row += [float(d.qpos[sim.qa[i]]), float(d.qvel[sim.va[i]])] if sim.qa[i] is not None else [None, None]
@@ -686,6 +691,8 @@ def validate(spec: dict) -> None:
             raise ValueError(f"link {i}: give box_mm, a CAD handle, or an inertia")
         if not -1 <= int(lk.get("parent", -1)) < n or int(lk.get("parent", -1)) == i:
             raise ValueError(f"link {i}: parent {lk.get('parent')} is not another link's index (or -1)")
+        if lk.get("joint_type") == "free" and int(lk.get("parent", -1)) != -1:
+            raise ValueError(f"link {i}: a free part has no parent; use parent -1")
         j, seen = i, set()
         while j >= 0:
             if j in seen:
@@ -700,6 +707,15 @@ def validate(spec: dict) -> None:
                 if not low <= int(it[f]) < n:
                     raise ValueError(f"{key}[{k}].{f} = {it[f]} is not a link index")
     driven = [d["link"] for d in spec.get("drivers") or []]
+    one_axis = ("revolute", "prismatic")
+    for k in driven:
+        if links[k].get("joint_type", "revolute") not in one_axis:
+            raise ValueError(f"link {k} has a {links[k]['joint_type']} joint: only a revolute or prismatic one takes a drive")
+    for k, g in enumerate(spec.get("gears") or []):
+        if any(links[int(g[f])].get("joint_type", "revolute") not in one_axis for f in ("link_a", "link_b")):
+            raise ValueError(f"gears[{k}] joins two revolute or prismatic joints")
+        if float(g["ratio"]) == 0:
+            raise ValueError(f"gears[{k}].ratio is 0")
     if len(driven) != len(set(driven)):
         raise ValueError("two drivers on one link")
 
