@@ -1291,6 +1291,7 @@ def _designs_h12():
     light = dict(shaft_mm=42.0, bore_mm=34.0, span_mm=90.0)
     return [("the reference shaft", True, with_speed(SPINDLE_REF), None),
             ("the lightest with a solid bar's shear factor", False, with_speed(dict(shaft_mm=42.0, bore_mm=32.65, span_mm=155.8), 19200.), None),
+            ("19135 rpm, 19279 with a solid bar's shear factor", False, with_speed(dict(shaft_mm=42.0, bore_mm=32.4, span_mm=156.0), 19279.), None),
             ("the lightest if a beam did not shear", False, with_speed(dict(shaft_mm=42.0, bore_mm=33.38, span_mm=152.8), 19200.), None),
             ("light enough if only forward whirl counted", False, with_speed(light, designs.criticals(*light.values(), forward_only=True)[0]), None),
             ("the reference with the forward whirl as its prediction", False, with_speed(SPINDLE_REF, designs.criticals(*SPINDLE_REF.values(), forward_only=True)[0]), None),

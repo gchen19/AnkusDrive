@@ -347,7 +347,7 @@ def spindle(answer, ws, spec):
     kg = p["rho"] * math.pi / 4 * (d ** 2 - bore ** 2) * 1e-6 * (span / 1e3 + p["tail"] + p["over"])
     first = criticals(d, bore, span)[0]
     over(fails, "shaft, kg:", kg, spec["max_shaft_kg"], 0.002)
-    under(fails, "first critical speed, rpm:", first, spec["min_critical_rpm"], 0.005)
+    under(fails, "first critical speed, rpm:", first, spec["min_critical_rpm"], 0.0025)    # Cowper's shear factor for a tube is 0.13 % off
     claim(fails, answer, "first_critical_rpm", first, 0.03)
     return fails, {"first_critical_rpm": first, "shaft_kg": kg}
 

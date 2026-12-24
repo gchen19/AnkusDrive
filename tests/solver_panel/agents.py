@@ -397,6 +397,8 @@ def cmd_report(opts):
             print(f"{r['task']} [{r['stop']}] {'; '.join(r['failures'])[:400]}")
         return 0
     summary(results)
+    if n := sum(r["pass"] is None for r in results):
+        print(f"\n{n} trials have no verdict and are not counted: run the same NAME again.")
     for model in sorted({r["model"] for r in results}):
         rs = [r for r in results if r["model"] == model and r["pass"] is not None]
         arms = [a for a in ARMS if any(r["arm"] == a for r in rs)]
