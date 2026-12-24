@@ -189,7 +189,9 @@ def random_vibration(
 ) -> dict:
     """Random-vibration response from modal frequencies + a base-acceleration PSD.
 
-    ``frequencies_hz`` are the natural frequencies (from ``fem_modal_results``).
+    A list of frequencies knows no mode shapes, so each one counts fully (participation 1):
+    right for one SDOF resonator, wrong for the several modes of a part, whose response
+    depends on the shake direction (``base_shake`` does that from an FE solve).
     Each mode is treated as an SDOF resonator with amplification ``q`` (default 10;
     a common rule of thumb is Q≈√f_n) and driven by the PSD level at its frequency;
     the modal responses combine by SRSS. ``rms_g`` is that combined 1-σ response;
@@ -202,7 +204,7 @@ def random_vibration(
 
     Returns ``{rms_g, first_mode_hz, dominant_mode_hz, q, psd_band_hz, miles_grms_g,
     modes: [{mode, frequency_hz, psd_g2_hz, contribution_g, in_band}],
-    rms_stress_mpa, three_sigma_stress_mpa, pass}``. Raises ValueError on empty
+    rms_stress_mpa, three_sigma_stress_mpa, pass, warnings}``. Raises ValueError on empty
     inputs or non-positive q."""
     freqs = [float(f) for f in (frequencies_hz or [])]
     if not freqs:
@@ -244,6 +246,8 @@ def random_vibration(
         "rms_stress_mpa": None,
         "three_sigma_stress_mpa": None,
         "pass": None,
+        "warnings": ["several modes summed as if the shaking drove each of them fully; for a part, "
+                     "pass the analysis and a direction"] if len(freqs) > 1 else [],
     }
 
     if modal_stress_mpa_per_g is not None:
@@ -255,6 +259,35 @@ def random_vibration(
             out["pass"] = bool(three_sigma <= float(allowable_stress_mpa))
 
     return out
+
+
+def base_shake(frequencies_hz, psd_profile, q: float) -> dict:
+    """Integrals of the modal response to a base-acceleration PSD, all mode pairs at once.
+
+    A base acceleration a (g) moves mode n by Γ_n·a·H_n, H_n = 1/(ω_n² − ω² + i·ω·ω_n/Q).
+    For node weights w_n = Γ_n·φ_n the absolute response is 1 + Σ w_n·ω²·H_n, so
+      rms_g² = input + 2·lin·w + w·acc·w,  and a stress Σ Γ_n·σ_n·H_n has Γσ·disp·Γσ,
+    disp in (mm/s²)² so that mass-normalised ccx shapes (mm, t) give MPa²."""
+    import numpy as np
+
+    pts = _normalize_profile(psd_profile)
+    lo, hi = pts[0][0], pts[-1][0]
+    fn = np.asarray(frequencies_hz, float)
+    grid = [np.geomspace(lo, hi, 2000), [p[0] for p in pts]]
+    for f in fn:                                    # each peak is about f/Q wide
+        near = f * (1.0 + np.sinh(np.linspace(-6.0, 6.0, 241)) / (20.0 * q))
+        grid.append(near[(near > lo) & (near < hi)])
+    f = np.unique(np.concatenate(grid))
+    psd = np.array([psd_at(psd_profile, x) for x in f])
+    step = np.gradient(f)
+    step[0], step[-1] = (f[1] - f[0]) / 2.0, (f[-1] - f[-2]) / 2.0
+    w, wn = 2.0 * math.pi * f, 2.0 * math.pi * fn[:, None]
+    h = 1.0 / (wn ** 2 - w ** 2 + 1j * w * wn / q)
+    acc = h * w ** 2
+    load = psd * step
+    return {"input": float(load.sum()), "lin": (acc.real * load).sum(axis=1),
+            "acc": ((acc * load) @ acc.conj().T).real,
+            "disp": ((h * load) @ h.conj().T).real * 9806.65 ** 2}
 
 
 # --- Tier B2: harmonic forced response (SIMULATION_NEXT) ----------------------
@@ -335,36 +368,26 @@ def harmonic_response(
 
 
 def harmonic_beam_mesh_files(length_m: float, height_m: float, nx: int, ny: int) -> dict:
-    """Native Elmer 2-D quad mesh of the cantilever strip: boundary tag 1 is the
-    clamped root (x=0), tag 2 the driven tip edge (x=L)."""
-    nnx, nny = nx + 1, ny + 1
-
-    def nid(i, j):
-        return j * nnx + i + 1
-
-    def parent(i, j):
-        return j * nx + i + 1
-
-    nodes = []
-    for j in range(nny):
-        for i in range(nnx):
-            nodes.append(
-                f"{nid(i, j)} -1 {i * length_m / nx:.10g} {j * height_m / ny:.10g} 0.0\n")
-    elements = []
-    eid = 0
+    """Native Elmer 2-D mesh of the cantilever strip, 8-node quads (4-node ones lock in
+    bending: 37 % stiff on a 300 x 3 mm strip): boundary tag 1 is the clamped root (x=0),
+    tag 2 the driven tip edge (x=L)."""
+    ids = {}
+    for j in range(2 * ny + 1):
+        for i in range(2 * nx + 1):
+            if not (i % 2 and j % 2):               # an 8-node quad has no centre node
+                ids[i, j] = len(ids) + 1
+    nodes = [f"{n} -1 {i * length_m / (2 * nx):.10g} {j * height_m / (2 * ny):.10g} 0.0\n"
+             for (i, j), n in ids.items()]
+    ring = ((0, 0), (2, 0), (2, 2), (0, 2), (1, 0), (2, 1), (1, 2), (0, 1))
+    elements, boundary = [], []
     for j in range(ny):
         for i in range(nx):
-            eid += 1
-            elements.append(
-                f"{eid} 1 404 {nid(i, j)} {nid(i + 1, j)} "
-                f"{nid(i + 1, j + 1)} {nid(i, j + 1)}\n")
-    boundary, bid = [], 0
-    for j in range(ny):
-        bid += 1
-        boundary.append(f"{bid} 1 {parent(0, j)} 0 202 {nid(0, j)} {nid(0, j + 1)}\n")
-        bid += 1
-        boundary.append(f"{bid} 2 {parent(nx - 1, j)} 0 202 {nid(nx, j)} {nid(nx, j + 1)}\n")
-    header = f"{nnx * nny} {nx * ny} {bid}\n2\n202 {bid}\n404 {nx * ny}\n"
+            quad = " ".join(str(ids[2 * i + a, 2 * j + b]) for a, b in ring)
+            elements.append(f"{len(elements) + 1} 1 408 {quad}\n")
+        for tag, col, parent in ((1, 0, j * nx + 1), (2, 2 * nx, (j + 1) * nx)):
+            edge = f"{ids[col, 2 * j]} {ids[col, 2 * j + 2]} {ids[col, 2 * j + 1]}"
+            boundary.append(f"{len(boundary) + 1} {tag} {parent} 0 203 {edge}\n")
+    header = f"{len(ids)} {nx * ny} {len(boundary)}\n2\n203 {len(boundary)}\n408 {nx * ny}\n"
     return {"mesh.header": header, "mesh.nodes": "".join(nodes),
             "mesh.elements": "".join(elements), "mesh.boundary": "".join(boundary)}
 
@@ -393,13 +416,15 @@ def write_harmonic_beam_case(
     ±span_pct% of the Euler-Bernoulli f₁. ResultOutput writes one ASCII .vtu
     per step into the mesh directory. Returns {case_dir, sif, mesh_db, output,
     freqs, f1_eb_hz, static_exact_m, q_factor, damping_ratio, tip_node,
-    n_steps}."""
+    n_steps, slenderness, span_pct}."""
     if min(length_m, height_m) <= 0 or nx < 16 or ny < 2:
         raise ValueError("need positive dimensions and nx >= 16, ny >= 2")
     if not 0.0 < damping_ratio < 0.2:
         raise ValueError("damping_ratio must be in (0, 0.2) for a meaningful peak")
     if n_sweep < 9:
         raise ValueError("n_sweep must be >= 9 to resolve the peak")
+    if not 0.0 < span_pct < 100.0:
+        raise ValueError("span_pct must be between 0 and 100: at 100 the sweep starts at 0 Hz")
     i_area = height_m ** 3 / 12.0           # per unit depth
     area = height_m
     f1 = (1.8751041 ** 2 / (2.0 * math.pi)) * math.sqrt(
@@ -481,7 +506,8 @@ End
         f.write(sif)
     with open(os.path.join(case_dir, "ELMERSOLVER_STARTINFO"), "w", encoding="utf-8") as f:
         f.write("case.sif\n")
-    tip_node = (ny // 2) * (nx + 1) + nx    # 0-based index of the mid-tip node
+    # 0-based index of the mid-tip node, the last one of row ny of the 2ny + 1 node rows
+    tip_node = sum(nx + 1 if j % 2 else 2 * nx + 1 for j in range(ny + 1)) - 1
     return {
         "case_dir": case_dir,
         "sif": "case.sif",
@@ -494,6 +520,8 @@ End
         "damping_ratio": damping_ratio,
         "tip_node": tip_node,
         "n_steps": len(freqs),
+        "slenderness": length_m / height_m,
+        "span_pct": span_pct,
     }
 
 
@@ -521,6 +549,20 @@ def parse_harmonic_beam(case_dir, *, mesh_name="beam", output="frf",
             return None
         out.append(float(vals[idx]))
     return out
+
+
+def judge_harmonic_beam(out: dict, slenderness: float, span_pct: float) -> list:
+    """Why a harmonic sweep's answer must not be used; empty when it may be. Beam theory is
+    itself off below a slenderness of 10, so it judges the solve only above that."""
+    bad = []
+    if out.get("f1_solved_hz") is None:
+        bad.append(f"no resonance within {span_pct:g}% of the beam-theory frequency")
+    if slenderness >= 10.0:
+        for key, band in (("static_ratio", 0.05), ("f1_ratio", 0.02)):
+            r = out.get(key)
+            if r is None or abs(r - 1.0) > band:
+                bad.append(f"{key} is {r}, outside 1 +/- {band:g}")
+    return bad
 
 
 def locate_frf_resonance(freqs, tip_re) -> float | None:

@@ -74,20 +74,20 @@ example + verifiable toy" means; every proposed family mirrors its shape.
 
 ```text
 new_document(name="beam")
-add_primitive(kind="box", length=8000, width=1000, height=1000)   -> body_1
+add_primitive(kind="box", w=8000, d=1000, h=1000)                 -> body_1
 fem_new_analysis(name="bend")                                     -> analysis_1
-fem_set_solver(analysis="analysis_1", solver="ccx")
+fem_set_solver(analysis="analysis_1")
 fem_set_material(analysis="analysis_1", body="body_1",
                  material={"YoungsModulus":"210000 MPa",
                            "PoissonRatio":"0.30",
                            "Density":"7900 kg/m^3",
                            "Name":"Steel-Generic"})
 fem_add_constraint(analysis="analysis_1", kind="fixed",
-                   refs=[{"handle":"body_1","tag":"f_x0"}])
+                   refs=[{"handle":"body_1","face":"Face1"}])
 fem_add_constraint(analysis="analysis_1", kind="force", force=9_000_000,
-                   refs=[{"handle":"body_1","tag":"f_xL"}],
-                   direction={"axis":"-z"})
-fem_mesh(analysis="analysis_1", size=500)
+                   refs=[{"handle":"body_1","face":"Face2"}],
+                   direction=[0, 0, -1])
+fem_mesh(analysis="analysis_1", body="body_1", char_length=500)
 fem_run(analysis="analysis_1")
 fem_results(analysis="analysis_1", top_n=5)
 ```
@@ -343,7 +343,7 @@ For the radiation flag, a hot small body (T>150 °C, low h) must flip
 ```text
 fem_modal(analysis="analysis_1", n_modes=6)
 fem_run(analysis="analysis_1")
-random_vibration(analysis="analysis_1",
+random_vibration(analysis="analysis_1", direction="z",
                  psd_profile=[{"hz":20,"g2_hz":0.01},{"hz":2000,"g2_hz":0.01}])
 ```
 
@@ -352,8 +352,7 @@ random_vibration(analysis="analysis_1",
 ```json
 {
   "rms_g": 7.4, "first_mode_hz": 312.0,
-  "rms_stress_mpa": 58.0, "three_sigma_stress_mpa": 174.0,
-  "fatigue_damage_per_hr": 0.002, "pass": true
+  "rms_stress_mpa": 58.0, "three_sigma_stress_mpa": 174.0
 }
 ```
 

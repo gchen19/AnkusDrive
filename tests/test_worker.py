@@ -1381,31 +1381,11 @@ def test_fem_modal_cantilever():
 
 def test_fem_buckling_column():
     """Linear buckling of a slender steel column 600×10×10mm with axial unit force.
-    Just verifies the pipeline returns one positive buckling factor."""
+    The factor must be Euler's fixed-free load, on the mesh fem_mesh makes by default."""
     def add_axial_force(w, analysis_h, box_h):
-        # +X face at x=600 (the loaded end). Apply 1 N axial compressive force.
-        loaded = w.call(
-            "query_faces",
-            handle=box_h,
-            predicate={"type": "planar", "normal_dir": [1, 0, 0]},
-        )
-        assert len(loaded) == 1
-        # Pick a Z-edge for the direction (vertical edge of the loaded face).
-        edges = w.call("list_edges", handle=box_h)
-        z_edges = [
-            e for e in edges
-            if e["kind"] == "line" and abs(e["length"] - 10.0) < 1e-3
-            and abs(e["centroid"][0] - 600.0) < 1e-3
-        ]
-        assert z_edges, "no Z-edges at the loaded face"
-        w.call(
-            "fem_add_constraint",
-            analysis=analysis_h, kind="force",
-            refs=[{"handle": box_h, "tag": loaded[0]["tag"]}],
-            force=1.0,
-            direction={"handle": box_h, "edge": z_edges[0]["tag"]},
-            reversed=True,
-        )
+        # 1 N pushing the +X face at x=600 towards the support
+        w.call("fem_add_constraint", analysis=analysis_h, kind="force",
+               refs=[{"handle": box_h, "face": "Face2"}], force=1.0, direction=[-1, 0, 0])
 
     with Worker() as w:
         h = _build_cantilever_fem(
@@ -1418,7 +1398,8 @@ def test_fem_buckling_column():
         results = w.call("fem_buckling_results", analysis=h["analysis"])
         factors = results["buckling_factors"]
         assert len(factors) >= 1, f"expected at least 1 buckling factor, got {factors}"
-        assert factors[0] > 0, f"first buckling factor must be positive: {factors[0]}"
+        euler = math.pi ** 2 * 210000 * 10 ** 4 / 12 / (4 * 600 ** 2)
+        assert abs(factors[0] - euler) < 0.02 * euler, (factors, euler)
         print(f"    buckling factors: {factors}")
 
 
@@ -1455,6 +1436,8 @@ def test_fem_thermal_steady_state():
         )
         w.call("fem_add_constraint", analysis=analysis_h, kind="initial_temperature",
                refs=[], temperature=20.0)      # without it ccx refused, and this test skipped
+        w.call("fem_add_constraint", analysis=analysis_h, kind="initial_temperature",
+               refs=[], temperature=20.0)
 
     with Worker() as w:
         h = _build_cantilever_fem(
@@ -1490,14 +1473,8 @@ def test_fem_thermal_steady_state():
                 "__result__ = 'ok'\n"
             ),
         )
-        try:
-            w.call("fem_run", analysis=h["analysis"],
-                   workdir=fem_workdir("thermal"), _timeout=300.0)
-        except WorkerError as e:
-            # Some FreeCAD/CCX combos error on thermomech without an initial
-            # condition or extra constraint — note and skip rather than fail.
-            print(f"    fem_run skipped: {e.remote_message[:120]}")
-            return
+        w.call("fem_run", analysis=h["analysis"],
+               workdir=fem_workdir("thermal"), _timeout=300.0)
         results = w.call("fem_thermal_results", analysis=h["analysis"])
         temps = results["temperatures_c"]
         if temps is None:

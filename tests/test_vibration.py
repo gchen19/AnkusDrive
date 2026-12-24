@@ -210,6 +210,16 @@ def test_harmonic_overdamped_has_no_peak():
     assert ok["fidelity"] == "exact" and ok["escalate_to"] == "harmonic_response_submit"
 
 
+def test_harmonic_solve_is_judged():
+    """A sweep off its own beam theory, or without a resonance, is not an answer."""
+    good = {"f1_solved_hz": 100.0, "static_ratio": 1.01, "f1_ratio": 0.99}
+    assert vib.judge_harmonic_beam(good, 50, 20) == []
+    assert vib.judge_harmonic_beam({**good, "static_ratio": 0.3}, 50, 20)
+    assert vib.judge_harmonic_beam({**good, "f1_solved_hz": None, "f1_ratio": None}, 50, 20)
+    # beam theory is itself off on a stubby beam, so it does not judge one
+    assert vib.judge_harmonic_beam({**good, "static_ratio": 1.2}, 4, 20) == []
+
+
 def test_harmonic_input_errors():
     for bad in (
         lambda: vib.harmonic_response(0, 0.02),

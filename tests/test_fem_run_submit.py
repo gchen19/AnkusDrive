@@ -48,7 +48,7 @@ from fem_scratch import fem_workdir  # noqa: E402
 _STEEL = {"Name": "Steel", "YoungsModulus": "210000 MPa",
           "PoissonRatio": "0.30", "Density": "7900 kg/m^3"}
 _SLEEP_S = 6.0          # the wrapper's delay; a free channel answers ping in far less
-_CCX_PARAM = "User parameter:BaseApp/Preferences/Mod/Fem/Ccx"
+_CCX_ENV = "ANKUSDRIVE_CALCULIX_PATH"
 
 
 def _freecad_available():
@@ -107,18 +107,21 @@ def _same(a, b, label, rel=1e-9):
 # --- ccx wrapper: a solver that is slow (or broken) by construction -----------
 
 def _real_ccx(w):
-    """The ccx the worker would launch: the FEM preference if set, else PATH."""
+    """The ccx the worker would launch, and what its environment names (None: nothing)."""
     return w.call("run_script", code=(
-        "import shutil\n"
-        f"pref = App.ParamGet({_CCX_PARAM!r}).GetString('ccxBinaryPath', '')\n"
-        "__result__ = {'pref': pref, 'resolved': shutil.which(pref or 'ccx')}\n"
+        "import os\n"
+        "from ankusdrive import solvers\n"
+        f"prev = os.environ.get({_CCX_ENV!r})\n"
+        "__result__ = {'prev': prev, 'resolved': solvers.ccx_bin()}\n"
     ))["result"]
 
 
 def _set_ccx(w, path):
     w.call("run_script", code=(
-        f"App.ParamGet({_CCX_PARAM!r}).SetString('ccxBinaryPath', {path!r})\n"
-        "__result__ = 'ok'\n"))
+        "import os\n"
+        f"os.environ.pop({_CCX_ENV!r}, None)\n"
+        + (f"os.environ[{_CCX_ENV!r}] = {path!r}\n" if path else "")
+        + "__result__ = 'ok'\n"))
 
 
 def _write_wrapper(body):
@@ -133,8 +136,7 @@ def _write_wrapper(body):
 
 
 class _CcxSwapped:
-    """Point the worker's ccx preference at a wrapper, restoring it on exit — FreeCAD
-    persists user parameters, so a leaked wrapper path would outlive the test."""
+    """Point the worker's ccx at a wrapper, restoring it on exit."""
 
     def __init__(self, w, body_for_real_ccx):
         self.w = w
@@ -143,7 +145,7 @@ class _CcxSwapped:
     def __enter__(self):
         info = _real_ccx(self.w)
         assert info["resolved"], f"no ccx to wrap: {info}"
-        self.prev = info["pref"]
+        self.prev = info["prev"]
         self.path = _write_wrapper(self.body_for_real_ccx(info["resolved"]))
         _set_ccx(self.w, self.path)
         return self

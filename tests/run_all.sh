@@ -572,6 +572,10 @@ echo "== Nonlinear structural FEM (plastic/elastica/Hertz oracles always; ccx ga
 python3 tests/test_fem_nonlinear.py
 
 echo
+echo "== FEM answers against hand calculations (thermal, prestress, buckling, contact, loads; deck and .dat text always) =="
+python3 tests/test_fem_answers.py
+
+echo
 echo "== Injection-molding warpage (#113: free-plate bow / deck / .frd parser / gate always; live ccx thermo-elastic solve under RUN_HEAVY_SOLVES=1) =="
 # The live half builds its own hex mesh in pure Python (no FreeCAD) and runs ccx; it
 # is gated like the other live solves, so heavy-solves.yml (whose paths filter already
