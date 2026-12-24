@@ -17156,7 +17156,7 @@ def _h_optics_lens_design(p):
     extra is absent, never raising. optiland is gated against the analytic
     thick-lens oracle for single lenses (`oracle_dev_pct`).
 
-    Args: surfaces ([{radius, thickness, material, stop?}], object->image; exactly
+    Args: surfaces ([{radius, thickness, material, stop?, conic?}], object->image; exactly
     one surface sets stop:true), epd OR fno, wavelengths_um (first is primary,
     default [0.5876]), field_angles_deg (default [0.0]), image_solve (default true).
 
@@ -17176,18 +17176,7 @@ def _h_optics_lens_design(p):
 
 @handler("optics_lens_optimize")
 def _h_optics_lens_optimize(p):
-    """Optimize a SEQUENTIAL optical system with optiland's optimizer (MIT,
-    in-process) — the capability that makes optiland the chosen sequential engine
-    (rayoptics has none). Degrades to {ok:false, reason, install} when the optics
-    extra is absent.
-
-    Args: surfaces (as in optics_lens_design), variables ([{type:'radius'|
-    'thickness', surface:<1-based int>}]), targets ([{operand:'f2'|
-    'rms_spot_size'|…, target, weight?, surface?}]), maxiter (default 200), plus
-    the same epd/wavelengths_um/field_angles_deg knobs.
-
-    Returns the degradation dict, or {ok, backend:'optiland', converged, n_fev,
-    before:{efl_mm,rss}, after:{efl_mm,rss}, surfaces:[optimized]}."""
+    """Least-squares optimization of a sequential system; see optics_design.optimize."""
     info = _require_solver("optiland")
     if not info["ok"]:
         return info
@@ -21435,15 +21424,46 @@ def _molding_openinjmoldsim_submit(p, of_bin):
                "case_dir": case_dir, "stdout_tail": tail}
         parsed = _mf.parse_fill(case_dir, nx=nx, ny=ny, length_m=length_m)
         if parsed:
+            full = float(p.get("fill_fraction_pass", 0.97))
+            parsed["fill_time_s"] = _mf.solved_fill_time(case_dir, nx=nx, ny=ny, length_m=length_m, fraction=full)
             out["fill"] = parsed
             out["gate"] = _mf.fill_gate(
-                parsed, expected_fill_time_s=float(p.get("ramp_time_s", 0.12)),
-                machine_max_pressure_pa=float(p.get("machine_max_pressure_pa", 1.8e8)),
-                fill_fraction_pass=float(p.get("fill_fraction_pass", 0.97)))
+                parsed, fill_fraction_pass=full,
+                machine_max_pressure_pa=float(p.get("machine_max_pressure_pa", 1.8e8)))
         return out
 
     return jobs.submit("molding_fill", _work, key=key,
                        meta={"backend": "openInjMoldSim", "case_dir": case_dir})
+
+
+def _molding_lubrication_submit(p):
+    """The fill from the front equation of a thin plaque: milliseconds, against the better part
+    of an hour for the two-phase solve, and the same physics while the walls do not freeze it."""
+    from ankusdrive import jobs
+    from ankusdrive.analysis import molding_fill as _mf
+    length, wall = float(p.get("length_mm", 20.0)) / 1e3, float(p.get("wall_thickness_mm", 1.0)) / 1e3
+    melt_c, mold_c = float(p.get("melt_temp_c", 220.0)), float(p.get("mold_temp_c", 60.0))
+    peak = float(p.get("peak_pressure_mpa", 2.0)) * 1e6
+    resin, stop_c = p.get("resin", "PS"), 100.0               # no-flow temperature of the solve below
+    # the front must arrive before the wall's middle has cooled to the no-flow temperature
+    freeze = None
+    if mold_c < stop_c < melt_c:
+        freeze = wall ** 2 / (math.pi ** 2 * 0.18 / (1000 * 1900)) * math.log(
+            4 / math.pi * (melt_c - mold_c) / (stop_c - mold_c))
+    limit = min((v for v in (freeze, p.get("end_time_s") and float(p["end_time_s"])) if v), default=None)
+    fill = _mf.lubrication_fill(resin=resin, length_m=length, height_m=wall, melt_temp_k=melt_c + 273.15,
+                                peak_pressure_pa=peak, end_time_s=limit)
+    fill.update(front_x_frac=fill["filled_fraction"], last_to_fill_x_frac=1.0, max_pressure_pa=peak)
+    gate = _mf.fill_gate(fill, machine_max_pressure_pa=float(p.get("machine_max_pressure_pa", 1.8e8)),
+                         fill_fraction_pass=float(p.get("fill_fraction_pass", 0.97)))
+    gate["fidelity"] = "correlation"
+    out = {"ok": True, "backend": "lubrication front equation, Cross-WLF, isothermal",
+           "resin": resin, "length_mm": length * 1e3, "wall_thickness_mm": wall * 1e3,
+           "peak_pressure_mpa": peak / 1e6, "flow_length_ratio": round(length / wall, 2),
+           "freeze_time_s": freeze and round(freeze, 4), "fill": fill, "gate": gate,
+           "escalate_to": "molding_fill_submit(application='openInjMoldSim'), 20 min or more"}
+    return jobs.submit("molding_fill", lambda: out, key=_solve_key(p, "molding_fill", {"quick": True}),
+                       meta={"backend": "lubrication"})
 
 
 def _molding_openinjmoldsim_build_and_run(p, of_bin):
@@ -21470,6 +21490,10 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
     machine_pmax = float(p.get("machine_max_pressure_pa", 1.8e8))
     fill_pass = float(p.get("fill_fraction_pass", 0.97))
     fill_end = float(p.get("fill_end", 0.98))
+    from ankusdrive.analysis import molding_fill as _mf1
+    expected = _mf1.lubrication_fill(resin=resin, length_m=length_m, height_m=height_m, melt_temp_k=melt_k,
+                                     peak_pressure_pa=peak_pa)["fill_time_s"]
+    end_time_s = float(p.get("end_time_s", max(0.6, 2.5 * expected)))   # 0.6 s cut a slow fill short
     # stages: "fill" (default — short-shot/fill gate only) or "fill_pack" (also run the
     # packing/cooling continuation for shrinkage / sink / cooling time — issue #113).
     stages = p.get("stages", "fill")
@@ -21521,7 +21545,7 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
         built = _mf.write_openinjmoldsim_case(
             cdir, resin=resin, length_m=length_m, height_m=height_m,
             depth_m=depth_m, nx=nx, ny=ny, peak_pressure_pa=peak_pa,
-            melt_temp_k=melt_k, mold_temp_k=mold_k, wall_h_w_m2k=wall_h,
+            melt_temp_k=melt_k, mold_temp_k=mold_k, wall_h_w_m2k=wall_h, end_time_s=end_time_s,
             split_walls=asym_cool)  # split y=0/y=H patches for asymmetric pack cooling
         rc, tail = _run_foam(
             cdir, [["blockMesh"], ["setFields"],
@@ -21538,9 +21562,10 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
         }
         parsed = _mf.parse_fill(cdir, nx=nx, ny=ny, length_m=length_m)
         if parsed:
+            parsed["fill_time_s"] = _mf.solved_fill_time(cdir, nx=nx, ny=ny, length_m=length_m, fraction=fill_pass)
             out["fill"] = parsed
             out["gate"] = _mf.fill_gate(
-                parsed, expected_fill_time_s=built["expected_fill_time_s"],
+                parsed, expected_fill_time_s=expected,
                 machine_max_pressure_pa=machine_pmax, fill_fraction_pass=fill_pass)
 
         # --- packing / cooling continuation (issue #113) ---------------------
@@ -21615,8 +21640,10 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
                     }
         return out
 
+    # 3 us steps at some 15 ms each on one core
     return jobs.submit("molding_fill", _work, key=key,
                        meta={"backend": "openInjMoldSim (generated)",
+                             "expected_fill_time_s": expected, "expected_run_min": round(expected / 3e-6 * 0.015 / 60),
                              "resin": resin, "length_mm": length_m * 1000.0,
                              "stages": stages})
 
@@ -21648,12 +21675,31 @@ def _h_molding_fill_submit(p):
     max_pressure_pa, pressure_ok, warnings}, expected_fill_time_s, stdout_tail}."""
     from ankusdrive import solvers
 
+    app = p.get("application")
+    vof_only = [k for k in ("inject_velocity_m_s", "flow_rate_cm3_s", "gate_height_mm", "melt_rho_kg_m3",
+                            "melt_nu_m2_s", "carreau") if p.get(k) is not None]
+    if vof_only and app is None and not p.get("case_dir"):
+        app = "interFoam"                                    # a velocity-driven fill was described
+    if app != "interFoam" and vof_only:
+        raise ValueError(f"{', '.join(vof_only)} only drive application='interFoam'; the resin solves are driven "
+                         "by peak_pressure_mpa")
+    if app == "interFoam":
+        unused = [k for k in ("resin", "peak_pressure_mpa", "melt_temp_c", "mold_temp_c", "wall_h_w_m2k", "stages")
+                  if p.get(k) is not None]
+        if unused:
+            raise ValueError(f"{', '.join(unused)} are not used by the velocity-driven interFoam fill: leave them "
+                             "out, or drop the velocity and melt_nu inputs to run the resin")
+    if (app is None and not p.get("case_dir") and p.get("stages", "fill") == "fill"
+            and p.get("wall_h_w_m2k") is None):
+        return _molding_lubrication_submit(p)
     oims = solvers.openinjmoldsim_bin()
-    if oims and not p.get("application"):
+    if app == "openInjMoldSim" and not oims:
+        return {"ok": False, "solver": "openInjMoldSim", "reason": "solver not installed",
+                "install": "tools/build_openinjmoldsim.sh"}
+    if oims and app in (None, "openInjMoldSim"):
         # Headline GPL solver is built and resolvable: run THAT (OF7-org). With a
         # prepared OF7 case_dir, run it directly; otherwise generate the case from
         # the cavity/process params and run blockMesh→setFields→openInjMoldSim.
-        # (An explicit `application` forces the interFoam-prepared path below.)
         if p.get("case_dir") and os.path.isdir(p["case_dir"]):
             return _molding_openinjmoldsim_submit(p, oims)
         if not p.get("case_dir"):
@@ -21693,16 +21739,13 @@ def _h_molding_fill_submit(p):
     depth_m = float(p.get("depth_mm", 1.0)) / 1000.0
     nx = int(p.get("nx", 120))
     ny = int(p.get("ny", 8))
+    gate_m = float(p.get("gate_height_mm", height_m * 500.0)) / 1000.0
     U = p.get("inject_velocity_m_s")
     if U is None:
         q = p.get("flow_rate_cm3_s")
-        if q is not None:
-            gate_area_m2 = (p.get("gate_height_mm", height_m * 1000.0) / 1000.0) * depth_m
-            U = (float(q) * 1e-6) / gate_area_m2 if gate_area_m2 > 0 else 0.5
-        else:
-            U = 0.5
+        U = 0.5 if q is None else float(q) * 1e-6 / (gate_m * depth_m)
     U = float(U)
-    end_time_s = float(p.get("end_time_s", max(4.0 * length_m / U, 0.05)))
+    end_time_s = float(p.get("end_time_s", max(2.0 * length_m * height_m / (gate_m * U), 0.05)))
     melt_rho = float(p.get("melt_rho_kg_m3", 900.0))
     melt_nu = float(p.get("melt_nu_m2_s", 1.0e-3))
     carreau = p.get("carreau")
@@ -21710,7 +21753,7 @@ def _h_molding_fill_submit(p):
     fill_pass = float(p.get("fill_fraction_pass", 0.97))
 
     key = _solve_key(p, "molding_fill", {"cavity": {
-        "L": length_m, "H": height_m, "D": depth_m, "nx": nx, "ny": ny, "U": U,
+        "L": length_m, "H": height_m, "D": depth_m, "nx": nx, "ny": ny, "U": U, "gate": gate_m,
         "et": end_time_s, "rho": melt_rho, "nu": melt_nu, "carreau": carreau}})
 
     def _work():
@@ -21718,8 +21761,8 @@ def _h_molding_fill_submit(p):
         cdir = _cases.new("foam_mold_fill")
         built = _mf.write_cavity_case(
             cdir, length_m=length_m, height_m=height_m, depth_m=depth_m,
-            nx=nx, ny=ny, inject_velocity_m_s=U, end_time_s=end_time_s,
-            melt_rho_kg_m3=melt_rho, melt_nu_m2_s=melt_nu, carreau=carreau)
+            nx=nx, ny=ny, inject_velocity_m_s=U, gate_height_m=gate_m, end_time_s=end_time_s,
+            write_interval_s=end_time_s / 40, melt_rho_kg_m3=melt_rho, melt_nu_m2_s=melt_nu, carreau=carreau)
         rc, tail = _run_foam(cdir, [["blockMesh"], ["interFoam"]], env_bashrc)
         out = {
             "ok": rc == 0,
@@ -21737,6 +21780,7 @@ def _h_molding_fill_submit(p):
         parsed = _mf.parse_fill(cdir, nx=nx, ny=ny, length_m=length_m,
                                 melt_rho_kg_m3=melt_rho)
         if parsed:
+            parsed["fill_time_s"] = _mf.solved_fill_time(cdir, nx=nx, ny=ny, length_m=length_m, fraction=fill_pass)
             out["fill"] = parsed
             out["gate"] = _mf.fill_gate(
                 parsed, expected_fill_time_s=built["expected_fill_time_s"],

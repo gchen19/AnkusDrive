@@ -364,9 +364,8 @@ def write_cavity_case(case_dir: str, **kwargs) -> dict:
     Same knobs as ``cavity_case_files``. Returns metadata for the parser/gate:
     ``{case_dir, length_m, height_m, depth_m, nx, ny, inject_velocity_m_s,
     end_time_s, gate_height_m, melt_rho_kg_m3, expected_fill_time_s,
-    flow_length_ratio}`` where ``expected_fill_time_s = length / U`` (the plug-flow
-    fill estimate — a fillable cavity completes near this; ``end_time_s`` should be
-    a few× larger)."""
+    flow_length_ratio}`` where ``expected_fill_time_s`` is the cavity volume over the
+    gate's flow rate; ``end_time_s`` should be larger."""
     files = cavity_case_files(**kwargs)
     for rel, text in files.items():
         path = os.path.join(case_dir, rel)
@@ -376,6 +375,7 @@ def write_cavity_case(case_dir: str, **kwargs) -> dict:
     L = kwargs.get("length_m", 0.10)
     H = kwargs.get("height_m", 0.002)
     U = kwargs.get("inject_velocity_m_s", 0.5)
+    gate = kwargs.get("gate_height_m") or H * 0.5
     return {
         "case_dir": case_dir,
         "length_m": L,
@@ -385,9 +385,9 @@ def write_cavity_case(case_dir: str, **kwargs) -> dict:
         "ny": kwargs.get("ny", 8),
         "inject_velocity_m_s": U,
         "end_time_s": kwargs.get("end_time_s", 0.4),
-        "gate_height_m": kwargs.get("gate_height_m", H * 0.5),
+        "gate_height_m": gate,
         "melt_rho_kg_m3": kwargs.get("melt_rho_kg_m3", 900.0),
-        "expected_fill_time_s": L / U if U else float("inf"),
+        "expected_fill_time_s": L * H / (gate * U) if U else float("inf"),
         "flow_length_ratio": L / H if H else float("inf"),
     }
 
@@ -444,18 +444,19 @@ _TAIT_MAP = {
 
 def _resin_cross_wlf_tait(resin: str | None):
     """Pull Cross-WLF + 2-domain Tait coefficients for ``resin`` from the #106
-    corpus, mapped to openInjMoldSim's dict keys; fall back to the tutorial-proven
-    PS coefficients when the corpus has no usable cards. Returns ``(cross_wlf,
+    corpus, mapped to openInjMoldSim's dict keys; a resin without a viscosity card is
+    refused. Returns ``(cross_wlf,
     tait)`` as float dicts."""
     cw = dict(_PS_CROSS_WLF_FALLBACK)
     tt = dict(_PS_TAIT_FALLBACK)
     if not resin:
         return cw, tt
-    try:
-        from . import materials
-        card = materials.get(resin) or {}
-    except Exception:
-        return cw, tt
+    from . import materials
+    card = materials.get(resin)
+    if not card.get("cross_wlf") and card.get("name") != "PS":    # another resin's flow is not an answer
+        have = [m["name"] for m in materials.list_materials()["materials"]
+                if materials.get(m["name"]).get("cross_wlf")]
+        raise ValueError(f"no Cross-WLF viscosity on file for {resin!r}; resins that have one: {', '.join(have)}")
     raw_cw = card.get("cross_wlf")
     if isinstance(raw_cw, dict):
         try:
@@ -475,6 +476,56 @@ def _resin_cross_wlf_tait(resin: str | None):
         except (TypeError, ValueError):
             tt = dict(_PS_TAIT_FALLBACK)
     return cw, tt
+
+
+def lubrication_fill(
+    *, resin: str = "PS", length_m: float = 0.02, height_m: float = 1e-3,
+    melt_temp_k: float = 493.15, peak_pressure_pa: float = 2e6, ramp_time_s: float = 0.12,
+    end_time_s: float | None = None, cross_wlf: dict | None = None,
+) -> dict:
+    """Fill of a thin plaque from one edge by the lubrication (Hele-Shaw) front equation:
+    dx/dt = U(p/x), with U the mean velocity of a Cross-WLF melt between plates under the
+    gate pressure's ramp and hold. Isothermal: no freeze-off, no compression.
+
+    Returns {fill_time_s (None on a short shot), filled_fraction, time_s, wall_shear_rate_1_s at the
+    gate pressure's peak and the last front position}."""
+    import numpy as np
+    if min(length_m, height_m, peak_pressure_pa) <= 0:
+        raise ValueError("length, wall thickness and peak pressure must be > 0")
+    cw = cross_wlf or _resin_cross_wlf_tait(resin)[0]
+    over = melt_temp_k - cw["D2"]
+    if over <= 0:
+        raise ValueError(f"the melt at {melt_temp_k - 273.15:.0f} C is below the resin's glass transition")
+    eta0 = cw["D1"] * math.exp(-cw["A1"] * over / (cw["A2"] + over))
+    # flow curve once, on wall shear stress tau: U = h/(2 tau^2) * integral of t*rate(t) dt
+    x0 = 0.04 * length_m                                       # the melt already behind the gate
+    top = peak_pressure_pa * height_m / (2 * x0)
+    rate = np.concatenate([[0.0], np.geomspace(1e-9 * top / eta0, 1.0, 400)])
+    while (t := rate[-1] * eta0 / (1 + (eta0 * rate[-1] / cw["Tau"]) ** (1 - cw["n"]))) < top:
+        rate = np.append(rate, rate[-1] * 1.05)
+    tau = rate * eta0 / (1 + (eta0 * rate / cw["Tau"]) ** (1 - cw["n"]))
+    inner = np.concatenate([[0.0], np.cumsum((tau[1:] * rate[1:] + tau[:-1] * rate[:-1]) / 2 * np.diff(tau))])
+    speed = np.zeros_like(tau)
+    speed[1:] = height_m / (2 * tau[1:] ** 2) * inner[1:]
+    # dx/dt = U(p(t) h / 2x), midpoint steps in equal parts of the ramp, then of the length
+    x, t, dt = x0, 0.0, ramp_time_s / 400 if ramp_time_s > 0 else 0.0
+
+    def u(at, when):
+        p = peak_pressure_pa * (min(1.0, when / ramp_time_s) if ramp_time_s > 0 else 1.0)
+        return float(np.interp(p * height_m / (2 * at), tau, speed))
+    while x < length_m and (end_time_s is None or t < end_time_s):
+        if t >= ramp_time_s:
+            dt = length_m / 1000 / u(x, t)
+        mid = x + u(x, t) * dt / 2
+        dx = u(mid, t + dt / 2) * dt
+        if x + dx >= length_m:
+            t, x = t + dt * (length_m - x) / dx, length_m
+            break
+        x, t = x + dx, t + dt
+    full = x >= length_m
+    return {"fill_time_s": round(t, 5) if full else None, "filled_fraction": round(x / length_m, 4),
+            "time_s": round(t, 5), "wall_shear_rate_1_s": round(float(
+                np.interp(peak_pressure_pa * height_m / (2 * x), tau, rate)), 1)}
 
 
 def _plaque_blockmeshdict(*, length_m, height_m, depth_m, nx, ny, nz=1,
@@ -1107,6 +1158,21 @@ def parse_fill(
     return out
 
 
+def solved_fill_time(case_dir: str, *, nx: int, ny: int, length_m: float, fraction: float = 0.97):
+    """When the solved cavity first reached ``fraction`` full, between the written times; None
+    if it never did."""
+    t0, f0 = 0.0, None
+    for td in _time_dirs(case_dir):
+        got = parse_fill(case_dir, nx=nx, ny=ny, length_m=length_m, time_dir=td)
+        if got is None:
+            continue
+        t, f = float(td), got["filled_fraction"]
+        if f >= fraction:
+            return round(t if f0 is None else t0 + (t - t0) * (fraction - f0) / max(f - f0, 1e-12), 5)
+        t0, f0 = t, f
+    return None
+
+
 # --- packing / cooling parse + gate (issue #113, Part A) ---------------------
 
 # Universal Tait constant (Moldflow/Autodesk 2-domain Tait-PVT form).
@@ -1599,7 +1665,7 @@ def pack_gate(
 # --- the moldability gate ----------------------------------------------------
 
 def fill_gate(
-    parsed: dict, *, expected_fill_time_s: float,
+    parsed: dict, *, expected_fill_time_s: float | None = None,
     machine_max_pressure_pa: float = 1.8e8,
     fill_fraction_pass: float = 0.97,
 ) -> dict:
@@ -1614,7 +1680,8 @@ def fill_gate(
     (we own the interFoam fill case, so a conservative ±20 %).
 
     Returns ``{pass, score, fidelity, band_pct, filled_fraction, short_shot,
-    last_to_fill_x_frac, max_pressure_pa, pressure_ok, fill_time_s, warnings}``."""
+    last_to_fill_x_frac, max_pressure_pa, pressure_ok, fill_time_s (the solved one, None on
+    a short shot), expected_fill_time_s, warnings}``."""
     ff = parsed.get("filled_fraction", 0.0)
     short_shot = ff < fill_fraction_pass
     pmax = parsed.get("max_pressure_pa")
@@ -1641,6 +1708,7 @@ def fill_gate(
         "front_x_frac": parsed.get("front_x_frac"),
         "max_pressure_pa": pmax,
         "pressure_ok": pressure_ok,
-        "fill_time_s": round(expected_fill_time_s, 5),
+        "fill_time_s": parsed.get("fill_time_s"),
+        "expected_fill_time_s": (None if expected_fill_time_s is None else round(expected_fill_time_s, 5)),
         "warnings": warnings,
     }

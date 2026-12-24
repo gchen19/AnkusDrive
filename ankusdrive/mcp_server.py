@@ -5371,82 +5371,31 @@ def molding_fill_submit(
     hold_pressure_pa: float | None = None,
     room_temp_c: float | None = None,
 ) -> dict:
-    """Injection-molding FILL (+ optional PACK/COOL) solve, asynchronous — the higher-
-    fidelity twin
-    `molding_screen` escalates to. Answers *can this geometry actually be molded*:
-    short-shot / fill ability (the strongest, most reliable gate), fill time, and a
-    peak injection-pressure proxy — a real two-phase (melt + air) flow solve, not the
-    spiral-flow correlation. Requires an OpenFOAM binary; when none resolves this
-    returns {ok:false, reason, install} rather than raising.
+    """Can this wall be filled: short shot, fill time and pressure of a plaque filled from
+    one edge, and optionally how it packs, cools and shrinks. Asynchronous.
 
-    Backend: when the **openInjMoldSim** binary resolves (GPL-3.0, a modified
-    compressibleInterFoam on OpenFOAM-7 .org — Cross-WLF + 2-domain Tait), the worker
-    **generates and runs an OF7-org case from the params below** (or runs a prepared
-    `case_dir` if given) — a pressure-driven, non-isothermal plaque fill with the
-    Cross-WLF/Tait coefficients pulled from the materials corpus for `resin`. Where
-    that build is absent it falls back to a 2-D plaque-cavity **interFoam** VOF case on
-    the existing OpenFOAM (.com/ESI) — same physics family, answers fill/short-shot but
-    not packing. The GPL solver is held at the subprocess boundary (never imported).
+    By default (`resin`, `length_mm` 20, `wall_thickness_mm` 1, `peak_pressure_mpa` 2,
+    `melt_temp_c` 220, `mold_temp_c` 60) the lubrication front equation with the resin's
+    Cross-WLF viscosity answers at once: isothermal, and a short shot when the front is
+    slower than `freeze_time_s`. Resins with a viscosity on file: ABS, HDPE, PP, PS.
 
-    openInjMoldSim (OF7) params: `resin` (corpus key, default "PS"), `length_mm`,
-    `wall_thickness_mm` (gap), `depth_mm`, `nx`/`ny`, `peak_pressure_mpa` (gate ramp,
-    default 2), `melt_temp_c` (220), `mold_temp_c` (60), `wall_h_w_m2k` (wall heat-
-    transfer coeff; default ~adiabatic for a clean fill — raise for freeze-off),
-    `fill_end` (terminate fraction, default 0.98). Pass `application` to force the
-    interFoam-prepared path.
+    `application`='openInjMoldSim' (OpenFOAM-7 build), or `wall_h_w_m2k` (wall heat
+    transfer) or stages='fill_pack', runs the non-isothermal two-phase solve instead:
+    20 min to hours, see expected_run_min in the submit reply. Mesh `nx`/`ny`, `fill_end`,
+    `end_time_s`. 'fill_pack' then seals the gate and cools: `pack_phases`,
+    `cool_window_s`, `eject_temp_c` (80), `pack_wall_h_w_m2k` (1250, or
+    `pack_wall_h_low_w_m2k`/`pack_wall_h_high_w_m2k` per face for uneven cooling),
+    `hold_pressure_pa`, `room_temp_c`. It adds pack, pack_gate, net_shrinkage,
+    shrinkage_gate and cooling_dT_through_k, the input of molding_warpage_submit.
 
-    **Packing/cooling** (openInjMoldSim only): set `stages="fill_pack"` to also run the
-    cooling continuation after fill (seal the gate, switch walls to cooling, hold). Knobs:
-    `pack_phases` (default 2), `cool_window_s` (cooling duration; default a few× the fill
-    time — note a 1 mm wall cools in ~seconds, so a short window gives partial cooling),
-    `eject_temp_c` (for cooling-time; default 80), `pack_wall_h_w_m2k` (cool-side wall
-    coeff; default 1250). The pack result adds `pack:{rho_mean_final, rho_min,
-    volumetric_shrinkage_pct, frozen_fraction, cooling_time_s, residual_pressure_pa}` and
-    `pack_gate:{pass (on sink risk), score, volumetric_shrinkage_pct,
-    expected_densification_pct (Tait-EOS), pvt_faithful, sink_risk, warnings}`.
+    A velocity-driven fill, `inject_velocity_m_s` or `flow_rate_cm3_s` (+`gate_height_mm`,
+    `depth_mm`), runs in interFoam with `melt_rho_kg_m3` and `melt_nu_m2_s` or `carreau`
+    {nu0,nuInf,k,n}, no resin. `case_dir` runs a prepared case.
 
-    **Net mold shrinkage** (the cavity-sizing number; issue #116) — distinct from
-    pack_gate's raw-PVT densification. The fill_pack result also models the packing-feed
-    make-up (melt fed at the hold pressure until the gate freezes at the Tait no-flow
-    transition; only the uncompensated post-gate-freeze densification is net shrinkage)
-    and gates it against the resin's published linear band. `hold_pressure_pa` (effective
-    cavity packing pressure; default = the ramp peak), `room_temp_c` (free-part relax
-    temperature; default 23). Adds `net_shrinkage:{net_linear_pct, net_vol_pct,
-    raw_vol_pct, compensated_vol_pct, gate_freeze_temp_k}` and `shrinkage_gate:{pass (in
-    corpus band), score, net_linear_pct, corpus_band_pct, in_band, warnings}`. Plus
-    `cooling_dT_through_k` — the antisymmetric through-thickness differential auto-derived
-    from the cooling field, ready to flow straight into `molding_warpage_submit` (pass it,
-    or pass this result's `case_dir`+`nx`/`ny` as `cooling_case_dir` etc.).
-
-    **Asymmetric per-wall cooling** (#134): set `pack_wall_h_low_w_m2k` and
-    `pack_wall_h_high_w_m2k` (the y=0 and y=H mold-face heat-transfer coeffs) to DIFFERENT
-    values to model an asymmetric cool — the case is meshed with split `wallLow`/`wallHigh`
-    patches and each face cools at its own rate, freezing a real through-thickness bending
-    differential. This is what makes the live `cooling_dT_through_k` nonzero (a symmetric
-    cool correctly gives ≈0 → no warp). The part bows toward the slower-cooled (lower-h,
-    hotter, last-to-freeze) face; the result adds `asymmetric_cooling:{pack_wall_h_low_w_m2k,
-    pack_wall_h_high_w_m2k, warps_toward}`. Leave both unset (or equal) for the default
-    symmetric cool. Feed the resulting `case_dir` into `molding_warpage_submit` to predict
-    the warp magnitude.
-
-    Drive the interFoam path with cavity + process params:
-    - `length_mm` (flow length, default 100), `wall_thickness_mm` (cavity height,
-      default 2), `depth_mm` (out-of-plane, default 1), mesh `nx`/`ny`.
-    - `inject_velocity_m_s` OR `flow_rate_cm3_s` (+ optional `gate_height_mm` for the
-      gate area) — the melt mean inlet speed.
-    - melt rheology: `melt_rho_kg_m3` (default 900), `melt_nu_m2_s` (kinematic, default
-      1e-3) for Newtonian, or a `carreau` {nu0,nuInf,k,n} BirdCarreau dict (the
-      shear-thinning Cross-WLF stand-in).
-    - `end_time_s` (run bound; default ≈4× the plug-flow fill time),
-      `machine_max_pressure_pa` (press limit, default 180 MPa), `fill_fraction_pass`
-      (full-fill threshold, default 0.97).
-    Or pass a prepared `case_dir` to run the resolved solver directly.
-
-    Returns the degradation dict, or {job_id, status, cache_hit}; poll job_result.
-    interFoam result: {ok, returncode, backend, case_dir, expected_fill_time_s,
-    flow_length_ratio, fill:{filled_fraction, filled_cell_fraction, front_x_frac,
-    last_to_fill_x_frac, max_pressure_pa}, gate:{pass, score, fidelity:"solve",
-    band_pct, short_shot, fill_time_s, max_pressure_pa, pressure_ok, warnings}}."""
+    `machine_max_pressure_pa` (180 MPa) and `fill_fraction_pass` (0.97) set the gate. Poll
+    job_result for {ok, backend, fill:{filled_fraction, front_x_frac, max_pressure_pa,
+    ...}, gate:{pass, score, fidelity, short_shot, fill_time_s (null on a short shot),
+    expected_fill_time_s, max_pressure_pa, pressure_ok, warnings}, flow_length_ratio}."""
     params: dict = {}
     for k, v in (("length_mm", length_mm), ("wall_thickness_mm", wall_thickness_mm),
                  ("depth_mm", depth_mm), ("nx", nx), ("ny", ny),
@@ -5649,19 +5598,17 @@ def optics_lens_design(
     image_solve: bool = True,
     want_spot: bool = True,
 ) -> dict:
-    """First-order + spot analysis of a SEQUENTIAL optical system with optiland
-    (MIT, in-process). Requires the `optics` extra; degrades to {ok:false, reason,
-    install} otherwise. For a single lens optiland is gated against the analytic
-    thick-lens oracle (`oracle_dev_pct`).
+    """Focal length and RMS spot of a sequential lens system, object at infinity.
+    Needs the `optics` extra.
 
-    `surfaces`: list (object->image) of {radius, thickness, material, stop?} — exactly
-    one surface must set stop:true (the aperture stop). `epd` (entrance-pupil dia)
-    OR `fno`. `wavelengths_um` (first is primary, default [0.5876]). `field_angles_deg`
-    (default [0.0]). `image_solve` solves the last gap to paraxial focus.
+    `surfaces`: list, object to image, of {radius (left out: flat; > 0 when its centre lies
+    to the right), thickness (to the next surface), material (glass name, index or 'air'),
+    stop?, conic?}; exactly one has stop:true. `epd` (entrance pupil diameter, 10 mm) or
+    `fno`. `wavelengths_um` (first is primary, [0.5876]), `field_angles_deg` ([0]).
+    `image_solve` puts the image at the paraxial focus.
 
-    Returns the degradation dict, or {ok, backend:'optiland', optiland_version,
-    efl_mm, bfl_mm, fno, n_surfaces, rms_spot_um:[per field], oracle_efl_mm,
-    oracle_dev_pct}."""
+    Returns {ok, efl_mm, bfl_mm, fno, n_surfaces, rms_spot_um: [per field, all
+    wavelengths together], oracle_efl_mm and oracle_dev_pct (lensmaker, single lens)}."""
     params: dict = {"surfaces": surfaces, "image_solve": image_solve,
                     "want_spot": want_spot}
     for k, v in (("epd", epd), ("fno", fno), ("wavelengths_um", wavelengths_um),
@@ -5681,17 +5628,16 @@ def optics_lens_optimize(
     field_angles_deg: list | None = None,
     maxiter: int = 200,
 ) -> dict:
-    """Optimize a SEQUENTIAL optical system with optiland's optimizer (MIT,
-    in-process) — the capability rayoptics lacks. Requires the `optics` extra;
-    degrades to {ok:false, reason, install} otherwise.
+    """Optimize a sequential lens system by least squares. Needs the `optics` extra.
 
-    `surfaces`: as in optics_lens_design. `variables`: [{type:'radius'|'thickness',
-    surface:<1-based int>}] — the degrees of freedom. `targets`: [{operand:'f2'|
-    'rms_spot_size'|…, target, weight?, surface?}] — the merit function. `maxiter`
-    caps iterations.
+    `surfaces`, `epd`, `wavelengths_um`, `field_angles_deg`: as in optics_lens_design; the
+    image stays at the paraxial focus. `variables`: [{type: 'radius'|'thickness'|'conic',
+    surface: 1-based, min?, max?}]. `targets`: [{operand: 'f2' (EFL, mm)|'bfl'|'fno'|
+    'rms_spot_size' (mm)|an optiland operand with its arguments, target, weight?}].
 
-    Returns the degradation dict, or {ok, backend:'optiland', converged, n_fev,
-    before:{efl_mm,rss}, after:{efl_mm,rss}, surfaces:[optimized]}."""
+    Returns {ok, converged, n_fev, before:{efl_mm, rss}, after:{efl_mm, rss}, targets:
+    [{operand, target, value}], surfaces: [optimized]}; ok is false, with a reason, when a
+    target other than the spot is missed by more than 1 %."""
     params: dict = {"surfaces": surfaces, "variables": variables, "targets": targets,
                     "maxiter": maxiter}
     for k, v in (("epd", epd), ("wavelengths_um", wavelengths_um),
