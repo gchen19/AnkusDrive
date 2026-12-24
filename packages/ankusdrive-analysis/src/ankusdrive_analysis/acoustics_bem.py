@@ -48,20 +48,23 @@ C_AIR = 343.0            # m/s
 # analysis package).
 
 def _sph_jn(nmax: int, x: float) -> list[float]:
-    """Spherical Bessel jₙ(x), n=0..nmax. Downward recurrence (Miller) normalised
-    by the closed-form j₀ = sin x / x, which is stable for all x > 0."""
+    """Spherical Bessel jₙ(x), n=0..nmax. Downward recurrence (Miller), normalised
+    by whichever of the closed forms j₀, j₁ is larger: j₀ is zero at x = mπ."""
     if x == 0.0:
         return [1.0] + [0.0] * nmax
     start = nmax + int(round(math.sqrt(40.0 * nmax))) + 10
     jp1, j = 0.0, 1e-30
     unscaled = [0.0] * (nmax + 1)
     for n in range(start, -1, -1):
-        jm1 = (2 * n + 3) / x * j - jp1
-        jp1, j = j, jm1
+        jp1, j = j, (2 * n + 3) / x * j - jp1
         if n <= nmax:
             unscaled[n] = j
+        if abs(j) > 1e200:                           # small x: keep the recurrence in range
+            jp1, j = jp1 * 1e-200, j * 1e-200
+            unscaled = [v * 1e-200 for v in unscaled]
     j0 = math.sin(x) / x
-    scale = j0 / j        # j here holds the (unnormalised) n=0 value
+    j1 = (j0 - math.cos(x)) / x
+    scale = j0 / j if abs(j0) >= abs(j1) else j1 / jp1    # j, jp1: the unscaled n = 0, 1
     return [v * scale for v in unscaled]
 
 
@@ -243,10 +246,10 @@ def rigid_sphere_scattering(
         "ka": round(ka, 9),
         "theta_deg": round(theta_deg, 6),
         "a_m": (round(a_m, 9) if a_m is not None else None),
-        "form_function_abs": round(abs(f_inf), 9),
-        "form_function_re": round(f_inf.real, 9),
-        "form_function_im": round(f_inf.imag, 9),
-        "backscatter_abs": round(abs(f_back), 9),
+        "form_function_abs": float(f"{abs(f_inf):.10g}"),
+        "form_function_re": float(f"{f_inf.real:.10g}"),
+        "form_function_im": float(f"{f_inf.imag:.10g}"),
+        "backscatter_abs": float(f"{abs(f_back):.10g}"),
         "n_terms": nmax + 1,
         "fidelity": "exact",
         "band_pct": None,

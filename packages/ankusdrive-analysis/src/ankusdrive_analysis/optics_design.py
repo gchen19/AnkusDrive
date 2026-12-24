@@ -205,6 +205,15 @@ def optimize(system: dict, variables: list, targets: list,
     }
 
 
+def glass_index(glass: str, wavelength_um: float) -> float:
+    """Refractive index of a catalogue glass at one wavelength."""
+    from optiland.materials import Material
+    try:
+        return float(Material(glass).n(wavelength_um).item())
+    except (ValueError, KeyError) as e:
+        raise ValueError(f"glass {glass!r} is not in optiland's catalogue: {e}") from None
+
+
 def rayoptics_flat_trace(n1, n2, angles_deg) -> dict:
     """Trace each incidence angle (deg) through a single flat n1→n2 interface with
     rayoptics: {angles_deg: refraction angles, version}. n1 is air-side (the object

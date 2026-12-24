@@ -17204,124 +17204,102 @@ def _h_optics_lens_optimize(p):
         "maxiter": int(p.get("maxiter", 200))})
 
 
-_OPTICS_GPL_PY = None  # cache: None=unprobed, False=absent, str=python exe that imports KrakenOS
+def _face_hit(shape):
+    """(hit, size) for optics.trace_solid on the part's own surfaces, not a tessellation."""
+    faces = []
+    for f in shape.Faces:
+        bb = f.BoundBox
+        bb.enlarge(1e-4)
+        faces.append((f, f.Surface, bb))
+    flip = -1.0 if shape.Volume < 0 else 1.0
+
+    def hit(x, d, t_min):
+        x, d = App.Vector(*x), App.Vector(*d)
+        line, best = Part.Line(x, x + d), None
+        for f, surface, bb in faces:
+            if not bb.intersect(x, d):
+                continue
+            for q in line.intersectCS(surface)[0]:
+                q = App.Vector(q.X, q.Y, q.Z)
+                t = (q - x).dot(d)
+                if t > t_min and (best is None or t < best[0]) and bb.isInside(q):
+                    u, v = surface.parameter(q)
+                    if f.isPartOfDomain(u, v):
+                        best = (t, f, u, v)
+        if best is None:
+            return None
+        nrm = best[1].normalAt(*best[2:]) * flip
+        return best[0], [nrm.x, nrm.y, nrm.z]
+
+    return hit, shape.BoundBox.DiagonalLength
 
 
-def _optics_gpl_python():
-    """The Python interpreter to run the GPL non-sequential engine under — the one
-    whose environment can import KrakenOS, NOT this worker's interpreter (which is
-    freecadcmd); override ANKUSDRIVE_OPTICS_GPL_PYTHON.
-    Resolved by solvers.solver_python("kraken") — the same resolver discovery
-    (solve_capabilities / doctor) reports from, so the two cannot disagree (issue
-    #351): the override, then the venv owning the module, then the dedicated venv
-    beside the repo, each probed with find_spec IN that interpreter (never an
-    import, so the copyleft boundary holds), then this interpreter. Cached.
-    Returns the exe path, or None."""
-    global _OPTICS_GPL_PY
-    if _OPTICS_GPL_PY is not None:
-        return _OPTICS_GPL_PY or None
-    from ankusdrive import solvers as _solvers
-    _OPTICS_GPL_PY = _solvers.solver_python("kraken") or False
-    return _OPTICS_GPL_PY or None
-
-
-def _run_optics_gpl(problem, python_exe, timeout=120):
-    """Invoke the GPL-3.0 non-sequential engine (KrakenOS) OUT-OF-PROCESS via
-    ankusdrive/optics_gpl_runner.py (a standalone script that imports no ankusdrive code)
-    and return its JSON result. AnkusDrive never imports KrakenOS in-process; this
-    fork/exec + pipe-IPC keeps the copyleft boundary clean — the same isolation used
-    for the GPL Elmer/OpenFOAM binaries. Raises RuntimeError if the subprocess emits
-    no sentinel-delimited JSON."""
-    import json as _json
-    import subprocess
-    runner = os.path.join(os.path.dirname(os.path.abspath(__file__)), "optics_gpl_runner.py")
-    proc = subprocess.run(
-        [python_exe, runner],
-        input=_json.dumps(problem), capture_output=True, text=True, timeout=timeout)
-    _, _, rest = proc.stdout.partition("@@JSON@@")
-    body, _, _ = rest.partition("@@END@@")
-    if not body:
-        raise RuntimeError(
-            f"optics_gpl_runner produced no JSON (rc={proc.returncode}); "
-            f"stderr tail: {proc.stderr[-400:]}")
-    return _json.loads(body)
+def _refractive_index(p):
+    if p.get("n_refractive") is not None:
+        return float(p["n_refractive"])
+    if not p.get("glass"):
+        raise ValueError("give n_refractive, or a glass name such as 'N-BK7'")
+    info = _require_solver("optiland")
+    if not info["ok"]:
+        raise ValueError(f"no glass catalogue here ({info['install']}): give n_refractive instead")
+    from ankusdrive import solvers
+    return solvers.run_wheel("optics_design:glass_index",
+                             {"glass": str(p["glass"]), "wavelength_um": float(p.get("wavelength_um", 0.55))})
 
 
 @handler("optics_solid_trace")
 def _h_optics_solid_trace(p):
-    """NON-SEQUENTIAL ray trace through a real solid (STL mesh) with a refractive
-    index — the lane for molded optical parts (light-pipes, prisms, lenses). Backed
-    by KrakenOS, which is GPL-3.0 and therefore run ONLY in a subprocess via
-    optics_gpl_runner; degrades to {ok:false, reason, install} when the `optics_gpl`
-    extra is absent, never raising.
-
-    Geometry source: pass a `model` handle (exported to STL here) or a ready
-    `stl_path`. Material: `glass` (KrakenOS catalog name) or `n_refractive` (constant
-    index). Rays: `rays` ([{origin:[x,y,z], dir:[l,m,n]}]); turn_deg is each ray's
-    input->exit bend (~90 for a TIR corner prism, ~0 for a straight pass). Solid
-    placement knobs: solid:{diameter, thickness, axis_move}, wavelength_um.
-
-    Set want_paths=True to also return `paths` — each valid ray's polyline of
-    per-surface hit points; the last point is the ray's exit location on the solid.
-
-    Returns the degradation dict, or {ok, backend:'KrakenOS' (subprocess),
-    n_launched, n_valid, valid_fraction, mean_turn_deg, max_turn_deg, rays:[{valid,
-    exit_dir, turn_deg}], stl_path, paths?}."""
-    # Gate on a Python that can actually import KrakenOS (a .venv subprocess), NOT this
-    # freecadcmd worker — KrakenOS is GPL-3.0 and is only ever run out-of-process.
-    python_exe = _optics_gpl_python()
-    if python_exe is None:
-        from ankusdrive import solvers
-        info = solvers.find_solver("kraken")
-        return {"ok": False, "solver": "kraken", "reason": "solver not installed",
-                "install": info.get("install_hint") or solvers.install_hint("kraken")}
-
-    stl_path = p.get("stl_path")
-    tmp = None
-    if not stl_path:
-        handle = p.get("model") or p.get("handle")
-        if not handle:
-            raise ValueError("optics_solid_trace needs a `model` handle or an `stl_path`")
-        _, shape = _shape_of(handle)
-        import tempfile
-        tmp = tempfile.NamedTemporaryFile(suffix=".stl", delete=False)
-        tmp.close()
-        shape.exportStl(tmp.name)               # real CAD geometry -> mesh the GPL engine reads
-        stl_path = tmp.name
-
+    """Rays through a solid of one refractive index in air, in the model's own coordinates
+    (mm): Snell and total internal reflection on the part's exact faces (`model`), or on an
+    STL with interpolated normals (`stl_path`). The maths is analysis/optics.trace_solid."""
+    from ankusdrive.analysis import optics
     rays = p.get("rays")
     if not rays:
         raise ValueError("optics_solid_trace needs a non-empty `rays` list "
                          "([{origin:[x,y,z], dir:[l,m,n]}])")
-    problem = {
-        "problem": "solid_trace",
-        "stl_path": stl_path,
-        "wavelength_um": float(p.get("wavelength_um", 0.55)),
-        "rays": rays,
-        "solid": p.get("solid") or {},
+    handle = p.get("model") or p.get("handle")
+    if handle:
+        _, shape = _shape_of(handle)
+        if not shape.Solids:
+            raise ValueError(f"{handle} has no solid body to trace through")
+        hit, size = _face_hit(shape)
+        box = shape.BoundBox
+    elif p.get("stl_path"):
+        import Mesh
+        mesh = Mesh.Mesh(p["stl_path"])
+        hit, size = optics.triangle_hit([f.Points for f in mesh.Facets])
+        box = mesh.BoundBox
+    else:
+        raise ValueError("optics_solid_trace needs a `model` handle or an `stl_path`")
+    n = _refractive_index(p)
+    t0 = time.time()
+    traced = optics.trace_solid(hit, rays, n, size)
+    count = {k: sum(r["status"] == k for r in traced) for k in ("exited", "missed", "trapped")}
+    turns = [r["turn_deg"] for r in traced if r["status"] == "exited"]
+    out = {
+        "ok": count["missed"] < len(traced),
+        "n_refractive": round(n, 6),
+        "n_launched": len(traced),
+        **{f"n_{k}": v for k, v in count.items()},
+        "n_valid": count["exited"],
+        "valid_fraction": round(count["exited"] / len(traced), 6),
+        "mean_turn_deg": round(sum(turns) / len(turns), 4) if turns else None,
+        "max_turn_deg": round(max(turns), 4) if turns else None,
+        "rays": [{"status": r["status"], "valid": r["status"] == "exited",
+                  **({"exit_point": [round(v, 5) for v in r["exit_point"]],
+                      "exit_dir": [round(v, 6) for v in r["exit_dir"]],
+                      "turn_deg": round(r["turn_deg"], 4), "n_tir": r["n_tir"],
+                      "transmission": round(r["transmission"], 5)} if r["status"] == "exited" else {})}
+                 for r in traced],
+        "wall_s": round(time.time() - t0, 3),
     }
-    if p.get("glass") is not None:
-        problem["glass"] = p["glass"]
-    if p.get("n_refractive") is not None:
-        problem["n_refractive"] = float(p["n_refractive"])
-    if "obj_thickness" in p:
-        problem["obj_thickness"] = float(p["obj_thickness"])
-    if "ima_diameter" in p:
-        problem["ima_diameter"] = float(p["ima_diameter"])
+    if not out["ok"]:
+        out["reason"] = ("every ray missed the part, which spans "
+                         f"[{box.XMin:.4g}, {box.YMin:.4g}, {box.ZMin:.4g}] to "
+                         f"[{box.XMax:.4g}, {box.YMax:.4g}, {box.ZMax:.4g}] mm: move the origins or directions")
     if p.get("want_paths"):
-        problem["want_paths"] = True            # per-surface hit points -> exit locations
-
-    try:
-        result = _run_optics_gpl(problem, python_exe, timeout=int(p.get("timeout", 120)))
-    finally:
-        if tmp is not None:
-            try:
-                os.unlink(tmp.name)
-            except OSError:
-                pass
-    result["backend"] = "KrakenOS (subprocess-isolated, GPL-3.0)"
-    result["stl_path"] = (None if tmp is not None else stl_path)
-    return result
+        out["paths"] = [[[round(v, 5) for v in q] for q in r["path"]] for r in traced]
+    return out
 
 
 # --- full-wave EM: openEMS FDTD (GPL-3.0, subprocess-isolated) -----------------

@@ -5738,31 +5738,24 @@ def optics_solid_trace(
     glass: str | None = None,
     n_refractive: float | None = None,
     wavelength_um: float = 0.55,
-    solid: dict | None = None,
     want_paths: bool = False,
 ) -> dict:
-    """NON-SEQUENTIAL ray trace through a real solid (STL mesh) with a refractive
-    index — the lane for molded optical parts (light-pipes, prisms, lenses). Backed
-    by KrakenOS, which is GPL-3.0 and is run ONLY in a subprocess (the parent never
-    imports it — same arm's-length isolation as the GPL Elmer/OpenFOAM binaries).
-    Requires the `optics_gpl` extra; degrades to {ok:false, reason, install} otherwise.
+    """Trace rays through a real solid in air (light pipe, prism, lens): Snell and
+    total internal reflection at every face, no split or scattered rays.
 
-    Geometry: pass a `model` handle (exported to STL here) OR a ready `stl_path`.
-    Material: `glass` (KrakenOS catalog name, e.g. 'BK7') or `n_refractive` (constant
-    index). `rays`: [{origin:[x,y,z], dir:[l,m,n]}]; each ray's turn_deg is its
-    input->exit bend (~90 for a TIR corner prism, ~0 for a straight pass). `solid`:
-    {diameter, thickness, axis_move} placement. `wavelength_um` default 0.55.
-    `want_paths` (default False): also return each valid ray's polyline as
-    `paths` — the per-surface hit points [[x,y,z], ...] in the traced frame.
-    The LAST point of each path is the ray's EXIT LOCATION on the solid, so the
-    spatial exit/leakage map a diffuser needs can be reconstructed from it.
+    Geometry: a `model` handle (traced on its exact faces) or an `stl_path`.
+    Material: `n_refractive`, or a catalogue `glass` ('N-BK7') at `wavelength_um`.
+    `rays`: [{origin:[x,y,z], dir:[l,m,n]}] in the model's coordinates (mm); an
+    origin may lie inside the part.
 
-    Returns the degradation dict, or {ok, backend:'KrakenOS (subprocess-isolated,
-    GPL-3.0)', n_launched, n_valid, valid_fraction, mean_turn_deg, max_turn_deg,
-    rays:[{valid, exit_dir, turn_deg}], stl_path, paths?:[[[x,y,z],...],...]}."""
+    Returns {ok, n_refractive, n_launched, n_exited, n_missed, n_trapped,
+    valid_fraction (exited/launched), mean_turn_deg, max_turn_deg, rays:[{status:
+    'exited'|'missed'|'trapped', exit_point, exit_dir, turn_deg (input to exit bend),
+    n_tir, transmission (1 minus the Fresnel losses)}]}; `want_paths` adds `paths`,
+    each ray's origin and surface hits. ok is false when every ray missed."""
     params: dict = {"rays": rays, "wavelength_um": wavelength_um}
     for k, v in (("model", model), ("stl_path", stl_path), ("glass", glass),
-                 ("n_refractive", n_refractive), ("solid", solid)):
+                 ("n_refractive", n_refractive)):
         if v is not None:
             params[k] = v
     if want_paths:
