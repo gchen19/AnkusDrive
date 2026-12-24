@@ -122,6 +122,11 @@ def validate_requirement(req: dict) -> dict:
     refuse_keys(f"requirement {name!r}: trust", trust or {}, ("converged", "mesh_ok", "gated", "band_max_pct"))
     out = dict(req)
     out["fidelity_floor"] = floor
+    if screen is not None:
+        out["screen"] = dict(screen)
+    for block in (out, out.get("screen")):               # the optimiser's spelling, read here too
+        if block and "args" in block:
+            block.setdefault("conditions", block.pop("args"))
     return out
 
 
