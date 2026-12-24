@@ -21461,7 +21461,7 @@ def _molding_lubrication_submit(p):
            "resin": resin, "length_mm": length * 1e3, "wall_thickness_mm": wall * 1e3,
            "peak_pressure_mpa": peak / 1e6, "flow_length_ratio": round(length / wall, 2),
            "freeze_time_s": freeze and round(freeze, 4), "fill": fill, "gate": gate,
-           "escalate_to": "molding_fill_submit(application='openInjMoldSim'), 20 min or more"}
+           "next": "application='openInjMoldSim' adds wall cooling and compression, 20 min or more"}
     return jobs.submit("molding_fill", lambda: out, key=_solve_key(p, "molding_fill", {"quick": True}),
                        meta={"backend": "lubrication"})
 

@@ -221,11 +221,10 @@ _SOLVERS: dict = {
     },
     # --- optics: pip wheels (the `optics` extra) -----------------------------
     # Two lanes (see memory optics-library-selection). SEQUENTIAL imaging/lens
-    # design + optimization runs IN-PROCESS on optiland (MIT). NON-SEQUENTIAL
-    # tracing through real STL solids runs on KrakenOS, which is GPL-3.0 and is
-    # therefore invoked ONLY out-of-process via ankusdrive/optics_gpl_runner.py —
-    # find_spec discovery below merely checks the file exists, it does not import
-    # (or link) the GPL code, so the copyleft boundary stays intact.
+    # design + optimization runs IN-PROCESS on optiland (MIT). Rays through real
+    # solids need no solver (analysis/optics.trace_solid). KrakenOS is kept as a cross-check
+    # for tests and examples: GPL-3.0, so invoked ONLY out-of-process via
+    # ankusdrive/optics_gpl_runner.py; discovery below never imports it.
     "rayoptics": {
         "kind": "wheel",
         "family": "optics",
@@ -250,7 +249,8 @@ _SOLVERS: dict = {
         # GPL-3.0: never imported in-process; run via optics_gpl_runner subprocess.
         "license": "GPL-3.0",
         "isolation": "subprocess",
-        "install_hint": "pip install 'ankusdrive[optics_gpl]'  (pulls KrakenOS, GPL-3.0; "
+        "install_hint": "Optional, optics_solid_trace works without it: "
+                        "pip install 'ankusdrive[optics_gpl]'  (pulls KrakenOS, GPL-3.0; "
                         "run out-of-process only), or: pip install KrakenOS",
         # runs under a DEDICATED interpreter (issue #351): discovery probes the one
         # the worker will launch, not this process — see solver_python()
@@ -258,11 +258,12 @@ _SOLVERS: dict = {
                         "requires": ("KrakenOS",)},
     },
     # --- exterior acoustics: Bempp BEM (MIT, but meshio>=4 clashes with solidspy) ---
-    # Bempp is MIT — NOT a license boundary. The subprocess isolation is purely a
+    # A cross-check for tests: acoustic_radiation_submit solves with its own elements
+    # (analysis/acoustics_bem). Bempp is MIT — NOT a license boundary. The subprocess isolation is purely a
     # DEPENDENCY clash: bempp needs meshio>=4 (cells_dict) while the shared venv pins
     # meshio==3.0 for solidspy (ankusdrive_analysis/topology.py). So bempp lives in a
     # DEDICATED venv (.venv-bempp) and is invoked out-of-process via
-    # ankusdrive/bempp_runner.py; discovery and the worker resolve that interpreter
+    # ankusdrive/bempp_runner.py; discovery resolves that interpreter
     # through the one solver_python() (issue #351).
     "bempp": {
         "kind": "wheel",
@@ -272,7 +273,8 @@ _SOLVERS: dict = {
         # MIT — no copyleft. The subprocess is for the meshio>=4 dependency clash.
         "license": "MIT",
         "isolation": "subprocess",
-        "install_hint": "Bempp needs meshio>=4 (cells_dict), which clashes with the "
+        "install_hint": "Optional, acoustic_radiation_submit works without it. "
+                        "Bempp needs meshio>=4 (cells_dict), which clashes with the "
                         "shared venv's meshio==3 (solidspy). Install it in a DEDICATED "
                         "venv and run out-of-process: python3 -m venv .venv-bempp && "
                         ".venv-bempp/bin/pip install bempp-cl gmsh 'meshio>=5'  "

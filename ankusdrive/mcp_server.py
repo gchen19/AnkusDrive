@@ -4091,7 +4091,7 @@ def acoustic_radiation_submit(
     rigid_sphere_scattering. `h`: element edge as a fraction of the (half) size;
     `r_m`: field point distance from the centre along +z (default 10 half sizes).
 
-    Poll job_result for {ok, ka, radiated_power_w, farfield_pressure_abs (at r_m),
+    Returns a job_id; job_result has {ok, ka, radiated_power_w, farfield_pressure_abs (at r_m),
     farfield_pressure_x_r, surface_pressure_abs_mean, n_elements,
     elements_per_wavelength, wall_s} or, for scattering, {results:[{ka,
     form_function_abs:{angle: value}, backscatter_abs, n_elements}]}."""
@@ -4191,7 +4191,7 @@ def fsi_pressure_plate_submit(
     `density_kg_m3`: solid. `end_time_s`, `time_window_s`, `max_iterations`: coupling. The
     flow starts at once, so the flap swings about its steady position.
 
-    Poll job_result for {ok, time_windows, tip_disp_m (at the end), tip_peak_m,
+    Returns a job_id; job_result has {ok, time_windows, tip_disp_m (at the end), tip_peak_m,
     tip_history: [[t, dx, dy]], coupling_converged, unconverged_windows, force_balance:
     {fluid_force_n, solid_load_n, interface_error_pct, load_impulse_ns, clamp_impulse_ns,
     flap_momentum_ns, momentum_error_pct, balanced}, case_dir}."""
@@ -5389,8 +5389,8 @@ def molding_fill_submit(
     `depth_mm`), runs in interFoam with `melt_rho_kg_m3` and `melt_nu_m2_s` or `carreau`
     {nu0,nuInf,k,n}, no resin. `case_dir` runs a prepared case.
 
-    `machine_max_pressure_pa` (180 MPa) and `fill_fraction_pass` (0.97) set the gate. Poll
-    job_result for {ok, backend, fill:{filled_fraction, front_x_frac, max_pressure_pa,
+    `machine_max_pressure_pa` (180 MPa) and `fill_fraction_pass` (0.97) set the gate.
+    Returns a job_id; job_result has {ok, backend, fill:{filled_fraction, front_x_frac, max_pressure_pa,
     ...}, gate:{pass, score, fidelity, short_shot, fill_time_s (null on a short shot),
     expected_fill_time_s, max_pressure_pa, pressure_ok, warnings}, flow_length_ratio}."""
     params: dict = {}
@@ -5457,7 +5457,7 @@ def molding_warpage_submit(
     `flatness_tol_frac` of the span (default 0.2 %). Linear elastic: no stress
     relaxation, fibre orientation or packing stress; read `band_pct`.
 
-    Poll job_result for {ok, case_dir, nodes, tets, warp_axis, span_mm, thickness_mm,
+    Returns a job_id; job_result has {ok, case_dir, nodes, tets, warp_axis, span_mm, thickness_mm,
     wall_mm, dT_through_k, dT_source, gate:{pass (null when a flat plate misses its exact
     solution), score, band_pct, max_warp_mm (out of plane from the three pinned corners;
     with walls facing several ways, what is left after the best rigid fit),

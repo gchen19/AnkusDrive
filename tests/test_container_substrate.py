@@ -814,8 +814,8 @@ def test_worker_launches_routed_solvers_only_through_solver_argv():
         hits = [ln for ln in src.splitlines()
                 if bypass in ln and "solver_argv" not in ln]
         assert not hits, (bypass, hits)
-    for name, runner in (("yade", "dem_gpl_runner.py"), ("openems", "em_fullwave_gpl_runner.py"),
-                         ("bempp", "bempp_runner.py")):
+    # no worker tool launches Bempp any more: acoustic_radiation_submit has its own elements
+    for name, runner in (("yade", "dem_gpl_runner.py"), ("openems", "em_fullwave_gpl_runner.py")):
         assert f'solvers.stage_runner("{name}"' in src, name
         assert f'solvers.solver_argv("{name}"' in src, name
     assert src.count('_run_solver("elmer"') >= 20, src.count('_run_solver("elmer"')
