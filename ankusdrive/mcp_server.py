@@ -413,14 +413,11 @@ def session_transcript(workspace: str | None = None, include_read_only: bool = F
     are WORKDIR-relative. The header lists failed calls, run_script use, input files
     and lost-worker GAPs.
 
-    THE AUDIT SURFACE. Analysis calls (hand-calcs, FEM reads, *_submit) are never
-    dropped. Every number an analysis or solve reported becomes an s.check() and its
-    verdict fields (fidelity, correlation, solver, gate pass) an s.expect(), so a
-    replay that reached another solver or correlation stops there. run_script code is
-    carried verbatim with its SHA-256. With provenance (default) the script opens with
-    a PROVENANCE record (AnkusDrive/FreeCAD/platform/substrate and each solver's path,
-    substrate and version) and calls s.provenance(), which re-resolves it on the
-    replaying machine and prints every difference.
+    THE AUDIT SURFACE. Analysis calls are never dropped: each number becomes an s.check()
+    and each verdict field (fidelity, correlation, solver, gate) an s.expect(), so a replay
+    that reached another solver stops there. run_script code is carried verbatim with its
+    SHA-256. With provenance (default) the script opens with a PROVENANCE record (versions,
+    platform, each solver's path) and prints what differs on the replaying machine.
 
     include_read_only: keep every inspection call. checkpoints: emit s.check()/s.expect().
     prune_aborted: drop calls a transaction_abort undid. provenance=False skips the
@@ -3827,10 +3824,9 @@ def fem_run_submit(analysis: str, workdir: str | None = None) -> dict:
     imported on a poll once ccx exits, so a job nobody polls never finishes. A ccx error
     fails the job with its *ERROR lines.
 
-    Then read fem_results / fem_result_probe / fem_modal_results / fem_buckling_results /
-    fem_thermal_results by `analysis` or this `job_id` (not after
-    job_result(discard=True)). While the job runs, fem_run or another submit on the same
-    analysis or workdir is refused. Returns {job_id, status, cache_hit}; job_result's
+    Then read fem_results, fem_result_probe or fem_*_results by `analysis` or this `job_id`
+    (not after job_result(discard=True)). While the job runs, fem_run or another submit on
+    the same analysis or workdir is refused. Returns {job_id, status, cache_hit}; job_result's
     `result` is fem_run's return dict."""
     params = {"analysis": analysis}
     if workdir is not None:
