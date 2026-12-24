@@ -106,6 +106,7 @@ def test_ball_from_cad_is_hertz():
         job = w.call("impact_dynamics_submit", char_length_mm=8, **ask)
         r = _wait(w, job)["result"]
         assert r["ok"] and r["method"] == "elastic" and r["gate"]["pass"], r
+        assert not r["gate"]["warnings"], r["gate"]["warnings"]
         # Hertz takes the dent as shallow; at 7 % of the radius the real ball is stiffer
         assert 1.0 < r["peak_force_n"] / (k * depth ** 1.5) < 1.18, r["peak_force_n"]
         assert abs(r["contact_duration_s"] / (2.9432 * depth / v) - 1) < 0.12, r
