@@ -153,9 +153,8 @@ def drop(x, tets, surface, *, youngs_mpa, poisson, density_kg_m3, velocity_m_s, 
             q /= big
         return lu, stiff / big / (1 - af) * w
 
-    # half an element per step, what the mesh can carry; and a plate landing flat is one wave there
-    # and back, however large its elements
-    dt = min(0.5 * h, ext / 20) / c
+    # half an element per step: what the mesh can carry. Finer, single nodes chatter on the floor
+    dt = 0.5 * h / c
     lu, kn = prepare(dt)
     steps_at_dt = 0
 

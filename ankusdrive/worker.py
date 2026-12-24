@@ -17971,6 +17971,15 @@ def _h_mechanism_kinematics(p):
     See ankusdrive.analysis.kinematics."""
     from ankusdrive.analysis import kinematics as kin
     mech = p.get("mechanism", "fourbar")
+    needs = {"slider_crank": ("crank_mm", "conrod_mm"), "fourbar": ("ground", "crank", "coupler", "rocker"),
+             "gruebler": ("n_links", "joints")}
+    lost = [k for k in needs.get(mech, ()) if p.get(k) is None]
+    if lost:
+        raise ValueError(f"{mech} needs {', '.join(lost)}")
+    if mech == "fourbar" and p.get("config", "open") not in ("open", "crossed"):
+        raise ValueError("config is 'open' or 'crossed'")
+    if mech == "fourbar" and (int(p.get("n_steps", 72)) < 1 or len(p.get("coupler_point", (0, 0))) != 2):
+        raise ValueError("n_steps must be at least 1, and coupler_point is [along, across]")
     if mech == "slider_crank":
         return kin.slider_crank(
             crank_mm=p["crank_mm"], conrod_mm=p["conrod_mm"],
@@ -19184,11 +19193,14 @@ def _impact_elastic_job(p, case_dir, E, nu, rho, sy, v, nodes_n, tets):
         out["bar_stress_mpa"] = bar["elastic_stress_mpa"]
         out["force_history"] = hist
         out["gate"] = _imp.impact_gate(
-            r,
+            dict(r, contact_samples=None),
             {"peak_von_mises_mpa": r["peak_von_mises_mpa"],
              "location_mm": r["peak_stress_location_mm"]},
             yield_mpa=sy, deceleration_limit_g=g_limit, extent_mm=r["extent_mm"])
         warn = out["gate"]["warnings"]
+        if 0 < r["contact_samples"] < 10:
+            warn.append(f"the contact lasts only {r['contact_samples']} steps: the part is a few elements thick "
+                        "along the fall, so force and contact time are rough (30 %). Lower char_length_mm")
         if r["stopped"] == "step limit":
             out["reason"] = "the part was still on the floor at the step limit; give duration_s"
         if r["second_hit_expected"]:

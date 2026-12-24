@@ -83,6 +83,62 @@ def clash(m):
     return {"hits": float(bool(hits)), "t_s": hits[0]["t_s"] if hits else -1.0}
 
 
+def robot_move(m):
+    """A 400 mm, 2 kg arm turned level through 90 degrees, resting before and after."""
+    r = solve(m, "mechanism_simulate_submit", duration_s=0.8, links=[
+        {"name": "arm", "box_mm": [400, 20, 20], "mass_g": 2000, "joint_type": "revolute", "joint_axis": [0, 0, 1],
+         "com_mm": [200, 0, 0]}],
+        drivers=[{"link": 0, "angle_deg": [[0, 0], [0.105, 0], [0.505, 90], [0.8, 90]]}])
+    return {"torque_nm": peak_drive(r), "end_deg": r["joints"][0]["max_deg"]}
+
+
+SPIN = (30.0, 1200.0, 20.0)                                # deg/s, near the middle axis
+
+
+def thrown(m):
+    """A 900 g block thrown up at 2 m/s, spinning about its middle axis."""
+    r = solve(m, "mechanism_simulate_submit", duration_s=0.4, poses=True, links=[
+        {"name": "block", "box_mm": [100, 60, 20], "mass_g": 900, "joint_type": "free",
+         "initial_rate_mm_s": [1000, 0, 2000], "initial_rate_dps": list(SPIN)}])
+    x, y, _z, _w = r["orientations"]["block"][-1]
+    return {"height_mm": 1000 * r["trajectories"]["block"][-1][2],
+            "lean_deg": math.degrees(math.acos(1 - 2 * (x * x + y * y)))}
+
+
+def lean(t, n=4000):
+    """Angle of the block's short axis from upright after t seconds: Euler's equations, RK4."""
+    a, b, c = 0.1, 0.06, 0.02
+    j = (b * b + c * c, a * a + c * c, a * a + b * b)
+
+    def rate(s):
+        w, u = s[:3], s[3:]                                # spin, and the world's up, in the block's axes
+        i = ((0, 1, 2), (1, 2, 0), (2, 0, 1))
+        return ([(j[q] - j[r]) * w[q] * w[r] / j[p] for p, q, r in i]
+                + [u[q] * w[r] - u[r] * w[q] for p, q, r in i])
+    s, h = [math.radians(v) for v in SPIN] + [0, 0, 1], t / n
+    for _ in range(n):
+        k1 = rate(s)
+        k2 = rate([v + h / 2 * k for v, k in zip(s, k1)])
+        k3 = rate([v + h / 2 * k for v, k in zip(s, k2)])
+        k4 = rate([v + h * k for v, k in zip(s, k3)])
+        s = [v + h / 6 * (p + 2 * q + 2 * r + o) for v, p, q, r, o in zip(s, k1, k2, k3, k4)]
+    return math.degrees(math.acos(s[5]))
+
+
+def rack(m):
+    part = {"box_mm": [20, 20, 10], "mass_g": 200, "joint_axis": [0, 0, 1]}
+    r = solve(m, "mechanism_simulate_submit", duration_s=0.3, gravity=[0, 0, 0], drivers=[{"link": 0, "rate_dps": 360}],
+              links=[{**part, "name": "pinion"}, {**part, "name": "rack", "joint_type": "prismatic", "joint_axis": [1, 0, 0]}],
+              gears=[{"link_a": 0, "link_b": 1, "ratio": -1 / 20}], loads=[{"link": 1, "force_n": [-30, 0, 0]}])
+    return {"rack_mm_s": r["joints"][1]["peak_rate_mm_s"], "torque_nm": peak_drive(r)}
+
+
+def ball_stop(m):
+    """A ball joint asked to stop at 5 degrees, which the solver cannot do."""
+    return m.job("mechanism_simulate_submit", links=[{"box_mm": [60, 40, 10], "mass_g": 500, "joint_type": "ball",
+                                                      "com_mm": [50, 0, 0], "limits_deg": [-5, 5]}])
+
+
 def rocker(m):
     """A 15 mm L-shaped rocker in aluminium: 120 x 20 arm along x, 20 x 80 upright at its end."""
     ask(m, "new_document", name="Rocker")
@@ -159,6 +215,16 @@ CASES = [
          reference="A's edge, 10 mm off its axis, meets B's corner at (50, 10)"),
     dict(id="mbd-cad-rocker", problem="Swing speed of a real L-shaped aluminium rocker", run=rocker,
          want={"peak_deg_s": [rocker_speed(), "1%"]}, reference="composite inertia by hand, energy balance"),
+    dict(id="mbd-robot-move", problem="Motor torque to swing a 2 kg arm 90 degrees in 0.4 s between two rests",
+         run=robot_move, want={"torque_nm": [2 * (0.16 + 4e-4) / 12 * 6 * math.pi / 2 / 0.16 + 2 * 0.04 * 6 * math.pi / 2 / 0.16, "2%"],
+                               "end_deg": [90, 0.01]}, reference="cubic between rests: 6 A / T^2 at its ends"),
+    dict(id="mbd-thrown-block", problem="How a block thrown spinning about its middle axis has turned over in 0.4 s",
+         run=thrown, want={"height_mm": [800 - 80 * G, 2], "lean_deg": [lean(0.4), 1.0]},
+         reference="ballistics; Euler's equations by RK4"),
+    dict(id="mbd-rack", problem="Speed and pinion torque of a rack on a 20 mm pinion pushing 30 N", run=rack,
+         want={"rack_mm_s": [40 * math.pi, "0.5%"], "torque_nm": [0.6, "1%"]}, reference="v = w r, T = F r"),
+    dict(id="mbd-ball-stop", problem="Angle stops on a ball joint", run=ball_stop, want="refuse",
+         reference="only hinges and slides have stops"),
     dict(id="mbd-impossible-fourbar", problem="A four-bar whose links cannot reach", run=impossible, want="refuse",
          reference="300 mm ground against 240 mm of links"),
     dict(id="mbd-crank-limit", problem="How far the crank of a 100/50/60/70 four-bar can turn", run=crank_limit,

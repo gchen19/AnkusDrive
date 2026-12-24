@@ -167,5 +167,21 @@ def test_crank_range_agrees_with_the_position_solver():
     assert kin.fourbar_position(100, 50, 60, 70, hi + 0.01) is None
     assert kin.crank_range(crank=25, coupler=60, rocker=70, ground=100) == [0.0, 180.0]
 
+
+def test_missing_lengths_are_named():
+    from ankusdrive import Worker
+    with Worker() as w:
+        for ask, words in ((dict(mechanism="slider_crank", crank_mm=30), "conrod_mm"),
+                           (dict(mechanism="fourbar", crank=30), "coupler"),
+                           (dict(mechanism="gruebler", n_links=3), "joints"),
+                           (dict(mechanism="fourbar", crank=30, coupler=80, rocker=70, ground=90, config="closed"), "crossed")):
+            try:
+                w.call("mechanism_kinematics", **ask)
+            except Exception as e:
+                assert "ValueError" in str(e) and words in str(e), e
+            else:
+                raise AssertionError(f"accepted {ask}")
+
+
 if __name__ == "__main__":
     main()

@@ -1,7 +1,7 @@
 """Mechanism dynamics (ankusdrive_analysis/mbd_mujoco.py) against exact mechanics.
 
 Needs the ``mujoco`` wheel (the ``mbd`` extra); without it the suite SKIPS (exit 0) and
-the degradation contract is covered by tests/test_solve_degradation.py. No FreeCAD.
+the degradation contract is covered by tests/test_solve_degradation.py. Only the test of the tool's arguments needs FreeCAD.
 
 Every reference is computed here from the equations of motion, never from the engine:
 a slider-crank's torque from the power balance of its exact kinematics, a pendulum's

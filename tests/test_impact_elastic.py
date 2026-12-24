@@ -83,20 +83,6 @@ def test_corner_drop_keeps_momentum_and_energy_while_it_turns():
     assert 0.75 < long["energy_end_ratio"] < 1.01, long["energy_end_ratio"]
 
 
-def test_plate_flat_is_one_wave_through_its_thickness():
-    """2 mm of aluminium landing flat: 0.65 us there and back, however coarse the elements."""
-    if np is None:
-        print("    SKIP — needs scipy")
-        return
-    e, nu, rho = 70e9, 0.33, 2700.0
-    cd = math.sqrt(e * (1 - nu) / (1 + nu) / (1 - 2 * nu) / rho)
-    r = _drop(_brick(10, 10, 2, (30, 30, 2)), youngs_mpa=e / 1e6, poisson=nu, density_kg_m3=rho,
-              velocity_m_s=1.0, direction=[0, 0, -1])
-    assert abs(r["contact_duration_s"] / (4e-3 / cd) - 1) < 0.15, r["contact_duration_s"] * cd / 4e-3
-    assert r["contact_samples"] >= 20 and r["energy_end_ratio"] < 1.01, r
-    assert not r["second_hit_expected"], "it bounces, it does not turn onto another corner"
-
-
 def test_two_landings_are_two_strikes():
     """The flight between them is not contact: counted in, it stretched the peak-g filter over a
     whole pulse and read a hard slap as a soft one."""
@@ -132,6 +118,13 @@ def test_ball_from_cad_is_hertz():
                 assert "ValueError" in str(err) or "must be" in str(err) or "only" in str(err), err
             else:
                 raise AssertionError(f"{bad} accepted")
+        # a sheet landing flat: the wave crosses it in a few steps, which must be said
+        sheet = w.call("add_primitive", kind="box", w=30, d=30, h=2)["handle"]
+        r = _wait(w, w.call("impact_dynamics_submit", body=sheet, velocity_m_s=1, youngs_mpa=70000, poisson=.33,
+                            density_kg_m3=2700))["result"]
+        assert abs(r["impulse_n_s"] / (4.86e-3 * (1 + r["restitution"])) - 1) < 0.01, r["impulse_n_s"]
+        assert any("elements thick" in q for q in r["gate"]["warnings"]), r["gate"]
+        assert not r["second_hit_expected"], "it bounces, it does not turn onto another corner"
         far = w.call("add_primitive", kind="sphere", r=20, placement=[100, 0, 50])["handle"]
         pair = w.call("boolean_op", op="fuse", base=body, tool=far)["handle"]
         r = _wait(w, w.call("impact_dynamics_submit", **{**ask, "body": pair}))
