@@ -153,12 +153,14 @@ def test_heat_is_solved_not_dropped():
         return
     with Worker() as w:
         p = Part(w, 60, 10, 10)
-        p.on("displacement", "Face1", "Face2", x=0)
-        p.on("displacement", "Face3", y=0)
-        p.on("displacement", "Face5", z=0)
         p.on("initial_temperature", temperature=20)
         p.on("temperature", "Face1", "Face2", temperature=120)
         p.mesh(10)
+        p.do("fem_run")                             # nothing holds it: heat only
+        assert p.do("fem_results")["max_vonmises_mpa"] == 0
+        p.on("displacement", "Face1", "Face2", x=0)
+        p.on("displacement", "Face3", y=0)
+        p.on("displacement", "Face5", z=0)
         assert p.do("fem_run")["analysis_type"] == "thermomech"
         r = p.do("fem_results")
         _near(r["min_principal_mpa"], -E * 12e-6 * 100, 0.01)
@@ -195,6 +197,18 @@ def test_buckling_factor_does_not_depend_on_the_load():
         p.do("fem_run")
         _near(p.do("fem_result_probe", point=[100, 10, 5])["vonmises_mpa"], 1.0 / 200, 0.02)
 
+        # both ends clamped, one pushed in by 0.5 mm: 4 pi^2 I / (A L^2) over the strain. Asked
+        # for its lowest factor only, ccx gave 1.70 here
+        p = Part(w, 200, 12, 6)
+        p.on("fixed", "Face1")
+        p.on("displacement", "Face2", x=-0.5, y=0, z=0)
+        p.mesh(6)
+        p.do("fem_buckling")
+        p.do("fem_run")
+        got = p.do("fem_buckling_results")["buckling_factors"]
+        assert len(got) == 1, got
+        _near(got[0], 4 * math.pi ** 2 * 3 / 200 ** 2 / (0.5 / 200), 0.02)
+
 
 def test_modal_of_a_pulled_strip_and_of_a_free_bar():
     if not _live():
@@ -220,6 +234,16 @@ def test_modal_of_a_pulled_strip_and_of_a_free_bar():
             got[prestress] = r["frequencies_hz"][0]
         _near(got[False], f0, 0.02)
         _near(got[True], f0 * pull, 0.03)
+
+        # a blade spun about its root: Southwell, f^2 = f0^2 + 1.193 (rev/s)^2 out of the plane
+        p = Part(w, 150, 15, 3)
+        p.on("fixed", "Face1")
+        p.on("centrifugal", rpm=6000, point=[0, 7.5, 0], direction=[0, 0, 1])
+        p.mesh(6)
+        w.call("fem_modal", analysis=p.a, n_modes=1)
+        p.do("fem_run")
+        f0 = 1.875104 ** 2 / (2 * math.pi) * math.sqrt(E / 7.85e-9 * 3 ** 2 / 12) / 150 ** 2
+        _near(p.do("fem_modal_results")["frequencies_hz"][0], math.sqrt(f0 ** 2 + 1.193 * 100 ** 2), 0.02)
 
         p = Part(w, 160, 20, 20)                    # square: bending modes come in equal pairs
         p.mesh(10)
@@ -268,6 +292,13 @@ def test_two_bodies_in_contact_and_bonded():
         assert p.mesh(6, [p.body, p.up])["bonded"] is True
         touch(p)
         _raises("bonded=false", p.do, "fem_run")
+        p.do("fem_modal")
+        _raises("cannot carry contact", p.do, "fem_run")
+
+        p = Part(w, 20, 20, 10)
+        p.on("fixed", "Face5")
+        p.mesh(10, [p.body, p.box(20, 20, 10, (0, 0, 10))])
+        _raises("only 1 have a material", p.do, "fem_run")
 
         p = stack({"YoungsModulus": "70000 MPa"}, PoissonRatio="0")
         p.mesh(6, [p.body, p.up])
@@ -329,6 +360,17 @@ def test_order_of_calls_cannot_lose_the_yield_curve():
         for bare in (210000, "210000"):
             _raises("needs a unit", w.call, "fem_set_material", analysis=a, body=body,
                     material={**STEEL, "YoungsModulus": bare})
+        # a second material for a body replaces the first, and a database card has plain numbers
+        soft = {**STEEL, "YoungsModulus": "70000 MPa", "hardness_hb": "95"}
+        assert w.call("fem_set_material", analysis=a, body=body, material=soft)
+        for face, axis in (("Face1", "x"), ("Face3", "y"), ("Face5", "z")):
+            w.call("fem_add_constraint", analysis=a, kind="displacement",
+                   refs=[{"handle": body, "face": face}], **{axis: 0})
+        w.call("fem_add_constraint", analysis=a, kind="force", refs=[{"handle": body, "face": "Face2"}], force=7000)
+        w.call("fem_set_solver", analysis=a)
+        w.call("fem_mesh", analysis=a, body=body, char_length=5)
+        w.call("fem_run", analysis=a)
+        _near(w.call("fem_result_probe", analysis=a, point=[10, 0, 0])["displacement_vector"][0], 0.01, 1e-3)
 
 
 def test_random_vibration_knows_the_shake_direction():

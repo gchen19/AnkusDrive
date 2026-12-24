@@ -3531,7 +3531,8 @@ def fem_set_material(
       {"YoungsModulus": "210000 MPa", "PoissonRatio": "0.30",
        "Density": "7900 kg/m^3", "Name": "Steel-Generic"}
     or a whole material_get card, which thermal runs need for its conductivity,
-    expansion and specific heat. Values carry their unit.
+    expansion and specific heat. Values carry their unit. Calling again for the same body
+    replaces its material.
     """
     return _call(
         "fem_set_material",
@@ -3664,7 +3665,7 @@ def contact_setup(
     the Coulomb coefficient (0 = frictionless); `slope` the penalty contact stiffness
     in MPa/mm (default: CalculiX's own, stiff; try 1e5 if the solve does not converge).
 
-    Run fem_run + fem_results after.
+    Static runs only: then fem_run + fem_results.
     Returns {contacts:[handles], n_pairs, friction, nonlinear}."""
     params = {"analysis": analysis, "face_pairs": face_pairs, "friction": friction,
               "nonlinear": nonlinear, "name": name}

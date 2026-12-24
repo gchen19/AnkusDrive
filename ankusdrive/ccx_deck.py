@@ -226,10 +226,24 @@ def balance(deck, dat, supports):
             "noise_n": 1e-3 * float(sum(np.abs(f).sum() for f in own.values())) + 1e-9}
 
 
+def _with_material(text):
+    """The cards of a deck, each naming the material it belongs to."""
+    name = ""
+    for key, par, data in _cards(text):
+        name = par["NAME"] if key == "MATERIAL" else name
+        yield key, {**par, "NAME": name}, data
+
+
 def prestressed_modal(modal, static):
-    """FreeCAD's modal deck, with the loads of its static deck as a first step."""
-    head, _, step = modal.partition("*STEP")
-    loads = static.partition("*STEP")[2].partition("*NODE FILE")[0]
+    """FreeCAD's static deck, which has the sets its loads name, followed by its modal step."""
+    head, _, loads = static.partition("*STEP")
+    loads = loads.partition("*NODE FILE")[0]
+    modal, _, step = modal.partition("*STEP")
+    # only a modal deck always has densities
+    density = {par["NAME"]: data[0][0] for name, par, data in _with_material(modal) if name == "DENSITY"}
+    has = {par["NAME"] for name, par, _ in _with_material(head) if name == "DENSITY"}
+    for name in set(density) - has:
+        head = re.sub(rf"(\*MATERIAL, NAME={re.escape(name)}\n)", rf"\g<1>*DENSITY\n{density[name]}\n", head)
     # supports carry over from the first step
     step = re.sub(r"\*BOUNDARY\n[^*]*", "", step.partition("\n")[2])
     return f"{head}*STEP{loads}*END STEP\n\n*STEP, PERTURBATION\n{step}"
@@ -269,9 +283,13 @@ def run_buckling(ccx, inp, omp_threads):
     critical read 1.72. So shrink the load until the lowest factor is in the thousands (past
     a million digits are lost). With no positive root at all (the load only stiffens) its
     roots mean nothing, so the reversed load is solved instead and its factors carry a
-    minus sign. Adds `factors` to run()'s dict; the deck on disk is the one last solved."""
+    minus sign. Asked for one factor only, ccx can skip the lowest (1.70 where asking for two
+    gives 1.18), so ask for three more than wanted.
+    Adds `factors` to run()'s dict; the deck on disk is the one last solved."""
     with open(inp, encoding="utf-8") as f:
-        text = f.read()
+        head, mark, tail = f.read().partition("*BUCKLE")
+    line, wanted, tail = re.split(r"(\d+)", tail, maxsplit=1)
+    text = f"{head}{mark}{line}{int(wanted) + 3}{tail}"
     scale, sign = 1.0, 1.0
     for _ in range(12):
         with open(inp, "w", encoding="utf-8") as f:
@@ -291,7 +309,7 @@ def run_buckling(ccx, inp, omp_threads):
             break
     else:
         good = []                               # never settled: no answer
-    out["factors"] = [sign * scale * x for x in good]
+    out["factors"] = [sign * scale * x for x in good[:int(wanted)]]
     return out
 
 
