@@ -28,7 +28,7 @@ worker collects. See ``tests/test_performance.py``.
 """
 from __future__ import annotations
 
-import difflib
+from .optimize import refuse_keys
 
 _TIERS = ("screen", "solver")
 _STATES = ("pass", "fail", "indeterminate")
@@ -55,20 +55,8 @@ def _get_path(payload, path: str):
     return cur
 
 
-_KEYS = {"": {"name", "metric", "tool", "conditions", "limit", "screen", "fidelity_floor", "trust", "description",
-              "band_pct"},
-         "limit": {"max", "min"}, "screen": {"tool", "metric", "conditions", "band_pct"},
-         "trust": {"converged", "mesh_ok", "gated", "band_max_pct"}}
-
-
-def _refuse_unknown(name, req):
-    """A dropped key here is a proof of something the author did not ask for."""
-    for part, known in _KEYS.items():
-        block = req.get(part) if part else req
-        for key in sorted(set(block if isinstance(block, dict) else ()) - known):
-            near = difflib.get_close_matches(key, known, 1)
-            raise ValueError(f"requirement {name!r}: unknown key '{part + '.' if part else ''}{key}'"
-                             + (f", did you mean '{near[0]}'?" if near else f"; use {', '.join(sorted(known))}"))
+_KEYS = ("name", "metric", "tool", "conditions", "args", "limit", "band_pct", "screen", "trust", "fidelity_floor",
+         "description")
 
 
 def validate_requirement(req: dict) -> dict:
@@ -100,7 +88,7 @@ def validate_requirement(req: dict) -> dict:
     name = req.get("name")
     if not name or not isinstance(name, str):
         raise ValueError("every requirement needs a non-empty string 'name'")
-    _refuse_unknown(name, req)
+    refuse_keys(f"requirement {name!r}", req, _KEYS)
     if not req.get("metric"):
         raise ValueError(f"requirement {name!r} needs a 'metric' (a dotted path into "
                          "the measuring tool's result, e.g. 'cd')")
@@ -110,6 +98,7 @@ def validate_requirement(req: dict) -> dict:
     limit = req.get("limit")
     if not isinstance(limit, dict) or not ({"max", "min"} & set(limit)):
         raise ValueError(f"requirement {name!r} needs a 'limit' with 'max' and/or 'min'")
+    refuse_keys(f"requirement {name!r}: limit", limit, ("max", "min"))
     for key in ("max", "min"):
         if key in limit and not isinstance(limit[key], (int, float)):
             raise ValueError(f"requirement {name!r}: limit.{key} must be a number")
@@ -122,6 +111,7 @@ def validate_requirement(req: dict) -> dict:
     if screen is not None:
         if not isinstance(screen, dict) or not screen.get("tool"):
             raise ValueError(f"requirement {name!r}: 'screen' needs at least a 'tool'")
+        refuse_keys(f"requirement {name!r}: screen", screen, ("tool", "metric", "conditions", "args", "band_pct"))
     if floor == "screen" and screen is None:
         raise ValueError(
             f"requirement {name!r} declares fidelity_floor='screen' but gives no "
@@ -129,6 +119,7 @@ def validate_requirement(req: dict) -> dict:
     trust = req.get("trust")
     if trust is not None and not isinstance(trust, dict):
         raise ValueError(f"requirement {name!r}: 'trust' must be a dict")
+    refuse_keys(f"requirement {name!r}: trust", trust or {}, ("converged", "mesh_ok", "gated", "band_max_pct"))
     out = dict(req)
     out["fidelity_floor"] = floor
     return out
