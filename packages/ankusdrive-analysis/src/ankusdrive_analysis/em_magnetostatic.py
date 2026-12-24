@@ -443,9 +443,17 @@ def run(spec: dict) -> dict:
         if nxt is None:
             break
         history.append(info)
-        out = _report(spec, nxt, now, _compare(now, nxt), _compare(wide, nxt), _compare(first, nxt), history, info_w)
+        moved = _compare(now, nxt)
+        out = _report(spec, nxt, now, moved, _compare(wide, nxt), _compare(first, nxt), history, info_w)
+        failed = [k for k, g in out["gates"].items() if not g["pass"]]
+        if failed == ["open_boundary"]:     # the boundary, or only that coarse mesh? Ask again on one like this
+            again, info_w = solve(1.5 * r1, *mesher.mesh(order + 1, f, 0, 1.5 * r1))
+            if again is not None:
+                wide = again
+                out = _report(spec, nxt, now, moved, _compare(wide, nxt), moved, history, info_w)
+                failed = [k for k, g in out["gates"].items() if not g["pass"]]
         now = nxt
-        if all(g["pass"] for g in out["gates"].values()):
+        if not failed:
             break
     if out is None:
         raise ValueError(f"a second, finer mesh needs {info['dof']} unknowns, more than {_MAX_DOF}: nothing would check "
@@ -454,11 +462,11 @@ def run(spec: dict) -> dict:
 
 
 def _report(spec, now, last, changes, boundary, coarse, history, info_w):
-    """``boundary``: how far the wide air ball on the coarsest mesh is from the final answer;
-    ``coarse``: how far the usual ball was on such a mesh."""
+    """``boundary``: how far the wide air ball is from the final answer; ``coarse``: how far the
+    usual ball was on a mesh like the wide one's."""
     tol = spec["tolerance"]
     worst = max(changes, key=changes.get) if changes else None
-    # the wide ball was solved on the coarsest mesh: what that alone moves is not the boundary's
+    # the wide ball may be on a coarser mesh: what that alone moves is not the boundary's
     edge = max(boundary, key=lambda k: boundary[k] / max(tol, 2 * coarse[k])) if boundary else None
     edge_limit = max(tol, 2 * coarse[edge]) if edge else 0.0
     gates = {
