@@ -95,11 +95,11 @@ def start_box(name, image, ws, cpus):
 
 def grade(task_id, ws):
     r = ab.docker("run", "--rm", "--network", "none", "-v", f"{HERE.parent}:/tests:ro", "-v", f"{ws}:/ws:ro",
-                  "-e", "PYTHONDONTWRITEBYTECODE=1", f"{IMAGE}:control", "/opt/cad/bin/python3",
+                  "-e", "PYTHONDONTWRITEBYTECODE=1", f"{IMAGE}:control", "timeout", "1200", "/opt/cad/bin/python3",
                   "/tests/solver_panel/grade.py", task_id, "/ws", check=False)
     try:
-        return json.loads(r.stdout)
-    except ValueError:
+        return json.loads(r.stdout.splitlines()[-1])                  # OpenCASCADE prints its complaints above it
+    except (ValueError, IndexError):
         raise RuntimeError(f"grader crashed on {task_id}: {(r.stderr or r.stdout)[-800:]}") from None
 
 
