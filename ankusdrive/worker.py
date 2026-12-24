@@ -21671,7 +21671,8 @@ def _case_code_allowed():
 
 
 def _elmer_code(case_dir, deck):
-    """What in an Elmer deck would run code, or None: Lua, or a library that is not Elmer's own."""
+    """What in an Elmer deck would run code, or None: Lua, a library that is not Elmer's own, or MATC
+    writing files."""
     todo, seen = [deck], set()
     while todo:
         name = todo.pop()
@@ -21687,6 +21688,8 @@ def _elmer_code(case_dir, deck):
             line = line.split("!")[0].strip()
             if "#" in line:                                          # "# os.execute(...)" is Lua too
                 return f"Lua ('#') in {name}"
+            if re.search(r"\b(?:fopen|save|system)\s*\(", line, re.I):   # MATC writes files anywhere
+                return f"a MATC call that writes files in {name}"
             lib = re.search(r"""\bprocedure\b[^"']*["']([^"']+)["']""", line, re.I)
             if lib and (re.search(r"[/\\]", lib[1]) or any(
                     os.path.exists(os.path.join(case_dir, lib[1] + ext)) for ext in ("", ".so", ".dll", ".dylib"))):

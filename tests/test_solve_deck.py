@@ -190,7 +190,7 @@ def test_elmer_decks_hold_no_code():
         Path(d, "more.sif").write_text('# os.execute("id")\n', encoding="utf-8")
         for bad in ('# os.execute("id")', '!---LUA BEGIN\nos.execute("id")\n!---LUA END', 'x = Real LUA "1"',
                     'Procedure = "/tmp/x.so" "f"', 'Procedure = File "own" "f"', 'Procedure = \\\n "./own" "f"',
-                    'include more.sif', '$ source("more.sif")', 'include /etc/passwd'):
+                    'include more.sif', '$ source("more.sif")', '$ f = fopen("/tmp/x", "w")', 'include /etc/passwd'):
             Path(d, "c.sif").write_text(SIF + bad + "\n", encoding="utf-8")
             refused(w, "holds code: ", solver="elmer", case_dir=d, input="c.sif")
 
