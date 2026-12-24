@@ -6192,15 +6192,24 @@ def _subst_handle(value, handle):
     return value
 
 
+# MCP tools whose handler has another name; a caller knows only the tool's
+_TOOL_ALIASES = {"granular_screen": "granular_oracle"}
+
+
+def _tool_handler(tool, where):
+    fn = HANDLERS.get(_TOOL_ALIASES.get(tool, tool))
+    if fn is None:
+        raise ValueError(f"{where} names unknown tool {tool!r}; it must measure with a real "
+                         "AnkusDrive tool")
+    return fn
+
+
 def _measure(tool, conditions, handle):
     """Run one measuring tool through the handler registry — the contract layer is a
     thin orchestrator over the existing catalog, never a second implementation of a
     metric. Returns the tool's payload; a submit-style tool returns its {job_id, …} or
     its degradation dict, which the caller resolves."""
-    fn = HANDLERS.get(tool)
-    if fn is None:
-        raise ValueError(f"unknown measuring tool {tool!r}; a requirement must name a "
-                         "real AnkusDrive tool")
+    fn = _tool_handler(tool, "a requirement")
     return fn(_subst_handle(dict(conditions or {}), handle))
 
 
@@ -6488,8 +6497,8 @@ def _h_verify_performance(p):
 
 def _subst_params(value, params, handle=None):
     """Replace the study's substitution tokens anywhere in a conditions tree: ``"$name"``
-    becomes that design point's value for the swept variable ``name``, and ``"$handle"``
-    becomes the part this point materialized.
+    becomes that design point's value for the swept variable ``name``, ``"=2*name"`` the
+    value of that expression, and ``"$handle"`` the part this point materialized.
 
     An unknown ``$token`` is a hard error, not a pass-through. A sweep whose response
     silently measured a literal string ``"$diamter_mm"`` at every point produces a
@@ -6508,8 +6517,11 @@ def _subst_params(value, params, handle=None):
             if key not in params:
                 raise ValueError(
                     f"a response references {value!r}, which is not a swept variable "
-                    f"(this study varies {sorted(params)})")
+                    f"(this study varies {sorted(params)}); write arithmetic as \"=w*h\"")
             return params[key]
+        if value.startswith("="):
+            from ankusdrive.analysis.study import evaluate_expression
+            return evaluate_expression(value, params)
         return value
     if isinstance(value, dict):
         return {k: _subst_params(v, params, handle) for k, v in value.items()}
@@ -6598,11 +6610,11 @@ def _h_study_submit(p):
     variables = _st.validate_variables(p.get("variables"))
     responses = _st.validate_responses(p.get("responses"))
     for resp in responses:
-        if resp["tool"] not in HANDLERS:
-            raise ValueError(f"response {resp['name']!r} names unknown tool "
-                             f"{resp['tool']!r}; a response must measure with a real "
-                             "AnkusDrive tool")
+        _tool_handler(resp["tool"], f"response {resp['name']!r}")
+    if not p.get("recipe"):
+        _st.refuse_unused(variables, [q["conditions"] for q in responses])
     sampling = dict(p.get("sampling") or {})
+    _st.refuse_keys("sampling", sampling, ("method", "n_samples", "seed"))
     method = sampling.get("method", "grid")
     seed = int(sampling.get("seed", 0))
     points = _st.sample_points(variables, method=method,
@@ -6622,6 +6634,10 @@ def _h_study_submit(p):
         if target not in names:
             raise ValueError(f"objective names response {target!r}, which this study does "
                              f"not measure (it measures {sorted(names)})")
+        if set(objective.get("limits") or {}) - names:
+            raise ValueError(f"objective limits {sorted(objective['limits'])} must each be a "
+                             f"response of this study ({sorted(names)})")
+        _st.best_point([], objective)
     recipe = p.get("recipe")
     fixed = dict(p.get("fixed_inputs") or {})
     by_name = {r["name"]: r for r in responses}
@@ -6637,7 +6653,7 @@ def _h_study_submit(p):
     def _dispatch(tool, conds):
         sig = _json.dumps([tool, conds], sort_keys=True, default=str)
         if sig not in seen_calls:
-            seen_calls[sig] = HANDLERS[tool](conds)
+            seen_calls[sig] = _tool_handler(tool, "a response")(conds)
         return seen_calls[sig]
 
     rows, pending = [], []
@@ -6699,6 +6715,10 @@ def _h_study_submit(p):
             "points": rows,
             "responses": _st.summarize_responses(rows, [r["name"] for r in responses]),
         }
+        flat = [k for k, q in out["responses"].items() if q["n"] > 1 and q["min"] == q["max"]]
+        if flat:
+            out["warnings"] = [f"{', '.join(flat)} came out the same at every point: check that "
+                               "the variables reach what it measures"]
         best = _st.best_point(rows, objective)
         if objective:
             out["best"] = best
@@ -6805,8 +6825,11 @@ def _h_optimize_submit(p):
     `budget: {max_evals, max_wall_s}`. Revisited points are served from cache and do NOT
     count against the budget.
 
-    `variables` must be continuous and bounded: {"name": "diameter_mm", "min": 5,
-    "max": 25, "start": 10}. `objective` and each `constraints` entry use the
+    `variables` and the point ranking: analysis.optimize.validate_design_vars / score. An
+    all-discrete space that fits the budget is measured whole; otherwise the simplex
+    restarts from spread points while the budget lasts.
+
+    `objective` and each `constraints` entry use the
     performance-requirement mapping ({tool, metric, conditions, limit, screen}), with
     `"$<variable>"` in `conditions` carrying the candidate's value.
 
@@ -6824,14 +6847,15 @@ def _h_optimize_submit(p):
     Returns {job_id, status}; poll job_result for {ok, proven, stop_reason,
     best_params, best_value, objective, constraints: [{name, state, measured, limit,
     margin_pct, band_pct, detail}], phases: [{tier, n_evals, best_params, best_value,
-    converged, reason}], history: [{i, tier, params, value, score, feasible, cached}],
-    n_evals, n_cached, budget, warnings}."""
+    converged, reason}], history: [{i, tier, params, value, violation, feasible,
+    cached}], optimum, n_evals, n_cached, budget, warnings}."""
     import time as _time
 
     from ankusdrive import jobs, mainthread
     from ankusdrive import recipes as _rc
     from ankusdrive.analysis import optimize as _opt
     from ankusdrive.analysis import performance as _pf
+    from ankusdrive.analysis import study as _st
 
     variables = _opt.validate_design_vars(p.get("variables"))
     objective = _opt.validate_objective(p.get("objective"))
@@ -6846,6 +6870,7 @@ def _h_optimize_submit(p):
     norm_cons = []
     for con in constraints:
         norm_cons.append(_pf.validate_requirement(con))
+        _opt.check_constraint(norm_cons[-1])
 
     # Shape optimization (#260): a `recipe` is rebuilt for every candidate, so the
     # search varies GEOMETRY rather than only numbers. The builds — and any response
@@ -6876,10 +6901,21 @@ def _h_optimize_submit(p):
         for sub in (block, block.get("screen")):
             if not sub:
                 continue
-            if sub.get("tool") not in HANDLERS:
-                raise ValueError(f"{label} names unknown tool {sub.get('tool')!r}")
+            _tool_handler(sub.get("tool"), label)
             _refuse_unbuildable_handle(label, sub.get("conditions") or sub.get("args"),
                                        has_geometry)
+
+    blocks = [objective, *norm_cons]
+    blocks += [q["screen"] for q in blocks if q.get("screen")]
+    if not recipe:
+        _st.refuse_unused(variables, [q.get("conditions") or q.get("args") for q in blocks])
+    combos = _opt.every_combination(variables, budget["max_evals"])
+    for v in variables:
+        if not combos and any(not isinstance(q, (int, float)) for q in v.get("levels", ())):
+            raise ValueError(
+                f"variable {v['name']!r} is a choice, which only an exhaustive search can "
+                "handle: give every variable `values` or a step, and max_evals at least the "
+                "number of combinations")
 
     names = [v["name"] for v in variables]
     lower = [v["min"] for v in variables]
@@ -6887,7 +6923,7 @@ def _h_optimize_submit(p):
     start = [v["start"] for v in variables]
     t_start = _time.monotonic()
     memo, history, warnings = {}, [], []
-    counters = {"evals": 0, "cached": 0}
+    counters = {"evals": 0, "cached": 0, "starts": 0}
 
     def _build_candidate(params):
         """Materialize this candidate's geometry and return its handle, or None when
@@ -6902,7 +6938,8 @@ def _h_optimize_submit(p):
 
     def _measure_block(block, params, use_screen, handle):
         """One measurement of one block at one tier: run the tool, wait out an async
-        solve, and return (value, band_pct, payload)."""
+        solve, and return (value, band_pct, payload, no_band); no_band marks a mesh-based
+        number that came without an error band."""
         src = block.get("screen") if (use_screen and block.get("screen")) else block
         conds = _subst_params(dict(src.get("conditions") or src.get("args") or {}),
                               params, handle)
@@ -6912,35 +6949,58 @@ def _h_optimize_submit(p):
         # backgrounded), which is the same split study_submit relies on, so the wait
         # below still happens on this thread and does not hold the queue.
         if _reads_live_geometry(conds):
-            payload = mainthread.call(lambda: HANDLERS[src["tool"]](conds))
+            payload = mainthread.call(lambda: _tool_handler(src["tool"], "a block")(conds))
         else:
-            payload = HANDLERS[src["tool"]](conds)
+            payload = _tool_handler(src["tool"], "a block")(conds)
+        numeric = src["tool"].startswith("fem_")
         if isinstance(payload, dict) and payload.get("job_id"):
+            numeric = True
             jid = payload["job_id"]
             jobs.pin(jid)
             try:
                 while jobs.status(jid)["status"] not in ("done", "failed"):
                     _time.sleep(0.25)
                 if jobs.status(jid)["status"] == "failed":
-                    return None, None, {"ok": False,
-                                        "reason": jobs.status(jid).get("error")}
+                    raise RuntimeError(jobs.status(jid).get("error"))
                 payload = jobs.result(jid)["result"]
             finally:
                 jobs.unpin(jid)
         metric = src.get("metric") or block.get("metric")
         value = _pf._get_path(payload, metric)
+        if value is None:
+            if isinstance(payload, dict) and payload.get("ok") is False:
+                raise RuntimeError(f"{src['tool']}: {payload.get('reason') or payload.get('error')}")
+            where, _, leaf = metric.rpartition(".")
+            holder = _pf._get_path(payload, where) if where else payload
+            if isinstance(holder, dict) and leaf not in holder:
+                # a misspelled metric fails at every point: stop at the first
+                raise _NoSuchMetric(f"{src['tool']} returns no {metric!r}; it returns "
+                                    f"{', '.join(sorted(holder))}")
+            raise RuntimeError(f"{src['tool']} gives {metric} = null here, so it cannot be "
+                               "judged (is an input it needs missing?)")
         # a block may override the band it inherits from the tool: a pipe correlation
         # reports band_pct=10 for its FRICTION FACTOR, but the bulk velocity it also
         # returns is exact kinematics and should not be tarred with it
-        band = src.get("band_pct", block.get("band_pct"))
-        return (value,
-                _band_of(payload if isinstance(payload, dict) else {}, band),
-                payload)
+        band = _band_of(payload if isinstance(payload, dict) else {},
+                        src.get("band_pct", block.get("band_pct")))
+        numeric = numeric and payload.get("fidelity") != "exact"
+        return value, band, payload, numeric and band is None
+
+    def _unmeasured(params, detail, key):
+        """A point that could not be built or measured: scored out, with the cause kept."""
+        if detail not in warnings and len(warnings) < 8:
+            warnings.append(detail)
+        row = {"params": dict(params), "value": None, "band_pct": None, "constraints": [],
+               "feasible": False, "score": None, "cached": False, "detail": detail}
+        memo[key] = row
+        counters["evals"] += 1
+        return row
 
     def _evaluate(params, use_screen):
         """Objective + every constraint at one point. Returns the recorded row."""
         key = (bool(use_screen),
-               tuple(round(float(params[n]), 9) for n in names))
+               tuple(round(v, 9) if isinstance(v, float) else v
+                     for v in (params[n] for n in names)))
         if key in memo:
             counters["cached"] += 1
             row = dict(memo[key])
@@ -6951,46 +7011,38 @@ def _h_optimize_submit(p):
         try:
             handle = _build_candidate(params)
         except Exception as e:                       # noqa: BLE001 - a point, not a raise
-            detail = (f"the recipe did not build at these parameters: "
-                      f"{type(e).__name__}: {e}")
-            # Surface the CAUSE, not just the symptom. A search where every build
-            # fails otherwise reports only "no point could be measured", which is
-            # true and useless. Deduped: one bad reason repeated 40 times is one
-            # finding, and the parameters that produced it are in the history.
-            if detail not in warnings:
-                warnings.append(detail)
-            row = {"params": dict(params), "value": None, "band_pct": None,
-                   "constraints": [], "feasible": False, "score": None,
-                   "cached": False, "detail": detail}
-            memo[key] = row
-            counters["evals"] += 1
-            return row
-        obj_value, obj_band, _ = _measure_block(objective, params, use_screen, handle)
+            return _unmeasured(params, "the recipe did not build at these parameters: "
+                                       f"{type(e).__name__}: {e}", key)
         cons_rows, violations = [], []
-        for con in norm_cons:
-            value, band, payload = _measure_block(con, params, use_screen, handle)
-            if value is None:
-                cons_rows.append({"name": con["name"], "state": "indeterminate",
-                                  "measured": None,
-                                  "detail": "the tool produced no measurement here"})
-                continue
-            verdict = _pf.evaluate_limit(value, con["limit"], band)
-            verdict["name"] = con["name"]
-            reasons = _pf.check_trust(payload if isinstance(payload, dict) else {},
-                                      con.get("trust"))
-            if reasons and verdict["state"] == "pass":
-                verdict["state"] = "indeterminate"
-                verdict["trust_reasons"] = reasons
-            cons_rows.append(verdict)
-            # scored on the NOMINAL value, so an indeterminate constraint neither
-            # attracts nor repels the search — it is a measurement problem, not a
-            # design problem, and gets resolved at proof time
-            violations.append(_opt.relative_violation(value, con["limit"]))
+        try:
+            what = "the objective"
+            obj_value, obj_band, _, _ = _measure_block(objective, params, use_screen, handle)
+            for con in norm_cons:
+                what = f"constraint {con['name']!r}"
+                value, band, payload, no_band = _measure_block(con, params, use_screen, handle)
+                verdict = _pf.evaluate_limit(value, con["limit"], band)
+                verdict["name"] = con["name"]
+                if no_band:
+                    verdict["unverified"] = True
+                reasons = _pf.check_trust(payload if isinstance(payload, dict) else {},
+                                          con.get("trust"))
+                if reasons and verdict["state"] == "pass":
+                    verdict["state"] = "indeterminate"
+                    verdict["trust_reasons"] = reasons
+                cons_rows.append(verdict)
+                # scored on the NOMINAL value, so an indeterminate constraint neither
+                # attracts nor repels the search — it is a measurement problem, not a
+                # design problem, and gets resolved at proof time
+                violations.append(_opt.relative_violation(value, con["limit"]))
+        except _NoSuchMetric as e:
+            raise ValueError(f"{what}: {e}") from None
+        except Exception as e:                       # noqa: BLE001 - a point, not a raise
+            return _unmeasured(params, f"{what} could not be measured at some points: "
+                                       f"{type(e).__name__}: {e}", key)
         row = {"params": dict(params), "value": obj_value, "band_pct": obj_band,
                "constraints": cons_rows,
                "feasible": all(v <= 0 for v in violations),
-               "score": (_opt.score(obj_value, objective["sense"], violations)
-                         if obj_value is not None else None),
+               "score": _opt.score(obj_value, objective["sense"], violations),
                "cached": False}
         if handle is not None:
             row["handle"] = handle
@@ -6998,81 +7050,129 @@ def _h_optimize_submit(p):
         counters["evals"] += 1
         return row
 
-    def _phase(tier_name, x0, evals):
-        """Run one Nelder-Mead phase and return (result, best_row)."""
+    def _phase(tier_name, evals, restarts, best):
+        """Search one tier: every combination when there are few enough, else Nelder-Mead
+        from ``best["x"]`` and, with ``restarts``, from its result and from points spread over the
+        box while the budget lasts. A single simplex reports whichever basin it started in.
+        Leaves the winner in ``best``, also when the wall clock cuts it short, and returns
+        (converged, reason)."""
         use_screen = tier_name == "screen"
-        best = {"row": None}
+        results = []
 
         def f(x):
             if budget["max_wall_s"] is not None and (
                     _time.monotonic() - t_start) > budget["max_wall_s"]:
                 raise _BudgetExhausted("max_wall_s")
-            params = {n: v for n, v in zip(names, x)}
-            row = _evaluate(params, use_screen)
+            row = _evaluate(_opt.decode(variables, x), use_screen)
             history.append({"i": len(history), "tier": tier_name,
                             "params": row["params"], "value": row["value"],
-                            "score": row["score"], "feasible": row["feasible"],
-                            "cached": row["cached"]})
+                            "violation": row["score"][0] if row["score"] else None,
+                            "feasible": row["feasible"], "cached": row["cached"]})
             if row["score"] is None:
                 return None
             if best["row"] is None or row["score"] < best["row"]["score"]:
-                best["row"] = row
+                best.update(row=row, x=list(x), start=len(results))
             return row["score"]
+
+        if combos:
+            for x in combos:
+                f(x)
+            return True, "every combination measured"
 
         # the BUDGET is the worker's count of uncached measurements, not the simplex's
         # count of calls: a shrink step revisits coordinates constantly, and charging
         # for results served from memo would let bookkeeping end the search
         baseline = counters["evals"]
-        res = _opt.nelder_mead(f, x0, lower, upper, max_evals=evals,
-                               spent=lambda: counters["evals"] - baseline)
-        return res, best["row"]
+        # a discrete variable must move by a whole level at least
+        steps = [max(0.1 * (u - lo), 1.0 if "levels" in v else 0.0)
+                 for v, lo, u in zip(variables, lower, upper)]
+
+        def left():
+            return evals - (counters["evals"] - baseline)
+
+        def descend(x, step):
+            if results and left() < 1:
+                return
+            counters["starts"] += 1
+            results.append(_opt.nelder_mead(
+                f, x, lower, upper, max_evals=evals, steps=step,
+                spent=lambda: counters["evals"] - baseline))
+
+        descend(best["x"], steps)
+        if restarts:
+            descend(best["x"], [-q for q in steps])    # again from the best, turned round
+            # look over the whole box with half of what is left, then descend from the best
+            # places seen away from the current answer
+            seen = []
+            for x in _opt.seed_points(lower, upper, min(left() // 2, 12 * len(lower))):
+                if left() < 1:
+                    break
+                seen.append((f(x) or (math.inf, math.inf), x))
+            far = [x for _, x in sorted(seen) if any(
+                abs(c - b) > 0.15 * (u - lo) for c, b, lo, u in zip(x, best["x"], lower, upper))]
+            for x in (best["x"], *far[:2], None):
+                descend(x or best["x"], steps)
+        if best["start"] == len(results):         # a spread point no budget was left to refine
+            return False, "max_evals"
+        won = results[best["start"]]
+        return won["converged"], won["reason"]
 
     def _work():
         phases, stop_reason = [], "converged"
         x = list(start)
         best_row = None
-        try:
-            legs = []
-            want_screen = tier in ("auto", "screen") and (
-                objective.get("screen") or tier == "screen")
-            want_solver = tier in ("auto", "solver")
-            # the screen leg only gives up part of the budget when a solver leg is
-            # actually going to follow it; a screen-only run gets the whole thing,
-            # otherwise asking for tier='screen' silently buys 60 % of what you paid for
-            if want_screen:
-                legs.append(("screen", max(2, int(budget["max_evals"] * 0.6))
-                             if want_solver else budget["max_evals"]))
-            if want_solver:
-                legs.append(("solver", budget["max_evals"]))
-            if not legs:                          # tier='screen' with nothing to screen
-                legs = [("solver", budget["max_evals"])]
-            for tier_name, evals in legs:
-                spent = counters["evals"]
-                # max_evals is a TOTAL ceiling, not a per-leg allowance: the solver leg
-                # gets what the screen leg left, so an 'auto' run costs what was asked
-                # for rather than 1.6x it
-                remaining = budget["max_evals"] - spent
-                if remaining < 2:
-                    stop_reason = "max_evals"
-                    break
-                res, row = _phase(tier_name, x, min(evals, remaining))
-                phases.append({"tier": tier_name, "n_evals": counters["evals"] - spent,
-                               "best_params": row["params"] if row else None,
-                               "best_value": row["value"] if row else None,
-                               "converged": res["converged"], "reason": res["reason"]})
-                if row is not None:
-                    best_row = row
-                    x = [row["params"][n] for n in names]      # polish from here
-                if counters["evals"] >= budget["max_evals"]:
-                    stop_reason = "max_evals"
-                    break
-        except _BudgetExhausted as e:
-            stop_reason = str(e)
+        legs = []
+        want_screen = tier in ("auto", "screen") and (
+            objective.get("screen") or tier == "screen")
+        want_solver = tier in ("auto", "solver")
+        # the screen leg only gives up part of the budget when a solver leg is
+        # actually going to follow it; a screen-only run gets the whole thing,
+        # otherwise asking for tier='screen' silently buys 60 % of what you paid for
+        if want_screen:
+            legs.append(("screen", max(2, int(budget["max_evals"] * 0.6))
+                         if want_solver else budget["max_evals"]))
+        if want_solver:
+            legs.append(("solver", budget["max_evals"]))
+        if combos:                            # all of it fits, on the best tool there is
+            legs = legs[-1:]
+        for n_leg, (tier_name, evals) in enumerate(legs):
+            spent = counters["evals"]
+            # max_evals is a TOTAL ceiling, not a per-leg allowance: the solver leg
+            # gets what the screen leg left, so an 'auto' run costs what was asked
+            # for rather than 1.6x it
+            remaining = budget["max_evals"] - spent
+            if remaining < 2:
+                stop_reason = "max_evals"
+                break
+            best = {"row": None, "x": x, "start": 0}
+            try:
+                converged, reason = _phase(tier_name, min(evals, remaining), n_leg == 0, best)
+            except _BudgetExhausted as e:
+                converged, reason = False, str(e)
+            row, x = best["row"], best["x"]
+            phases.append({"tier": tier_name, "n_evals": counters["evals"] - spent,
+                           "best_params": row["params"] if row else None,
+                           "best_value": row["value"] if row else None,
+                           "converged": converged, "reason": reason})
+            if row is not None:
+                best_row = row                             # the next leg polishes from x
+            if reason == "max_wall_s":
+                stop_reason = reason
+                break
+            if counters["evals"] >= budget["max_evals"]:
+                stop_reason = "converged" if converged else "max_evals"
+                break
 
         out = {"ok": best_row is not None, "stop_reason": stop_reason,
                "phases": phases, "history": history,
                "n_evals": counters["evals"], "n_cached": counters["cached"],
-               "budget": budget, "variables": variables, "warnings": warnings}
+               "budget": budget, "variables": p["variables"], "warnings": warnings,
+               "optimum": ("global: every combination was measured"
+                           if phases and phases[-1]["reason"] == "every combination measured" else
+                           "best of the points measured before the wall clock ran out"
+                           if stop_reason == "max_wall_s" else
+                           "local: the best basin found from "
+                           f"{'several starts' if counters['starts'] > 1 else 'one start'}")}
         if best_row is None:
             out.update({"proven": False, "best_params": None, "best_value": None,
                         "constraints": []})
@@ -7096,12 +7196,20 @@ def _h_optimize_submit(p):
         failed = [c["name"] for c in final["constraints"] if c.get("state") == "fail"]
         noisy = [c["name"] for c in final["constraints"]
                  if _opt.band_covers_margin(c.get("margin_pct"), c.get("band_pct"))]
-        out["proven"] = not (undecided or failed or noisy) and bool(final["constraints"])
+        unverified = [c["name"] for c in final["constraints"] if c.get("unverified")]
+        out["proven"] = (not (undecided or failed or noisy or unverified)
+                         and bool(final["constraints"]))
         if failed:
             warnings.append(
-                f"the spec was NOT met: {', '.join(failed)} still fails at the best "
-                "point found. The limit may be below the physical floor for these "
-                "variables — check best_value against the bounds before widening them")
+                f"the spec was NOT met: {', '.join(failed)} still fails at the point that "
+                "misses by least" + (" of all combinations" if combos else
+                                     "; the search is local, so a wider budget or another "
+                                     "`start` may still meet it"))
+        if unverified:
+            warnings.append(
+                f"{', '.join(unverified)} was measured on one mesh with no error band, so "
+                "this is not proof: repeat the winner on two or three meshes, put them "
+                "through grid_convergence and give its gci_pct as the constraint's band_pct")
         if undecided:
             warnings.append(
                 f"{', '.join(undecided)} could not be decided even at the final "
@@ -7121,6 +7229,10 @@ def _h_optimize_submit(p):
     return jobs.submit("optimize", _work,
                        meta={"variables": names, "tier": tier,
                              "max_evals": budget["max_evals"]})
+
+
+class _NoSuchMetric(ValueError):
+    """A block names a metric its tool does not return, so no point can be measured."""
 
 
 class _BudgetExhausted(RuntimeError):
@@ -17631,54 +17743,67 @@ def _dem_unavailable():
             "install": info.get("install_hint") or solvers.install_hint("yade")}
 
 
+def _dem_problem(p, **defaults):
+    """The runner's problem dict from the request, refusing values no bed can have."""
+    out = {}
+    for k, d in defaults.items():
+        v = p.get(k, d)
+        if k == "box_m":
+            v = [float(x) for x in v]
+            if len(v) != len(d) or min(v) <= 0:
+                raise ValueError(f"box_m must be {len(d)} positive lengths in m, got {v}")
+        else:
+            v = type(d)(v)
+            if v < 0 or (v == 0 and k != "friction_deg"):
+                raise ValueError(f"{k} must be > 0, got {v}")
+        out[k] = v
+    if out["friction_deg"] >= 90:
+        raise ValueError("friction_deg must be < 90")
+    if min(out["box_m"]) < 4 * out["radius_m"]:
+        raise ValueError(f"box_m {out['box_m']} is under 2 grains wide (grain diameter "
+                         f"{2 * out['radius_m']:g} m)")
+    return out
+
+
 @handler("dem_pack_submit")
 def _h_dem_pack_submit(p):
-    """Pour N monodisperse spheres into a box and settle them under gravity with
-    the real YADE DEM engine, then measure the random close-packing fraction φ of
-    the settled bed — the granular twin of analysis.granular.packing_fraction
-    (RCP band 0.60–0.66). YADE is GPL-3.0 and is run ONLY in a subprocess via
-    dem_gpl_runner; degrades to {ok:false, reason, install} when no `yade`
-    resolves, never raising. Runs OFF the MCP channel via jobs.py (a settle is
-    multi-second), so it never blocks the worker.
-
-    Knobs: n_spheres, radius_m, box_m([Lx,Ly]), friction_deg, young_pa, density,
-    steps. Returns {job_id, status, cache_hit} (poll job_status / job_result);
-    the job result is the oracle band PLUS the measured {packing_fraction,
-    packing_fraction_bulk, in_band, gated_on, gated_fraction, n_settled,
-    settled_height_m, mean_coordination, positions:[[x,y,z,r],...]}. in_band
-    judges the wall-free bulk φ (whole-bed φ only when the bed has no bulk
-    region); gated_on names which one."""
+    """Pour N equal spheres into a box and settle them under gravity with the real YADE
+    DEM engine, then measure the solid fraction of the bed. YADE is GPL-3.0 and is run
+    ONLY in a subprocess via dem_gpl_runner; degrades to {ok:false, reason, install} when
+    no `yade` resolves. The job result carries `oracle`, the band such grains settle in
+    (granular.packing_fraction 'poured' at this friction), and the measured
+    packing_fraction_bulk judged against it (whole-bed only when the bed has no bulk
+    region; gated_on names which)."""
     from ankusdrive import jobs
     from ankusdrive.analysis import granular
 
     yade_exe = _yade_exec()
-    oracle = granular.packing_fraction("random_close")
+    problem = _dem_problem(p, n_spheres=800, radius_m=0.004, box_m=[0.06, 0.06],
+                           friction_deg=26.0, young_pa=1e7, density=2600.0, steps=30000)
+    oracle = granular.packing_fraction(
+        "poured", friction_coeff=math.tan(math.radians(problem["friction_deg"])))
     if yade_exe is None:
         return {**_dem_unavailable(), "oracle": oracle}
-
-    problem = {
-        "problem": "pack",
-        "n_spheres": int(p.get("n_spheres", 800)),
-        "radius_m": float(p.get("radius_m", 0.004)),
-        "box_m": list(p.get("box_m", [0.06, 0.06])),
-        "friction_deg": float(p.get("friction_deg", 26.0)),
-        "young_pa": float(p.get("young_pa", 1e7)),
-        "density": float(p.get("density", 2600.0)),
-        "steps": int(p.get("steps", 30000)),
-    }
     timeout = int(p.get("timeout", 600))
     key = _solve_key(p, "dem_pack", problem)
 
     def _work():
-        res = _run_dem_gpl(problem, yade_exe, timeout=timeout)
+        res = _run_dem_gpl({"problem": "pack", **problem}, yade_exe, timeout=timeout)
         res["oracle"] = oracle
         if res.get("ok") and res.get("packing_fraction") is not None:
-            # #471: gate the wall-free bulk φ the RCP band describes; the
-            # whole-bed φ only when the bed is too small to have a bulk region
+            bulk = granular.bulk_fraction(res["positions"], problem["box_m"])
+            res["packing_fraction_bulk"] = None if bulk is None else round(bulk, 4)
+            # #471: gate the wall-free bulk φ the band describes; the whole-bed φ only
+            # when the bed is too small to have a bulk region
             res.update(granular.pack_band_gate(
-                res["packing_fraction"], res.get("packing_fraction_bulk"),
-                oracle["band"]))
+                res["packing_fraction"], bulk, oracle["band"]))
             res["backend"] = "YADE (subprocess-isolated, GPL-3.0)"
+            res["warnings"] = _dem_warnings(res, problem)
+            if res["max_unbalanced"] >= 0.005:
+                res["warnings"].append("the bed was still moving at the last step: raise `steps`")
+            if bulk is None:
+                res["warnings"].append("the bed is too small to have a wall-free middle: "
+                                       "in_band judges the looser whole bed")
         return res
 
     out = jobs.submit("dem_pack", _work, key=key,
@@ -17687,51 +17812,65 @@ def _h_dem_pack_submit(p):
     return out
 
 
+def _dem_warnings(res, problem):
+    if res["n_placed"] < problem["n_spheres"]:
+        return [f"only {res['n_placed']} of {problem['n_spheres']} spheres fit in the box"]
+    return []
+
+
 @handler("dem_flow_submit")
 def _h_dem_flow_submit(p):
-    """Discharge spheres from a flat-bottomed hopper box through a central orifice
-    with the real YADE DEM engine and measure the steady mass-flow rate — the
-    granular twin of analysis.granular.beverloo_discharge (flow ∝ outlet^2.5). Run
-    two outlet sizes and feed the pair to granular.beverloo_exponent to check the
-    Beverloo 2.5 exponent (vs the Torricelli 2.0 of a draining fluid). YADE is
-    GPL-3.0, run ONLY in a subprocess via dem_gpl_runner; degrades cleanly when no
-    `yade` resolves. Runs OFF the MCP channel via jobs.py.
-
-    Knobs: n_spheres, radius_m, box_m([Lx,Ly,Lz]), outlet_m (orifice diameter),
-    friction_deg, young_pa, density, settle_steps, flow_steps. Returns {job_id,
-    status, cache_hit}; the job result carries the Beverloo oracle PLUS the
-    measured {mass_flow_kg_s, n_discharged, discharge_time_s, positions:[...]}."""
+    """Discharge equal spheres from a flat-bottomed box through a central round orifice
+    with the real YADE DEM engine and measure the steady mass-flow rate, compared with
+    Beverloo at the measured bulk density. YADE is GPL-3.0, run ONLY in a subprocess via
+    dem_gpl_runner; degrades cleanly when no `yade` resolves."""
     from ankusdrive import jobs
     from ankusdrive.analysis import granular
 
     yade_exe = _yade_exec()
-    outlet = float(p.get("outlet_m", 0.03))
-    radius = float(p.get("radius_m", 0.003))
-    oracle = granular.beverloo_discharge(outlet, 2 * radius,
-                                         bulk_density_kg_m3=float(p.get("density", 2600.0)) * 0.6)
+    problem = _dem_problem(p, n_spheres=1500, radius_m=0.003, box_m=[0.10, 0.10, 0.20],
+                           outlet_m=0.03, friction_deg=26.0, young_pa=1e7, density=2600.0,
+                           settle_steps=20000, flow_steps=60000)
+    outlet, grain = problem["outlet_m"], 2 * problem["radius_m"]
+    if outlet >= min(problem["box_m"][:2]):
+        raise ValueError(f"outlet_m {outlet:g} is not smaller than the box "
+                         f"{problem['box_m'][:2]}: there is no floor left to hold a bed")
+    if outlet <= grain:
+        raise ValueError(f"outlet_m {outlet:g} does not pass a grain of diameter {grain:g} m")
+
+    def beverloo(rho_bulk):
+        return granular.beverloo_discharge(outlet, grain, bulk_density_kg_m3=rho_bulk)
+
+    oracle = beverloo(problem["density"] * 0.6)
     if yade_exe is None:
         return {**_dem_unavailable(), "oracle": oracle}
-
-    problem = {
-        "problem": "flow",
-        "n_spheres": int(p.get("n_spheres", 1500)),
-        "radius_m": radius,
-        "box_m": list(p.get("box_m", [0.10, 0.10, 0.20])),
-        "outlet_m": outlet,
-        "friction_deg": float(p.get("friction_deg", 26.0)),
-        "young_pa": float(p.get("young_pa", 1e7)),
-        "density": float(p.get("density", 2600.0)),
-        "settle_steps": int(p.get("settle_steps", 20000)),
-        "flow_steps": int(p.get("flow_steps", 60000)),
-    }
     timeout = int(p.get("timeout", 900))
     key = _solve_key(p, "dem_flow", problem)
 
     def _work():
-        res = _run_dem_gpl(problem, yade_exe, timeout=timeout)
-        res["oracle"] = oracle
-        if res.get("ok"):
-            res["backend"] = "YADE (subprocess-isolated, GPL-3.0)"
+        res = _run_dem_gpl({"problem": "flow", **problem}, yade_exe, timeout=timeout)
+        if not res.get("ok"):
+            return {**res, "oracle": oracle}
+        res["oracle"] = ref = beverloo(res["bulk_density_kg_m3"])
+        warn = _dem_warnings(res, problem)
+        ratio = res["mass_flow_kg_s"] / ref["mass_flow_kg_s"] if ref["mass_flow_kg_s"] else None
+        res["ratio_to_beverloo"] = None if ratio is None else round(ratio, 4)
+        if res["jammed"]:
+            warn.append(f"the outlet JAMMED after {res['n_discharged']} grains: no steady flow, "
+                        "so mass_flow_kg_s is 0. Use a wider outlet")
+        elif res["n_in_window"] < 100:
+            warn.append(f"the rate rests on {res['n_in_window']} grains: raise flow_steps or "
+                        "n_spheres")
+        elif ratio is not None and not 0.7 <= ratio <= 1.3:
+            warn.append(f"the flow is {ratio:.2f} of Beverloo's: outside the scatter of real "
+                        "hoppers, so check the bed height and the outlet against the box")
+        if res["settled_unbalanced"] >= 0.02:
+            warn.append("the bed was still moving when the outlet opened: raise settle_steps")
+        if res["bed_height_m"] < 1.5 * outlet:
+            warn.append(f"the bed is only {res['bed_height_m']:g} m deep over a {outlet:g} m "
+                        "outlet: too shallow for a steady rate, raise n_spheres")
+        res["warnings"] = warn
+        res["backend"] = "YADE (subprocess-isolated, GPL-3.0)"
         return res
 
     out = jobs.submit("dem_flow", _work, key=key,
@@ -17756,7 +17895,7 @@ def _h_granular_oracle(p):
     if kind == "packing":
         return granular.packing_fraction(
             regime=p.get("regime", "random_close"),
-            coordination=p.get("coordination"))
+            coordination=p.get("coordination"), friction_coeff=p.get("friction_coeff"))
     if kind == "beverloo":
         return granular.beverloo_discharge(
             outlet_m=p["outlet_m"], particle_d_m=p["particle_d_m"],
@@ -18238,103 +18377,220 @@ def _h_mechanism_simulate_submit(p):
 
 # --- topology optimization (family 5; in-house SIMP, no external solver) ------
 
+def _voxel_part(p):
+    """The voxel model of a real part for topology optimization: cells inside the body,
+    supports and loads on its faces, keep-out/keep-in from other bodies. Main thread only.
+    Returns (kwargs of topology.simp_topology_part, facts for the result)."""
+    import numpy as np
+
+    from ankusdrive.analysis import topology as topo
+    for bad in ("nelx", "nely", "nelz", "load", "fixed_dofs", "fixed_nodes"):
+        if p.get(bad) is not None:
+            raise ValueError(f"{bad} belongs to a box domain; with `body` the grid comes from "
+                             "cell_mm, supports from fixed_faces and loads from faces")
+    body = p["body"]
+    _, shape = _shape_of(body)
+    if not shape.Solids:
+        raise ValueError(f"{body!r} is not a solid")
+    bb = shape.BoundBox
+    size = (bb.XLength, bb.YLength, bb.ZLength)
+    for k in ("cell_mm", "youngs_gpa"):
+        if p.get(k) is not None and not float(p[k]) > 0:
+            raise ValueError(f"{k} must be > 0")
+    cell = float(p.get("cell_mm") or (size[0] * size[1] * size[2] / 3000.0) ** (1 / 3))
+    n = [max(1, round(L / cell)) for L in size]
+    ndof = 3 * (n[0] + 1) * (n[1] + 1) * (n[2] + 1)
+    if ndof > _TOPO_DOF_CAP_3D:
+        raise ValueError(f"cell_mm={cell:g} gives {n[0]}x{n[1]}x{n[2]} cells (~{ndof} DOF, cap "
+                         f"{_TOPO_DOF_CAP_3D}); use a larger cell_mm")
+    if min(n[:2]) < 2:
+        raise ValueError(f"cell_mm={cell:g} gives {n[0]}x{n[1]}x{n[2]} cells: too coarse, use a "
+                         "smaller cell_mm")
+    c = [L / k for L, k in zip(size, n)]               # faces of the box land on cell faces
+    origin = (bb.XMin, bb.YMin, bb.ZMin)
+
+    def cells_in(s):
+        out = np.zeros((n[2], n[0], n[1]), dtype=bool)
+        b = s.BoundBox
+        lo, hi = (b.XMin, b.YMin, b.ZMin), (b.XMax, b.YMax, b.ZMax)
+        rng = [range(max(0, int((lo[a] - origin[a]) / c[a]) - 1),
+                     min(n[a], int((hi[a] - origin[a]) / c[a]) + 2)) for a in range(3)]
+        for i in rng[0]:
+            for j in rng[1]:
+                for k in rng[2]:
+                    out[k, i, j] = s.isInside(App.Vector(*(
+                        origin[a] + (q + 0.5) * c[a] for a, q in enumerate((i, j, k)))), 1e-7, False)
+        return out
+
+    inside = cells_in(shape)
+    if not inside.any():
+        raise ValueError(f"no cell centre falls inside {body!r}: use a smaller cell_mm")
+    facets = topo.surface_facets(inside)
+    nodes = np.unique(facets.reshape(-1, 3), axis=0)
+    pos = np.array(origin) + nodes * np.array(c)
+
+    def on_face(ref):
+        obj, name = _resolve_face_ref(body, ref)
+        face = obj.Shape.getElement(name)
+        b, r = face.BoundBox, 0.5001 * max(c)
+        near = np.flatnonzero(
+            ((pos >= (b.XMin - r, b.YMin - r, b.ZMin - r))
+             & (pos <= (b.XMax + r, b.YMax + r, b.ZMax + r))).all(axis=1))
+        hit = [q for q in near
+               if Part.Vertex(App.Vector(*pos[q])).distToShape(face)[0] <= r]
+        if not hit:
+            raise ValueError(f"face {ref!r} is smaller than a cell: use a smaller cell_mm")
+        return [tuple(int(v) for v in nodes[q]) for q in hit]
+
+    loaded = np.zeros([k + 1 for k in n], dtype=bool)
+
+    def spread(entry):
+        """A face force as node loads, shared by the cell area around each node."""
+        if not isinstance(entry, dict) or set(entry) != {"face", "force_n"} or len(entry["force_n"]) != 3:
+            raise ValueError("with `body` a load is {'face': tag, 'force_n': [Fx, Fy, Fz]}, "
+                             f"got {entry!r}")
+        share = dict.fromkeys(on_face(entry["face"]), 0)
+        for quad in facets.tolist():
+            quad = [tuple(q) for q in quad]
+            if all(q in share for q in quad):
+                for q in quad:
+                    share[q] += 1
+        loaded[tuple(np.array(list(share)).T)] = True
+        total = sum(share.values())
+        if not total:
+            share, total = dict.fromkeys(share, 1), len(share)
+        return [[*q, a, float(f) * s / total] for q, s in share.items() if s
+                for a, f in enumerate(entry["force_n"])]
+
+    if not p.get("fixed_faces"):
+        raise ValueError("`body` needs fixed_faces: the tags of the faces that are held")
+    cases = p.get("load_cases")
+    if cases is None:
+        cases = [{"loads": p.get("loads")}]
+    elif p.get("loads") is not None:
+        raise ValueError("give the loads inside load_cases, not beside it")
+    if not all(isinstance(q, dict) and q.get("loads") for q in cases):
+        raise ValueError("`body` needs loads: [{'face': tag, 'force_n': [Fx, Fy, Fz]}]")
+
+    def region(key):
+        mask = np.zeros_like(inside)
+        for h in p.get(key) or []:
+            if not isinstance(h, str):
+                raise ValueError(f"with `body`, {key} is a list of body handles")
+            mask |= cells_in(_shape_of(h)[1])
+        return mask
+
+    load_cases = [{**q, "loads": [x for e in q["loads"] for x in spread(e)]} for q in cases]
+    keep_out = region("keep_out")
+    # a loaded face has to exist: the cells behind it (4 of 8 nodes on it) stay solid
+    on = sum(loaded[i:i + n[0], j:j + n[1], k:k + n[2]].astype(int)
+             for i in (0, 1) for j in (0, 1) for k in (0, 1)).transpose(2, 0, 1)
+    keep_in = (region("keep_in") | (on >= 4)) & inside & ~keep_out
+    vol = float(inside.sum()) * c[0] * c[1] * c[2]
+    facts = {"cell_mm": c, "origin_mm": list(origin), "domain_cells": int(inside.sum()),
+             "body_volume_mm3": shape.Volume, "voxel_volume_mm3": vol}
+    kw = {"inside": inside, "cell_mm": tuple(c),
+          "fixed_nodes": sorted({q for ref in p["fixed_faces"] for q in on_face(ref)}),
+          "load_cases": load_cases, "keep_out": keep_out, "keep_in": keep_in,
+          "youngs_mpa": float(p["youngs_gpa"]) * 1000.0 if p.get("youngs_gpa") else None}
+    return kw, facts
+
+
+_TOPO_DOF_CAP_2D = 250000
+_TOPO_DOF_CAP_3D = 60000       # a direct 3-D solve past this takes minutes per iteration
+
+
 @handler("topology_optimize_submit")
 def _h_topology_optimize_submit(p):
-    """Minimum-compliance topology optimization (in-house NumPy SIMP — no external
-    solver), run OFF the MCP channel because each iteration solves an FE system.
-    Optimizes a 2-D rectangular design domain (nelx×nely unit cells) — or, when
-    `nelz` >= 1, a 3-D nelx×nely×nelz grid of trilinear hexahedra — to the stiffest
-    layout subject to Σdensity = keep_fraction (held exactly by the OC update).
-    Default BCs (both): left face clamped + unit downward load at the right-face
-    centre. 2-D overrides: `fixed_dofs` / `load`=[dof_index, value]. 3-D overrides:
-    `loads`=[[i,j,k,axis,value],...] (node grid coords, axis 'x'|'y'|'z'),
-    `fixed_nodes`=[[i,j,k],...], and `keep_out`/`keep_in` half-open element-index
-    boxes [i0,i1,j0,j1,k0,k1] forced void / forced solid.
-
-    Returns {job_id, status, cache_hit}; poll job_result for {density (2-D: nely×nelx
-    grid; 3-D: nelz×nely×nelx voxel field — this is geometry), mass_fraction,
-    compliance, compliance_initial, iterations, converged, gray_fraction}.
-    Pure-Python background body (no FreeCAD)."""
+    """Minimum-compliance topology optimization (in-house SIMP, no external solver), run
+    OFF the MCP channel because each iteration solves an FE system. The design domain is a
+    2-D nelx×nely grid, a 3-D nelx×nely×nelz grid (`nelz` >= 1), or a real part (`body`,
+    voxelized at `cell_mm`, with `fixed_faces` and face loads in newtons). Terms and
+    returns: analysis.topology.simp_topology_3d / simp_topology_part."""
     from ankusdrive import jobs
     from ankusdrive.analysis import topology as topo
     nelz = int(p.get("nelz") or 0)
-    # 3-D DOFs grow as the product of three dims, so a 3-D run must NOT inherit the
-    # 2-D grid defaults (nelx=60,nely=20 → ~40k DOFs in 3-D, a multi-minute solve).
-    # Use the small 3-D defaults the optimizer itself ships with, unless overridden.
-    if nelz >= 1:
-        nelx = int(p.get("nelx", 16))
-        nely = int(p.get("nely", 8))
-        max_iter = int(p.get("max_iter", 40))
-    else:
-        nelx = int(p.get("nelx", 60))
-        nely = int(p.get("nely", 20))
-        max_iter = int(p.get("max_iter", 60))
-    # Guard against a runaway grid (accidental or otherwise): cap total DOFs.
-    ndof_est = (3 * (nelx + 1) * (nely + 1) * (nelz + 1) if nelz >= 1
-                else 2 * (nelx + 1) * (nely + 1))
-    if ndof_est > 250000:
-        raise ValueError(
-            f"requested grid is ~{ndof_est} DOFs (cap 250000) — reduce nelx/nely"
-            + ("/nelz" if nelz >= 1 else "") + " to avoid a runaway solve")
-    keep_fraction = float(p.get("keep_fraction", 0.4))
-    penal = float(p.get("penal", 3.0))
-    rmin = float(p.get("rmin", 1.5))
-    tol = float(p.get("tol", 0.01))
-    load = p.get("load")
-    fixed_dofs = p.get("fixed_dofs")
-    loads = p.get("loads")
-    fixed_nodes = p.get("fixed_nodes")
-    keep_out = p.get("keep_out")
-    keep_in = p.get("keep_in")
-    key = _solve_key(p, "topology_optimize", {
-        "nelx": nelx, "nely": nely, "nelz": nelz, "keep_fraction": keep_fraction,
-        "penal": penal, "rmin": rmin, "max_iter": max_iter, "tol": tol, "load": load,
-        "fixed_dofs": fixed_dofs, "loads": loads, "fixed_nodes": fixed_nodes,
-        "keep_out": keep_out, "keep_in": keep_in})
+    is_3d = nelz >= 1 or p.get("body") is not None
+    common = {"keep_fraction": float(p.get("keep_fraction", 0.4)),
+              "penal": float(p.get("penal", 3.0)), "rmin": float(p.get("rmin", 1.5)),
+              "max_iter": int(p.get("max_iter", 60)),
+              "tol": float(p.get("tol", 0.01))}
+    if p.get("body") is not None:
+        kw, facts = _voxel_part(p)
 
-    if nelz >= 1:
         def _work():
-            return topo.simp_topology_3d(
-                nelx=nelx, nely=nely, nelz=nelz, keep_fraction=keep_fraction,
-                penal=penal, rmin=rmin, max_iter=max_iter, tol=tol, loads=loads,
-                fixed_nodes=fixed_nodes, keep_out=keep_out, keep_in=keep_in)
-    else:
-        def _work():
-            return topo.simp_topology_2d(
-                nelx=nelx, nely=nely, keep_fraction=keep_fraction, penal=penal,
-                rmin=rmin, max_iter=max_iter, tol=tol, load=load, fixed_dofs=fixed_dofs)
+            r = {**topo.simp_topology_part(**kw, **common), **facts}
+            off = facts["voxel_volume_mm3"] / facts["body_volume_mm3"] - 1.0
+            if abs(off) > 0.05:
+                r["warnings"].append(f"the voxels hold {100 * off:+.0f} % of the part's volume: "
+                                     "use a smaller cell_mm")
+            return r
 
-    return jobs.submit("topology_optimize", _work, key=key,
+        return jobs.submit("topology_optimize", _work, meta=facts,
+                           key=_solve_key(p, "topology_optimize", common))
+
+    for bad in ("fixed_faces", "cell_mm", "youngs_gpa"):
+        if p.get(bad) is not None:
+            raise ValueError(f"{bad} needs `body`: a box domain has unit cells and E = 1")
+    # 3-D DOFs grow as the product of three dims, so 3-D has its own smaller default grid
+    nelx = int(p.get("nelx") or (16 if is_3d else 60))
+    nely = int(p.get("nely") or (8 if is_3d else 20))
+    ndof, cap = ((3 * (nelx + 1) * (nely + 1) * (nelz + 1), _TOPO_DOF_CAP_3D) if is_3d
+                 else (2 * (nelx + 1) * (nely + 1), _TOPO_DOF_CAP_2D))
+    if ndof > cap:
+        raise ValueError(f"requested grid is ~{ndof} DOFs (cap {cap}) — reduce nelx/nely"
+                         + ("/nelz" if is_3d else ""))
+    kw = {k: p.get(k) for k in ("loads", "fixed_nodes", "keep_out", "keep_in", "load_cases")}
+    if is_3d:
+        for raw, use in (("load", "loads"), ("fixed_dofs", "fixed_nodes")):
+            if p.get(raw) is not None:
+                raise ValueError(f"{raw} is 2-D only; in 3-D use {use}")
+        solve, kw["nelz"] = topo.simp_topology_3d, nelz
+    else:
+        solve = topo.simp_topology_2d
+        kw.update(load=p.get("load"), fixed_dofs=p.get("fixed_dofs"))
+    key = _solve_key(p, "topology_optimize", {"nelx": nelx, "nely": nely, **common})
+    return jobs.submit("topology_optimize",
+                       lambda: solve(nelx=nelx, nely=nely, **common, **kw), key=key,
                        meta={"nelx": nelx, "nely": nely, "nelz": nelz or None,
-                             "keep_fraction": keep_fraction})
+                             "keep_fraction": common["keep_fraction"]})
 
 
 @handler("topology_to_solid")
 def _h_topology_to_solid(p):
-    """Reconstruct a FreeCAD solid from a topology-optimization density field — the
-    modeller-side follow-on that closes the loop opened by topology_optimize_submit
-    (whose `density` this consumes). 2-D: thresholds the nely×nelx grid (a cell is
-    solid when density >= `threshold`, default 0.5), run-length-merges each row into
-    solid spans, tiles each span as a `cell_mm` box extruded `thickness_mm` in Z
-    (grid row 0 at the top (+Y), matching the grid's reading order). 3-D (a
-    nelz×nely×nelx voxel field from the `nelz` mode): greedy-merges voxels into
-    maximal boxes tiled at (i·cx, j·cy, k·cz) — j=0 at the BOTTOM, no flip;
-    `thickness_mm` is ignored. Fuses the boxes and bakes a static Part::Feature.
-    `cell_mm` is a scalar or [cx, cy(, cz)] mm; `placement` an optional [x, y, z] mm
-    origin offset. Runs synchronously on the main thread (it builds geometry —
-    unlike the *_submit solves it does NOT use jobs.py). Returns {handle, name,
-    volume (mm^3), solid_cells, total_cells, mass_fraction (==solid_cells/
-    total_cells), n_solids (>1 = a split load path), threshold, nelx, nely,
-    nelz (None for 2-D), bbox_mm}."""
-    doc = _active_doc()
+    """Build a FreeCAD solid from a topology-optimization density field: `job_id` of a
+    finished topology_optimize_submit (which brings its cell size, origin and volume
+    target), or a raw `density`. A 2-D nely×nelx grid has row 0 at the top (+Y) and is
+    extruded `thickness_mm`; a 3-D field is density[k][j][i], j=0 at the bottom. Cells at or
+    above `threshold` are solid; without one, the threshold that holds `keep_fraction` (or
+    0.5 when neither is known). Edge-only contacts are closed first, because they make a
+    non-manifold body. Runs on the main thread: it builds geometry."""
+    import numpy as np
+
+    from ankusdrive import jobs
     from ankusdrive.analysis import topology as topo
-    density = p.get("density")
-    if not density:
-        raise ValueError("density (nely×nelx grid or nelz×nely×nelx field, 0..1) is required")
-    threshold = float(p.get("threshold", 0.5))
-    is_3d = (isinstance(density[0], (list, tuple)) and density[0]
-             and isinstance(density[0][0], (list, tuple)))
-    cell = p.get("cell_mm", 1.0)
+    doc = _active_doc()
+    density, job_id = p.get("density"), p.get("job_id")
+    if (density is None) == (job_id is None):
+        raise ValueError("give density (nely×nelx or nelz×nely×nelx, 0..1) or the job_id of a "
+                         "finished topology_optimize_submit")
+    run = {}
+    if job_id is not None:
+        job = jobs.result(job_id)
+        run = job.get("result")
+        if not isinstance(run, dict) or "density" not in run:
+            raise ValueError(f"job {job_id!r} is no finished topology optimization "
+                             f"(status {job.get('status')})")
+        density = run["density"]
+    try:
+        field = np.array(density, dtype=float)
+    except (TypeError, ValueError):
+        field = np.zeros(0)
+    if field.ndim not in (2, 3) or not field.size:
+        raise ValueError("density must be a full nely×nelx or nelz×nely×nelx grid of numbers")
+    is_3d = field.ndim == 3
+
+    cell = p.get("cell_mm") if p.get("cell_mm") is not None else run.get("cell_mm", 1.0)
     if isinstance(cell, (list, tuple)):
         if len(cell) not in (2, 3):
             raise ValueError("cell_mm must be a number, [cx, cy] or [cx, cy, cz] in mm")
@@ -18342,66 +18598,75 @@ def _h_topology_to_solid(p):
         cz = float(cell[2]) if len(cell) == 3 else min(cx, cy)
     else:
         cx = cy = cz = float(cell)
+    if is_3d and p.get("thickness_mm") is not None:
+        raise ValueError("thickness_mm extrudes a 2-D grid; a 3-D field's depth is cell_mm")
+    if not is_3d:
+        cz = float(p.get("thickness_mm", p.get("thickness", min(cx, cy))))
+        field = field[None, ::-1]                      # one layer, row 0 at the top
+    if min(cx, cy, cz) <= 0:
+        raise ValueError("cell_mm and thickness_mm must be > 0")
 
-    if is_3d:
-        # 3-D voxel field from simp_topology_3d: density[k][j][i], j=0 at the
-        # BOTTOM (no display flip) — boxes tile at (i·cx, j·cy, k·cz).
-        if cx <= 0 or cy <= 0 or cz <= 0:
-            raise ValueError("cell_mm must be > 0")
-        dec = topo.density_to_boxes(density, threshold)
-        if not dec["boxes"]:
-            raise ValueError(
-                f"no cells at or above threshold {threshold}; lower `threshold` or "
-                f"check the density field (max cell < {threshold})")
-        nelx, nely, nelz = dec["nelx"], dec["nely"], dec["nelz"]
-        boxes = [
-            Part.makeBox(w * cx, h * cy, d * cz,
-                         App.Vector(i0 * cx, j0 * cy, k0 * cz))
-            for (i0, j0, k0, w, h, d) in dec["boxes"]
-        ]
-        total = nelx * nely * nelz
+    total = run.get("domain_cells", field.size)
+    if p.get("threshold") is not None and p.get("keep_fraction") is not None:
+        raise ValueError("give threshold or keep_fraction, not both: each sets the other")
+    threshold, keep = p.get("threshold"), p.get("keep_fraction", run.get("keep_fraction"))
+    if keep is not None and not 0 < float(keep) <= 1:
+        raise ValueError(f"keep_fraction is a share of the cells, 0 to 1, got {keep}")
+    if threshold is None and keep is None:
+        threshold = 0.5
+    vox = topo.solid_voxels(
+        field, threshold=None if threshold is None else float(threshold),
+        cells=None if threshold is not None else round(float(keep) * total),
+        # the optimizer leaves exactly 0 only where material may not go
+        forbidden=field == 0 if run else None)
+    n_cells = int(vox["solid"].sum())
+    if not n_cells:
+        raise ValueError(
+            f"no cells at or above threshold {vox['threshold']}; lower `threshold` or "
+            f"check the density field (max cell {field.max():g})")
+    dec = topo.density_to_boxes(vox["solid"].astype(float).tolist(), 0.5)
+    boxes = [Part.makeBox(w * cx, h * cy, d * cz, App.Vector(i0 * cx, j0 * cy, k0 * cz))
+             for (i0, j0, k0, w, h, d) in dec["boxes"]]
+    fused = boxes[0] if len(boxes) == 1 else boxes[0].multiFuse(boxes[1:])
+    want = n_cells * cx * cy * cz
+    # adjacent boxes leave coplanar seams; collapse them into single faces, unless the
+    # kernel loses something doing it
+    for solid in (fused.removeSplitter(), fused):
+        if solid.isValid() and abs(solid.Volume - want) <= 1e-6 * want:
+            break
     else:
-        thickness = float(p.get("thickness_mm", p.get("thickness", min(cx, cy))))
-        if cx <= 0 or cy <= 0 or thickness <= 0:
-            raise ValueError("cell_mm and thickness_mm must be > 0")
-        dec = topo.density_to_rects(density, threshold)
-        if not dec["rects"]:
-            raise ValueError(
-                f"no cells at or above threshold {threshold}; lower `threshold` or "
-                f"check the density field (max cell < {threshold})")
-        nelx, nely, nelz = dec["nelx"], dec["nely"], None
-        boxes = [
-            Part.makeBox(w * cx, cy, thickness,
-                         App.Vector(i0 * cx, (nely - 1 - j) * cy, 0.0))
-            for (i0, j, w) in dec["rects"]
-        ]
-        total = nelx * nely
-
-    solid = boxes[0] if len(boxes) == 1 else boxes[0].multiFuse(boxes[1:])
-    # adjacent boxes leave coplanar seams; collapse them into single faces.
-    solid = solid.removeSplitter()
+        raise ValueError(
+            f"the kernel could not fuse these {n_cells} cells into a valid solid (volume "
+            f"{solid.Volume:.6g} against {want:.6g} mm³); use a slightly different threshold")
 
     out = doc.addObject("Part::Feature", p.get("name", "TopologySolid"))
     out.Shape = solid
-    placement = p.get("placement")
+    placement = p.get("placement") if p.get("placement") is not None else run.get("origin_mm")
     if placement is not None:
         if len(placement) != 3:
             raise ValueError("placement must be [x, y, z] in mm")
         out.Placement.Base = App.Vector(*(float(c) for c in placement))
     doc.recompute()
-    h = _register("toposolid", out)
+    warnings = []
+    if vox["filled"] or vox["dropped"]:
+        warnings.append(f"closed edge-only contacts between cells: {vox['filled']} filled, "
+                        f"{vox['dropped']} removed")
+    if len(solid.Solids) > 1:
+        warnings.append(f"{len(solid.Solids)} separate bodies: the load path is split; lower "
+                        "threshold or refine the grid")
     bb = solid.BoundBox
     return {
-        "handle": h,
+        "handle": _register("toposolid", out),
         "name": out.Name,
         "volume": solid.Volume,
-        "solid_cells": dec["solid_cells"],
+        "solid_cells": n_cells,
         "total_cells": total,
-        "mass_fraction": round(dec["solid_cells"] / total, 6),
+        "mass_fraction": round(n_cells / total, 6),
         "n_solids": len(solid.Solids),
-        "threshold": threshold,
-        "nelx": nelx, "nely": nely, "nelz": nelz,
+        "threshold": vox["threshold"],
+        "nelx": field.shape[2], "nely": field.shape[1], "nelz": field.shape[0] if is_3d else None,
         "bbox_mm": [round(bb.XLength, 4), round(bb.YLength, 4), round(bb.ZLength, 4)],
+        "warnings": warnings,
     }
 
 

@@ -195,7 +195,9 @@ Each family lists: the agent question it answers · backend · new-dependency we
   `topopt` / `solidspy` / FEniCS for topology; PSD math on top of `fem_modal`.
 - **Signatures (implemented):**
   ```
-  topology_optimize_submit(body, keep_fraction, nelz?, loads?, keep_out?, keep_in?)  # SIMP, returns geometry
+  topology_optimize_submit(body, fixed_faces, loads=[{face, force_n}], keep_fraction, …)  # SIMP on a real part
+  topology_optimize_submit(nelx, nely, nelz?, loads?, fixed_nodes?, keep_out?, keep_in?, load_cases?)  # unit-cell box
+  topology_to_solid(job_id)                                # the body, in place, at the requested volume
   random_vibration(analysis|frequencies_hz, psd_profile)   # Miles SRSS on fem_modal results
   harmonic_response(natural_frequency_hz, damping_ratio, frequency_hz?, …)  # exact SDOF FRF:
     # |H|, phase, Q=1/(2ζ√(1−ζ²)), f_peak, half-power bandwidth — bridges beam_modal & random_vibration
@@ -217,8 +219,8 @@ Each family lists: the agent question it answers · backend · new-dependency we
   that closes the loop back into the modeller.
 - **3-D mode shipped (P3 M5):** `topology_optimize_submit(nelz=…)` runs the
   in-house SIMP on trilinear hexahedra (`analysis/topology.simp_topology_3d` —
-  scipy.sparse / dense / matrix-free-PCG backends, all agreeing to 1e-4) with
-  point `loads`=[[i,j,k,axis,value]], clamped `fixed_nodes`, and `keep_out` /
+  scipy.sparse / dense / matrix-free-PCG backends, all agreeing to 1e-4; 2-D is the
+  same code with one layer) with point `loads`=[[i,j,k,axis,value]], clamped `fixed_nodes`, and `keep_out` /
   `keep_in` element boxes (forced void / forced solid). Returns a
   nelz×nely×nelx voxel `density` field; `topology_to_solid` consumes it
   directly (greedy voxel→box merge, `density_to_boxes`). Gates in

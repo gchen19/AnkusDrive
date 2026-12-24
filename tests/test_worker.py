@@ -4660,6 +4660,77 @@ def test_topology_to_solid_3d_voxel_field():
         assert ell["n_solids"] == 1, ell
 
 
+def test_topology_to_solid_edge_contacts_make_a_valid_body():
+    """Cells that meet only along an edge made a non-manifold body, returned without a word."""
+    with Worker() as w:
+        w.call("new_document", name="topo_edge")
+        got = w.call("topology_to_solid", density=[[[1, 1, 1], [1, 0, 1], [1, 1, 0]]])
+        assert abs(got["volume"] - got["solid_cells"]) < 1e-9 and got["warnings"], got
+        chk = w.call("check_shape", handle=got["handle"])
+        assert chk["valid"] and chk["watertight_solid"], chk
+        # the threshold that keeps 5 of these 9 cells, not a fixed 0.5
+        field = [[0.9, 0.8, 0.7], [0.45, 0.4, 0.1], [0.05, 0.05, 0.05]]
+        kept = w.call("topology_to_solid", density=field, keep_fraction=0.55)
+        assert kept["solid_cells"] == 5 and kept["threshold"] == 0.4, kept
+
+
+def test_topology_optimizes_a_real_part_in_newtons():
+    """body, faces and forces in; a solid at the same place, volume and scale out. The
+    deflection of the 30 % design must exceed the full bar's (F L^3/3EI + shear) and stay
+    under the uniform 30 % material's."""
+    with Worker() as w:
+        w.call("new_document", name="topo_part")
+        bar = w.call("add_primitive", kind="box", w=60, d=10, h=20)["handle"]
+        hole = w.call("add_primitive", kind="box", w=10, d=10, h=8)["handle"]
+        for h, at in ((bar, [100, 0, 0]), (hole, [125, 0, 6])):
+            w.call("transform", handle=h, translate=at)
+        faces = {round(f["centroid"][0]): f["tag"] for f in w.call("list_faces", handle=bar)
+                 if abs(f["normal"][0]) > 0.9}
+        sub = w.call("topology_optimize_submit", body=bar, cell_mm=2.5, keep_fraction=0.3,
+                     fixed_faces=[faces[100]], keep_out=[hole], youngs_gpa=70, max_iter=15,
+                     loads=[{"face": faces[160], "force_n": [0, 0, -500]}])
+        for _ in range(600):
+            job = w.call("job_result", job_id=sub["job_id"])
+            if job["status"] != "running":
+                break
+            time.sleep(0.2)
+        assert job["status"] == "done", job
+        r = job["result"]
+        assert (r["nelx"], r["nely"], r["nelz"]) == (24, 4, 8), r["cell_mm"]
+        assert abs(r["mass_fraction"] - 0.3) < 1e-3, r["mass_fraction"]
+        full = 500 * 60 ** 3 / (3 * 70e3 * 10 * 20 ** 3 / 12) + 1.2 * 500 * 60 / (70e3 / 2.6 * 200)
+        assert full < r["deflection_mm"][0] < full / 0.3 ** 3, (full, r["deflection_mm"])
+        body = w.call("topology_to_solid", job_id=sub["job_id"])
+        assert abs(body["volume"] - 0.3 * 60 * 10 * 20) < 0.02 * 3600, body
+        box = w.call("bounding_box", handle=body["handle"])
+        assert abs(box["min"][0] - 100) < 1e-6 and abs(box["max"][0] - 160) < 1e-6, box
+        cut = w.call("boolean_op", op="common", base=body["handle"], tool=hole)
+        assert cut["volume"] < 1e-6, cut            # the keep-out is really clear
+        for bad in ({"nelx": 9}, {"loads": [[1, 1, 1, "x", 1]]}, {"fixed_faces": None}):
+            try:
+                w.call("topology_optimize_submit", **{
+                    "body": bar, "fixed_faces": [faces[100]],
+                    "loads": [{"face": faces[160], "force_n": [0, 0, -1]}], **bad})
+            except WorkerError:
+                pass
+            else:
+                raise AssertionError(f"{bad} should have been refused")
+
+
+def test_topology_to_solid_refuses_inputs_it_would_not_use():
+    field = [[[1, 1], [1, 0.2]]]
+    with Worker() as w:
+        w.call("new_document", name="topo_args")
+        for bad, word in (({"threshold": 0.5, "keep_fraction": 0.3}, "not both"),
+                          ({"keep_fraction": 30}, "share"), ({"thickness_mm": 3}, "2-D")):
+            try:
+                w.call("topology_to_solid", density=field, **bad)
+            except WorkerError as e:
+                assert word in e.remote_message, e.remote_message
+            else:
+                raise AssertionError(f"{bad} was accepted")
+
+
 def test_topology_to_solid_empty_threshold_is_a_clean_error():
     """A threshold above every cell yields no geometry: a structured error, not a
     crash — and the worker survives it."""

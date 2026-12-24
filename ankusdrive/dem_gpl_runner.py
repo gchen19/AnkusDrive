@@ -43,8 +43,9 @@ Problems
     circular orifice and measure the steady mass-flow rate (kg/s). Args:
         n_spheres, radius_m, box_m([Lx,Ly,Lz]), outlet_m (orifice diameter),
         friction_deg, young_pa, density, settle_steps, flow_steps.
-    Returns: {outlet_m, mass_flow_kg_s, n_discharged, discharge_time_s,
-              bulk_density_kg_m3, positions:[...]}.
+    Returns: {outlet_m, mass_flow_kg_s, flow_window_s, n_in_window, n_placed, n_settled,
+              bed_height_m, bulk_density_kg_m3, n_discharged, discharge_time_s, jammed,
+              drained, restitution, positions:[[x,y,z,r,discharged],...]}.
 
 "ping": {"problem":"ping"} -> {"ok":true, "engine":"YADE", "version": ...}
 """
@@ -107,12 +108,12 @@ def _pack(problem, G):
     mat = O.materials.append(FrictMat(
         young=young, poisson=0.3, density=density, frictionAngle=fric))
 
-    # Size the pour column so all n_target spheres fit as a LOOSE cloud (~25%
+    # Size the pour column so all n_target spheres fit as a LOOSE cloud (~17%
     # initial solid fraction) above the floor, then let gravity densify it. A
     # column sized to the dense-packed height would be too short for makeCloud's
-    # rejection sampler to place every sphere; ~4× that height gives it room.
+    # rejection sampler to place every sphere; ~4× was too: it left 144 of 800 out.
     sph_vol = 4.0 / 3.0 * math.pi * radius ** 3
-    col_h = max(0.08, 4.0 * n_target * sph_vol / (lx * ly) + 6 * radius)
+    col_h = max(0.08, 6.0 * n_target * sph_vol / (lx * ly) + 6 * radius)
     walls = utils.aabbWalls(
         ((-lx / 2, -ly / 2, 0), (lx / 2, ly / 2, col_h)),
         thickness=0, oversizeFactor=1.0, material=mat)
@@ -178,8 +179,6 @@ def _pack(problem, G):
     # height, taken as the 95th-percentile sphere TOP (drop a stray flier). φ is
     # the solid volume of in-footprint spheres over that bed volume.
     zs, vol_sph, n_settled = [], 0.0, 0
-    sph_vol = 4.0 / 3.0 * math.pi * radius ** 3
-    centres = []
     for b in O.bodies:
         if not isinstance(b.shape, Sphere):
             continue
@@ -189,7 +188,6 @@ def _pack(problem, G):
             zs.append(z + r)
             vol_sph += 4.0 / 3.0 * math.pi * r ** 3
             n_settled += 1
-            centres.append((x, y, z, r))
     zs_sorted = sorted(zs)
     if zs_sorted:
         top = zs_sorted[int(0.95 * (len(zs_sorted) - 1))]
@@ -197,25 +195,6 @@ def _pack(problem, G):
         top = 0.0
     bed_vol = lx * ly * top if top > 0 else 1.0
     phi = vol_sph / bed_vol if bed_vol > 0 else 0.0
-
-    # BULK packing fraction: a finite box deflates φ through its half-particle wall
-    # boundary layer. Estimate the wall-free bulk by counting only the centres in an
-    # INTERIOR cell inset ~2.5 radii from every wall and the free surface, divided
-    # by that cell's geometric volume (centre-defined cell, so each counted sphere's
-    # full solid volume belongs to it). This recovers the true bulk RCP an
-    # effectively wall-free pack has; it needs a cell several diameters wide, so for
-    # a thin/narrow bed it falls back to the box-φ.
-    inset = 2.5 * radius
-    ix0, ix1 = -lx / 2 + inset, lx / 2 - inset
-    iy0, iy1 = -ly / 2 + inset, ly / 2 - inset
-    iz0, iz1 = inset, top - inset
-    bulk_phi = None
-    if (ix1 - ix0) > 6 * radius and (iy1 - iy0) > 6 * radius and (iz1 - iz0) > 6 * radius:
-        n_in = sum(1 for (x, y, z, _r) in centres
-                   if ix0 <= x <= ix1 and iy0 <= y <= iy1 and iz0 <= z <= iz1)
-        cell_vol = (ix1 - ix0) * (iy1 - iy0) * (iz1 - iz0)
-        if cell_vol > 0 and n_in > 0:
-            bulk_phi = n_in * sph_vol / cell_vol
 
     # mean coordination number (contacts per sphere) — the ≈6 isostatic signature
     # of a random-close pack of frictionless spheres
@@ -233,10 +212,8 @@ def _pack(problem, G):
         "problem": "pack",
         "n_placed": int(n_placed),
         "n_settled": n_settled,
-        # headline φ is the well-defined box fraction; bulk_phi (wall-corrected) is
-        # reported alongside when the bed is wide/tall enough to define an interior.
+        # whole-bed fraction; the caller measures the wall-free bulk from `positions`
         "packing_fraction": round(phi, 6),
-        "packing_fraction_bulk": (round(bulk_phi, 6) if bulk_phi is not None else None),
         "settled_height_m": round(top, 6),
         "mean_coordination": round(mean_z, 4),
         "max_unbalanced": round(float(unb), 6),
@@ -253,124 +230,145 @@ def _flow(problem, G):
     O = G["O"]
     from yade import pack as ypack    # type: ignore
     from yade import utils            # type: ignore
-    FrictMat = G["FrictMat"]
     Sphere = G["Sphere"]
-    box = G["box"]
 
     radius = float(problem.get("radius_m", 0.003))
     n_target = int(problem.get("n_spheres", 1500))
     box_m = problem.get("box_m", [0.10, 0.10, 0.20])
     lx, ly, lz = (float(box_m[0]), float(box_m[1]), float(box_m[2]))
     outlet = float(problem.get("outlet_m", 0.03))
-    fric = math.radians(float(problem.get("friction_deg", 26.0)))
     young = float(problem.get("young_pa", 1e7))
     density = float(problem.get("density", 2600.0))
     settle_steps = int(problem.get("settle_steps", 20000))
     flow_steps = int(problem.get("flow_steps", 60000))
 
-    mat = O.materials.append(FrictMat(
-        young=young, poisson=0.3, density=density, frictionAngle=fric))
+    # Contacts dissipate by restitution. The integrator's artificial damping opposes every
+    # unbalanced force, gravity included, so grains falling under it are too slow: it is
+    # used to settle the bed and switched off for the discharge.
+    restitution = 0.5
+    mat = O.materials.append(G["ViscElMat"](
+        young=young, poisson=0.3, density=density, en=restitution, et=restitution,
+        frictionAngle=math.radians(float(problem.get("friction_deg", 26.0)))))
 
-    # closed box first (full floor) so the column settles; floor at z=0
     walls = utils.aabbWalls(((-lx / 2, -ly / 2, 0), (lx / 2, ly / 2, lz)),
                             thickness=0, oversizeFactor=1.0, material=mat)
-    floor = walls[4]                       # -z wall is the floor
-    side_ids = O.bodies.append([w for i, w in enumerate(walls) if i not in (4, 5)])
-    floor_id = O.bodies.append(floor)
+    O.bodies.append(walls[:4])
+    # the floor is a ring of facets around a round hole, under a plug that is pulled out
+    n_seg = 48
+    r_out = outlet / 2.0
+
+    def rim(q):
+        t = 2 * math.pi * q / n_seg
+        c, s = math.cos(t), math.sin(t)
+        k = 1.05 / max(abs(c) / (lx / 2), abs(s) / (ly / 2))
+        return (r_out * c, r_out * s, 0), (k * c, k * s, 0)
+
+    for q in range(n_seg):
+        (h0, e0), (h1, e1) = rim(q), rim(q + 1)
+        O.bodies.append([utils.facet([h0, h1, e0], material=mat),
+                         utils.facet([h1, e1, e0], material=mat)])
+    # the ring's outer edge cuts the box corners: a coarse plate per corner closes them
+    for sx in (-1, 1):
+        for sy in (-1, 1):
+            O.bodies.append(utils.facet(
+                [(sx * 0.6 * lx, sy * 0.6 * ly, 0), (sx * 0.6 * lx, sy * 0.4 * ly, 0),
+                 (sx * 0.4 * lx, sy * 0.6 * ly, 0)], material=mat))
+    plug = O.bodies.append(utils.wall(0, axis=2, material=mat))
 
     cloud = ypack.SpherePack()
     cloud.makeCloud((-lx / 2 + radius, -ly / 2 + radius, radius),
                     (lx / 2 - radius, ly / 2 - radius, lz - radius),
                     rMean=radius, num=n_target, seed=1)
     cloud.toSimulation(material=mat)
+    grains = [b.id for b in O.bodies if isinstance(b.shape, Sphere)]
+    n_placed = len(grains)
 
+    newton = G["NewtonIntegrator"](gravity=(0, 0, -9.81), damping=0.4)
     O.engines = [
         G["ForceResetter"](),
-        G["InsertionSortCollider"]([G["Bo1_Sphere_Aabb"](), G["Bo1_Box_Aabb"]()]),
+        G["InsertionSortCollider"]([G["Bo1_Sphere_Aabb"](), G["Bo1_Box_Aabb"](),
+                                    G["Bo1_Facet_Aabb"](), G["Bo1_Wall_Aabb"]()]),
         G["InteractionLoop"](
-            [G["Ig2_Sphere_Sphere_ScGeom"](), G["Ig2_Box_Sphere_ScGeom"]()],
-            [G["Ip2_FrictMat_FrictMat_FrictPhys"]()],
-            [G["Law2_ScGeom_FrictPhys_CundallStrack"]()]),
-        G["NewtonIntegrator"](gravity=(0, 0, -9.81), damping=0.4),
+            [G["Ig2_Sphere_Sphere_ScGeom"](), G["Ig2_Box_Sphere_ScGeom"](),
+             G["Ig2_Facet_Sphere_ScGeom"](), G["Ig2_Wall_Sphere_ScGeom"]()],
+            [G["Ip2_ViscElMat_ViscElMat_ViscElPhys"]()],
+            [G["Law2_ScGeom_ViscElPhys_Basic"]()]),
+        newton,
     ]
-    O.dt = 0.6 * utils.PWaveTimeStep()
+    O.dt = 0.3 * utils.PWaveTimeStep()
 
-    for _ in range(settle_steps // 200):
+    unb = 1.0
+    for _ in range(max(settle_steps // 200, 1)):
         O.run(200, True)
-        if utils.unbalancedForce() < 0.05:
+        unb = utils.unbalancedForce()
+        if unb < 0.02:
             break
-
-    # OPEN the orifice: delete the floor and let spheres in the central circle
-    # fall through a virtual plane at z = -0.02; count what passes per unit time.
-    O.bodies.erase(floor_id)
-    # a thin annular floor remains only outside the orifice radius — emulate by a
-    # delete-on-exit: bodies whose centre passes below z=0 AND within the orifice
-    # radius are "discharged"; outside the radius they rest on a re-added ring floor.
-    r_out = outlet / 2.0
-
-    def _inside(b):
-        x, y, _ = b.state.pos
-        return (x * x + y * y) <= r_out * r_out
-
-    # re-add a full floor but make orifice-region spheres pass: cheaper to keep the
-    # floor removed and instead add a box floor with a hole approximated by 4 boxes
-    # leaving a central gap of width ~outlet.
-    gap = r_out
-    plate_t = 2 * radius
-    floor_pieces = []
-    # +x, -x, +y, -y plates around the central square gap
-    for cx, cy, hx, hy in (
-        ((lx / 2 + gap) / 2, 0, (lx / 2 - gap) / 2, ly / 2),
-        (-(lx / 2 + gap) / 2, 0, (lx / 2 - gap) / 2, ly / 2),
-        (0, (ly / 2 + gap) / 2, gap, (ly / 2 - gap) / 2),
-        (0, -(ly / 2 + gap) / 2, gap, (ly / 2 - gap) / 2),
-    ):
-        if hx <= 0 or hy <= 0:
-            continue
-        b = box(center=(cx, cy, -plate_t / 2), extents=(hx, hy, plate_t / 2),
-                material=mat, fixed=True)
-        floor_pieces.append(O.bodies.append(b))
-
-    discharged = []
-    t0 = O.time
-    for _ in range(flow_steps // 200):
-        O.run(200, True)
-        for b in O.bodies:
-            if b.id in discharged:
-                continue
-            if isinstance(b.shape, Sphere) and b.state.pos[2] < -0.05 and _inside(b):
-                discharged.append(b.id)
-        # stop early once a good fraction has drained
-        if len(discharged) > 0.6 * n_target:
-            break
-    t1 = O.time
-    n_disc = len(discharged)
 
     sph_mass = density * 4.0 / 3.0 * math.pi * radius ** 3
-    dt_disc = max(t1 - t0, 1e-9)
-    # measure steady flow over the middle window (skip startup transient): use
-    # total discharged / elapsed as the rate proxy
-    mass_flow = n_disc * sph_mass / dt_disc
+    tops = sorted(O.bodies[i].state.pos[2] + radius for i in grains)
+    top = tops[int(0.95 * (len(tops) - 1))] if tops else 0.0
+    bulk = n_placed * sph_mass / (lx * ly * top) if top > 0 else 0.0
 
-    bulk = density * 0.6  # nominal bulk for reference
+    O.bodies.erase(plug)
+    newton.damping = 0.0
+    out_pos, trace, last_t, stalled = {}, [(0.0, 0)], 0.0, False
+    t0 = O.time
+    stall_s = max(0.25, 8 * math.sqrt(outlet / 9.81))     # many free-fall times of the hole
+    for _ in range(max(flow_steps // 100, 1)):
+        O.run(100, True)
+        t = O.time - t0
+        gone = [i for i in grains if i not in out_pos and O.bodies[i].state.pos[2] < -4 * radius]
+        for i in gone:
+            out_pos[i] = tuple(O.bodies[i].state.pos)
+            O.bodies.erase(i)                          # free fall below the hopper is done with
+        if gone:
+            last_t = t
+        trace.append((t, len(out_pos)))
+        if len(out_pos) >= 0.6 * n_placed:
+            break
+        if t - last_t > stall_s:
+            stalled = True
+            break
+    n_disc = len(out_pos)
+
+    # Steady rate: least-squares slope while 15-50 % of the bed drains, which skips the
+    # start-up and the tail; of whatever drained when the run ended sooner.
+    full = max(n_disc / 0.6, 1) if n_disc < 0.5 * n_placed else n_placed
+    win = [(t, c) for t, c in trace if 0.15 * full <= c <= 0.5 * full]
+    slope = 0.0
+    if len(win) >= 3:
+        mt = sum(t for t, _ in win) / len(win)
+        mc = sum(c for _, c in win) / len(win)
+        stt = sum((t - mt) ** 2 for t, _ in win)
+        slope = sum((t - mt) * (c - mc) for t, c in win) / stt if stt > 0 else 0.0
+
+    # an arch leaves grains standing over the hole; a drained hopper leaves it clear
+    over = sum(1 for i in grains if i not in out_pos
+               and math.hypot(*tuple(O.bodies[i].state.pos)[:2]) < r_out)
+    jammed = stalled and over > 0
     positions = []
-    for b in O.bodies:
-        if isinstance(b.shape, Sphere):
-            x, y, z = b.state.pos
-            positions.append([round(x, 6), round(y, 6), round(z, 6),
-                              round(b.shape.radius, 6),
-                              1 if b.id in discharged else 0])
+    for i in grains:
+        x, y, z = out_pos.get(i) or O.bodies[i].state.pos
+        positions.append([round(x, 6), round(y, 6), round(z, 6), round(radius, 6),
+                          1 if i in out_pos else 0])
 
     return {
         "problem": "flow",
         "outlet_m": round(outlet, 6),
-        "mass_flow_kg_s": round(mass_flow, 8),
+        "mass_flow_kg_s": 0.0 if jammed else round(slope * sph_mass, 8),
+        "flow_window_s": [round(win[0][0], 6), round(win[-1][0], 6)] if win else None,
+        "n_in_window": win[-1][1] - win[0][1] if win else 0,
+        "n_placed": n_placed,
+        "bed_height_m": round(top, 6),
+        "settled_unbalanced": round(float(unb), 6),
         "n_discharged": n_disc,
-        "discharge_time_s": round(dt_disc, 6),
+        "discharge_time_s": round(trace[-1][0], 6),
+        "jammed": jammed,
+        "drained": stalled and not jammed,
+        "restitution": restitution,
         "sphere_mass_kg": sph_mass,
         "bulk_density_kg_m3": round(bulk, 4),
         "positions": positions,
-        "_floor_pieces": [side_ids, floor_pieces],
     }
 
 

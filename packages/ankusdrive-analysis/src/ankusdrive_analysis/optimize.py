@@ -20,37 +20,63 @@ winning point clears the limit by 2 % while its grid-convergence band is 5 % wid
 not found anything: the answer is inside the noise. Proof is a separate, harsher gate
 than convergence, which is why ``proven`` is reported independently of ``converged``.
 
-The optimizer itself is a pure-Python Nelder-Mead with bound clamping and penalized
-constraints — no scipy, no gradients, no adjoint. That is deliberate on both counts:
+The optimizer itself is a pure-Python Nelder-Mead with bound clamping that ranks feasible
+points before infeasible ones — no scipy, no gradients, no adjoint. That is deliberate on both counts:
 solve counts stay honest and visible (every evaluation is a real measurement, budgeted
 and recorded), and the core imports on a bare interpreter so the fast lane can prove
 the search arithmetic without FreeCAD or a solver. See ``tests/test_optimize.py``.
 """
 from __future__ import annotations
 
-# A constraint violation is scaled by this before being added to the objective, so a
-# feasible-but-mediocre point always beats an infeasible-but-brilliant one. Penalized
-# (rather than hard-rejected) because a search that starts infeasible still needs a
-# gradient pointing back toward the feasible region — a flat "rejected" tells it
-# nothing about which way to go.
-_PENALTY = 1.0e6
+import math
+import random
 
 _SENSES = ("min", "max")
+
+
+def refuse_keys(what: str, d: dict, allowed) -> None:
+    """Refuse a key nothing would read: dropped in silence, it changes the problem."""
+    extra = sorted(set(d) - set(allowed))
+    if extra:
+        raise ValueError(f"{what} has no key {', '.join(map(repr, extra))}; it takes "
+                         f"{', '.join(allowed)}")
+
+
+def validate_limit(what: str, limit) -> None:
+    """Refuse a limit that would judge nothing: ``{"mn": 1.5}`` used to pass every point."""
+    if not isinstance(limit, dict) or not limit:
+        raise ValueError(f"{what} must be a dict with 'min' and/or 'max'")
+    refuse_keys(what, limit, ("min", "max"))
+    if not all(_is_number(v) for v in limit.values()):
+        raise ValueError(f"{what} must be numbers, got {limit}")
+
+
+def check_constraint(con: dict) -> None:
+    """Refuse constraint keys the search does not read (a misspelled ``band_pct`` turned
+    an unproven result into a proven one)."""
+    what = f"constraint {con['name']!r}"
+    refuse_keys(what, con, ("name", "tool", "metric", "conditions", "args", "limit", "band_pct",
+                            "screen", "trust", "fidelity_floor"))
+    validate_limit(f"{what}: limit", con["limit"])
+    check_screen(what, con)
+
+
+def check_screen(what: str, block: dict) -> None:
+    refuse_keys(f"the 'screen' of {what}", block.get("screen") or {},
+                ("tool", "metric", "conditions", "args", "band_pct"))
 
 
 def validate_design_vars(variables) -> list:
     """Normalize the search variables, raising ValueError on anything malformed.
 
-    Unlike a study's variables these must be CONTINUOUS and BOUNDED::
+    ``{"name", "min", "max"[, "start"]}`` is continuous and bounded: an unbounded parameter
+    lets a minimizer walk to an absurd value that satisfies the arithmetic. Add
+    ``"type": "integer"`` or a ``"step"`` for a ladder of values from ``min``, or give
+    ``{"name", "values": [...]}`` for these and only these (stock sizes, materials).
+    ``start`` defaults to the middle and is clamped into the box.
 
-        {"name": "diameter_mm", "min": 5.0, "max": 25.0, "start": 10.0}
-
-    A search needs somewhere to go and somewhere to stop; a bare level list gives it
-    neither, and an unbounded parameter lets a minimizer walk to a physically absurd
-    value that happens to satisfy the arithmetic. ``start`` is optional (default: the
-    midpoint), and is clamped into the box.
-
-    Returns the normalized list of ``{name, min, max, start}``."""
+    Returns ``{name, min, max, start}`` in SEARCH coordinates; a discrete variable also has
+    ``levels`` (its values), and its search coordinate is the index into them."""
     if not variables:
         raise ValueError("an optimization needs at least one variable to vary")
     if isinstance(variables, dict):
@@ -65,27 +91,102 @@ def validate_design_vars(variables) -> list:
         if name in seen:
             raise ValueError(f"variable {name!r} is declared twice")
         seen.add(name)
-        lo, hi = var.get("min"), var.get("max")
-        if lo is None or hi is None:
-            raise ValueError(
-                f"variable {name!r} needs both 'min' and 'max'. An optimizer must be "
-                "bounded: without a box it can walk to a value that satisfies the "
-                "arithmetic and means nothing physically")
-        for key, v in (("min", lo), ("max", hi)):
-            if isinstance(v, bool) or not isinstance(v, (int, float)):
-                raise ValueError(f"variable {name!r}: {key} must be a number")
-        lo, hi = float(lo), float(hi)
-        if hi <= lo:
-            raise ValueError(f"variable {name!r}: max must exceed min "
-                             f"(got min={lo:g}, max={hi:g})")
+        refuse_keys(f"variable {name!r}", var,
+                    ("name", "min", "max", "start", "type", "step", "values"))
+        levels = var.get("values")
+        if levels is not None:
+            if not isinstance(levels, (list, tuple)) or not levels or any(
+                    k in var for k in ("min", "max", "step", "type")):
+                raise ValueError(f"variable {name!r}: 'values' must be a non-empty list, and "
+                                 "replaces min/max/step/type")
+            levels = list(levels)
+            if all(_is_number(v) for v in levels):
+                levels.sort()
+        else:
+            kind = var.get("type", "continuous")
+            if kind not in ("continuous", "integer"):
+                raise ValueError(f"variable {name!r}: type must be 'continuous' or 'integer'; "
+                                 "for a choice give 'values'")
+            lo, hi, step = var.get("min"), var.get("max"), var.get("step")
+            if lo is None or hi is None:
+                raise ValueError(
+                    f"variable {name!r} needs both 'min' and 'max' (or a list of 'values'). An "
+                    "optimizer must be bounded: without a box it can walk to a value that "
+                    "satisfies the arithmetic and means nothing physically")
+            for key, v in (("min", lo), ("max", hi), ("step", 1 if step is None else step)):
+                if not _is_number(v):
+                    raise ValueError(f"variable {name!r}: {key} must be a number")
+            if kind == "integer":
+                lo, hi, step = math.ceil(lo), math.floor(hi), step or 1
+                if step != int(step):
+                    raise ValueError(f"variable {name!r}: an integer needs an integer step")
+                step = int(step)
+            if hi <= lo:
+                raise ValueError(f"variable {name!r}: max must exceed min "
+                                 f"(got min={lo:g}, max={hi:g})")
+            if step is not None:
+                if not 0 < step <= hi - lo or (hi - lo) / step > 1e5:
+                    raise ValueError(f"variable {name!r}: step {step:g} does not fit "
+                                     f"{lo:g}..{hi:g}")
+                levels = [lo + step * i for i in range(int((hi - lo) / step + 1e-9) + 1)]
         start = var.get("start")
+        if levels is None:
+            lo, hi = float(lo), float(hi)
+            if start is None:
+                start = (lo + hi) / 2.0
+            elif not _is_number(start):
+                raise ValueError(f"variable {name!r}: 'start' must be a number")
+            out.append({"name": name, "min": lo, "max": hi,
+                        "start": min(max(float(start), lo), hi)})
+            continue
         if start is None:
-            start = (lo + hi) / 2.0
-        elif isinstance(start, bool) or not isinstance(start, (int, float)):
-            raise ValueError(f"variable {name!r}: 'start' must be a number")
-        out.append({"name": name, "min": lo, "max": hi,
-                    "start": min(max(float(start), lo), hi)})
+            at = (len(levels) - 1) // 2
+        elif start in levels:
+            at = levels.index(start)
+        elif _is_number(start) and all(_is_number(v) for v in levels):
+            at = min(range(len(levels)), key=lambda i: abs(levels[i] - start))
+        else:
+            raise ValueError(f"variable {name!r}: start {start!r} is not one of its values")
+        out.append({"name": name, "min": 0.0, "max": float(len(levels) - 1),
+                    "start": float(at), "levels": levels})
     return out
+
+
+def _is_number(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def decode(variables, x) -> dict:
+    """The parameters at search coordinates ``x``: discrete ones snap to the nearest level."""
+    return {v["name"]: v["levels"][int(c + 0.5)] if "levels" in v else c
+            for v, c in zip(variables, x)}
+
+
+def every_combination(variables, limit: int):
+    """All points of an all-discrete space, or None when it is continuous or has more than
+    ``limit`` points. Measuring them all beats any search."""
+    n = 1
+    for v in variables:
+        n *= len(v.get("levels") or [])
+    if not 0 < n <= limit:
+        return None
+    points = [[]]
+    for v in variables:
+        points = [p + [float(i)] for p in points for i in range(len(v["levels"]))]
+    return points
+
+
+def seed_points(lower, upper, n: int, seed: int = 0) -> list:
+    """``n`` points spread over the box: its two extreme corners, where designs often end up,
+    and one per stratum on every axis."""
+    n = max(n - 2, 0)
+    rng = random.Random(seed)
+    cols = []
+    for lo, hi in zip(lower, upper):
+        strata = list(range(n))
+        rng.shuffle(strata)
+        cols.append([lo + (hi - lo) * (s + 0.5) / n for s in strata])
+    return [list(lower), list(upper)] + [list(p) for p in zip(*cols)]
 
 
 def validate_objective(objective) -> dict:
@@ -115,9 +216,12 @@ def validate_objective(objective) -> dict:
     sense = objective.get("sense", "min")
     if sense not in _SENSES:
         raise ValueError(f"objective sense must be one of {_SENSES}, got {sense!r}")
+    refuse_keys("the objective", objective, ("name", "tool", "metric", "sense", "conditions",
+                                             "args", "screen", "band_pct"))
     screen = objective.get("screen")
     if screen is not None and (not isinstance(screen, dict) or not screen.get("tool")):
         raise ValueError("the objective's 'screen' block needs at least a 'tool'")
+    check_screen("the objective", objective)
     out = dict(objective)
     out["sense"] = sense
     out.setdefault("name", objective.get("metric"))
@@ -135,6 +239,7 @@ def validate_budget(budget) -> dict:
     against ``max_evals`` (a revisited point cost nothing, and charging for it would make
     the optimizer's own bookkeeping the reason it stopped)."""
     budget = dict(budget or {})
+    refuse_keys("budget", budget, ("max_evals", "max_wall_s"))
     max_evals = int(budget.get("max_evals", 40))
     if max_evals < 2:
         raise ValueError("'max_evals' must be at least 2 — a search needs to compare "
@@ -147,27 +252,24 @@ def validate_budget(budget) -> dict:
     return {"max_evals": max_evals, "max_wall_s": wall}
 
 
-def score(objective_value, sense: str, violations) -> float:
-    """Collapse one measurement plus its constraint violations into the single number
-    the simplex walks on.
+def score(objective_value, sense: str, violations) -> tuple:
+    """What the simplex compares: (total violation, objective to minimize), in that order.
 
-    Maximization is minimization of the negative; a violation is added as a *relative*
-    excess times :data:`_PENALTY`, so constraints on quantities of wildly different
-    magnitude (a 0.3 drag coefficient and a 50 Pa pressure drop) still trade off
-    sensibly against each other."""
+    So a feasible point beats every infeasible one, two infeasible points compare on how far
+    they miss, and two feasible ones on the objective. Adding a fixed penalty to the
+    objective instead let a strength in newtons outweigh a limit it broke fourfold."""
     val = float(objective_value)
-    if sense == "max":
-        val = -val
-    return val + _PENALTY * sum(max(0.0, float(v)) for v in violations)
+    return (float(sum(max(0.0, float(v)) for v in violations)),
+            -val if sense == "max" else val)
 
 
 def relative_violation(measured, limit: dict) -> float:
     """How badly one measurement misses one ``{max, min}`` limit, as a fraction of the
-    limit (0.0 when satisfied).
+    limit (0.0 when satisfied; infinite when it was not measured, which is no pass).
 
-    Relative rather than absolute so the penalty is scale-free — see :func:`score`."""
+    Relative rather than absolute so limits of different size compare — see :func:`score`."""
     if measured is None:
-        return 0.0
+        return math.inf
     m = float(measured)
     worst = 0.0
     hi = limit.get("max")
@@ -189,7 +291,7 @@ def _centroid(pts):
 
 
 def nelder_mead(f, x0, lower, upper, max_evals: int = 40,
-                xtol: float = 1e-4, ftol: float = 1e-6, spent=None) -> dict:
+                xtol: float = 1e-4, ftol: float = 1e-6, spent=None, steps=None) -> dict:
     """Bounded Nelder-Mead simplex search over ``f(x) -> float``, pure Python.
 
     Derivative-free by necessity: there is no adjoint through a CFD solve, and a finite
@@ -201,7 +303,7 @@ def nelder_mead(f, x0, lower, upper, max_evals: int = 40,
     the search ride a bound — and riding a bound is the normal outcome of a real design
     problem, where the optimum sits against the envelope, not in the interior.
 
-    ``f`` may return None for a point that could not be measured; that point is treated
+    ``f`` returns a number or a :func:`score` pair. It may return None for a point that could not be measured; that point is treated
     as infinitely bad rather than aborting the search (one failed solve should not
     discard the whole run). Stops on ``max_evals``, on the simplex collapsing below
     ``xtol`` in every dimension, or on its spread in f falling under ``ftol``.
@@ -210,7 +312,7 @@ def nelder_mead(f, x0, lower, upper, max_evals: int = 40,
     A simplex revisits points constantly — shrink steps and repeated reflections land on
     coordinates already measured — and a caller that serves those from cache paid
     nothing for them, so charging them against ``max_evals`` would let bookkeeping, not
-    physics, end the search. When ``spent`` is given the internal call counter stays on
+    physics, end the search. ``steps`` sets the first simplex (default 0.1 of each range). When ``spent`` is given the internal call counter stays on
     only as a runaway backstop.
 
     Returns {x, fx, n_evals, iterations, converged, reason, simplex}."""
@@ -230,7 +332,9 @@ def nelder_mead(f, x0, lower, upper, max_evals: int = 40,
     def _f(x):
         calls["n"] += 1
         v = f(x)
-        return float("inf") if v is None else float(v)
+        if v is None:
+            return (math.inf, math.inf)
+        return v if isinstance(v, tuple) else (0.0, float(v))
 
     # initial simplex: the start point plus one step per axis, sized to the box so the
     # first moves are meaningful whatever the parameter's units happen to be
@@ -238,9 +342,9 @@ def nelder_mead(f, x0, lower, upper, max_evals: int = 40,
     for i in range(n):
         pt = list(x0)
         span = upper[i] - lower[i]
-        step = 0.1 * span if span > 0 else 0.1
+        step = steps[i] if steps else 0.1 * span if span > 0 else 0.1
         pt[i] = pt[i] + step
-        if pt[i] > upper[i]:                       # step inward when already at the top
+        if not lower[i] <= pt[i] <= upper[i]:                       # step inward when already at the top
             pt[i] = x0[i] - step
         simplex.append(_clamp(pt, lower, upper))
 
@@ -260,9 +364,9 @@ def nelder_mead(f, x0, lower, upper, max_evals: int = 40,
         if all(w <= xtol * s for w, s in zip(widths, spans)):
             reason, converged = "xtol", True
             break
-        finite = [v for v in fvals if v != float("inf")]
-        if len(finite) > 1 and (max(finite) - min(finite)) <= ftol * (
-                abs(min(finite)) + ftol):
+        viol, vals = zip(*fvals)
+        if math.isfinite(viol[-1]) and viol[-1] - viol[0] <= ftol and (
+                max(vals) - min(vals) <= ftol * (abs(vals[0]) + ftol)):
             reason, converged = "ftol", True
             break
 
@@ -303,7 +407,7 @@ def nelder_mead(f, x0, lower, upper, max_evals: int = 40,
     order = sorted(range(len(simplex)), key=lambda i: fvals[i])
     simplex = [simplex[i] for i in order]
     fvals = [fvals[i] for i in order]
-    return {"x": simplex[0], "fx": fvals[0], "n_evals": calls["n"],
+    return {"x": simplex[0], "fx": fvals[0][1], "n_evals": calls["n"],
             "iterations": iterations, "converged": converged, "reason": reason,
             "simplex": simplex}
 

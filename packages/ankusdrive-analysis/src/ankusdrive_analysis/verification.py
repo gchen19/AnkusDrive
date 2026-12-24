@@ -60,7 +60,7 @@ def _observed_order(f1: float, f2: float, f3: float, r21: float, r32: float) -> 
     for _ in range(60):
         try:
             q = math.log((r21 ** p - s) / (r32 ** p - s))
-        except (ValueError, ZeroDivisionError):
+        except (ValueError, ZeroDivisionError, OverflowError):
             break
         p_new = abs(math.log(abs(ratio)) + q) / math.log(r21)
         if abs(p_new - p) < 1e-10:
@@ -99,7 +99,8 @@ def grid_convergence(
     Richardson estimate at h→0.
 
     Things that make the number untrustworthy are reported, never smoothed over:
-    ``monotonic`` False means the solutions oscillate (the extrapolation is not
+    ``diverging`` True means the differences grow with refinement (a stress singularity): there
+    is no limit and ``extrapolated_value`` is None. ``monotonic`` False means the solutions oscillate (the extrapolation is not
     meaningful — the usual cause is an unconverged solve, not a mesh effect);
     ``asymptotic_ratio`` far from 1 means the meshes are not yet in the asymptotic range
     where the theory applies; ``order_clamped`` True means the fitted order was outside
@@ -145,6 +146,7 @@ def grid_convergence(
                 "recommends — the solutions are too close for the fit to separate "
                 "discretization error from noise")
 
+    diverging = False
     if len(vals) == 3:
         fit = _observed_order(vals[0], vals[1], vals[2], ratios[0], ratios[1])
         observed = fit["order"]
@@ -155,6 +157,21 @@ def grid_convergence(
                 "extrapolation assumes monotone convergence, so the band below is not "
                 "meaningful — check that every level actually converged before "
                 "blaming the mesh")
+        # Differences that grow as the mesh is refined (a fitted order <= 0): no limit exists.
+        # The formula's absolute value turned that into a positive order.
+        e21, e32 = abs(fit["eps21"]), abs(fit["eps32"])
+        diverging = bool(e21 and e32 and e21 * math.log(ratios[1]) >= e32 * math.log(ratios[0]))
+        if diverging:
+            # f ~ h^-q converges in 1/h: fit the same three points from the other end
+            fit = _observed_order(vals[2], vals[1], vals[0], ratios[1], ratios[0])
+            fitted = fit["converged_fit"] or fit["order"] == 0
+            observed = 0.0 - fit["order"] if fitted else None
+            warnings.append(
+                "DIVERGING: the change between meshes grows as they are refined, so there is no "
+                "mesh-independent value here. For a peak stress this is a singularity (a sharp "
+                "re-entrant corner, a point load or support, an edge between bonded parts): "
+                "model the fillet or read the stress away from it. A finer mesh will not help, "
+                "and gci_pct is not an error bound")
         fs = _FS_THREE_MESH
         converged_fit = fit["converged_fit"]
     else:
@@ -169,7 +186,9 @@ def grid_convergence(
 
     order_used = observed if observed is not None else float(assumed_order)
     order_clamped = False
-    if order_used is None or not math.isfinite(order_used):
+    if diverging:
+        order_used, order_clamped = _ORDER_MIN, True
+    elif order_used is None or not math.isfinite(order_used):
         order_used, order_clamped = float(assumed_order), True
     elif not _ORDER_MIN <= order_used <= _ORDER_MAX:
         warnings.append(
@@ -196,7 +215,7 @@ def grid_convergence(
         gci32 = fs * e_a32 / (r32 ** order_used - 1.0)
         if gci21 > 0:
             asym = gci32 / (r21 ** order_used * gci21)
-            if not 0.85 < asym < 1.15:
+            if not 0.85 < asym < 1.15 and not diverging:
                 warnings.append(
                     f"asymptotic ratio {asym:.3g} is far from 1 — the mesh sequence has "
                     "not reached the range where the extrapolation theory holds; treat "
@@ -210,7 +229,8 @@ def grid_convergence(
         "observed_order": (round(observed, 6) if observed is not None else None),
         "order_used": round(order_used, 6),
         "order_clamped": order_clamped,
-        "extrapolated_value": extrapolated,
+        "extrapolated_value": None if diverging else extrapolated,
+        "diverging": diverging,
         "gci_pct": gci21 * 100.0,
         "gci_coarse_pct": (gci32 * 100.0 if gci32 is not None else None),
         "band_pct": gci21 * 100.0,
