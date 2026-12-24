@@ -426,6 +426,53 @@ def bolt_without_nut(m):
         {"kind": "fixed", "refs": [j.face(plate, r=20)]}])
 
 
+def sprung_column(m):
+    j = Joint(m)
+    face = lambda n: [{"handle": col, "face": f"Face{n}"}]  # noqa: E731
+    col = j.c("add_primitive", kind="box", w=10, d=20, h=400)["handle"]
+    r = j.solve(col, [("fixed", face(5), {}), ("displacement", face(3), {"y": 0}),
+                      ("spring", face(6), {"stiffness": 25, "direction": [1, 0, 0]}),
+                      ("force", face(6), {"force": 1000, "direction": [0, 0, -1]})],
+                study="buckling", n_modes=1, char_length=[10])
+    return {"load_multiplier": r["buckling_factors"][0]}
+
+
+def load_beside_a_pad(m):
+    j = Joint(m)
+    plate = j.c("add_primitive", kind="box", w=60, d=60, h=10)["handle"]
+    pad = j.c("add_primitive", kind="box", w=30, d=30, h=20, placement=[15, 15, 10])["handle"]
+    r = j.solve([plate, pad], [("tie", [j.face(plate, 10), j.face(pad, 10)], {}), ("fixed", [j.face(plate, 0)], {}),
+                               ("force", [j.face(plate, 10)], {"force": 1000, "direction": [0, 0, -1]})], char_length=[6])
+    return {"support_n": r["reaction_force_n"][2]}
+
+
+def slipping_block(m):
+    """200 N of friction against 500 N, and a wall 1 mm ahead that the model has no contact for."""
+    j = Joint(m)
+    box = lambda w, h, at: j.c("add_primitive", kind="box", w=w, d=20, h=h, placement=at)["handle"]  # noqa: E731
+    base = j.c("boolean_op", op="fuse", base=box(60, 10, [0, 0, 0]), tool=box(5, 10, [41, 0, 10]))["handle"]
+    block = box(20, 10, [20, 0, 10])
+    return m.call("fem_solve", bodies=[base, block], materials=STEEL, char_length=[6], conditions=[
+        {"kind": "fixed", "refs": [j.face(base, 0)]},
+        {"kind": "force", "refs": [j.face(block, 20)], "force": 1000, "direction": [0, 0, -1]},
+        {"kind": "force", "refs": [{"handle": block, "face": "Face1"}], "force": 500, "direction": [1, 0, 0]},
+        {"kind": "spring", "refs": [{"handle": block, "face": "Face1"}], "stiffness": 50, "direction": [1, 0, 0]}],
+        contacts=[{"a": j.face(block, 10), "b": j.face(base, 10), "friction": 0.2}])
+
+
+def joint_without_contact(m):
+    j = Joint(m)
+    top, low, bolt = j.ring(20, 5.5, 15, -15), j.ring(20, 5.5, 15, -30), j.rod(5, 48, -38)
+    for part in (j.rod(8, 10, 0), j.rod(8, 8, -38)):
+        bolt = j.c("boolean_op", op="fuse", base=bolt, tool=part)["handle"]
+    r = m.call("fem_solve", bodies=[top, low, bolt], materials=STEEL, char_length=[8], conditions=[
+        {"kind": "bolt_preload", "refs": [j.face(bolt, r=5)], "force": 20000},
+        {"kind": "fixed", "refs": [j.face(low, r=20)]},
+        {"kind": "force", "refs": [j.face(top, r=20)], "force": 40000, "direction": [0, 0, 1]}])
+    got = ok(r)
+    return {"says_it_cannot_open": float("cannot open" in str(got.get("warnings")))}
+
+
 def case(id, problem, run, want, reference, needs=("calculix",)):
     return {"id": id, "family": "structural", "problem": problem, "needs": list(needs), "run": run,
             "want": want, "reference": reference}
@@ -511,4 +558,13 @@ CASES = [
          glued_cantilever, {"tip_mm": [1.920, "1.5%"]}, "P L^3 / (3 E I) + 1.2 P L / (G A)"),
     case("STR-34-bolt-without-nut", "Preload of a bolt whose thread end is joined to nothing", bolt_without_nut,
          "refuse", "Nothing there can take the 20 kN"),
+    case("STR-35-sprung-column", "Buckling load of a 10x20x400 steel column, fixed below, with a 25 N/mm side spring on top",
+         sprung_column, {"load_multiplier": [13.272, "1%"]}, "Beam-column: tan u = u - u^3 E I / (k L^3), P = E I u^2 / L^2"),
+    case("STR-36-load-beside-a-pad", "1 kN on the top face of a plate that has a glued-on pad: what reaches the support?",
+         load_beside_a_pad, {"support_n": [1000, "0.1%"]}, "Statics"),
+    case("STR-37-slides-into-a-wall", "Stress in a block that is pushed past its friction, 1 mm from a wall without contact",
+         slipping_block, "refuse", "It slides 6 mm in the model, through the wall"),
+    case("STR-38-bolted-joint-without-contact", "Plates on a bolt at 20 kN pulled apart with 40 kN, and no contact given: "
+         "does the answer say that it cannot open?", joint_without_contact, {"says_it_cannot_open": [1, 0]},
+         "The real bolt carries all 40 kN; the bonded model says far less"),
 ]

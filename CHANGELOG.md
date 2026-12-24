@@ -58,7 +58,8 @@ refusals changed; read the "Changed" list before upgrading.
   force follows the load as in a real joint), `bearing` (a pin's push on a hole), `spring`
   (elastic support) and `tie` (joins parts that contact keeps apart). Results give each
   bolt's force before and after the load and the force across each contact. `fem_solve`
-  takes `contacts`, so a bolted joint is one call.
+  takes `contacts`, so a bolted joint is one call. A run in which a contact slips, or parts
+  end up inside each other, says so or is refused.
 - Topology optimisation of a real part (`body`, `fixed_faces`, loads in newtons, load
   cases). Integer, step and list variables in `optimize_submit`.
 - `dfm_check` screens a part for FDM, SLA and SLS: overhangs, bridges, supports, sealed

@@ -156,6 +156,40 @@ def test_a_part_nothing_holds_is_found():
     _raises("", ccx_joint.edit, text, ccx_deck.read(text), [{"kind": "glue"}], {}, True)
 
 
+def test_what_holds_or_turns_a_tied_face_holds_the_other_one_too():
+    low, top = Bar((2, 2, 1)), Bar((3, 3, 1), size=10 / 3, at=(0, 0, 5), first=1000, element=1000)
+    tie = {"kind": "tie", "name": "Tie", "slave": low.faces(2, 5.0), "master": top.faces(2, 5.0), "reach": 0.1}
+    text = _deck(low, top, sets={"Fixed": low.on(2, 5.0)})
+    out, info = ccx_joint.edit(text, ccx_deck.read(text), [tie], {"Fixed": [0, 1, 2]}, True)
+    assert ccx_deck.read(out)["nsets"]["FIXED"] == {*low.on(2, 5.0), *top.on(2, 5.0)}
+    assert "*EQUATION" not in out and "adrift" not in info
+    # held along x only: the tie still carries y and z
+    out, _ = ccx_joint.edit(text, ccx_deck.read(text), [tie], {"Fixed": [0]}, True)
+    assert out.count("*EQUATION") == 2 * len(low.on(2, 5.0))
+    # one edge of the face held: the other part's nodes on that edge, and no others
+    text = _deck(low, top, sets={"Fixed": low.on(0, 0.0)})
+    out, _ = ccx_joint.edit(text, ccx_deck.read(text), [tie], {"Fixed": [0, 1, 2]}, True)
+    edge = set(top.on(2, 5.0)) & set(top.on(0, 0.0))
+    assert len(edge) == 7 and ccx_deck.read(out)["nsets"]["FIXED"] == {*low.on(0, 0.0), *edge}
+    # a remote load's rigid face takes the other one with it
+    text = _deck(low, top, sets={"Fixed": low.on(2, 0.0), "Remote": low.on(2, 5.0), "Remote_RefNode": [1]})
+    out, _ = ccx_joint.edit(text, ccx_deck.read(text), [tie], {"Fixed": [0, 1, 2]}, True)
+    assert set(top.on(2, 5.0)) < ccx_deck.read(out)["nsets"]["REMOTE"] and "*EQUATION" not in out
+
+
+def test_parts_that_pass_through_each_other_are_found():
+    a, b = Bar((1, 1, 1)), Bar((1, 1, 1), at=(6, 0.7, 0.7), first=1000, element=1000)
+    text = _deck(a, b, sets={"Fixed": a.on(2, 0.0)})
+    _out, info = ccx_joint.edit(text, ccx_deck.read(text), [], {}, True)
+
+    def after(x):
+        return ccx_joint.passed_through(info, {n: (x, 0.0, 0.0) for n in a.nodes})
+    assert after(0.9) is None and after(-50.0) is None
+    met = after(1.5)
+    assert abs(met["gap"] - 1) < 1e-9 and abs(met["depth"] - 0.5) < 1e-9, met
+    assert after(40.0)["depth"] > 0.6, "it came out on the far side"
+
+
 def test_supports_and_loads_stay_on_their_own_part():
     text = ("*NSET,NSET=Fixed\n1,\n2,\n5,\n*STEP\n*CLOAD\n** node loads on shape: Box001:Face5\n2,3,1\n5,3,1\n"
             "*DLOAD\n** Pressure.Box001:Face5\n1,P1,2\n2,P1,2\n*END STEP\n")
@@ -381,6 +415,139 @@ def test_a_pin_pushes_a_hole_with_a_cosine():
         half = s.cut(ring, s.box(30, 60, 5, (0, -30, 0)))
         _raises("cover only a part", s.solve, half, [K("bearing", s.face(half, r=10), force=1, direction=[1, 0, 0])], 4)
         _raises("is a hole", s.solve, ring, [K("bolt_preload", hole, force=1)], 4)
+
+
+def test_a_force_on_a_face_that_touches_another_part_is_whole():
+    """Half of it went with the other part's nodes, and the buckling load read 25% high."""
+    if not _live():
+        return
+    with Worker() as w:
+        s = Study(w)
+        a, b = s.box(20, 20, 20), s.box(20, 20, 20, (0, 0, 20))
+        hold, down = [K("fixed", F(a, 5))], {"direction": [0, 0, -1]}
+        for f in (F(a, 6), F(b, 5)):
+            r = s.solve([a, b], [*hold, K("tie", F(a, 6), F(b, 5)), K("force", f, force=1000, **down)], 8)["result"]
+            _near(r["reactions_n"][next(iter(r["reactions_n"]))][2], 1000, 1e-3)
+        r = s.solve([a, b], [*hold, K("force", F(b, 5), force=1000, **down), K("force", F(b, 6), force=500, **down)], 8,
+                    contacts=[{"a": F(a, 6), "b": F(b, 5), "friction": 0.2}])["result"]
+        _near(r["reaction_force_n"][2], 1500, 1e-3)
+        s = Study(w)
+        low, top = s.box(20, 20, 100), s.box(10, 10, 50, (5, 5, 100))
+        load = [K("fixed", F(low, 5)), K("force", F(low, 6), force=1000, **down)]
+        tied, whole = (s.solve([low, top], load + tie, 8, study="buckling", n_modes=1)["result"]
+                       for tie in ([K("tie", F(low, 6), F(top, 5))], []))
+        _near(tied["buckling_factors"][0], whole["buckling_factors"][0], 5e-3)
+        _near(tied["applied_force_n"][2], -1000, 1e-6)
+
+
+def test_a_sprung_column_buckles_where_it_should():
+    """ccx counts a spring twice in *BUCKLE. Fixed base, spring at the top: tan u = u - u^3 E I / (k L^3)."""
+    if not _live():
+        return
+    with Worker() as w:
+        s = Study(w)
+        col = s.box(10, 20, 400)
+        for k, want in ((5, 7010.4), (25, 13272.3)):
+            r = s.solve(col, [K("fixed", F(col, 5)), K("displacement", F(col, 3), y=0),
+                              K("spring", F(col, 6), stiffness=k, direction=[1, 0, 0]),
+                              K("force", F(col, 6), force=1, direction=[0, 0, -1])], 10, study="buckling", n_modes=1)
+            _near(r["result"]["buckling_factors"][0], want, 6e-3)
+
+
+def test_a_sliding_part_stops_at_what_it_would_hit():
+    """A block with 200 N of friction is pushed with 500 N towards a wall 1 mm away; a spring takes the rest."""
+    if not _live():
+        return
+    with Worker() as w:
+        s = Study(w)
+        base = s.cut(s.box(60, 20, 10), s.box(5, 20, 10, (41, 0, 10)), "fuse")
+        block = s.box(20, 20, 10, (20, 0, 10))
+
+        def push(stiffness):
+            top, floor = s.face(block, 20), s.face(base, 10)
+            return s.solve([base, block], [
+                K("fixed", s.face(base, 0)), K("force", top, force=1000, direction=[0, 0, -1]),
+                K("force", F(block, 1), force=500, direction=[1, 0, 0]),
+                K("spring", F(block, 1), stiffness=stiffness, direction=[1, 0, 0])], 6,
+                contacts=[{"a": s.face(block, 10), "b": floor, "friction": 0.2}])["warnings"]
+        said = str(push(600))                                  # 0.5 mm
+        assert "Contact_1 slips: 200 N" in said and "press on each other" not in said, said
+        assert "went 0.2" in str(push(250)), "1.2 mm, 0.2 into the wall"
+        _raises("press on each other", push, 100)              # 3 mm
+        _raises("zero or more", s.solve, [base, block], [], 6,
+                contacts=[{"a": s.face(block, 10), "b": s.face(base, 10), "friction": -1}])
+
+
+def test_a_support_or_a_remote_load_shares_a_face_with_a_tie():
+    if not _live():
+        return
+    with Worker() as w:
+        s = Study(w)
+        a, b = s.box(20, 20, 20), s.box(20, 20, 20, (0, 0, 20.5))
+        r = s.solve([a, b], [K("tie", F(a, 6), F(b, 5)), K("fixed", F(a, 6)),
+                             K("force", F(b, 6), force=100, direction=[0, 0, -1])], 8)
+        _near(r["result"]["reactions_n"]["Fixed"][2], 100, 1e-3)
+        assert "0.5 mm apart" in str(r["warnings"]), r["warnings"]
+        s = Study(w)
+        sleeve, core = s.cut(s.rod(20, 30), s.rod(10, 30)), s.rod(10, 30)
+        load = [K("fixed", s.face(sleeve, r=20)), K("remote", s.face(core, 30), moment=[0, 0, 50000], point=[0, 0, 30])]
+        tied, whole = (s.solve([sleeve, core], load + tie, 6)["result"]["max_displacement_mm"]
+                       for tie in ([K("tie", s.face(sleeve, r=10), s.face(core, r=10))], []))
+        _near(tied, whole, 0.02)
+
+
+def test_what_a_spring_leaves_free_and_a_keyway_beside_the_load():
+    if not _live():
+        return
+    with Worker() as w:
+        s = Study(w)
+        block = s.box(100, 20, 20)
+        r = s.solve(block, [K("spring", F(block, 5), stiffness=1000)], 10, study="modal", n_modes=3)
+        assert r["result"]["rigid_body_modes"] == 3 and "buckling" not in str(r["warnings"]), r
+        _near(r["result"]["frequencies_hz"][5], 284.02, 2e-3)
+        part = s.cut(s.cut(s.box(60, 60, 20, (-30, -30, 0)), s.rod(10, 20)), s.box(6, 13, 20, (-3, 0, 0)))
+        for way, ok in (([1, 0, 0], True), ([0, 1, 0], False)):
+            def run(d=way):
+                return s.solve(part, [K("fixed", F(part, 1)), K("bearing", s.face(part, r=10), force=5000,
+                                                                direction=d)], 8)["result"]
+            if ok:
+                assert np.allclose(run()["applied_force_n"], [5000, 0, 0], atol=1e-3)
+            else:
+                _raises("keyway", run)
+
+
+def test_a_bolt_that_says_what_its_model_leaves_out():
+    """No contact: past 16.9 kN the joint would open. And how far the parts move, not the cut shank."""
+    if not _live():
+        return
+    soft = {**STEEL, "PoissonRatio": "0"}
+    with Worker() as w:
+        s = Study(w)
+        ring, bolt = s.cut(s.rod(12, 30), s.rod(6, 30)), s.cut(s.rod(5, 30), s.rod(12, 6, 30), "fuse")
+        bolt = s.cut(bolt, s.rod(12, 6, -6), "fuse")
+        r = s.solve([ring, bolt], [K("bolt_preload", s.face(bolt, r=5), force=10000), K("fixed", s.face(bolt, -6))], 6,
+                    soft)
+        said = str(r["warnings"])
+        assert "cannot open or slip" in said and "leaves" not in said and "shanks: those move" in said, said
+        # the head comes down by what the sleeve is squeezed
+        squeeze = 10000 * 30 / E / (math.pi * (144 - 36))
+        assert squeeze < r["result"]["max_displacement_mm"] < 2.2 * squeeze, r["result"]
+        rod = s.rod(5, 40)
+        a = s.c("fem_new_analysis")["handle"]
+        s.c("fem_set_solver", analysis=a, tunables={
+            "AnalysisType": "thermomech", "ThermoMechSteadyState": False, "TimePeriod": 100,
+            "TimeInitialIncrement": 10, "TimeMaximumIncrement": 50})
+        s.c("fem_set_material", analysis=a, body=rod, material=STEEL)
+        ends = [s.face(rod, 0), s.face(rod, 40)]
+        for k in (K("fixed", *ends), K("temperature", *ends, temperature=20), K("initial_temperature", temperature=70),
+                  K("bolt_preload", s.face(rod, r=5), force=6000)):
+            s.c("fem_add_constraint", analysis=a, **k)
+        s.c("fem_mesh", analysis=a, body=rod, char_length=5)
+        bolt = s.c("fem_run", analysis=a)["bolts"][0]
+        _near(bolt["preload_n"], 6000, 1e-3)
+        # cold again after 100 s: E alpha dT A more, plus what the ends keep from narrowing
+        _near(bolt["force_n"], 6000 + E * 12e-6 * 50 * math.pi * 25, 0.05)
+        assert s.c("fem_thermal_results", analysis=a)["time_s"] == 100
 
 
 def main():

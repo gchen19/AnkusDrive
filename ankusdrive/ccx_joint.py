@@ -143,7 +143,8 @@ class _Mesh:
         self.face = a // n + 1                                 # of the first of the pair
         lone = np.ones(len(tris), bool)
         lone[a] = lone[b] = False
-        self.skin = {frozenset((int(t[i]), int(t[j]))) for t in tris[lone] for i, j in ((0, 1), (1, 2), (0, 2))}
+        self.outside, self.owner = tris[lone], np.flatnonzero(lone) % n       # the surface, and whose
+        self.skin = {frozenset((int(t[i]), int(t[j]))) for t in self.outside for i, j in ((0, 1), (1, 2), (0, 2))}
         self.open = np.ones(len(a), bool)                      # pairs no cut has separated
 
     def pieces(self, without=None):
@@ -168,6 +169,83 @@ class _Mesh:
                         stack.append(j)
             k += 1
         return out
+
+
+def _to_surface(points, tris):
+    """Distance from each point to the nearest of the triangles [n, corner, xyz]."""
+    a, u, v = tris[:, 0], tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0]
+    normal = np.cross(u, v)
+    normal /= np.linalg.norm(normal, axis=1, keepdims=True) + 1e-300
+    uu, uv, vv = (np.einsum("ei,ei->e", p, q) for p, q in ((u, u), (u, v), (v, v)))
+    det = uu * vv - uv * uv + 1e-300
+    out = []
+    for p in points:
+        d = p - a
+        du, dv = np.einsum("ei,ei->e", d, u), np.einsum("ei,ei->e", d, v)
+        r, s = (vv * du - uv * dv) / det, (uu * dv - uv * du) / det
+        inside = (r >= 0) & (s >= 0) & (r + s <= 1)
+        best = np.abs(np.einsum("ei,ei->e", d, normal))[inside].min(initial=np.inf)
+        for i, j in ((0, 1), (1, 2), (0, 2)):
+            along = tris[:, j] - tris[:, i]
+            off = p - tris[:, i]
+            at = np.clip(np.einsum("ei,ei->e", off, along) / np.einsum("ei,ei->e", along, along), 0.0, 1.0)
+            best = min(best, np.linalg.norm(off - at[:, None] * along, axis=1).min())
+        out.append(best)
+    return np.array(out)
+
+
+def passed_through(info, moves):
+    """Where parts that were clear of each other end up inside one another, with no contact to stop
+    them: {depth, gap, at, elements: one of each part}, or None. `moves` is {node: displacement}.
+
+    A part can come out on the far side, so the way there is looked at too."""
+    mesh, body = info["mesh"], info["body"]
+    if len(set(body.tolist())) < 2:
+        return None
+    ids = np.array(sorted(mesh.deck["nodes"]))
+    at = np.array([mesh.deck["nodes"][int(n)] for n in ids])
+    go = np.array([moves.get(int(n), (0.0, 0.0, 0.0)) for n in ids])
+    size = np.linalg.norm(np.ptp(at, axis=0))
+    outside = np.searchsorted(ids, mesh.outside)
+    tets = np.searchsorted(ids, np.array([mesh.deck["elems"][int(e)][:4] for e in mesh.ids]))
+    told = np.isin(ids, list(info["told"]))
+    worst = None
+    for a in set(body.tolist()):
+        mine = np.unique(outside[body[mesh.owner] == a])
+        mine = mine[~told[mine]]
+        for b in set(body.tolist()) - {a}:
+            face, solid = outside[body[mesh.owner] == b], tets[body == b]
+            own = go[np.unique(face)]
+            reach = np.linalg.norm(go[mine] - own.mean(axis=0), axis=1) + np.linalg.norm(
+                own - own.mean(axis=0), axis=1).max()
+            mid = at[face].mean(axis=1)
+            wide = np.linalg.norm(at[face] - mid[:, None], axis=2).max(axis=1)
+            near = np.array([(np.linalg.norm(at[n] - mid, axis=1) - wide).min(initial=np.inf) for n in mine])
+            some = mine[near < reach]
+            if not len(some):
+                continue
+            gap = _to_surface(at[some], at[face])
+            clear = gap > 1e-5 * size
+            some, gap = some[clear], gap[clear]
+            t = 1.0
+            while len(some) and t * reach.max() > gap.min():
+                p, q = (at + t * go)[some], (at + t * go)
+                box = q[solid]
+                keep = ((box.min(axis=1) <= p.max(axis=0)) & (box.max(axis=1) >= p.min(axis=0))).all(axis=1)
+                box = box[keep]
+                if len(box):
+                    turn = np.linalg.pinv((box[:, 1:] - box[:, :1]).transpose(0, 2, 1))
+                    for k in range(len(some)):
+                        r = np.einsum("eij,ej->ei", turn, p[k] - box[:, 0])
+                        within = np.flatnonzero((r.min(axis=1) > 0) & (r.sum(axis=1) < 1))
+                        if not len(within):
+                            continue
+                        depth = float(_to_surface(p[k:k + 1], q[face])[0])
+                        if depth > 1e-5 * size and (worst is None or depth > worst["depth"]):
+                            worst = {"depth": depth, "gap": float(gap[k]), "size": float(size), "at": at[some[k]].tolist(),
+                                     "elements": [int(mesh.ids[body == a][0]), int(mesh.ids[body == b][0])]}
+                t *= 0.5
+    return worst
 
 
 def _joined(piece, links):
@@ -278,41 +356,79 @@ def edit(text, deck, items, held, loads, thermal=False, grounded=True):
     of = {"bolt_preload": [], "bearing": [], "spring": [], "tie": []}
     for item in items:
         of[item["kind"]].append(item)
-    info = {"bolts": [], "springs": [], "ties": [], "warnings": [],
+    info = {"bolts": [], "springs": [], "ties": [], "warnings": [], "friction": {},
             "loose": 0, "contacts": {k[3:].upper(): k[3:] for k in deck["surfaces"] if k.startswith("DEP")}}
+    name = ""
+    for key, par, data in _cards(text):
+        name = par.get("NAME", "") if key == "SURFACE INTERACTION" else name
+        if key == "FRICTION":
+            info["friction"][name[3:]] = float(data[0][0])
     top = max(int(w[0]) for key, _, data in _cards(text) if key == "NODE" for w in data)
     last = max(int(w[0]) for key, _, data in _cards(text) if key == "ELEMENT" for w in data if w[0].isdigit())
     model, in_step, prints = [], [], []
-    fixed = {}                                    # node -> axes held by a support
+    # what drives nodes already: {node set: dofs} of supports, temperatures and rigid bodies
+    rigid = {name: ns for name, ns in deck["nsets"].items() if name + "_REFNODE" in deck["nsets"]}
+    drives = {name: {1, 2, 3} for name in rigid}
     for name, axes in held.items():
-        for n in deck["nsets"].get(name.upper(), ()):
-            fixed.setdefault(n, set()).update(axes)
-    warm = {n for w in _step_rows(text, "BOUNDARY") if len(w) > 1 and w[1] == "11"
-            for n in ([int(w[0])] if w[0].isdigit() else deck["nsets"].get(w[0].upper(), ()))}
+        drives.setdefault(name.upper(), set()).update(i + 1 for i in axes)
+    for w in _step_rows(text, "BOUNDARY"):
+        if len(w) > 1 and w[1] == "11":
+            drives.setdefault(w[0].upper(), set()).add(11)
+    drives = {name: dofs for name, dofs in drives.items() if name in deck["nsets"]}
 
-    depends = {}                                  # tied node -> [(node, weight)]
-
-    def rests_on(n, goal):
-        return n == goal or any(rests_on(m, goal) for m, _ in depends.get(n, ()))
+    pairs_of, done = [], None
     for tie in of["tie"]:
         found, face = tie_nodes(deck, tie["slave"], tie["master"], tie["reach"])
         if any(n in dict(on) for n, on in found.items()):
             raise ValueError(f"{tie['name']}: the two faces share mesh nodes, so they are bonded already. "
                              "Drop this tie, or mesh with fem_mesh(bonded=false)")
-        done = 0
+        pairs_of.append((tie, found, face, tie_nodes(deck, tie["master"], tie["slave"], tie["reach"])[0]
+                         if any(not deck["nsets"][k].isdisjoint(face) for k in drives) else {}))
+    # a node cannot follow a support and a tie: where one drives the slave face, the nodes of the
+    # other face that lie among the driven ones join its set, from tie to tie
+    joined = {}
+    while done != (done := sum(map(len, joined.values()))):
+        for _tie, _found, _face, back in pairs_of:
+            for name in drives:
+                ns = deck["nsets"][name]
+                for m, on in back.items():
+                    if m not in ns and sum(abs(w) for n, w in on if n not in ns) < 1e-3 and not any(
+                            m in deck["nsets"][k] and drives[k] & drives[name] for k in drives):
+                        ns.add(m)
+                        joined.setdefault(name, set()).add(m)
+    for name, ns in joined.items():
+        text = re.sub(rf"(?im)^(\*NSET, *NSET={re.escape(name)})[ \t]*\n",
+                      lambda m, ns=ns: m[0] + "".join(f"{n},\n" for n in sorted(ns)), text, count=1)
+    driven = {}                                   # node -> dofs something drives
+    for name, dofs in drives.items():
+        for n in deck["nsets"][name]:
+            driven.setdefault(n, set()).update(dofs)
+    fixed = set().union(*(deck["nsets"].get(name.upper(), ()) for name in held))
+
+    depends = {}                                  # tied node -> [(node, weight)]
+
+    def rests_on(n, goal):
+        return n == goal or any(rests_on(m, goal) for m, _ in depends.get(n, ()))
+    for tie, found, face, back in pairs_of:
+        done = held_there = 0
         for n, on in found.items():
             if n in depends or any(rests_on(m, n) for m, _ in on):
                 done += 1                          # another tie has it
                 continue
             depends[n] = on
             done += 1
-            free = [float(i not in fixed.get(n, ())) for i in range(3)]
-            info["ties"].append((n, on, np.array(free)))
-            dofs = [i + 1 for i in range(3) if free[i]] + [11] * (thermal and n not in warm)
+            free = {1, 2, 3} - driven.get(n, set())
+            held_there += not free
+            info["ties"].append((n, on, np.array([float(i in free) for i in (1, 2, 3)])))
+            dofs = sorted(free) + [11] * (thermal and 11 not in driven.get(n, ()))
             model += [_equation([(n, d, 1.0)] + [(m, d, -w) for m, w in on]) for d in dofs]
         if done < 3:
             raise ValueError(f"{tie['name']}: the two faces do not touch where the mesh has nodes: "
                              f"{done} of the {len(face)} on the smaller one lie on the other")
+        if done - held_there + sum({1, 2, 3} <= driven.get(m, set()) for m in back) < 3:
+            raise ValueError(f"{tie['name']}: a support or remote load holds the smaller face, and too few mesh "
+                             "nodes of the other face lie on it to follow. Put that support on the other face "
+                             "too, or refine the mesh there")
         if done < 0.4 * len(face):
             info["warnings"].append(f"{tie['name']}: only {done} of the {len(face)} mesh nodes on the smaller "
                                     "face lie on the other one; the rest is not joined")
@@ -349,10 +465,11 @@ def edit(text, deck, items, held, loads, thermal=False, grounded=True):
                                             for i in range(3) if abs(f[i]) > 1e-12))
 
     mesh = _Mesh(deck)
+    body = mesh.pieces()
     sprung = {n for s in info["springs"] for n, _ in s["at"].values()}
     faces = {k: {n for row in _face_nodes(deck, v) for n in row} for k, v in deck["surfaces"].items()}
     pairs = [(k, "IND" + k[3:]) for k in faces if k.startswith("DEP") and "IND" + k[3:] in faces]
-    at_rest = sprung | set(fixed)
+    at_rest = sprung | fixed
     where = {}
     for i, e in enumerate(mesh.ids):
         for n in deck["elems"][int(e)]:
@@ -367,8 +484,10 @@ def edit(text, deck, items, held, loads, thermal=False, grounded=True):
 
     def links_of(piece):
         return ([sorted(of_pieces(piece, faces[a] | faces[b])) for a, b in pairs] + ties_of(piece)
-                + [["ground", *of_pieces(piece, at_rest)]] + [sorted(of_pieces(piece, ns)) for ns in rigid])
-    rigid = [ns for name, ns in deck["nsets"].items() if name + "_REFNODE" in deck["nsets"]]
+                + [["ground", *of_pieces(piece, at_rest)]] + [sorted(of_pieces(piece, ns)) for ns in rigid.values()])
+    # `told`: the nodes a contact or a tie speaks for
+    info.update(mesh=mesh, body=body, told=set().union(*faces.values(), *(
+        row for tie in of["tie"] for side in ("slave", "master") for row in _face_nodes(deck, tie[side]))))
     taken = at_rest | set(depends) | {m for on in depends.values() for m, _ in on}
     taken |= set().union(*faces.values(), *(ns for k, ns in deck["nsets"].items() if k != "NALL"))
 
@@ -403,9 +522,9 @@ def edit(text, deck, items, held, loads, thermal=False, grounded=True):
             if group[int(p)] != group["ground"]:
                 info["adrift"] = [int(e) for e in mesh.ids[piece == p]]
                 break
-        info["loose"] = _held_by_contact(text, deck, piece, where, pairs, faces, held, info, [
+        info["loose"] = _held_by_contact(deck, piece, where, pairs, faces, held, info, [
             *([int(p) for p in piece[mesh.pairs[k]]] for k in np.flatnonzero(~mesh.open)),
-            *ties_of(piece), *(sorted(of_pieces(piece, ns)) for ns in rigid)]) if pairs else 0
+            *ties_of(piece), *(sorted(of_pieces(piece, ns)) for ns in rigid.values())]) if pairs else 0
     if swap:
         text = _soften_contact(_replace_elements(text, swap), min(b["span"][1] - b["span"][0] for b in of["bolt_preload"]))
     nodes = "".join(f"{n},{x:.12G},{y:.12G},{z:.12G}\n" for n, (x, y, z) in twins)
@@ -426,7 +545,7 @@ def edit(text, deck, items, held, loads, thermal=False, grounded=True):
     return head + nodes + "".join(model) + step, info
 
 
-def _held_by_contact(text, deck, piece, where, pairs, faces, held, info, joined):
+def _held_by_contact(deck, piece, where, pairs, faces, held, info, joined):
     """How many motions the supports, springs and contacts leave free, a contact counting as if it
     held along its normal, and in every direction with friction."""
     root = _joined(piece, joined)
@@ -437,11 +556,6 @@ def _held_by_contact(text, deck, piece, where, pairs, faces, held, info, joined)
     def some(ns):
         ns = sorted(n for n in ns if n in where)
         return ns[::max(1, len(ns) // 40)]
-    rough, name = set(), ""
-    for key, par, _ in _cards(text):
-        name = par.get("NAME", "") if key == "SURFACE INTERACTION" else name
-        if key == "FRICTION":
-            rough.add(name[3:])
     every = np.eye(3)
     rows = [(n, every[i], None) for name, axes in held.items()
             for n in some(deck["nsets"].get(name.upper(), ())) for i in axes]
@@ -451,7 +565,7 @@ def _held_by_contact(text, deck, piece, where, pairs, faces, held, info, joined)
         ids, points = _push(deck, deck["surfaces"][a])
         push = sum(p for _, p in points)
         for row, n in list(zip(ids.tolist(), push))[::max(1, len(ids) // 40)]:
-            ways = every if a[3:] in rough else [n / np.linalg.norm(n)]
+            ways = every if info["friction"].get(a[3:], 0) > 0 else [n / np.linalg.norm(n)]
             rows += [(i, way, other) for i in row[:3] for way in ways]
     return _free_motions(deck, body_of, rows)
 
@@ -506,6 +620,12 @@ def _two_steps(step, tighten, lock, prints, loads):
             rows = [",".join((w + w[1:2])[:3]) for w in data if w[1] != "11"]
             hold += "*BOUNDARY\n" + "\n".join(rows) + "\n" if rows else ""
     first = re.sub(r"^\*(COUPLED|UNCOUPLED)[^\n]*", "*STATIC", analysis)
+    if first != analysis and "STEADY" not in analysis.upper():
+        # a transient's clock starts with the heat. ccx then stops for want of an energy output,
+        # which it accepts in the first step only
+        card, times = first.split("\n")[:2]
+        first = card + "\n" + ",".join(f"{1e-6 * float(x):.6G}" for x in times.split(",") if x.strip()) + "\n"
+        prints += "*EL PRINT, ELSET=Eall, TOTALS=ONLY\nELSE\n"
     return (f"{head}{first}{hold}{tighten}{prints}*END STEP\n"
             f"{head}{analysis}*CLOAD, OP=NEW\n{lock}{rest}")
 
@@ -545,10 +665,10 @@ def _tables(dat):
 
 def read_back(info, dat):
     """{bolts: [{name, preload_n, force_n, shear_n}], contacts_n: {name: N pressing it together},
-    springs: {name: force on the part}, at: {node: force of the springs on it}, tied: {node: ccx's
+    slides: {name: N of friction, all it has}, springs: {name: force on the part}, at: {node: force of the springs on it}, tied: {node: ccx's
     nodal force}} of a run."""
     steps = _tables(dat)
-    out = {"bolts": [], "contacts_n": {}, "springs": {}, "at": {}, "tied": {}}
+    out = {"bolts": [], "contacts_n": {}, "slides": {}, "springs": {}, "at": {}, "tied": {}}
     if not steps:
         return out
     out["tied"] = steps[-1].get(("forces", "ADTIED"), {})
@@ -572,7 +692,12 @@ def read_back(info, dat):
         rows = [r for r in (rows[-3:] if key[0] == "contact" else []) if len(r) == 3]
         if rows:
             press = -rows[0][1]                   # not a number once nothing touches
-            out["contacts_n"][info["contacts"].get(key[1], key[1])] = press + 0.0 if press == press else 0.0
+            press = press + 0.0 if press == press else 0.0
+            name = info["contacts"].get(key[1], key[1])
+            out["contacts_n"][name] = press
+            most = info["friction"].get(name, 0.0) * press
+            if most > 0 and rows[0][2] > 0.98 * most:
+                out["slides"][name] = rows[0][2]
     return out
 
 

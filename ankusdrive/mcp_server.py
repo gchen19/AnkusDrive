@@ -3465,7 +3465,7 @@ def fem_solve(
 ) -> dict:
     """Stress and deflection, natural frequencies or buckling load of a part in ONE call: it
     builds the analysis, solves on two meshes and says whether the answer has converged. Use the
-    other fem_* tools for plasticity or a long solve.
+    other fem_* tools for plasticity or a long solve: friction contact takes minutes.
 
     bodies: a handle, or several touching ones, joined unless there are contacts. contacts
     (static): [{"a": {handle, face}, "b": {handle, face}, "friction": 0.15}], faces that only
@@ -3474,7 +3474,7 @@ def fem_solve(
     as fem_add_constraint takes them, with `faces` ([1, "Face3", a tag] or {handle, face}) or
     `refs`: [{"kind": "fixed", "faces": [1]}, {"kind": "force", "faces": [2], "force": 100,
     "direction": [0, 0, -1]}]. study: 'static', 'modal' (loads prestress it) or 'buckling'.
-    n_modes: on a free part, on top of its 6 rigid ones. char_length: mm, a list coarse to fine.
+    n_modes: not counting rigid ones. char_length: mm, a list coarse to fine.
     probes: list of [x, y, z] or {handle, face}, each with an optional field.
 
     Returns {analysis, meshes, result (as fem_results, fem_modal_results or
@@ -3574,8 +3574,8 @@ def fem_add_constraint(
       remote: force (N) + direction [x, y, z] and/or moment [Mx, My, Mz] (N·mm) at
         point [x, y, z], carried rigidly to the refs (torque, offset load)
       bolt_preload: force (N) in a modelled bolt; refs: its shank face. Put on first, then
-        locked, so other loads change the bolt force as in a real joint. Head and nut (or
-        thread) each need a contact or tie to what they press
+        locked, so other loads change the bolt force. Head and nut (or thread) each need
+        a contact or tie to what they press; only a joint face in contact can open or slip
       bearing: a pin's push on a hole: force (N), direction across the axis; refs: all the
         hole's faces
       spring: elastic support to ground, stiffness (N/mm) of all refs together, along
@@ -3646,8 +3646,8 @@ def fem_modal(
 
 @mcp.tool()
 def fem_modal_results(analysis: str | None = None, job_id: str | None = None) -> dict:
-    """Extract natural frequencies from a completed modal run.
-    Pass `analysis`, or the `job_id` of a finished fem_run_submit solve.
+    """Natural frequencies of a completed modal run.
+    Pass `analysis`, or the `job_id` of a finished fem_run_submit.
     Returns {frequencies_hz, modes: [{mode, frequency_hz, max_displacement_mm}, ...],
     prestressed, rigid_body_modes?}; max_displacement_mm is the mode shape's arbitrary scale."""
     return _call("fem_modal_results", **_fem_source(analysis, job_id))
@@ -3724,10 +3724,10 @@ def fem_buckling(analysis: str, n_factors: int = 1) -> dict:
 
 @mcp.tool()
 def fem_buckling_results(analysis: str | None = None, job_id: str | None = None) -> dict:
-    """Extract buckling load multipliers from a completed buckling run.
-    Pass `analysis`, or the `job_id` of a finished fem_run_submit solve.
-    Returns {buckling_factors: lowest first, modes: [{mode, factor}, ...], note?};
-    negative: buckles only if the load is reversed."""
+    """Buckling load multipliers of a completed buckling run.
+    Pass `analysis`, or the `job_id` of a finished fem_run_submit.
+    Returns {buckling_factors: lowest first, modes: [{mode, factor}, ...],
+    applied_force_n, note?}; negative: buckles only if the load is reversed."""
     return _call("fem_buckling_results", **_fem_source(analysis, job_id))
 
 
@@ -3736,7 +3736,7 @@ def fem_thermal_results(
     analysis: str | None = None, top_n: int = 5, job_id: str | None = None,
 ) -> dict:
     """Temperatures at the end of a completed thermal run.
-    Pass `analysis`, or the `job_id` of a finished fem_run_submit solve.
+    Pass `analysis`, or the `job_id` of a finished fem_run_submit.
     Returns {temperatures_c: {min, max, mean}, top_n_hot_nodes: [...]}, plus {time_s,
     history: [{t_s, min, max, mean}]} for a transient."""
     return _call("fem_thermal_results", top_n=top_n, **_fem_source(analysis, job_id))
@@ -3842,7 +3842,7 @@ def fem_run_submit(analysis: str, workdir: str | None = None) -> dict:
 @mcp.tool()
 def fem_results(analysis: str | None = None, top_n: int = 5, job_id: str | None = None) -> dict:
     """Extract summary results from an analysis: pass `analysis`, or the `job_id` of a
-    finished fem_run_submit solve.
+    finished fem_run_submit.
 
     Returns {max_vonmises_mpa, max_principal_mpa, min_principal_mpa, max_plastic_strain?,
     max_displacement_mm, max_displacement_vector, top_stress_nodes: [{node, vonmises_mpa,
@@ -3873,7 +3873,7 @@ def fem_result_probe(
     field: 'auto' (default: all but the components) | 'vonmises' | 'principal' (signed:
     tension positive) | 'stress' (components sxx..syz) | 'displacement' |
     'plastic_strain' | 'temperature'.
-    Pass `analysis`, or the `job_id` of a finished fem_run_submit solve.
+    Pass `analysis`, or the `job_id` of a finished fem_run_submit.
 
     Returns {mode:'point', method, distance_mm, vonmises_mpa?, principal_max_mpa?,
     displacement_mm?, displacement_vector?, temperature_c?, ...} or {mode:'face', node_count,

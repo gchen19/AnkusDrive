@@ -14415,7 +14415,10 @@ def _fem_joint_check(p, refs):
         if hole:
             raise ValueError("this face is a hole: give the bolt's own shank face")
         area = math.pi * radius ** 2
-        return {"ForceN": force}, {"force_n": force, "shank_stress_mpa": round(force / area, 2)}
+        extra = {"force_n": force, "shank_stress_mpa": round(force / area, 2)}
+        if force / area > 2000:
+            extra["warnings"] = [f"{force:g} N puts {force / area:.4g} MPa on this shank, more than any bolt steel holds"]
+        return {"ForceN": force}, extra
     way = _fem_vector(p["direction"], "direction")
     if abs(way.dot(axis)) > 1e-3:
         raise ValueError("a pin pushes across its axis, and this direction has a part along it. Put that "
@@ -14429,10 +14432,13 @@ def _fem_joint_check(p, refs):
         for i in range(90):
             n = f.normalAt(u0 + (i + 0.5) * (u1 - u0) / 90, (v0 + v1) / 2) * -1.0
             seen.add(round(math.degrees(math.atan2(n.dot(axis.cross(way)), n.dot(way))) / 10.0))
-    missing = [a * 10 for a in range(-8, 9) if a not in seen]
-    if missing:
+    share = {a * 10: math.cos(math.radians(a * 10)) ** 2 for a in range(-8, 9)}
+    missing = [a for a in share if round(a / 10) not in seen]
+    # what is missing far from the direction would carry next to nothing: a keyway beside the load
+    if sum(share[a] for a in missing) > 0.1 * sum(share.values()):
         raise ValueError("these faces cover only a part of the half that the pin presses (nothing at "
-                         f"{missing[0]} to {missing[-1]} degrees from the direction): give every face of the hole")
+                         f"{missing[0]} to {missing[-1]} degrees from the direction): give every face of the hole. If "
+                         "the hole has a keyway or a slot there, put 'pressure' or 'force' on the faces it does press")
     return {"ForceN": force, "Way": way}, {"force_n": list(way * force), "peak_pressure_mpa": round(
         2.0 * force / (math.pi * radius * length), 3)}
 
@@ -15034,6 +15040,14 @@ def _fem_keep_parts(text, analysis, part_nodes, elems):
     return _ccx_deck.keep_parts(text, elems, sets, refs)
 
 
+def _fem_shank(refs):
+    """The cylinder of a bolt's shank: {axis, point on it, radius, span: from and to along the axis}."""
+    axis, at, radius, _hole = _fem_cylinder(refs, "bolt_preload")
+    ends = [(f.valueAt(f.ParameterRange[0], v) - at).dot(axis)
+            for f in (obj.Shape.getElement(sub) for obj, sub in refs) for v in f.ParameterRange[2:]]
+    return {"axis": list(axis), "point": list(at), "radius": radius, "span": (min(ends), max(ends))}
+
+
 def _fem_joint_items(analysis, femmesh, elems, part_nodes, kinds):
     """The analysis's bolts, bearings, springs and ties as ccx_joint.edit takes them."""
     def on_mesh(obj, sub):
@@ -15051,10 +15065,7 @@ def _fem_joint_items(analysis, femmesh, elems, part_nodes, kinds):
         faces = [on_mesh(*ref) for ref in refs]
         item = {"kind": o.AnkusKind, "name": o.Name}
         if o.AnkusKind == "bolt_preload":
-            axis, at, radius, _hole = _fem_cylinder(refs, "bolt_preload")
-            ends = [(f.valueAt(f.ParameterRange[0], v) - at).dot(axis)
-                    for f in (obj.Shape.getElement(sub) for obj, sub in refs) for v in f.ParameterRange[2:]]
-            item.update(force=o.ForceN, axis=list(axis), point=list(at), radius=radius, span=(min(ends), max(ends)))
+            item.update(force=o.ForceN, **_fem_shank(refs))
         elif o.AnkusKind == "bearing":
             item.update(force=list(o.Way * o.ForceN), faces=sum(faces, []))
         elif o.AnkusKind == "spring":
@@ -15196,8 +15207,7 @@ def _fem_prepare(p):
         "follower": solver.GeometricalNonlinearity in ("nonlinear", True) and any(
             type_of_obj(o) in ("Fem::ConstraintPressure", "Fem::ConstraintCentrif") for o in analysis.Group),
         "contact": contact,
-        "loose": 0 if kind == "frequency" or contact or not (supports or springs)
-        else _fem_free_motions(analysis),
+        "loose": 0 if contact or not (supports or springs) else _fem_free_motions(analysis),
         "omp_threads": _fem_omp_threads(),
     }
 
@@ -15244,20 +15254,23 @@ def _fem_edit_deck(fea, analysis, kind, loads_deck, supports):
     with open(fea.inp_file_name, encoding="utf-8") as f:
         text = f.read()
     # a modal run takes its joints and loads from the static deck that goes before it
-    base, info = _ccx_deck.whole_forces(loads_deck or text, [
-        o.Force.getValueAs("N").Value for o in analysis.Group if o.isDerivedFrom("Fem::ConstraintForce")]), None
+    base, info, deck = loads_deck or text, None, None
     contact, joints = "*CONTACT PAIR" in base, _fem_joints(analysis)
     apart = not getattr(fea.mesh, "CoherenceMesh", True) and bool(
         getattr(fea.mesh, "Shape", None)) and len(fea.mesh.Shape.Shape.Solids) > 1
     if contact or joints or apart:
         femmesh, deck = fea.mesh.FemMesh, _ccx_deck.read(base)
         part_nodes = _fem_part_nodes(analysis, femmesh, deck["elems"])
+        if apart and deck["solid"]:
+            base = _fem_keep_parts(base, analysis, part_nodes, deck["elems"])
+    # after the other part's nodes are out of the loads, or their share goes with them
+    base = _ccx_deck.whole_forces(base, [
+        o.Force.getValueAs("N").Value for o in analysis.Group if o.isDerivedFrom("Fem::ConstraintForce")])
+    if deck:
         if not deck["solid"]:
             if joints:
                 raise RuntimeError(f"{joints[0].AnkusKind} needs a mesh of solid tets")
         else:
-            if apart:
-                base = _fem_keep_parts(base, analysis, part_nodes, deck["elems"])
             if contact:
                 base = _contact_faces_by_part(base, analysis, part_nodes, deck["elems"])
             deck = _ccx_deck.read(base)
@@ -15283,6 +15296,11 @@ def _fem_edit_deck(fea, analysis, kind, loads_deck, supports):
                                    "'tie' for faces that move together, contact_setup is for faces that press")
             if apart:
                 info["warnings"] += _fem_untold_touching(analysis)
+            if bolts and not contact and len(fea.mesh.Shape.Shape.Solids) > 1:
+                info["warnings"].append(
+                    f"No contact in this model, so what {', '.join(sorted(bolts))} clamps is bonded: the joint cannot "
+                    "open or slip, and past the load where it would the bolt force is far too low. Give the "
+                    "clamped faces as contacts (contact_setup, or `contacts` in fem_solve)")
     text = _ccx_deck.prestressed_modal(text, base) if loads_deck else base
     if kind in ("static", "thermomech"):
         text = _ccx_deck.print_forces(text, list(supports))
@@ -15341,7 +15359,11 @@ def _fem_ccx_exec(state):
     _cases.snapshot(os.path.dirname(inp), only=[os.path.basename(inp)])
     buckling = state["analysis_type"] == "buckling"
     if buckling:
+        with open(inp, encoding="utf-8") as f:
+            deck = _ccx_deck.read(f.read())
         run = _ccx_deck.run_buckling(state["ccx"], inp, state["omp_threads"])
+        if deck["solid"]:
+            run["applied"] = [sum(f[i] for f in _ccx_deck.applied_loads(deck).values()) for i in range(3)]
     else:
         run = _ccx_deck.run(state["ccx"], inp, state["omp_threads"])
     if run["returncode"] == 0:
@@ -15398,6 +15420,28 @@ def _fem_check_bolts(state, joints):
             for name, n in joints["contacts_n"].items() if total and n < 1e-3 * total]
 
 
+def _fem_check_passing(state, joints):
+    """Say where a contact has used up its friction and where parts went through each other, and
+    refuse a result in which they went deeper than the gap between them: a plate that slid through its bolt
+    was still in equilibrium."""
+    said = [f"{name} slips: {n:.5g} N along it is all the friction it has" for name, n in joints["slides"].items()]
+    result, analysis = _select_final_mech_result(state["analysis"]), state["analysis"]
+    met = _ccx_joint.passed_through(state["joints"], {
+        n: tuple(v) for n, v in zip(result.NodeNumbers, result.DisplacementVectors)})
+    if not met:
+        return said
+    mesh = next(o for o in analysis.Group if o.isDerivedFrom("Fem::FemMeshObject") and getattr(o, "Shape", None))
+    a, b = (_fem_solid_of(mesh, mesh.FemMesh, state["joints"]["mesh"].deck["elems"], [e]) for e in met["elements"])
+    at = ", ".join(f"{x:.4g}" for x in met["at"])
+    why = (f"{a} went {met['depth']:.3g} mm into {b}, from ({at}), across a gap of {met['gap']:.3g} mm: they would "
+           "press on each other there, and nothing in the model does it. Add a contact pair on those faces, "
+           "or hold the parts so that they stay clear")
+    if met["depth"] > max(met["gap"], 1e-3 * met["size"]):
+        state["fea"].purge_results()
+        raise RuntimeError(". ".join([*said, why, "No results were kept"]))
+    return [*said, why]
+
+
 def _fem_finish(state, run):
     """Main-thread tail of a ccx solve: fail loudly on a ccx error, otherwise import
     the results into the analysis. Returns the fem_run result dict."""
@@ -15405,8 +15449,9 @@ def _fem_finish(state, run):
     if rc == 201 and state["analysis_type"] == "check":
         rc = 0                          # ccx's *NOANALYSIS exit code (as ccxtools treats it)
     if rc != 0:
-        errors = [ln.strip() for ln in run["stdout"].splitlines() if "*ERROR" in ln]
-        detail = "; ".join(errors[:5]) or (run["stderr"] or run["stdout"])[-800:].strip()
+        # a message goes on until an empty line, and the same one comes for every node it meets
+        errors = [" ".join(e.split()) for e in re.findall(r"\*ERROR.*?(?=\n\s*\n|\n\s*\*|\Z)", run["stdout"], re.S)]
+        detail = "; ".join(e[:300] for e in list(dict.fromkeys(errors))[:3]) or (run["stderr"] or run["stdout"])[-800:].strip()
         if "nonpositive jacobian" in detail:
             detail += (". The mesh has elements turned inside out: fem_mesh again with a char_length a little "
                        "smaller, below the wall thickness or the fillet radius")
@@ -15428,15 +15473,21 @@ def _fem_finish(state, run):
         out.update({k: balance[k] for k in ("applied_force_n", "reaction_force_n", "reactions_n")})
     if state["analysis_type"] == "frequency":
         out["prestressed"] = state["prestressed"]
+    if run.get("applied") is not None:
+        out["applied_force_n"] = [float(v) for v in run["applied"]]
     said = list((state["joints"] or {}).get("warnings", ()))
     joints = run.get("joints")
+    shanks = [_fem_shank([(b, sub) for b, subs in o.References for sub in subs])
+              for o in _fem_joints(analysis, "bolt_preload")]
     if joints:
         said += _fem_check_bolts(state, joints)
         if joints["bolts"]:
-            out["bolts"] = [{k: b[k] for k in ("name", "preload_n", "force_n", "shear_n")} for b in joints["bolts"]]
+            out["bolts"] = [{**{k: b[k] for k in ("name", "preload_n", "force_n", "shear_n")},
+                             "stress_mpa": b["force_n"] / (math.pi * s["radius"] ** 2)}
+                            for b, s in zip(joints["bolts"], shanks)]
         if joints["contacts_n"]:
             out["contacts_n"] = joints["contacts_n"]
-    if state["loose"]:
+    if state["loose"] and state["analysis_type"] != "frequency":
         said.append(
             f"The supports leave {state['loose']} of the part's 6 rigid motions free. The stress holds if the "
             "loads balance, but the displacements include a drift that means nothing: hold the part fully")
@@ -15445,12 +15496,15 @@ def _fem_finish(state, run):
             f"Contact without friction leaves {state['joints']['loose']} sliding or turning motions of the parts "
             "free. The forces hold, but the displacements can include a drift that means nothing: give "
             "contact_setup a friction, or join parts that do not slide with a 'tie'")
+    with _unique_result_steps():
+        state["fea"].load_results()
+    if joints:
+        said += _fem_check_passing(state, joints)
     if said:
         out["warnings"] = said
     record = dict(out, supports=sorted([*state["supports"], *state["springs"]]),
-                  **{k: run[k] for k in ("modes", "factors", "mass_t") if k in run})
-    with _unique_result_steps():
-        state["fea"].load_results()
+                  **{k: run[k] for k in ("modes", "factors", "mass_t") if k in run},
+                  free_motions=state["loose"], shanks=shanks)
     _fem_record(analysis, run=record)
     n_results = sum(1 for o in analysis.Group if o.isDerivedFrom("Fem::FemResultObject"))
     return {
@@ -15703,16 +15757,20 @@ def _h_fem_results(p):
         for i, s in indexed
     ]
 
-    max_disp_idx = disp_lengths.index(max(disp_lengths)) if disp_lengths else None
-    if max_disp_idx is not None:
-        v = disp_vectors[max_disp_idx]
-        max_disp_vec = [v.x, v.y, v.z] if hasattr(v, "x") else list(v)
-    else:
-        max_disp_vec = None
+    run = _fem_record(analysis).get("run") or {}
+    max_disp, max_disp_vec, shank_note = 0.0, None, None
+    if disp_lengths:
+        # the shank is cut to tighten it, and the edges of the cut move by its whole stretch
+        shank = _fem_in_shanks(_result_femmesh(analysis, result), nodes, run.get("shanks") or [])
+        top = max(range(len(nodes)), key=lambda i: (not shank[i], disp_lengths[i]))
+        max_disp, max_disp_vec = disp_lengths[top], list(disp_vectors[top])
+        if max(disp_lengths) > max_disp:
+            shank_note = (f"max_displacement_mm is of all but the bolts' shanks: those move up to {max(disp_lengths):.4g} "
+                          "mm, where the model cuts them to tighten them")
 
     out = {
         "max_vonmises_mpa": max(stress) if stress else 0.0,
-        "max_displacement_mm": max(disp_lengths) if disp_lengths else 0.0,
+        "max_displacement_mm": max_disp,
         "max_displacement_vector": max_disp_vec,
         "top_stress_nodes": top_stress,
     }
@@ -15721,7 +15779,6 @@ def _h_fem_results(p):
                             ("max_plastic_strain", "Peeq", max)):
         if list(getattr(result, prop, None) or []):
             out[key] = pick(getattr(result, prop))
-    run = _fem_record(analysis).get("run") or {}
     out.update({k: run[k] for k in ("applied_force_n", "reaction_force_n", "reactions_n", "bolts", "contacts_n")
                 if k in run})
     if stress and len(nodes) == len(stress):
@@ -15729,9 +15786,26 @@ def _h_fem_results(p):
         warning = _peak_stress_warning(_result_femmesh(analysis, result), vm, max(vm, key=vm.get))
         if warning:
             out["warnings"] = [warning]
-    if run.get("warnings"):
-        out["warnings"] = out.get("warnings", []) + run["warnings"]
+    if run.get("warnings") or shank_note:
+        out["warnings"] = out.get("warnings", []) + run.get("warnings", []) + [shank_note] * bool(shank_note)
     return out
+
+
+def _fem_in_shanks(femmesh, nodes, shanks):
+    """Whether each of the nodes lies in a preloaded shank."""
+    import numpy as np
+    out = np.zeros(len(nodes), bool)
+    if shanks:
+        table = femmesh.Nodes                     # built anew at every access
+        at = np.array([table[n] for n in nodes])
+        for s in shanks:
+            axis, d = np.array(s["axis"]), at - s["point"]
+            along = d @ axis
+            lo, hi = s["span"]
+            slack = 1e-3 * s["radius"]
+            out |= (np.linalg.norm(d - along[:, None] * axis, axis=1) < s["radius"] + slack) & (
+                along > lo - slack) & (along < hi + slack)
+    return out.tolist()
 
 
 def _refuse_mode_shape(analysis, results):
@@ -15799,9 +15873,16 @@ def _h_fem_modal_results(p):
         # round-off puts a free part's rigid motions near 0 Hz, not at it, and they come first
         out["rigid_body_modes"] = (len(freqs) if len(freqs) <= 6 else
                                    sum(1 for f in freqs if f < 1e-3 * max(freqs)))
-    elif 0.0 in freqs:
-        out["warnings"] = ["A mode at 0 Hz on a supported part has a negative eigenvalue: "
-                           "the load is past buckling."]
+        return out
+    free = run.get("free_motions", 0)
+    if free:
+        still = len(freqs) if len(freqs) <= free else min(free, sum(1 for f in freqs if f < 1e-3 * max(freqs)))
+        out["rigid_body_modes"] = still
+        out["warnings"] = [f"The supports leave {free} of the part's 6 rigid motions free: the first {still} modes "
+                           "are those, at about 0 Hz, and not vibrations."]
+    if 0.0 in freqs[free:]:
+        out["warnings"] = out.get("warnings", []) + [
+            "A mode at 0 Hz on a supported part has a negative eigenvalue: the load is past buckling."]
     return out
 
 
@@ -15831,6 +15912,8 @@ def _h_random_vibration(p):
         raise RuntimeError("no modal results on the analysis: run fem_modal + fem_run first")
     if not run["supports"]:
         raise RuntimeError("the part has no supports, so there is nothing to shake it by")
+    if run.get("free_motions") and any(m["frequency_hz"] == 0.0 for m in run["modes"]):
+        raise RuntimeError(f"the supports leave {run['free_motions']} rigid motions of the part free: hold it fully")
     if any(m["frequency_hz"] == 0.0 for m in run["modes"]):
         raise RuntimeError("a mode has a negative eigenvalue: the loads on the part buckle it")
     import numpy as np
@@ -15895,6 +15978,11 @@ def _h_beam_modal(p):
     return vibration.beam_natural_frequencies(**p)
 
 
+def _check_friction(mu, what):
+    if not 0.0 <= float(mu) < math.inf:
+        raise ValueError(f"{what}: friction is a coefficient of zero or more, not {mu!r}")
+
+
 @handler("contact_setup")
 def _h_contact_setup(p):
     """Set up surface-to-surface contact between face pairs for a CalculiX solve and
@@ -15915,6 +16003,8 @@ def _h_contact_setup(p):
         raise ValueError("face_pairs must be a non-empty list of {a, b} face refs")
     solver = _solver_of(analysis)
     handles = []
+    for i, pair in enumerate(pairs):
+        _check_friction(pair.get("friction", p.get("friction", 0.0)), f"face_pair {i}")
     for i, pair in enumerate(pairs):
         if "a" not in pair or "b" not in pair:
             raise ValueError(f"face_pair {i} needs both 'a' and 'b' face refs: {pair!r}")
@@ -16102,6 +16192,8 @@ def _h_fem_buckling_results(p):
         out["note"] = "Negative: buckles only if the load is reversed."
     elif factors[0] < 1:
         out["note"] = f"Below 1: the part buckles at {factors[0]:.3g} of the applied load."
+    if "applied_force_n" in run:
+        out["applied_force_n"] = run["applied_force_n"]
     if run.get("warnings"):
         out["warnings"] = run["warnings"]
     return out
@@ -16196,6 +16288,7 @@ def _h_fem_solve(p):
     for i, c in enumerate(p.get("contacts") or [], 1):
         if not isinstance(c, dict) or not {"a", "b"} <= set(c) or set(c) - {"a", "b", "friction"}:
             raise ValueError(f"contact {i} is {{a: {{handle, face}}, b: {{handle, face}}, friction?}}, not {c!r}")
+        _check_friction(c.get("friction", 0.0), f"contact {i}")
         pairs.append({**c, **{k: _fem_ref(bodies, c[k], f"contact {i}") for k in "ab"}})
     if pairs and study != "static":
         raise ValueError(f"a {study} study cannot carry contact: join the parts, without contacts")
@@ -16216,18 +16309,18 @@ def _h_fem_solve(p):
         if not sizes or sizes[-1] <= 0:
             raise ValueError("char_length must be above 0")
     n_modes = int(p.get("n_modes", 3))
-    if study == "modal" and not any(c["kind"] in ("fixed", "displacement", "spring") for c in todo):
-        n_modes += 6                              # a free part's rigid motions come first
 
     a = _h_fem_new_analysis({"name": p.get("name", "Analysis")})["handle"]
     _h_fem_set_solver({"analysis": a, "tunables": {
         "GeometricalNonlinearity": "nonlinear"} if p.get("large_deflection") else None})
     for body, card in zip(bodies, cards):
         _h_fem_set_material({"analysis": a, "body": body, "material": card})
-    for c in todo:
-        _h_fem_add_constraint({"analysis": a, **c})
+    noted = [f"condition {i}: {w}" for i, c in enumerate(todo, 1)
+             for w in _h_fem_add_constraint({"analysis": a, **c}).get("warnings", ())]
     if pairs:
         _h_contact_setup({"analysis": a, "face_pairs": pairs})
+    if study == "modal":
+        n_modes += _fem_free_motions(_resolve_analysis(a))        # these come first, at 0 Hz
     meshes, tracked, result, probed, said = [], [], {}, [], []
     for step, h in enumerate(sizes):
         for _ in range(5):
@@ -16301,6 +16394,7 @@ def _h_fem_solve(p):
                         + ". Pass a smaller char_length"
                         + (", but a peak at a sharp inside corner or a support's edge never settles: read the "
                            "stress with probes a wall thickness away." if peak in moving else "."))
+    said += noted
     if said:
         out["warnings"] = said
     return out
