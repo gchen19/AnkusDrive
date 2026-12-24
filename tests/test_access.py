@@ -122,6 +122,43 @@ def _turned(body, c, s):
     return (body.pts @ np.array(((c, s, 0), (-s, c, 0), (0, 0, 1))))[body.idx]
 
 
+def test_bring():
+    print("bring: whether the lever gets to the arc it can turn in")
+    tool = access.custom_tool({"diameter_mm": 4, "length_mm": 30, "lever_reach_mm": 40, "lever_width_mm": 4, "swing_deg": 40})
+    names = dict(enumerate("abcdefg"))
+    # A room at y > 0, walled round. The lever can come down only along a slot at y < 0, between two
+    # blocks. A roof over the room is level with the blocks, or stands well above them.
+    walls = [box(-62, 62, 60, 62, 0, 80), box(-62, -60, -60, 60, 0, 80), box(60, 62, -60, 60, 0, 80)]
+
+    def room(blocks, roof):
+        a = around(*walls, box(3, 60, -60, 0, 0, blocks), box(-60, -3, -60, 0, 0, blocks), box(-60, 60, 5, 60, roof, roof + 5))
+        return access.check_tool(a, tool, names, 200)
+    shut, over = room(45, 40), room(32, 70)
+    _check("down the slot, but no way round into the room", not shut["ok"] and "brought" in shut["why"] and shut["swing_deg"] < 40, shut)
+    # past the block's corner at (3, 0), half its 4 mm width away
+    _near("over blocks 32 high, round, and down again", over["swing_deg"], 180 - 2 * math.degrees(math.asin(1.95 / 3)), 0.2)
+    _check("which counts", over["ok"], over)
+    arcs, _ = around(box(10, 12, -100, 100, 0, 10), box(-12, -10, -100, 100, 0, 10)).arcs(1, 9, 40, 1e-9)
+    _check("both arcs between two walls are listed", len(arcs) == 2 and abs(arcs[0][1] - arcs[1][1]) < 1e-6, arcs)
+
+
+def test_sizes():
+    print("drive_size: metric or inch, from the hexagon and the thread together")
+    for inside, kind, s, d, want in (
+            (True, "socket_screw", 5.02, 6, (5, None, "M6")), (True, "socket_screw", 7.9375, 9.525, (7.9375, "5/16 in", "3/8 in")),
+            (True, "socket_screw", 8.03, 8.4, (8, None, "M10")), (True, "socket_screw", 4.02, 6, (4, None, "M6")),
+            (True, "socket_screw", 4.7625, 6.35, (4.7625, "3/16 in", "1/4 in")), (False, "hex_bolt", 13, 8, (13, None, "M8")),
+            (False, "hex_bolt", 19.05, 12.7, (19.05, "3/4 in", "1/2 in")), (False, "hex_nut", 10, 5, (10, None, "M6")),
+            (False, "hex_nut", 11.1125, 5.2, (11.1125, "7/16 in", "1/4 in")), (True, "socket_screw", 9.2, 30, (9.2, None, None))):
+        got = access.drive_size(inside, kind, s, d)
+        _check(f"{s} on {d}: {want[2]}", abs(got[0] - want[0]) < 1e-6 and got[1:] == want[1:], got)
+    ring = [(np.array((math.cos(t), math.sin(t), 0.0)),) for t in np.radians(np.arange(0, 360, 7.5))]
+    side = 5 * math.tan(math.radians(3.75))
+    flats = [(n, 5 * n, [5 * n + e * side * np.array((-n[1], n[0], 0)) + (0, 0, z) for e in (-1, 1) for z in (0, 6)]) for n, in ring]
+    _check("48 flats round a head are no hexagon", access.hexagons(flats) == [])
+    _check("and do not hide in a search along the axis", access.flats_along(flats, Z, np.zeros(3)) == [])
+
+
 def test_sweep():
     print("sweep: how far a part goes before it hits")
     lid = box(0, 50, 0, 50, 0, 4)
@@ -205,7 +242,7 @@ def test_tools():
 
 
 def main():
-    for t in (test_column, test_swing, test_sweep, test_screw_reading, test_tools):
+    for t in (test_column, test_swing, test_bring, test_sizes, test_sweep, test_screw_reading, test_tools):
         t()
     print(f"\n== {_PASS} passed, {_FAIL} failed ==")
     return 1 if _FAIL else 0

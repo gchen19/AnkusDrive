@@ -300,11 +300,319 @@ def test_refusals(w):
     _check("a caller's own tool replaces the catalogue", [t["tool"] for t in r["fasteners"][0]["tools_that_fit"]] == ["my driver"], r)
 
 
+_PRE = """
+import Part, math, Mesh
+from FreeCAD import Vector as V
+def cy(r, h, z=0, x=0, y=0): return Part.makeCylinder(r, h, V(x, y, z))
+def bx(w, d, h, x, y, z): return Part.makeBox(w, d, h, V(x, y, z))
+def hx(s, h, z, x=0, y=0):
+    r = s / 3 ** .5
+    p = [V(x + r * math.cos(i * math.pi / 3), y + r * math.sin(i * math.pi / 3), z) for i in range(7)]
+    return Part.Face(Part.makePolygon(p)).extrude(V(0, 0, h))
+def cap(d, dk, k, s, t, L): return cy(d / 2, L, -L).fuse(cy(dk / 2, k, 0)).removeSplitter().cut(hx(s, t, k - t))
+def bolt(d, s, k, L): return cy(d / 2, L, -L).fuse(hx(s, k, 0)).removeSplitter()
+def plate(r, t=10, x=0): return bx(60, 60, t, x - 30, -30, -t).cut(cy(r, t + 20, -t - 10, x))
+def add(n, s):
+    o = App.ActiveDocument.addObject("Part::Feature", n); o.Shape = s; return o
+"""
+
+
+def _made(w, code, *names):
+    """Handles of the objects ``names`` that ``code`` makes in a new document."""
+    w.call("new_document", name="made")
+    w.call("run_script", code=_PRE + code)
+    return [w.call("register_handle", object=n)["handle"] for n in names]
+
+
+def test_where_handles_stand(w):
+    print("several handles, one of them a moved assembly")
+    w.call("new_document", name="moved")
+    a = w.call("make_assembly", name="Unit")["handle"]
+    for h in (_plate(w), _screw(w, (0, 0, 10))):
+        w.call("add_part", assembly=a, source={"handle": h})
+    w.call("transform", handle=a, translate=[200, 0, 0])
+    over, off = _box(w, 170, -30, 20, 60, 60, 5), _box(w, -30, -30, 20, 60, 60, 5)
+    r = w.call("access_check", target=[a, over])
+    _check("a roof 4 mm above the moved head stops the screw", r["ok"] is False
+           and r["fasteners"][0]["insert"]["travel_mm"] == 4.0, r["fasteners"][0]["insert"])
+    _check("the head is where the assembly put it", r["fasteners"][0]["head_at_mm"] == [200.0, 0.0, 16.0], r["fasteners"][0])
+    _check("a roof where it used to stand does not", w.call("access_check", target=[a, off])["ok"] is True)
+    w.call("new_document", name="tray")
+    top, tray = (w.call("make_assembly", name=n)["handle"] for n in ("Top", "Tray"))
+    part = w.call("add_part", assembly=tray, source={"handle": _box(w, 0, 0, 0, 20, 20, 20)})
+    link = w.call("add_part", assembly=top, source={"handle": tray}, placement=[0, 50, 0])
+    w.call("transform", handle=tray, translate=[100, 0, 0])
+    wall = _box(w, 125, -20, -20, 5, 200, 60)
+    r = w.call("access_check", target=[tray, wall], remove=["Part"], directions=["+x"])
+    _near("a tray part at x = 120 meets a wall at 125", r["remove"][0]["directions"][0]["travel_mm"], 5.0, 0.06)
+    leaf = w.call("register_handle", object="Part")["handle"]
+    r = w.call("access_check", target=[leaf, wall], remove=[leaf], directions=["+x"])
+    _near("also when named by its own handle", r["remove"][0]["directions"][0]["travel_mm"], 5.0, 0.06)
+    _check("which warns that a link places it elsewhere too", any("link" in x for x in r["warnings"]), r["warnings"])
+    r = w.call("access_check", target=[tray, leaf, wall], remove=[leaf], directions=["-x"])
+    _check("a part reached twice is one part", r["ok"] is True and r["parts"] == 2, r)
+    # two links to one subassembly: each instance counts
+    w.call("new_document", name="twice")
+    sub, top = (w.call("make_assembly", name=n)["handle"] for n in ("Sub", "Top"))
+    for h in (_plate(w), _screw(w, (0, 0, 10))):
+        w.call("add_part", assembly=sub, source={"handle": h})
+    for i, x in enumerate((0, 100)):
+        w.call("add_part", assembly=top, source={"handle": sub}, placement=[x, 0, 0], name=f"Inst{i}")
+    inst = [w.call("register_handle", object=f"Inst{i}")["handle"] for i in (0, 1)]
+    r = w.call("access_check", target=[*inst, _box(w, 70, -30, 20, 60, 60, 5)])
+    _check("two instances of a subassembly are two sets of parts", r["parts"] == 5
+           and sorted(f["ok"] for f in r["fasteners"]) == [False, True], r)
+    _check("and the originals' own places are said to be added", any("original has a placement" in x for x in r["warnings"]), r["warnings"])
+    del part, link
+
+
+def test_seat_and_thread(w):
+    print("what holds the screw: its seat and its thread")
+    for off, good in ((0.0, True), (0.3, True), (0.4, False), (1.0, False)):
+        h = _made(w, f"add('Cover', bx(60,60,5,-30,-30,-5).cut(cy(3.3,20,-15,{off}))); "
+                     "add('Base', bx(60,60,20,-30,-30,-25).cut(cy(2.5,40,-35))); add('S', cap(6,10,6,5,3,20))", "Cover", "Base", "S")
+        f = w.call("access_check", target=h)["fasteners"][0]
+        want = ["Base"] if good else None
+        _check(f"a 6.6 mm cover hole {off} mm off its screw: {'goes' if good else 'blocked'}", f["ok"] is good
+               and (f["insert"].get("threads_into") == want if good else f["insert"]["blocked_by"][0]["part"] == "Cover"
+                    and abs(f["insert"]["blocked_by"][0]["overlap_mm"] - (off - 0.3)) < 0.02), f["insert"])
+    h = _made(w, "add('B', bx(60,60,20,-30,-30,-20).cut(cy(2.5,40,-35,0.6))); add('S', cap(6,10,6,5,3,16))", "B", "S")
+    _check("a tapped hole 0.6 mm off is no thread", w.call("access_check", target=h)["fasteners"][0]["ok"] is False)
+    # half the thread's turns end on a slope, and a cross hole goes through them
+    h = _made(w, "b = bx(60,60,20,-30,-30,-20).cut(cy(2.5,40,-35)).cut(Part.makeCylinder(4, 80, V(-40,0,-9), V(1,0,0)))\n"
+                 "b = b.cut(Part.makeBox(80,80,40,V(-40,-40,0)).rotated(V(0,0,0), V(1,0,0), 20).translated(V(0,0,-18)).mirror(V(0,0,-10), V(0,0,1)))\n"
+                 "add('B', b); add('S', cap(6,10,6,5,3,12))", "B", "S")
+    f = w.call("access_check", target=h)["fasteners"][0]
+    _check("a thread cut by a cross hole still is one", f["insert"].get("threads_into") == ["B"] and f["ok"] is True, f["insert"])
+    # A 10 mm head over a 20 mm hole
+    h = _made(w, "add('P', plate(10)); add('S', cap(6,10,6,5,3,20))", "P", "S")
+    r = w.call("access_check", target=h)
+    _check("a screw standing in a hole wider than its head is not fine", r["ok"] is None and r["warnings"], r)
+    screw = {"kind": "socket_head_cap_screw", "size": "M6", "length": 20}
+    r = w.call("access_check", target=h[0], holes=[_bore(w, h[0], 10)], screw=screw)
+    _check("nor is it put in one", r["ok"] is False and "falls through" in r["holes"][0]["insert"]["why"], r["holes"][0]["insert"])
+    # a grub screw 5.8 mm down its thread
+    grub = "g = cy(3,6,-6).cut(hx(3,3,-3)); add('G', g); add('Hub', bx(40,40,20,-20,-20,-14.2).cut(cy(2.5,60,-30)))"
+    h = _made(w, grub, "Hub", "G")
+    f = w.call("access_check", target=h)["fasteners"][0]
+    _check("a recessed grub screw comes out through its thread", f["ok"] is True and f["smallest_tool"].startswith("3 mm hex key"), f)
+    _near("6 mm long and 5.8 deep", f["insert"]["needs_travel_mm"], 11.8, 0.02)
+    h = _made(w, grub + "; add('Lid', bx(40,40,3,-20,-20,15.8))", "Hub", "G", "Lid")
+    f = w.call("access_check", target=h)["fasteners"][0]
+    _near("a lid 10 mm above the hub stops it 15.8 up", w.call("access_check", target=h[:2] + [h[2]])["fasteners"][0]["insert"]
+          .get("travel_mm"), 15.8, 0.02)
+    lip = grub.replace("add('Hub', ", "add('Hub', bx(10,20,1,2.8,-10,8).fuse(bx(2,20,3,11,-10,5.7)).fuse(").replace("-30)))", "-30))))")
+    f = w.call("access_check", target=_made(w, lip, "Hub", "G"))["fasteners"][0]
+    _check("a lip of the same part over a third of the thread's depth stops it", f["insert"]["ok"] is False, f["insert"])
+    # ISO 7379: shoulder 10 x 20, thread M8 x 13, head 16 x 7
+    shoulder = "s = cy(4,13,-33).fuse(cy(5,20,-20)).fuse(cy(8,7,0)).removeSplitter().cut(hx(5,3.5,3.5)); add('S', s)\n"
+    h = _made(w, shoulder + "add('L', plate(5.05, 19.5)); add('B', bx(60,60,20,-30,-30,-40).cut(cy(3.4,60,-60)))", "S", "L", "B")
+    f = w.call("access_check", target=h)["fasteners"][0]
+    _near("a shoulder screw is 33 long under its head", f["insert"]["needs_travel_mm"], 33.0, 0.02)
+    _check("and goes in", f["ok"] is True and f["insert"]["threads_into"] == ["B"], f["insert"])
+    h = _made(w, shoulder + "add('L', plate(4.7, 19.5)); add('B', bx(60,60,20,-30,-30,-40).cut(cy(3.4,60,-60)))", "S", "L", "B")
+    f = w.call("access_check", target=h)["fasteners"][0]
+    _check("its shoulder does not enter a 9.4 mm hole", f["insert"]["ok"] is False
+           and abs(f["insert"]["blocked_by"][0]["overlap_mm"] - 0.3) < 0.02, f["insert"])
+
+
+def _bore(w, h, radius):
+    return next(f["tag"] for f in w.call("list_faces", handle=h) if f["kind"] == "cylindrical" and abs(f["radius"] - radius) < 0.01)
+
+
+def test_unread_screws(w):
+    print("screws that cannot be read are said, not skipped")
+    pan = ("pan = cy(2.5,12,-12).fuse(cy(5,3.7,0)).removeSplitter().cut(bx(5,1,3,-2.5,-.5,2)).cut(bx(1,5,3,-.5,-2.5,2))\n"
+           "add('NAME', pan); add('Plate', bx(100,40,10,-20,-20,-10).cut(cy(2.75,20,-15)).cut(cy(3.3,20,-15,50)))\n"
+           "add('Good', bolt(6,10,4,16).translated(V(50,0,0)))")
+    for name in ("PanHead_M5x12", "Teil_7"):
+        r = w.call("access_check", target=_made(w, pan.replace("NAME", name), name, "Plate", "Good"))
+        _check(f"a cross-recess screw named {name}", r["ok"] is None and [u["part"] for u in r["unknown"]] == [name]
+               and r["fasteners"][0]["ok"] is True, r)
+    r = w.call("access_check", target=_made(w, "add('Pin', cy(4,30,-30).fuse(cy(7,3,0)).removeSplitter()); add('P', plate(4.1))\n"
+                                               "add('Good', bolt(6,10,4,16).translated(V(200,0,0)))", "Pin", "P", "Good"))
+    _check("a headed pin with no drive is a warning", r["ok"] is True and any("Pin" in x for x in r["warnings"]), r)
+    r = w.call("access_check", target=_made(w, "add('Shaft', cy(6,80,-80).cut(cy(1.5,5,-5)).cut(bx(12,12,20,4,-6,-20)))\n"
+                                               "add('Block', bx(40,40,20,50,0,0)); add('Good', bolt(6,10,4,16).translated(V(200,0,0)))",
+                                            "Shaft", "Block", "Good"))
+    _check("a centre-drilled shaft with a flat is no screw", r["ok"] is True and "unknown" not in r
+           and not any("Shaft" in x for x in r["warnings"]), r)
+    # a head of N flats: 160 are too many to be a hexagon, and 48 hold eight false ones
+    for n in (160, 48):
+        r = w.call("access_check", target=_made(w, f"p = [V(5*math.cos(2*math.pi*i/{n}), 5*math.sin(2*math.pi*i/{n}), 0) for i in range({n})]\n"
+                   "s = Part.Face(Part.makePolygon(p + p[:1])).extrude(V(0,0,6)).fuse(cy(3,16,-16)).cut(hx(5,4,3)); add('Part_9', s)\n"
+                   "add('Plate', plate(3.3)); add('Roof', bx(30,40,3,-15,-20,8))", "Part_9", "Plate", "Roof"))
+        f = r["fasteners"][0] if r["fasteners"] else {}
+        _check(f"a cap screw with a head of {n} flats under a roof", r["ok"] is False and f["size"] == "M6"
+               and f["drive"]["mm"] == 5 and f["insert"]["travel_mm"] == 2.0, r)
+
+
+def test_what_is_left_out(w):
+    print("meshes and loose surfaces")
+    stl = ("add('Plate', plate(3.3)); add('S', cap(6,10,6,5,3,20))\n"
+           "m = App.ActiveDocument.addObject('Mesh::Feature', 'Cover'); m.Mesh = Mesh.Mesh(bx(60,60,5,-30,-30,0).tessellate(0.1))\n"
+           "m.Placement.Base = V(0,0,8)\n"
+           "a = App.ActiveDocument.addObject('App::Part', 'U')\n"
+           "for n in ('Plate', 'S', 'Cover'): a.addObject(App.ActiveDocument.getObject(n))\n")
+    r = w.call("access_check", target=_made(w, stl, "U")[0])
+    _check("an STL cover 2 mm above the head is in the way", r["ok"] is False and r["parts"] == 3
+           and r["fasteners"][0]["insert"]["travel_mm"] == 2.0, r)
+    r = w.call("access_check", target=_made(w, stl, "U")[0], ignore=["Cover"])
+    _check("and can be ignored", r["ok"] is True, r)
+    torn = stl + "f = m.Mesh.copy(); f.removeFacets([0]); m.Mesh = f\n"
+    r = w.call("access_check", target=_made(w, torn, "U")[0])
+    _check("a mesh with a hole in it is named, and the answer is 'cannot tell'", r["ok"] is None
+           and r["left_out"][0]["part"] == "Cover", r)
+    mixed = ("add('Plate', Part.makeCompound([plate(3.3), Part.makePlane(60,60,V(-30,-30,8))])); add('S', cap(6,10,6,5,3,20))\n"
+             "add('Label', Part.makePlane(10,10,V(0,0,30))); add('Clean', plate(3.3))")
+    plate, s, label, clean = _made(w, mixed, "Plate", "S", "Label", "Clean")
+    r = w.call("access_check", target=[plate, s])
+    _check("so is a loose surface beside a solid", r["ok"] is None and r["left_out"][0]["part"] == "Plate"
+           and any("Plate" in x for x in r["warnings"]), r)
+    r = w.call("access_check", target=[clean, s, label])
+    _check("a part that is only a surface does not stop the rest", r["ok"] is None and r["fasteners"][0]["ok"] is True, r)
+    r = w.call("access_check", target=[clean, s, label], ignore=[label])
+    _check("and `ignore` drops it", r["ok"] is True and "left_out" not in r, r)
+
+
+def test_entry_and_arc(w):
+    print("the angle a tool comes in at and the arc it works in")
+    house = ("add('P', bx(400,400,10,-200,-200,-10).cut(cy(3.3,40,-20))); add('S', bolt(6,10,4,12))\n"
+             "b = bx(400,400,40,-200,-200,0).cut(bx(215,28,22,-215,-14,0))\n"
+             "w = Part.Face(Part.makePolygon([V(0,0,0),V(134,A,0),V(0,175,0),V(-134,112,0),V(0,0,0)])).extrude(V(0,0,22))\n"
+             "add('H', b.cut(w).cut(cy(14,22,0)))")
+    f = w.call("access_check", target=_made(w, house.replace("A", "112"), "P", "S", "H"))["fasteners"][0]
+    t = _tool(f, "10 mm open")
+    _check("a wrench let in at 180 deg cannot turn to an arc at 40 to 140", f["ok"] is False and "brought" in t["why"], t)
+    joined = house.replace("add('H', b", "b = b.cut(Part.makeCylinder(140,22,V(0,0,0),V(0,0,1),120).rotated(V(0,0,0),V(0,0,1),80))\nadd('H', b")
+    f = w.call("access_check", target=_made(w, joined.replace("A", "112"), "P", "S", "H"))["fasteners"][0]
+    _check("it can when the metal between them is gone", "swing_deg" in _tool(f, "10 mm open") and f["ok"] is True, _tool(f, "10 mm open"))
+    # The key's arm drops in along a slot at 180 deg; the room to turn is under a roof at 0 deg.
+    well = ("add('P', bx(300,300,10,-150,-150,-10).cut(cy(3.3,40,-20))); add('S', cap(6,10,6,5,3,20))\n"
+            "b = bx(300,300,60,-150,-150,0).cut(cy(9,80,-1)).cut(bx(160,8,80,-155,-4,-1))\n"
+            "w = Part.Face(Part.makePolygon([V(0,0,-1),V(110,-131,-1),V(130,0,-1),V(110,131,-1),V(0,0,-1)])).extrude(V(0,0,41))\n"
+            "add('H', b.cut(w)EXTRA)")
+    f = w.call("access_check", target=_made(w, well.replace("EXTRA", ""), "P", "S", "H"))["fasteners"][0]
+    _check("nor can a key", "brought" in _tool(f, "5 mm hex key, short").get("why", ""), _tool(f, "5 mm hex key, short"))
+    # A ring-shaped gallery 45 to 60 up joins the two: down the slot, round in the gallery, down again
+    # through an opening over the arc.
+    ring = ".cut(cy(95,15,40)).cut(bx(60,16,70,0,-8,-1).cut(cy(1,1,900)))"
+    f = w.call("access_check", target=_made(w, well.replace("EXTRA", ring), "P", "S", "H"))["fasteners"][0]
+    _check("a gallery above lets it round", "swing_deg" in _tool(f, "5 mm hex key, short") and "why" not in _tool(f, "5 mm hex key, short"),
+           _tool(f, "5 mm hex key, short"))
+
+
+def test_fits(w):
+    print("press fits below the contact allowance")
+    fit = "add('Hub', bx(60,60,20,-30,-30,0).cut(cy(10,40,-5))); add('Pin', cy({r},40,-10))"
+    for r, want in ((9.99, True), (10.0, True), (10.0175, None), (10.06, None)):
+        h = _made(w, fit.format(r=r), "Hub", "Pin")
+        for k in (0, 1):
+            got = w.call("access_check", target=h, remove=[h[k]], directions=["+z"])["remove"][0]
+            _check(f"dia {2 * r:g} in a 20 mm bore, moving the {'pin' if k else 'hub'}: {want}", got["ok"] is want
+                   and (want or "press fit" in got["directions"][0]["why"]), got)
+    key = "add('Hub', bx(60,60,20,-30,-30,0).cut(bx(8,80,4,-4,-40,16))); add('Key', bx({w},30,8,{x},-15,16))"
+    for wide, x, want in ((8.03, -4.015, None), (7.98, -3.96, True)):
+        h = _made(w, key.format(w=wide, x=x), "Hub", "Key")
+        got = w.call("access_check", target=h, remove=[h[1]], directions=["+z", "+y"])["remove"][0]
+        _check(f"a {wide} mm key in an 8 mm slot: {want}", got["ok"] is want, got)
+    h = _made(w, "add('Base', bx(60,60,20,-30,-30,0)); add('Lid', bx(40,40,5,-20,-20,19.97))", "Base", "Lid")
+    _check("a lid 0.03 mm deep in its base still lifts off", w.call("access_check", target=h, remove=[h[1]])["ok"] is True)
+
+
+def test_reading_shapes(w):
+    print("shapes that are nearly screws")
+    pin = "add('Pin', cy(10,20,0).fuse(cy(9,30,-30)).removeSplitter().cut(hx(8,6,14))); add('P', plate(9.1)); add('S', cap(6,10,6,5,3,8).translated(V(100,0,0)))"
+    r = w.call("access_check", target=_made(w, pin, "Pin", "P", "S"))
+    f = {q["part"]: q for q in r["fasteners"]}
+    _check("a 20 / 18 mm stepped pin with a hexagon does not stop the call", f["S"]["ok"] is True
+           and f["Pin"]["drive"]["mm"] == 8 and f["Pin"]["insert"]["needs_travel_mm"] == 30.0, r)
+    f = w.call("access_check", target=_made(w, "add('Plug', cy(11,15,-15).fuse(hx(21,10,0)).removeSplitter()); add('P', plate(11.1))", "Plug", "P"))["fasteners"][0]
+    _check("nor does a 21 mm hexagon on a 22 mm thread", f["kind"] == "hex_bolt" and f["drive"]["mm"] == 21, f)
+    cap = ("add('N', hx(10,8,0).fuse(Part.makeSphere(4.5, V(0,0,7.5))).removeSplitter().cut(cy(2.5,9,-0.5))); add('P', plate(3.3))\n"
+           "add('Roof', bx(60,60,5,-30,-30,13)); add('Stud', cy(3,17,-10))")
+    n, p, roof, stud = _made(w, cap, "N", "P", "Roof", "Stud")
+    f = w.call("access_check", target=[n, p, stud])["fasteners"][0]
+    _check("a cap nut is a nut, turned from its closed end", f["ok"] is True and (f["kind"], f["size"], f["axis"][2]) == ("hex_nut", "M6", 1.0)
+           and any("socket" in t["tool"] for t in f["tools_that_fit"]), f)
+    _near("lifting off 7 mm of stud", f["insert"]["needs_travel_mm"], 7.0, 0.02)
+    f = w.call("access_check", target=[n, p, stud, roof])["fasteners"][0]
+    _near("a roof 1 mm above its dome stops it", f["insert"].get("travel_mm"), 1.0, 0.02)
+    for code, size, drive in (("cap(6.35,9.525,6.35,4.7625,3.05,25.4)", "1/4 in", "3/16 in"),
+                              ("cap(9.525,14.288,9.525,7.9375,4.8,25.4)", "3/8 in", "5/16 in"),
+                              ("bolt(12.7,19.05,8,40)", "1/2 in", "3/4 in")):
+        f = w.call("access_check", target=_made(w, f"add('S', {code}); add('P', plate(7 if '1/2' in '{size}' else 5))", "S", "P"))["fasteners"][0]
+        _check(f"a {size} screw takes a {drive} tool", f["size"] == size and f["smallest_tool"].startswith(drive)
+               and all(not t["tool"].startswith(("5 mm", "8 mm", "19 mm")) for t in f["tools_that_fit"]), f)
+    for d, dk, k, s, t, dm in ((10, 16, 10, 8.03, 5, 8.4), (6, 10, 6, 5.1, 3, 5.2)):
+        f = w.call("access_check", target=_made(w, f"add('S', cap({dm},{dk},{k},{s},{t},20)); add('P', plate({d / 2 + 0.3}))", "S", "P"))["fasteners"][0]
+        _check(f"an M{d} drawn at its thread's root stays an M{d}", f["size"] == f"M{d}" and f["drive"]["mm"] == round(s), f)
+
+
+def test_ways_out_of_a_neighbour(w):
+    print("a way out that only the part around it knows")
+    ball = ("ax = V(0.5, 0, 3 ** .5 / 2); add('Block', bx(60,60,40,-30,-30,0).cut(Part.makeCylinder(5.05, 60, V(0,0,20), ax)))\n"
+            "add('Ball', Part.makeSphere(5, V(0,0,20) + ax * 5.1))")
+    h = _made(w, ball, "Block", "Ball")
+    r = w.call("access_check", target=h, remove=[h[1]])["remove"][0]
+    _check("a ball leaves a tilted blind bore along it", r["ok"] is True and abs(r["directions"][0]["direction"][0] - 0.5) < 1e-3, r)
+    slot = ("s = bx(80,10.2,60,-40,-5.1,0).rotated(V(0,0,0), V(0,1,0), 35).translated(V(0,0,20))\n"
+            "add('Block', bx(60,60,40,-30,-30,0).cut(s)); add('Ball', Part.makeSphere(5, V(4,0,28)))")
+    h = _made(w, slot, "Block", "Ball")
+    _check("and a tilted slot", w.call("access_check", target=h, remove=[h[1]])["ok"] is True)
+    h = _made(w, "add('Box', bx(40,40,40,-20,-20,0).cut(bx(30,30,30,-15,-15,5))); add('Ball', Part.makeSphere(5, V(0,0,20)))", "Box", "Ball")
+    r = w.call("access_check", target=h, remove=[h[1]])
+    _check("shut in a box, the answer says which ways were tried", r["ok"] is False and any("directions" in x for x in r["warnings"]), r)
+
+
+def test_which_end_of_a_hole(w):
+    print("which end of a bare hole")
+    p, = _made(w, "add('B', bx(60,60,20,-30,-30,-20).cut(cy(2.5,15,-15)))", "B")
+    bolt = {"kind": "hex_bolt", "size": "M6", "length": 20}
+    h = w.call("access_check", target=p, holes=[_bore(w, p, 2.5)], screw=bolt)["holes"][0]
+    _check("a 15 mm blind hole is 5 mm too shallow for 20", h["ok"] is False and "5 mm too shallow" in h["insert"]["blocked_by"][0]["why"]
+           and h["axis"] == [0.0, 0.0, 1.0] and h["tools_that_fit"], h["insert"])
+    _check("and takes 12", w.call("access_check", target=p, holes=[_bore(w, p, 2.5)], screw={**bolt, "length": 12})["ok"] is True)
+    cap = {"kind": "socket_head_cap_screw", "size": "M6", "length": 20}
+    p, roof = _made(w, "add('B', bx(40,40,20,-20,-20,0).cut(cy(3.3,40,-10)).cut(cy(5.5,10,14))); add('Roof', bx(40,40,5,-20,-20,25))", "B", "Roof")
+    r = w.call("access_check", target=[p, roof], holes=[{"part": p, "face": _bore(w, p, 3.3)}], screw=cap)
+    h = r["holes"][0]
+    _check("a roof over the counterbore is said, though the back is free", h["axis"][2] == -1.0
+           and h["other_end"]["ok"] is False and any("other end" in x for x in r["warnings"]), r)
+    h = w.call("access_check", target=p, holes=[_bore(w, p, 5.5)], screw=cap)["holes"][0]
+    _check("the counterbore's own wall leads to the same seat", h["ok"] is True and h["seat_at_mm"][2] == 14.0, h)
+    p, = _made(w, "add('B', plate(3.3).cut(Part.makeCone(3.3, 3.8, 0.5, V(0,0,-0.5))))", "B")
+    h = w.call("access_check", target=p, holes=[_bore(w, p, 3.3)], screw={**cap, "length": 16})["holes"][0]
+    _check("a chamfered mouth carries the head on its rim", h["ok"] is True and h["seat_at_mm"][2] in (0.0, -10.0), h)
+
+
+def test_nonsense(w):
+    print("sizes that make no sense")
+    w.call("new_document", name="nan")
+    t = [_plate(w), _screw(w, (0, 0, 10))]
+    tool = {"diameter_mm": 5.7, "length_mm": 30, "lever_reach_mm": 80, "swing_deg": 60}
+    for k, v in (("lever_width_mm", float("nan")), ("lever_width_mm", -5.7), ("lever_height_mm", -5), ("lever_height_mm", 0),
+                 ("length_mm", float("inf")), ("lever_height_mm", 40)):
+        _refused(w, f"{k} = {v}", k, target=t, tools=[{**tool, k: v}])
+    _refused(w, "screw without holes", "is for `holes`", target=t, screw={"kind": "hex_bolt", "size": "M6", "length": 20})
+    _refused(w, "hand without hand_faces", "is for `hand_faces`", target=t, hand={"finger_mm": 10})
+    _refused(w, "a hand of nan", "hand", target=t, hand_faces=["Face1"], hand={"finger_mm": float("nan")})
+
+
+
 def main():
     with Worker() as w:
+        only = sys.argv[1:]
         for t in (test_tools_beside_a_wall, test_thin_obstacle, test_insertion, test_nut_in_a_channel,
-                  test_imported_step_screws, test_removal, test_assembly_names, test_hand, test_bare_holes, test_refusals):
-            t(w)
+                  test_imported_step_screws, test_removal, test_assembly_names, test_hand, test_bare_holes, test_refusals,
+                  test_where_handles_stand, test_seat_and_thread, test_unread_screws, test_what_is_left_out, test_entry_and_arc,
+                  test_fits, test_reading_shapes, test_ways_out_of_a_neighbour, test_which_end_of_a_hole, test_nonsense):
+            if only and not any(k in t.__name__ for k in only):
+                continue
+            try:
+                t(w)
+            except Exception as e:      # noqa: BLE001  (the tests after it still count)
+                _check(f"{t.__name__} ran to its end", False, repr(e)[:300])
     print(f"\n== {_PASS} passed, {_FAIL} failed ==")
     return 1 if _FAIL else 0
 

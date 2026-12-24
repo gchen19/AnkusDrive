@@ -5874,20 +5874,24 @@ def access_check(
     or several handles (`target`). Give one or more of:
 
     - fasteners: "all" (the default if nothing else is asked) or part names. Finds screws, bolts
-      and nuts by add_fastener's stamp or by shape (imported STEP); each needs a hexagon. For each:
-      can it travel in and out along its axis, and which hex keys, screwdriver, sockets on a
-      ratchet or open wrench reach it and have the swing for one step.
+      and nuts by add_fastener's stamp or by shape (imported STEP). Only hexagon drives are read;
+      slotted, cross and Torx screws are listed in unknown and make ok null. For each: can it
+      travel in and out along its axis, and which hex keys, screwdriver, sockets on a ratchet or
+      open wrench reach it and have the swing for one step.
     - holes: bare cylindrical faces, "Face7" or {part, face}, with `screw` {kind:
-      socket_head_cap_screw | hex_bolt, size: "M6", length}. Both ends are tried.
+      socket_head_cap_screw | hex_bolt, size: "M6", length}. Both ends are tried; other_end says how
+      the one not chosen did.
     - remove: parts to take out, one at a time, in a straight line, screws in place. Tries the
-      axes and the part's own normals, or your `directions` ('+z' or [x,y,z]).
+      axes, the part's own normals and the bores and faces next to it, or your `directions` ('+z' or
+      [x,y,z]). A press fit gives ok null.
     - hand_faces: a flat face to press, or an outer cylinder to grasp. `hand` overrides
       {finger_mm, palm_mm, depth_mm}.
 
     `tools` replaces the catalogue with yours: [{diameter_mm, length_mm, lever_reach_mm?,
     lever_width_mm?, lever_height_mm?, swing_deg?, name?}], lengths from the screw head.
-    `ignore` lists parts not fitted yet, such as a lid. After budget_s it stops and names what is
-    not_checked.
+    `ignore` lists parts not fitted yet, such as a lid. Closed meshes count as parts; open meshes
+    and loose surfaces go to left_out, and while there are any ok is never true. After budget_s it
+    stops and names what is not_checked.
 
     Whole motions are checked, not positions along them, so thin obstacles count. Straight moves
     only. ok is null when it cannot tell.
@@ -5895,10 +5899,10 @@ def access_check(
     Returns {ok, parts, fasteners: [{part, kind, size, drive, axis, insert: {ok, travel_mm (null:
     unlimited), needs_travel_mm, blocked_by}, smallest_tool, tools_that_fit: [{tool, clearance_mm,
     swing_deg}], tools_that_do_not: [{tool, why, blocked_by: [{part, overlap_mm, at_mm}],
-    largest_dia_mm}], ok}], holes: [the same], remove: [{part, ok, directions: [the best 3:
-    {direction, ok, travel_mm, blocked_by, ok_after_removing, clearance_mm or overlap_mm (left
-    out above 10)}]}],
-    hand: [{ok, gap_around_mm, room_above_mm, blocked_by}], unknown, not_checked, warnings, basis}.
+    largest_dia_mm}], seat_gap_mm (only if the head rests on nothing), ok}], holes: [the same],
+    remove: [{part, ok, directions: [the best 3: {direction, ok, travel_mm, blocked_by,
+    ok_after_removing, clearance_mm or overlap_mm (left out above 10)}]}], hand: [{ok,
+    gap_around_mm, room_above_mm, blocked_by}], unknown, left_out, not_checked, warnings, basis}.
     With more than 8 screws, those that are fine are cut to one line each."""
     params: dict = {"target": target, "budget_s": budget_s}
     for k, v in (("fasteners", fasteners), ("holes", holes), ("screw", screw), ("remove", remove),
