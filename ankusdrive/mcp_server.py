@@ -5496,56 +5496,32 @@ def molding_warpage_submit(
     cooling_ny: int | None = None,
     cooling_nz: int | None = None,
     cooling_time: str | None = None,
+    hot_faces: list | None = None,
 ) -> dict:
-    """Injection-molding **WARPAGE / residual distortion**, asynchronous — the FEM
-    thermo-elastic post-step of the cooling solve (GitHub issue #113 Part B; the
-    higher-fidelity twin of the #104 CTE shrinkage screen). Answers *will the part bow
-    out of flat once it cools and is ejected*. Requires the `ccx` (CalculiX) binary;
-    when none resolves this returns {ok:false, reason, install} rather than raising.
+    """Will a moulded part bow out of flat as it cools: free thermo-elastic distortion
+    in CalculiX (`ccx`), asynchronous. Uniform shrinkage only makes a part smaller; what
+    warps it is one side of the wall freezing hotter than the other.
 
-    The physics: a moulding shrinks as it cools (CTE); **uniform** shrinkage just makes
-    it smaller, but **differential** shrinkage warps it. The dominant driver is the
-    asymmetric frozen-in through-thickness temperature field at ejection (an unbalanced
-    cooling layout, one mould half hotter, a rib on one face). Pass that as
-    `dT_through_k` (K, the through-thickness differential: T at the thin-face minimum
-    minus the maximum). The worker meshes `body`, imposes the field as a thermal
-    eigenstrain, pins a statically-determinate 3-2-1 constraint, and solves the free
-    linear-elastic distortion in ccx. A balanced field (`dT_through_k≈0`) warps ~0; an
-    asymmetric one bows to the analytic plate curvature (κ=α·ΔT/h), directionally
-    correct.
+    `dT_through_k` (K) is that difference across the LOCAL wall. The hotter side is the
+    skins facing down the thickness axis (the thinnest bounding-box axis, or
+    `thickness_axis` 'x'|'y'|'z'); ribs behind the wall take the cold side's temperature.
+    For a part that is not a plate (bracket, box) name the faces on the hotter mould half
+    in `hot_faces` (1-based); it is refused otherwise. Instead of dT_through_k,
+    `cooling_case_dir` (the case_dir of molding_fill_submit(stages='fill_pack'), with its
+    `cooling_nx`/`cooling_ny`) takes the difference from that solve.
 
-    Backend: CalculiX (`ccx`), driven by a deck the worker writes directly (the GPL
-    solver is held at the subprocess boundary, never imported). Units mm / MPa / 1/K /
-    °C, so warp comes back in **mm**.
+    Material: `material` or `youngs_mpa`/`poisson`/`cte_per_k`; generic resin values are
+    used with a warning otherwise. `ref_temp_c` only shifts the residual stress.
+    `char_length_mm` is the mesh size. Tolerance: `flatness_tol_mm`, or
+    `flatness_tol_frac` of the span (default 0.2 %). Linear elastic: no stress
+    relaxation, fibre orientation or packing stress; read `band_pct`.
 
-    **Coupled cooling hand-off** (issue #116): instead of hand-passing `dT_through_k`,
-    pass `cooling_case_dir` (a `molding_fill_submit(stages="fill_pack")` result's
-    `case_dir`) with `cooling_nx`/`cooling_ny` (the cooling case mesh; defaults 60/8) and
-    optional `cooling_nz`/`cooling_time` — the worker reads that cooling solve's cell-
-    centre temperature field and auto-derives the antisymmetric (bending) through-
-    thickness differential. The result reports `dT_through_k` and `dT_source`.
-
-    Params: `body` (a shape handle — the part), and **either** `dT_through_k` **or**
-    `cooling_case_dir` (one is required). Material
-    elastic props from `material` (corpus card) or explicit `youngs_mpa`/`poisson`/
-    `cte_per_k` — solidified-resin defaults are used with a warning otherwise (the
-    corpus rheology cards don't carry structural props). `ref_temp_c` is the stress-
-    free / solidification temperature (warp is invariant to it — it only scales the
-    reported residual stress). `char_length_mm` sets the mesh size; `thickness_axis`
-    ('x'|'y'|'z') overrides the auto-detected through-thickness axis; `flatness_tol_mm`
-    or `flatness_tol_frac` (default 0.2 % of span) set the gate tolerance.
-
-    Fidelity caveat: a one-way, linear-elastic, loose coupling — it ignores
-    viscoelastic stress relaxation, flow-induced anisotropy, and the packing-pressure
-    residual; it captures the dominant differential-shrinkage warp and its direction,
-    not a calibrated absolute. `fidelity="solve"` with a conservative `band_pct`; read
-    the band.
-
-    Returns the degradation dict, or {job_id, status, cache_hit}; poll job_result for
-    {ok, returncode, solver, case_dir, nodes, tets, warp_axis, span_mm, thickness_mm,
-    dT_through_k, dT_source, analytic_bow_mm, gate} where gate is {pass (on flatness),
-    score, fidelity:"solve", band_pct, max_warp_mm, flatness_tol_mm, warp_per_span,
-    max_disp_mm, warp_faithful, analytic_bow_mm, warnings}."""
+    Poll job_result for {ok, case_dir, nodes, tets, warp_axis, span_mm, thickness_mm,
+    wall_mm, dT_through_k, dT_source, gate:{pass (null when a flat plate misses its exact
+    solution), score, band_pct, max_warp_mm (out of plane from the three pinned corners;
+    with walls facing several ways, what is left after the best rigid fit),
+    flatness_tol_mm, warp_per_span, max_disp_mm, warp_faithful, analytic_bow_mm (flat
+    plates), warnings}}."""
     params: dict = {"body": body}
     for k, v in (("dT_through_k", dT_through_k),
                  ("material", material), ("youngs_mpa", youngs_mpa),
@@ -5556,7 +5532,7 @@ def molding_warpage_submit(
                  ("flatness_tol_frac", flatness_tol_frac),
                  ("cooling_case_dir", cooling_case_dir), ("cooling_nx", cooling_nx),
                  ("cooling_ny", cooling_ny), ("cooling_nz", cooling_nz),
-                 ("cooling_time", cooling_time)):
+                 ("cooling_time", cooling_time), ("hot_faces", hot_faces)):
         if v is not None:
             params[k] = v
     return _call("molding_warpage_submit", **params)

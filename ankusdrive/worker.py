@@ -18695,17 +18695,83 @@ def _warp_dT_from_cooling(p):
         nz=int(p.get("cooling_nz", 1)), time_dir=p.get("cooling_time"))
 
 
+def _wall_temperatures(shape, nodes, axis, hot_faces, dT):
+    """Nodal temperatures (about 0) that put ``dT`` across the local wall, hot side first.
+
+    ``hot_faces`` (1-based) are the skins on the hotter mould half; by default those facing
+    down the thickness ``axis``. A point is as far through as its distance from that skin over
+    the wall's thickness there; what stands behind the wall (a rib) is at the cold side's
+    temperature. Spreading dT over the part's whole height instead gave a ribbed or L-shaped
+    part almost no warp. Returns (temps, wall_mm, fraction of the volume behind the walls,
+    the hot skins' normals)."""
+    faces = shape.Faces
+    if hot_faces:
+        ids = [int(str(f).replace("Face", "")) for f in hot_faces]
+        if not all(1 <= i <= len(faces) for i in ids):
+            raise ValueError(f"hot_faces out of range 1..{len(faces)}")
+        hot = [faces[i - 1] for i in ids]
+    else:
+        down = App.Vector(*[-1.0 if k == axis else 0.0 for k in range(3)])
+        hot = [f for f in faces if _outward_normal(f).dot(down) > 0.7]
+    if not hot:
+        raise ValueError("no skin faces down the thickness axis: name the hotter side's faces in hot_faces")
+    hit, size = _face_hit(shape)
+
+    def chord(point, into):
+        h = hit(tuple(point), tuple(into), 1e-6 * size)
+        return h[0] if h else 0.0
+
+    walls, normals = [], []
+    for f in hot:
+        pts, tris = f.tessellate(size / 50)
+        n = _outward_normal(f)
+        normals.append(n)
+        for t in tris:
+            a, b, c = (pts[k] for k in t)
+            cr = (b - a).cross(c - a)
+            if cr.Length > 0:
+                into = cr.normalize() * (-1.0 if cr.dot(n) > 0 else 1.0)
+                walls.append((chord((a + b + c) / 3.0, into), 0.5 * (b - a).cross(c - a).Length))
+    walls.sort()
+    total, seen = sum(w[1] for w in walls), 0.0
+    for wall, area in walls:
+        seen += area
+        if seen >= 0.5 * total:
+            break
+    if wall <= 0:
+        raise ValueError("no wall was found behind the hot faces")
+    # through this much of its volume the part is thinner another way: not these walls
+    if wall > 3.5 * 2.0 * shape.Volume / shape.Area:
+        raise ValueError(
+            f"the part is {wall:.3g} mm thick across the chosen direction but its walls are about "
+            f"{2.0 * shape.Volume / shape.Area:.2g} mm: it is not a plate along that axis. Name the faces on "
+            "the hotter mould half in hot_faces (1-based), and dT_through_k is put across the walls behind them")
+    behind = max(0.0, 1.0 - sum(min(t, wall) * a for t, a in walls) / shape.Volume)
+    if behind > 0.4 and not hot_faces:
+        raise ValueError(
+            f"{behind:.0%} of the part stands off the {wall:.3g} mm wall that faces the thickness axis, so one "
+            "axis does not say which side of each wall is hotter. Name those faces in hot_faces (1-based)")
+    skin = hot[0] if len(hot) == 1 else Part.makeCompound(hot)
+    temps = {}
+    for i, q in nodes.items():
+        v = App.Vector(*q)
+        d, pairs, _ = Part.Vertex(v).distToShape(skin)
+        if d > 1e-9 * size:
+            t = chord(pairs[0][1], (v - pairs[0][1]) / d)
+            d /= t if 0 < t <= 1.5 * wall else wall
+        temps[i] = dT * (0.5 - min(1.0, d))
+    return temps, wall, behind, normals
+
+
 def _molding_warpage_submit(p, info):
     """Thermo-elastic warpage post-step (#113 Part B). Gmsh-meshes a FreeCAD solid on
     the MAIN thread (FemMesh + CalculiX ABAQUS export; the jobs.py contract keeps all
     FreeCAD work out of the background fn), then writes a thermo-elastic ccx deck and
     runs ``ccx`` in the background.
 
-    Drives the part's free distortion from the frozen-in differential cooling: a
-    linear through-thickness temperature differential ``dT_through_k`` (``T`` at the
-    thin-face minimum minus the maximum) imposed as a thermal eigenstrain, with a 3-2-1
-    rigid-body constraint, so a balanced field warps ~0 and an asymmetric one bows to
-    the analytic curvature. Degrades to ``{ok:false, reason, install}`` upstream when
+    Drives the part's free distortion from the frozen-in differential cooling:
+    ``dT_through_k`` across each local wall (:func:`_wall_temperatures`) as a thermal
+    eigenstrain, with a 3-2-1 rigid-body constraint. Degrades to ``{ok:false, reason, install}`` upstream when
     ccx is absent."""
 
     from femmesh.gmshtools import GmshTools
@@ -18741,11 +18807,13 @@ def _molding_warpage_submit(p, info):
         axis = {"x": 0, "y": 1, "z": 2}.get(axis, axis)
         axis = int(axis)
 
+    if char_length <= 0:                             # bending wants a few elements per rib and wall
+        solid = obj.Shape
+        char_length = max(5.0 * solid.Volume / solid.Area, (solid.Volume * 8.5 / 40000) ** (1 / 3))
     # mesh + export on the MAIN thread; the temp FemMesh never outlives this call
     mesh = ObjectsFem.makeMeshGmsh(doc, "WarpMesh")
     mesh.Shape = obj
-    if char_length > 0:
-        mesh.CharacteristicLengthMax = char_length
+    mesh.CharacteristicLengthMax = char_length
     mesh.ElementOrder = "2nd"          # C3D10 quadratic tets bend without locking
     doc.recompute()
     case_dir = _cases.new("warpage_ccx")
@@ -18763,23 +18831,21 @@ def _molding_warpage_submit(p, info):
             doc.removeObject(mesh.Name)
             doc.recompute()
 
+    if axis is None:
+        axis = _warp.thickness_axis(nodes)
+    temps, wall_mm, behind, normals = _wall_temperatures(obj.Shape, nodes, axis, p.get("hot_faces"), dT)
+    ref_c = float(ref_temp_c or 0.0)
     built = _warp.write_warpage_case(
         case_dir, nodes=nodes, youngs_mpa=E, poisson=nu, cte_per_k=cte,
-        dT_through_k=dT, ref_temp_c=ref_temp_c, axis=axis)
+        node_temps={i: t + ref_c for i, t in temps.items()}, ref_temp_c=ref_c, axis=axis)
     span_mm = built["span_mm"]
-    thick_mm = built["thickness_mm"]
     flatness_tol_mm = p.get("flatness_tol_mm")
     flatness_tol_frac = float(p.get("flatness_tol_frac", 0.002))
-    twin = _warp.free_plate_thermal_bow(
-        span_mm=span_mm, thickness_mm=thick_mm, dT_through_k=dT, cte_per_k=cte)
-
-    bb = obj.Shape.BoundBox
-    key = _solve_key(p, "molding_warpage", {"body": {
-        "volume": round(obj.Shape.Volume, 6), "area": round(obj.Shape.Area, 6),
-        "bbox": [round(v, 6) for v in (bb.XLength, bb.YLength, bb.ZLength)],
-        "char": char_length, "E": E, "nu": nu, "cte": cte, "dT": dT,
-        "ref": ref_temp_c, "axis": built["axis_index"],
-        "ftol": flatness_tol_mm, "ffrac": flatness_tol_frac}})
+    one_way = all(abs(n[axis]) > 0.99 for n in normals)
+    plate_mm = None
+    if one_way and behind < 0.02 and abs(wall_mm - built["thickness_mm"]) < 0.02 * wall_mm:
+        plate_mm = _warp.free_plate_warp(nodes, built["anchors_full"], cte * dT / wall_mm)
+    key = _solve_key(p, "molding_warpage", {"char": char_length, "E": E, "nu": nu, "cte": cte, "dT": dT})
 
     def _work():
         import subprocess
@@ -18788,7 +18854,7 @@ def _molding_warpage_submit(p, info):
         proc = subprocess.run(argv, cwd=case_dir, capture_output=True, text=True)
         parsed = _warp.parse_warp_frd(
             os.path.join(case_dir, built["job_name"] + ".frd"),
-            axis_index=built["axis_index"])
+            axis_index=built["axis_index"], nodes=None if one_way else nodes)
         out = {
             "ok": proc.returncode == 0 and parsed is not None,
             "returncode": proc.returncode,
@@ -18796,12 +18862,12 @@ def _molding_warpage_submit(p, info):
             "case_dir": case_dir,
             "nodes": nodes_n,
             "tets": tets,
-            "warp_axis": built["axis"],
+            "warp_axis": built["axis"] if one_way else None,
             "span_mm": span_mm,
-            "thickness_mm": thick_mm,
+            "thickness_mm": built["thickness_mm"],
+            "wall_mm": round(wall_mm, 4),
             "dT_through_k": dT,
             "dT_source": dT_source,
-            "analytic_bow_mm": round(twin["bow_mm"], 6),
             "stdout_tail": (proc.stdout or "")[-2000:],
         }
         if parsed is None:
@@ -18810,7 +18876,7 @@ def _molding_warpage_submit(p, info):
             return out
         gate = _warp.warpage_gate(
             parsed, span_mm=span_mm, flatness_tol_mm=flatness_tol_mm,
-            flatness_tol_frac=flatness_tol_frac, analytic_bow_mm=twin["bow_mm"])
+            flatness_tol_frac=flatness_tol_frac, analytic_bow_mm=plate_mm)
         if used_defaults:
             gate["warnings"].append(
                 "used solidified-resin default(s) for " + ", ".join(used_defaults) +
@@ -18830,9 +18896,8 @@ def _h_molding_warpage_submit(p):
     ``{ok:false, reason, install}`` when ``ccx`` is absent (never raises on a miss).
 
     Hand it the part (`body` handle) and the frozen-in differential cooling as a
-    through-thickness temperature differential `dT_through_k` (K, ``T`` at the
-    thin-face minimum minus the maximum — the asymmetric component that drives bow;
-    the higher-fidelity warp twin of the #104 CTE shrinkage screen). Or, for the
+    temperature differential `dT_through_k` (K) across the local wall, hotter on the
+    skins that face down the thickness axis, or on `hot_faces` (1-based). Or, for the
     coupled hand-off (issue #116), omit `dT_through_k` and pass `cooling_case_dir`
     (+ `cooling_nx`/`cooling_ny`) — a `molding_fill_submit(stages='fill_pack')` cooling
     case — and the worker auto-derives the antisymmetric differential from its cell-
@@ -18845,7 +18910,7 @@ def _h_molding_warpage_submit(p):
 
     Gmsh meshes the solid on the main thread (2nd-order tets); ccx runs in the
     background. Poll job_result for `{ok, returncode, solver, case_dir, nodes, tets,
-    warp_axis, span_mm, thickness_mm, analytic_bow_mm, gate}` where `gate` is the
+    warp_axis, span_mm, thickness_mm, wall_mm, gate}` where `gate` is the
     house verdict `{pass, score, fidelity:'solve', band_pct, max_warp_mm,
     flatness_tol_mm, warp_per_span, warp_faithful, warnings}`. The one-way linear-
     elastic loose coupling (no viscoelastic relaxation / flow anisotropy) is honest in
