@@ -105,6 +105,47 @@ def test_sif_validation():
             raise AssertionError(f"expected ValueError for {bad}")
 
 
+def test_schedule_keeps_the_heat_of_a_pulse():
+    """A table reaches the deck as each step's mean, so the heat put in is the pulse's own
+    even when its edge falls inside a step."""
+    text = mb._scaled(10.0, [[0, 1], [12, 1], [12, 0]], dt=5.0, n_steps=6)
+    rows = [tuple(map(float, ln.split())) for ln in text.splitlines()[2:-1]]
+    assert [t for t, _q in rows] == [0, 5, 10, 15, 20, 25, 30], text
+    # steps 5 and 10 whole up to 12 s: 10 W over 7.5..12 is 90 % of the step round 10 s
+    assert [q for _t, q in rows[1:]] == [10, 9, 0, 0, 0, 0], rows
+    ramp = mb._scaled(1.0, [[0, 0], [100, 1]], dt=10.0, n_steps=10)
+    assert abs(float(ramp.splitlines()[7].split()[1]) - 0.5) < 1e-12, ramp   # t = 50 s
+
+
+def test_body_conditions_are_checked():
+    ok = [{"faces": [1], "flux_w": 5}, {"faces": [2], "h": 10, "t_ambient_c": 25}]
+    mb.check_conditions("thermal", ok)
+    for physics, bad in (
+        ("thermal", []), ("thermal", ok[:1]),                                 # no way out
+        ("thermal", [{"faces": [1], "h": 10}]),                                # no ambient
+        ("thermal", [{"faces": [1], "hc": 10, "h": 1, "t_ambient_c": 1}]),    # a typo
+        ("thermal", [{"faces": [1], "power_w": 5}, ok[1]]),
+        ("thermal", [{"faces": [1], "temperature_c": -300}]),
+        ("thermal", [ok[1], {"power_w": 1, "schedule": [[0, 1]]}]),           # steady
+        ("current", [{"faces": [1], "voltage_v": 1}]),
+        ("electrostatic", [{"faces": [1], "voltage_v": 1}, {"faces": [2], "voltage_v": 1}]),
+        ("magnetic", ok),
+    ):
+        try:
+            mb.check_conditions(physics, bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {physics} {bad}")
+
+
+def test_overshoot_is_measured_against_the_possible_range():
+    cool = [{"h": 5, "t_ambient_c": 25}]
+    assert mb.temperature_overshoot({"t_max_c": 199, "t_min_c": 60}, cool, 200) == 0
+    assert abs(mb.temperature_overshoot({"t_max_c": 235, "t_min_c": 60}, cool, 200) - 0.2) < 1e-12
+    heated = cool + [{"power_w": 10}]
+    assert mb.temperature_overshoot({"t_max_c": 235, "t_min_c": 60}, heated, 200) == 0
+
+
 # --- structure: OpenFOAM half ----------------------------------------------------
 
 def test_cylinder_stl_is_closed_and_has_the_right_volume():

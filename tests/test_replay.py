@@ -363,7 +363,7 @@ class _Server:
     def add_primitive(self, **kw):
         return {"handle": "box_1", "volume": 1000.0 + kw.get("bump", 0)}
 
-    def em_conduction_submit(self, **kw):
+    def em_induction_submit(self, **kw):
         return {"ok": False, "solver": "ccx", "status": "absent", "reason": "not installed",
                 "install": "brew install calculix"}
 
@@ -405,7 +405,7 @@ def test_session_calls_only_known_tools():
 def test_session_raises_on_refusals_and_errors_not_on_check_results():
     s = R.Session(server=_Server())
     s.step = 7
-    for tool, needle in (("em_conduction_submit", "brew install calculix"), ("run_script", "set the switch"),
+    for tool, needle in (("em_induction_submit", "brew install calculix"), ("run_script", "set the switch"),
                          ("boolean_op", "shapes do not intersect")):
         try:
             getattr(s, tool)()
@@ -414,7 +414,7 @@ def test_session_raises_on_refusals_and_errors_not_on_check_results():
         else:
             raise AssertionError(f"{tool} did not raise")
     assert s.dfm_check()["ok"] is False, "a check that finds problems is a result, not a refusal"
-    assert R.Session(server=_Server(), strict=False).em_conduction_submit()["status"] == "absent"
+    assert R.Session(server=_Server(), strict=False).em_induction_submit()["status"] == "absent"
 
 
 def test_session_wait_and_check():

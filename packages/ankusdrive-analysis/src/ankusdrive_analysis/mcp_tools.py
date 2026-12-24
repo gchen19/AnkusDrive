@@ -777,10 +777,11 @@ def thermal_lumped(
     τ = m·c_p/(h·A), T(t) = T_amb + ΔT_ss·(1−e^(−t/τ)). c_p is an explicit
     value/quantity-string ('900 J/kg/K') or read from `material`. Get h_conv from
     the `h_estimate` correlation screen rather than guessing. With duration_s
-    the temperature + fraction-of-steady reached are returned. A radiation screen
-    flags when the steady-state radiative HTC exceeds h_conv. Returns
-    {t_ambient_c, delta_t_steady_k, t_steady_c, time_constant_s, t_final_c,
-    reached_steady_pct, h_rad_w_m2k, radiation_significant}."""
+    the temperature + fraction-of-steady reached are returned. Those are convection
+    alone; use the *_with_radiation_c pair when radiation_significant (it exceeds a
+    tenth of h_conv). Returns {t_ambient_c, delta_t_steady_k, t_steady_c,
+    time_constant_s, t_final_c, reached_steady_pct, h_rad_w_m2k,
+    t_steady_with_radiation_c, t_final_with_radiation_c, radiation_significant}."""
     params = {"mass_g": mass_g, "power_w": power_w, "h_conv": h_conv,
               "area_mm2": area_mm2, "t_ambient_c": t_ambient_c,
               "emissivity": emissivity}
@@ -802,10 +803,8 @@ def thermal_transient_1d(
     t_initial_c: float = 100.0,
     t_ambient_c: float = 25.0,
 ) -> dict:
-    """Analytic 1-D plane-wall transient conduction (one-term Heisler series), valid
-    for Fourier ≳ 0.2 — the closed-form transient the Elmer thermal_transient solve is
-    gated against, and the *distributed* (spatial-gradient) answer the lumped screen
-    only approximates. A wall of half-thickness L cools/heats toward ambient by surface
+    """Exact 1-D plane-wall transient conduction (Heisler series, all terms) — the
+    *distributed* (spatial-gradient) answer the lumped screen only approximates. A wall of half-thickness L cools/heats toward ambient by surface
     convection: Bi = h·L/k, Fo = α·t/L², α = k/(ρ·cₚ). Pass `alpha_m2_s`, or k+rho+cp,
     or a `material` (Materials DB: thermal_conductivity/Density/specific_heat); get
     h_conv from the `h_estimate` correlation screen rather than guessing.

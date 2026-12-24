@@ -247,11 +247,13 @@ def parse_slab_scalars(case_dir: str, scalars: str = "scalars.dat") -> dict | No
 # the two-plate oracle to < 0.5 % (the residual is finite-plate edge leakage, F<1).
 # Radiation is T⁴, so this case runs in KELVIN (unlike the offset-invariant slab).
 
-_RAD_FLUX_COL = 0  # SaveScalars col 1 = integrated "diffusive flux over bc 1" (net W)
+_RAD_FLUX_COL = 0  # SaveScalars col 1 = "diffusive flux over bc 1", W leaving plate 1
+_RAD_FLUX_2_COL = 1  # col 2 = the same over bc 4, minus the W reaching plate 2
 
 
 def radiation_plates_mesh_files(
     n_x: int, width_m: float, plate_thickness_m: float, gap_m: float, n_y: int = 2,
+    n_wall: int = 0,
 ) -> dict:
     """Native Elmer 2-D mesh of two parallel plates across a vacuum gap.
 
@@ -259,7 +261,9 @@ def radiation_plates_mesh_files(
     each ``n_x`` × ``n_y`` cells across ``width_m`` — with the gap [0, g] left
     unmeshed (radiation crosses it). Boundary tags: **1** plate-1 outer face (y=−t,
     Dirichlet T₁), **2** plate-1 inner face (y=0, radiates), **3** plate-2 inner face
-    (y=g, radiates), **4** plate-2 outer face (y=g+t, Dirichlet T₂). Returns the four
+    (y=g, radiates), **4** plate-2 outer face (y=g+t, Dirichlet T₂). ``n_wall`` > 0 adds
+    body 3, a wall that many cells high across each open side of the gap: **5** its outer
+    face, **6** the face the plates see. Returns the four
     Elmer mesh files as a ``{filename: text}`` dict. Raises ValueError on a degenerate
     size."""
     if n_x < 2 or n_y < 1:
@@ -303,6 +307,20 @@ def radiation_plates_mesh_files(
         bnd.append((len(bnd) + 1, 4, p2_top,
                     node_id[(i, 100 + n_y)], node_id[(i + 1, 100 + n_y)]))
 
+    if n_wall:
+        def wall_node(x, j):
+            nodes.append((len(nodes) + 1, x, gap_m * j / n_wall))
+            return len(nodes)
+
+        for x0, x1, inner in ((-plate_thickness_m, 0.0, 1),
+                              (width_m, width_m + plate_thickness_m, 0)):
+            rows = [(wall_node(x0, j), wall_node(x1, j)) for j in range(n_wall + 1)]
+            for (a, b), (d, c) in zip(rows, rows[1:]):
+                elems.append((len(elems) + 1, 3, a, b, c, d))
+                faces = ((a, d), (b, c))
+                bnd.append((len(bnd) + 1, 5, len(elems), *faces[1 - inner]))
+                bnd.append((len(bnd) + 1, 6, len(elems), *faces[inner]))
+
     header = f"{len(nodes)} {len(elems)} {len(bnd)}\n2\n202 {len(bnd)}\n404 {len(elems)}\n"
     mnodes = "".join(f"{nid} -1 {x:.10g} {y:.10g} 0.0\n" for nid, x, y in nodes)
     melems = "".join(f"{e[0]} {e[1]} 404 {e[2]} {e[3]} {e[4]} {e[5]}\n" for e in elems)
@@ -322,6 +340,7 @@ def radiation_plates_sif(
     emissivity_1: float,
     emissivity_2: float,
     k_plate: float = 400.0,
+    t_surround_c: float = 25.0,
     view_factors: str = "ViewFactors.dat",
     gebhart: str = "GebhartFactors.dat",
     scalars: str = "rad.dat",
@@ -333,7 +352,9 @@ def radiation_plates_sif(
     T₁, tag 4 Dirichlet T₂, tags 2 & 3 ``Radiation = Diffuse Gray`` with the two
     emissivities (the ``ViewFactors`` binary fills ``view_factors``/``gebhart`` from
     the Simulation block). A SaveScalars solver writes the integrated diffusive flux
-    over tag 1 to ``scalars`` (the net radiative exchange). ``k_plate`` is the (high)
+    over tags 1 and 4 to ``scalars``. The gap's open sides are closed with black walls at
+    ``t_surround_c``, which is what a room is to the plates; without them Elmer scales the
+    view factors up to 1 and answers for infinite plates at any gap. ``k_plate`` is the (high)
     plate conductivity that keeps each plate near-isothermal. Returns the deck text."""
     return f"""Header
   Mesh DB "." "{{mesh_db}}"
@@ -354,6 +375,10 @@ Body 1
   Material = 1
 End
 Body 2
+  Equation = 1
+  Material = 1
+End
+Body 3
   Equation = 1
   Material = 1
 End
@@ -401,6 +426,16 @@ End
 Boundary Condition 4
   Target Boundaries(1) = 4
   Temperature = {t2_c + 273.15:.10g}
+  Save Scalars = True
+End
+Boundary Condition 5
+  Target Boundaries(1) = 5
+  Temperature = {t_surround_c + 273.15:.10g}
+End
+Boundary Condition 6
+  Target Boundaries(1) = 6
+  Radiation = Diffuse Gray
+  Emissivity = 1.0
 End
 """
 
@@ -418,6 +453,7 @@ def write_radiation_plates_case(
     n_x: int = 80,
     n_y: int = 2,
     k_plate: float = 400.0,
+    t_surround_c: float = 25.0,
     depth_m: float = 1.0,
     mesh_name: str = "rad",
     scalars: str = "rad.dat",
@@ -432,17 +468,20 @@ def write_radiation_plates_case(
     ValueError on bad emissivities/geometry."""
     if not (0.0 < emissivity_1 <= 1.0 and 0.0 < emissivity_2 <= 1.0):
         raise ValueError("emissivities must be in (0, 1]")
+    if min(t1_c, t2_c, t_surround_c) <= -273.15:
+        raise ValueError("temperatures must be above -273.15 °C")
 
     mesh_dir = os.path.join(case_dir, mesh_name)
     os.makedirs(mesh_dir, exist_ok=True)
-    files = radiation_plates_mesh_files(n_x, width_m, plate_thickness_m, gap_m, n_y)
+    n_wall = max(4, min(n_x, round(n_x * gap_m / width_m)))
+    files = radiation_plates_mesh_files(n_x, width_m, plate_thickness_m, gap_m, n_y, n_wall)
     for fname, text in files.items():
         with open(os.path.join(mesh_dir, fname), "w", encoding="utf-8") as f:
             f.write(text)
 
     sif_text = radiation_plates_sif(
         t1_c=t1_c, t2_c=t2_c, emissivity_1=emissivity_1, emissivity_2=emissivity_2,
-        k_plate=k_plate, scalars=scalars).replace("{mesh_db}", mesh_name)
+        k_plate=k_plate, t_surround_c=t_surround_c, scalars=scalars).replace("{mesh_db}", mesh_name)
     with open(os.path.join(case_dir, "case.sif"), "w", encoding="utf-8") as f:
         f.write(sif_text)
     with open(os.path.join(case_dir, "ELMERSOLVER_STARTINFO"), "w", encoding="utf-8") as f:
@@ -465,9 +504,9 @@ def parse_radiation_flux(
 ) -> dict | None:
     """Read the SaveScalars output and return the net radiative exchange.
 
-    Column 1 of the last row is the integrated diffusive flux over boundary 1 (net
-    watts conducted into plate 1 = the radiative exchange in steady state).
-    ``{q_net_w, flux_w_m2}`` with ``flux_w_m2 = q_net_w / area_1_m2``. Returns None
+    The exchange is what reaches plate 2; plate 1 also loses heat past its edges, so what
+    leaves it is reported beside that (``flux_out_1_w_m2``). ``{q_net_w, flux_w_m2,
+    flux_out_1_w_m2}`` with ``flux_w_m2 = q_net_w / area_1_m2``. Returns None
     when the file is absent or empty (e.g. the solve failed)."""
     path = os.path.join(case_dir, scalars)
     matches = sorted(glob.glob(path)) or sorted(glob.glob(path + "*"))
@@ -479,8 +518,9 @@ def parse_radiation_flux(
     if not rows:
         return None
     try:
-        q_net = float(rows[-1].split()[_RAD_FLUX_COL])
-        return {"q_net_w": q_net,
-                "flux_w_m2": q_net / area_1_m2 if area_1_m2 else q_net}
+        last = [float(v) for v in rows[-1].split()]
+        q_net = -last[_RAD_FLUX_2_COL]
+        return {"q_net_w": q_net, "flux_w_m2": q_net / area_1_m2,
+                "flux_out_1_w_m2": last[_RAD_FLUX_COL] / area_1_m2}
     except (ValueError, IndexError):
         return None

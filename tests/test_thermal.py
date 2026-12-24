@@ -51,10 +51,15 @@ def test_limits_zero_power_and_long_time():
 
 
 def test_radiation_screen_two_sided():
-    # the §4 case (87.5 C, h=12) must NOT flag radiation as significant...
-    cool = th.thermal_lumped(mass_g=120, power_w=15, h_conv=12, area_mm2=20000,
+    # forced air (h=150) over a barely warm body must NOT flag radiation as significant...
+    cool = th.thermal_lumped(mass_g=120, power_w=15, h_conv=150, area_mm2=20000,
                              c_p=900, t_ambient_c=25)
     assert cool["radiation_significant"] is False, cool["h_rad_w_m2k"]
+    # ...but at 87.5 C and h=12 it carries a third of the heat (this test used to call that
+    # insignificant): h_rad ~6 W/m2K against 12
+    warm = th.thermal_lumped(mass_g=120, power_w=15, h_conv=12, area_mm2=20000,
+                             c_p=900, t_ambient_c=25)
+    assert warm["radiation_significant"] is True, warm["h_rad_w_m2k"]
     # ...but a hot body with weak convection (T_steady>150 C, low h) must flip it
     hot = th.thermal_lumped(mass_g=120, power_w=80, h_conv=5, area_mm2=20000,
                             c_p=900, t_ambient_c=25)
@@ -120,6 +125,47 @@ def test_transient_1d_errors():
         pass
     else:
         raise AssertionError("expected ValueError for zero thickness")
+
+
+def test_lumped_with_radiation_closes_the_energy_balance():
+    # 5 W painted enclosure, 300 cm2, h=8, eps 0.9: Q = A[h dT + eps sigma (T^4 - Ta^4)]
+    r = th.thermal_lumped(mass_g=100, power_w=5, h_conv=8, area_mm2=30000, c_p=900,
+                          t_ambient_c=25, emissivity=0.9, duration_s=1e5)
+    t = r["t_steady_with_radiation_c"] + 273.15
+    q = 0.03 * (8 * (t - 298.15) + 0.9 * 5.670374419e-8 * (t ** 4 - 298.15 ** 4))
+    assert abs(q - 5.0) < 0.01, (q, r)
+    assert abs(r["t_final_with_radiation_c"] - r["t_steady_with_radiation_c"]) < 0.02, r
+    for bad in (dict(mass_g=-5), dict(emissivity=3), dict(t_ambient_c=-300)):
+        try:
+            th.thermal_lumped(**{**dict(mass_g=1, power_w=1, h_conv=1, area_mm2=1, c_p=1), **bad})
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {bad}")
+
+
+def test_transient_1d_is_exact_at_early_times():
+    # Fo = 0.002: the centre has not felt the surface, the surface follows the
+    # semi-infinite solid: theta = exp(h^2 a t/k^2) erfc(h sqrt(a t)/k)
+    import math
+    L, k, a, h = 0.05, 0.2, 1e-7, 100.0
+    t = 0.002 * L * L / a
+    r = th.thermal_transient_1d(half_thickness_mm=50, h_conv=h, duration_s=t, k=k,
+                                alpha_m2_s=a, t_initial_c=200, t_ambient_c=25)
+    x = h * math.sqrt(a * t) / k
+    surface = 25 + 175 * math.exp(x * x) * math.erfc(x)
+    assert abs(r["t_center_c"] - 200.0) < 0.01, r
+    assert abs(r["t_surface_c"] - surface) < 0.05, (r, surface)
+
+
+def test_strip_exchange_limits():
+    s = 5.670374419e-8
+    # black strips see F of each other: 100 mm wide, 100 mm apart, F = sqrt(2) - 1
+    r = th.strip_exchange(400, 25, 1.0, 1.0, 0.1, 0.1, 25)
+    assert abs(r["flux_w_m2"] - s * (673.15 ** 4 - 298.15 ** 4) * (2 ** 0.5 - 1)) < 1e-6, r
+    # a vanishing gap is the infinite-plate formula, both ways round
+    near = th.strip_exchange(400, 25, 0.8, 0.5, 1.0, 1e-7, 25)
+    flat = th.radiation_exchange(400, 25, 0.8, 0.5)["two_plate_flux_w_m2"]
+    assert abs(near["flux_w_m2"] / flat - 1) < 1e-5 and abs(near["flux_out_1_w_m2"] / flat - 1) < 1e-5
 
 
 # --- radiation exchange (P3 M2 oracle) ----------------------------------------

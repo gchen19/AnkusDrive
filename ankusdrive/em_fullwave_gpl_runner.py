@@ -58,7 +58,8 @@ Problems
     can be held fixed while the sweep window moves (issue #400). The wire surface
     and feed gap get their own mesh lines (>= 2 cells across the radius, 3 across
     the gap) independent of the wavelength mesh, so radius_mm/gap_mm are resolved
-    (issue #399). Returns {freq_ghz[], s11_db[], resonance_ghz, mesh_res_mm}.
+    (issue #399). Returns {freq_ghz[], s11_db[], resonance_ghz (null when no dip lies
+    inside the window), reactance_zero_ghz, zin_at_resonance_ohm, mesh_res_mm}.
 
 "ping": {"problem":"ping"} -> {"ok":true, "engine":"openEMS", "version": ...}
 """
@@ -107,9 +108,9 @@ def _waveguide_sweep(problem):
     n_freq = int(problem.get("n_freq", 121))
     nrts = int(problem.get("nrts", 30000))
     cpw = float(problem.get("cells_per_wl", 20))
-    # -60 dB, not openEMS's usual -40: the decay gate reads a sub-cutoff tone ~35 dB
-    # down, which -40 dB truncation noise visibly bent on fine meshes.
-    end_criteria = float(problem.get("end_criteria", 1e-6))
+    # Run every step: openEMS tests its energy stop by the wall clock, so stopping early
+    # left the sub-cutoff decay 0 to 3% off, differently on a busy machine.
+    end_criteria = float(problem.get("end_criteria", 1e-12))
 
     decay_f_ratio = float(problem.get("decay_f_ratio", 0.7))
 
@@ -145,6 +146,9 @@ def _waveguide_sweep(problem):
     mesh.AddLine("y", [0, b])
     mesh.AddLine("z", [0, length])
 
+    if eps_r != 1.0:
+        CSX.AddMaterial("fill", epsilon=eps_r).AddBox([0, 0, 0], [a, b, length])
+
     ports = []
     s = [0, 0, 10 * mesh_res]
     e = [a, b, 15 * mesh_res]
@@ -171,6 +175,7 @@ def _waveguide_sweep(problem):
 
     freq = np.linspace(f_start, f_stop, n_freq)
     for p in ports:
+        p.ref_index = math.sqrt(eps_r)               # the port's beta is that of the fill
         p.CalcPort(sim, freq)
     # transmission magnitude. Below cutoff CalcPort's ANALYTIC beta is NaN and is
     # zeroed here, so this curve steps at the port's own c/(2a) — fc_ratio is a
@@ -202,6 +207,12 @@ def _waveguide_sweep(problem):
         "n_cells": int(n_cells),
     }
     out.update(decay_out)
+    off = [f"{k} {out[k]:.3f}" for k in ("alpha_ratio", "fc_ratio")
+           if out.get(k) is not None and abs(out[k] - 1.0) > 0.05]
+    if off:
+        out["ok"] = False
+        out["error"] = (f"the solved field disagrees with the exact guide ({', '.join(off)}, want 1 "
+                        "within 5%): raise cells_per_wl or nrts")
     return out
 
 
@@ -345,7 +356,15 @@ def _dipole_s11(problem):
     s11 = port.uf_ref / port.uf_inc
     s11db = 20.0 * np.log10(np.clip(np.abs(s11), 1e-9, None))
     i = int(np.argmin(s11db))
-    return {
+    # the lowest sample is a resonance only as a dip inside the window: at an end, or
+    # barely below 0 dB, the antenna resonates somewhere else
+    found = 0 < i < n_freq - 1 and s11db[i] < -6.0
+    zin = 50.0 * (1.0 + s11) / (1.0 - s11)
+    x = zin.imag
+    up = [j for j in range(1, n_freq) if x[j - 1] < 0.0 <= x[j]]
+    zero = (float(freq[up[0] - 1] + (freq[up[0]] - freq[up[0] - 1]) * -x[up[0] - 1]
+                  / (x[up[0]] - x[up[0] - 1])) if up else None)
+    out = {
         "problem": "dipole_s11",
         "length_mm": length_mm, "radius_mm": rad_mm, "gap_mm": gap_mm,
         "mesh_res_mm": round(mesh_res, 6),
@@ -353,9 +372,18 @@ def _dipole_s11(problem):
                        * mesh.GetQtyLines("z")),
         "freq_ghz": [round(float(f) / 1e9, 6) for f in freq],
         "s11_db": [round(float(x), 4) for x in s11db],
-        "resonance_ghz": round(float(freq[i]) / 1e9, 6),
-        "resonance_s11_db": round(float(s11db[i]), 4),
+        "resonance_ghz": round(float(freq[i]) / 1e9, 6) if found else None,
+        "resonance_s11_db": round(float(s11db[i]), 4) if found else None,
+        "reactance_zero_ghz": round(zero / 1e9, 6) if zero else None,
+        "zin_at_resonance_ohm": ([round(float(zin[i].real), 3), round(float(zin[i].imag), 3)]
+                                 if found else None),
     }
+    if not found:
+        out["warnings"] = [
+            f"no resonance between {f_start / 1e9:g} and {f_stop / 1e9:g} GHz: the lowest S11 is "
+            f"{s11db[i]:.1f} dB at {freq[i] / 1e9:.4g} GHz. A half-wave dipole this long resonates "
+            f"near {0.475 * C0 / (L * unit) / 1e9:.3g} GHz; move the window"]
+    return out
 
 
 def _dispatch(problem):

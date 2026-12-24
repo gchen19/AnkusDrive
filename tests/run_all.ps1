@@ -230,6 +230,7 @@ Test-Module 'Advanced cross-family toys (numpy)'         'test_toys_advanced.py'
 
 # --- FreeCAD worker / geometry (spawns freecadcmd.exe; CalculiX bundled) --------
 Test-Module 'Worker / FreeCAD-side tests'                'test_worker.py'
+Test-Module 'Heat, current, electrostatics in CAD solids' 'test_body_conduction.py'
 # `python -m ankusdrive <cmd>` as a subprocess of the venv interpreter, driving freecadcmd.exe.
 Test-Module 'CLI: ping/version/box/export/run/fem/setup' 'test_cli.py'
 Test-Module 'Drawing gate: completeness'                 'test_drawing_gate.py'

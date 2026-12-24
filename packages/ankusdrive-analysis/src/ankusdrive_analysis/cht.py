@@ -77,7 +77,7 @@ def composite_wall(
     closed-form conjugate-coupling oracle (and the classic overall-U calculation).
 
     ``layers`` is the in→out sequence of solid layers, each
-    ``{thickness_mm, k | material}``; ``h_in`` / ``h_out`` are optional convection
+    ``{thickness_mm, k | material}`` or a contact ``{r_m2k_w}``; ``h_in`` / ``h_out`` are optional convection
     film coefficients (W/m²K) on the inner/outer faces. Per unit area
     R_total = 1/h_in + Σ tᵢ/kᵢ + 1/h_out, U = 1/R_total, q = U·(t_in − t_out), and
     walking the drops gives every surface/interface temperature exactly
@@ -96,6 +96,11 @@ def composite_wall(
 
     r_layers = []
     for layer in layers:
+        if layer.get("r_m2k_w") is not None:           # a contact or TIM known by resistance
+            if not float(layer["r_m2k_w"]) > 0:
+                raise ValueError("r_m2k_w must be > 0")
+            r_layers.append(float(layer["r_m2k_w"]))
+            continue
         t_mm = float(layer.get("thickness_mm", 0.0))
         if t_mm <= 0:
             raise ValueError("each layer needs thickness_mm > 0")
@@ -118,10 +123,10 @@ def composite_wall(
 
     return {
         "u_w_m2k": round(u, 6),
-        "r_total_m2k_w": round(r_total, 6),
+        "r_total_m2k_w": float(f"{r_total:.6g}"),
         "q_w_m2": round(q, 6),
         "q_w": round(q * area_m2, 6),
-        "layer_resistances_m2k_w": [round(r, 6) for r in r_layers],
+        "layer_resistances_m2k_w": [float(f"{r:.6g}") for r in r_layers],
         "interface_temps_c": [round(v, 4) for v in temps],
         "t_in_c": t_in_c,
         "t_out_c": t_out_c,

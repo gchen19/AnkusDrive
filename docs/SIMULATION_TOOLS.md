@@ -151,6 +151,9 @@ Each family lists: the agent question it answers · backend · new-dependency we
     # band_pct ±15–20%, escalate_to=cht_channel_submit (SIMULATION_NEXT.md Tier A)
   thermal_lumped(mass_g, c_p, power_w, h_conv, area_mm2, t_ambient_c, duration_s)
   thermal_transient_1d(half_thickness_mm, h_conv, duration_s, k, rho, cp, …)  # Heisler oracle
+  body_conduction_submit(bodies, conditions, materials, duration_s, …)  # Elmer, async: heat in
+    # one or more CAD solids, a material each, flux/power/convection/radiation/fixed
+    # temperature per face group, steady or with a time history
   thermal_transient_submit(half_thickness_mm|body+convection_faces|case_dir, …)  # Elmer, async
     # body mode (P3 M4 bridge): Gmsh-mesh a real FreeCAD solid (UNV face groups →
     # boundary tags, tag i == Faces[i-1]) → ElmerGrid → HeatSolver; convection_faces
@@ -158,7 +161,7 @@ Each family lists: the agent question it answers · backend · new-dependency we
   thermal_radiation_submit(t1_c, t2_c, emissivity_1, emissivity_2, …)  # Elmer enclosure, async
     -> {ok:false, reason, install}                               # when ElmerSolver absent
      | {job_id, status, cache_hit}  # poll job_result for {ok, flux_w_m2, q_net_w,
-       two_plate_flux_w_m2, oracle_ratio (≈1), t1_c, t2_c, emissivity_1, emissivity_2}
+       view_factor, two_plate_flux_w_m2, oracle_ratio (≈1), …}
   thermal_composite_wall(layers, t_in_c, t_out_c, h_in, h_out)  # exact U/q/interface temps, no solver
   cht_channel_submit(flux_w_m2, velocity_m_s, …)  # P3 M6: ONE Elmer solve over coupled
     # plug-flow fluid + solid wall regions; gated h-free (energy balance q″L=ṁ·c_p·ΔT
@@ -179,9 +182,9 @@ Each family lists: the agent question it answers · backend · new-dependency we
   RC: ΔT_ss, τ, T(t), plus an h_rad-vs-h_conv radiation screen). `thermal_transient_*`
   (P2 M4; Elmer 1-D plane-wall vs the one-term Heisler oracle to <0.1%). **`thermal_radiation_submit`
   (P3 M2):** Elmer **diffuse-gray** two-plate enclosure radiation (ViewFactors + HeatSolver),
-  gated against the exact two infinite parallel plates exchange
-  q = σ(T₁⁴−T₂⁴)/(1/ε₁+1/ε₂−1) — `oracle_ratio` lands within ~0.2% (residual is
-  finite-plate edge leakage), and the small-ΔT limit matches `thermal_lumped`'s h_rad
+  the gap open at its sides to a room at `t_surround_c`, gated against a gray network with
+  the crossed-strings view factor of two finite strips (`oracle_ratio` within ~1%); as the
+  gap closes this becomes q = σ(T₁⁴−T₂⁴)/(1/ε₁+1/ε₂−1), and the small-ΔT limit matches `thermal_lumped`'s h_rad
   screen. The exact closed form is `analysis/thermal.radiation_exchange` (general
   two-surface network + the two-plate limit); the Elmer case builder is
   `analysis/elmer.write_radiation_plates_case`. Acceptance: **Example E** +
@@ -602,12 +605,12 @@ returns life / safety-factor, turning "I drew a gear" into "this gear survives."
   ```
   em_skin_depth(frequency_hz, conductivity_s_m|conductor, mu_r)   # δ=√(2/ωμσ) + R_s, exact
   em_dc_resistance(length_mm, area_mm2, …, voltage_v)             # R=L/σA + Ohm/Joule, exact
-  em_field(kind='wire'|'solenoid', …)                             # μ₀I/2πr · μ₀μ_r·n·I, exact
-  em_conduction_submit(voltage_v, length_m, width_m, …)   # Elmer DC strip, async
-    -> resistance_ratio == 1.000000 (machine-exact vs R=L/σA, live)
+  em_field(kind='wire'|'solenoid', length_mm, radius_mm, …)       # μ₀I/2πr · finite coil on its axis
+  body_conduction_submit(bodies, conditions, materials, physics='current'|'electrostatic')
+    -> resistance_ohm + joule_w, or capacitance_f, of real CAD solids (Elmer, async)
   em_induction_submit(frequency_hz, conductor, mu_r, …)   # Elmer harmonic skin slab, async
     -> decay_ratio/phase_ratio ≈ 1 (|A| AND phase e-fold at exactly δ; 0.1% live)
-  em_induction_heating_submit(frequency_hz, a_surface, heat_duration_s, …)  # B5: the
+  em_induction_heating_submit(frequency_hz, a_surface|h_surface_a_m, heat_duration_s, …)  # B5: the
     # harmonic solve + CalcFields Joule field + transient adiabatic HeatSolver — the
     # thermal answer: joule_power_ratio vs exact R_s|H₀|²/2 (live 1.0003) and
     # energy_balance_ratio ΔT=P·t/(m·cₚ) (live 1.005). tests/test_em.py

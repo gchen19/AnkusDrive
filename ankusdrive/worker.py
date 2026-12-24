@@ -3252,7 +3252,8 @@ def _degenerate_cut_warnings(base_volume, result_volume, what="cut", warn_on_mis
 @handler("boolean_op")
 def _h_boolean_op(p):
     """Boolean of two shaped objects. op: 'cut' (base minus tool) | 'fuse' |
-    'common'. base, tool: handles.
+    'common' | 'fragments' (both solids kept, touching faces shared, so a mesh is
+    conformal across them). base, tool: handles.
 
     Returns {handle, volume, removed_volume, volume_ratio}, plus `warnings` —
     a list of strings — ONLY when the result looks degenerate. The key is
@@ -3281,7 +3282,7 @@ def _h_boolean_op(p):
     doc = App.ActiveDocument
     op = p["op"]
     type_map = {"cut": "Part::Cut", "fuse": "Part::Fuse", "common": "Part::Common"}
-    if op not in type_map:
+    if op not in type_map and op != "fragments":
         raise ValueError(f"unknown boolean op: {op!r}")
     base = _resolve(p["base"])
     tool = _resolve(p["tool"])
@@ -3289,9 +3290,14 @@ def _h_boolean_op(p):
     # the operand keeps a valid Shape either way, but measuring first makes the
     # comparison independent of how FreeCAD reparents the operands.
     base_volume = _body_volume(base)
-    obj = doc.addObject(type_map[op], op.capitalize())
-    obj.Base = base
-    obj.Tool = tool
+    if op == "fragments":
+        from BOPTools import SplitFeatures
+        obj = SplitFeatures.makeBooleanFragments(name="Fragments")
+        obj.Objects = [base, tool]
+    else:
+        obj = doc.addObject(type_map[op], op.capitalize())
+        obj.Base = base
+        obj.Tool = tool
     doc.recompute()
     _set_visibility(base, False)
     _set_visibility(tool, False)
@@ -14098,26 +14104,23 @@ def _set_solver_prop(solver, prop, value):
 
 @handler("fem_set_solver")
 def _h_fem_set_solver(p):
-    """Add a solver to an analysis. kind='ccx' (CalculiX) | 'elmer'.
+    """Add a CalculiX solver to an analysis.
     Tunables are passed through to the solver object's properties."""
     doc = _active_doc()
     analysis = _resolve_analysis(p["analysis"])
     kind = p.get("kind", "ccx")
     name = p.get("name", "Solver")
-    if kind == "ccx":
-        solver = ObjectsFem.makeSolverCalculiXCcxTools(doc, name)
-    elif kind == "elmer":
-        solver = ObjectsFem.makeSolverElmer(doc, name)
-    else:
-        raise ValueError(f"unknown solver kind: {kind!r}")
+    if kind != "ccx":
+        raise ValueError(f"unknown solver kind: {kind!r}; fem_run drives 'ccx' only. Elmer solves "
+                         "go through body_conduction_submit (heat, current, electrostatics)")
+    solver = ObjectsFem.makeSolverCalculiXCcxTools(doc, name)
 
     tunables = p.get("tunables") or {}
-    # Sensible defaults for CCX so an agent doesn't have to set them.
-    if kind == "ccx":
-        tunables.setdefault("GeometricalNonlinearity", "linear")
-        tunables.setdefault("ThermoMechSteadyState", True)
-        tunables.setdefault("MatrixSolverType", "default")
-        tunables.setdefault("IterationsControlParameterTimeUse", False)
+    # Sensible defaults so an agent doesn't have to set them.
+    tunables.setdefault("GeometricalNonlinearity", "linear")
+    tunables.setdefault("ThermoMechSteadyState", True)
+    tunables.setdefault("MatrixSolverType", "default")
+    tunables.setdefault("IterationsControlParameterTimeUse", False)
 
     for prop, value in tunables.items():
         if prop not in solver.PropertiesList:
@@ -14137,12 +14140,17 @@ def _h_fem_set_solver(p):
 def _h_fem_set_material(p):
     """Add a material to an analysis, bound to a body handle.
     material is a dict with at minimum: YoungsModulus (e.g. '210000 MPa'),
-    PoissonRatio (e.g. '0.30'), Density (e.g. '7900 kg/m^3'). Name is optional."""
+    PoissonRatio (e.g. '0.30'), Density (e.g. '7900 kg/m^3'). Name is optional.
+    `solids` (1-based) limits it to some solids of a multi-solid body; default all."""
     doc = _active_doc()
     analysis = _resolve_analysis(p["analysis"])
     body_h = p["body"]
     body_obj = _shape_handle_to_obj(body_h)
     spec = p["material"]
+    count = max(len(body_obj.Shape.Solids), 1)
+    solids = sorted({int(i) for i in p.get("solids") or range(1, count + 1)})
+    if solids[0] < 1 or solids[-1] > count:
+        raise ValueError(f"solids out of range 1..{count}")
 
     mat_obj = ObjectsFem.makeMaterialSolid(doc, p.get("name", "Material"))
     mat = mat_obj.Material
@@ -14158,7 +14166,7 @@ def _h_fem_set_material(p):
             continue
         mat[k] = v
     mat_obj.Material = mat
-    mat_obj.References = [(body_obj, "Solid1")]
+    mat_obj.References = [(body_obj, tuple(f"Solid{i}" for i in solids))]
     analysis.addObject(mat_obj)
     doc.recompute()
     h = _register("material", mat_obj)
@@ -14171,17 +14179,19 @@ def _h_fem_add_constraint(p):
     refs is a list of {handle, tag} dicts (or {handle, face: 'FaceN'} as escape).
     Force constraints accept `force` (N), `direction` (face|edge ref), `reversed`.
     Pressure accepts `pressure` (MPa), `reversed`.
-    Displacement accepts `x`, `y`, `z` (mm) or `xFree`/`yFree`/`zFree` bools."""
+    Displacement accepts `x`, `y`, `z` (mm) or `xFree`/`yFree`/`zFree` bools.
+    Temperatures are °C (or a string with a unit, '298 K'); FreeCAD and ccx hold kelvin."""
+    from ankusdrive import units
     doc = _active_doc()
     analysis = _resolve_analysis(p["analysis"])
     kind = p["kind"]
     refs = _build_references(p.get("refs") or [])
+    note = None
 
     if kind == "fixed":
         c = ObjectsFem.makeConstraintFixed(doc, p.get("name", "Fixed"))
         c.References = refs
     elif kind == "force":
-        from ankusdrive import units
         c = ObjectsFem.makeConstraintForce(doc, p.get("name", "Force"))
         c.References = refs
         # Force is an App::PropertyForce: its raw base unit is mN (kg·mm/s²), so a
@@ -14202,7 +14212,6 @@ def _h_fem_add_constraint(p):
             c.Direction = (obj, [idx])
         c.Reversed = bool(p.get("reversed", False))
     elif kind == "pressure":
-        from ankusdrive import units
         c = ObjectsFem.makeConstraintPressure(doc, p.get("name", "Pressure"))
         c.References = refs
         # Pressure is an App::PropertyPressure: raw base unit is kPa, so a bare
@@ -14223,7 +14232,7 @@ def _h_fem_add_constraint(p):
         c = ObjectsFem.makeConstraintTemperature(doc, p.get("name", "Temperature"))
         c.References = refs
         c.ConstraintType = "Temperature"
-        c.Temperature = float(p["temperature"])
+        c.Temperature = units.kelvin(p["temperature"])
     elif kind == "heatflux":
         c = ObjectsFem.makeConstraintHeatflux(doc, p.get("name", "HeatFlux"))
         c.References = refs
@@ -14236,24 +14245,34 @@ def _h_fem_add_constraint(p):
         if sub == "DFlux":
             c.DFlux = float(p["flux"])
         elif sub == "Convection":
-            c.AmbientTemp = float(p["ambient_temp"])
+            c.AmbientTemp = units.kelvin(p["ambient_temp"])
             c.FilmCoef = float(p["film_coef"])
         elif sub == "Radiation":
-            c.AmbientTemp = float(p["ambient_temp"])
-            c.Emissivity = float(p.get("emissivity", 1.0))
+            c.AmbientTemp = units.kelvin(p["ambient_temp"])
+            emissivity = float(p.get("emissivity", 1.0))
+            if not 0.0 < emissivity <= 1.0:
+                raise ValueError("emissivity must be in (0, 1]")
+            body = refs[0][0].Shape if refs else None
+            if body is not None and all(o.Shape.isSame(body) for o, _f in refs):
+                emissivity, note = _outward_emissivity(
+                    body, [body.getElement(f) for _o, f in refs], emissivity)
+            c.Emissivity = emissivity
     elif kind == "initial_temperature":
         c = ObjectsFem.makeConstraintInitialTemperature(
             doc, p.get("name", "InitialTemperature"),
         )
         c.References = refs
-        c.initialTemperature = float(p["temperature"])
+        c.initialTemperature = units.kelvin(p["temperature"])
     else:
         raise ValueError(f"unknown constraint kind: {kind!r}")
 
     analysis.addObject(c)
     doc.recompute()
     h = _register(f"con_{kind}", c)
-    return {"handle": h, "name": c.Name, "kind": kind}
+    out = {"handle": h, "name": c.Name, "kind": kind}
+    if note:
+        out["warnings"] = [note]
+    return out
 
 
 def _create_fem_mesh(mesh_obj):
@@ -14496,6 +14515,7 @@ def _fem_prepare(p):
     if solver is None:
         raise RuntimeError("no solver attached to analysis; call fem_set_solver first")
 
+    _check_solid_materials(analysis)
     workdir = p.get("workdir") or _default_fem_workdir()
     busy = _fem_inflight_job(analysis, workdir)
     if busy is not None:
@@ -14529,6 +14549,36 @@ def _fem_prepare(p):
         "analysis_type": solver.AnalysisType,
         "omp_threads": _fem_omp_threads(),
     }
+
+
+def _check_solid_materials(analysis):
+    """Every solid of the meshed body needs exactly one material: a single one is written for
+    the whole mesh whatever solids it names, ccx stops on a missing one without naming it,
+    and of two on one solid it silently keeps one."""
+    mats = [o for o in analysis.Group if o.isDerivedFrom("App::MaterialObject")
+            and getattr(o, "References", None)]
+    mesh = next((o for o in analysis.Group if o.isDerivedFrom("Fem::FemMeshObject")
+                 and getattr(o, "Shape", None)), None)
+    if not mats or mesh is None:
+        return
+    n_solids = len(mesh.Shape.Shape.Solids)
+    if len(mats) == 1 and (n_solids < 2 or all(o != mesh.Shape for o, _ in mats[0].References)):
+        return
+    owner = {}
+    for m in mats:
+        for obj, subs in m.References:
+            if obj != mesh.Shape:
+                raise ValueError(f"material {m.Label!r} is on {obj.Name!r}, but the mesh is of "
+                                 f"{mesh.Shape.Name!r}; set each material on the meshed body with "
+                                 "`solids` (join parts with boolean_op op='fragments')")
+            for sub in subs or [""]:
+                for name in [sub] if sub else [f"Solid{i}" for i in range(1, n_solids + 1)]:
+                    owner.setdefault(name, []).append(m.Label)
+    for i in range(1, n_solids + 1):
+        got = owner.get(f"Solid{i}", [])
+        if len(got) != 1:
+            raise ValueError(f"solid {i} of {mesh.Shape.Name!r} has {len(got)} materials {got}; "
+                             "give every solid exactly one with fem_set_material(solids=[...])")
 
 
 def _fem_omp_threads():
@@ -15077,33 +15127,48 @@ def _h_fem_buckling_results(p):
 
 @handler("fem_thermal_results")
 def _h_fem_thermal_results(p):
-    """Extract temperature-field results from a completed steady-state thermal
-    run. Returns {temperatures_c: {min, max, mean}, top_n_hot_nodes: [...]}."""
+    """Temperature field at the end of a thermal run: {temperatures_c: {min, max, mean},
+    top_n_hot_nodes}, plus time_s and history for a transient."""
     analysis = _resolve_fem_result_analysis(p)
-    result = None
-    for o in analysis.Group:
-        if o.isDerivedFrom("Fem::FemResultObject"):
-            result = o
-            break
-    if result is None:
-        raise RuntimeError("no result object on analysis (run fem_run first)")
-    temps = list(getattr(result, "Temperature", []) or [])
+    result = _select_final_mech_result(analysis)
     nodes = list(getattr(result, "NodeNumbers", []) or [])
+    temps = _temperatures_c(result)
     if not temps:
         return {"temperatures_c": None, "top_n_hot_nodes": []}
+
+    def summary(t):
+        return {"min": min(t), "max": max(t), "mean": sum(t) / len(t)}
+
     top_n = int(p.get("top_n", 5))
-    indexed = sorted(enumerate(temps), key=lambda kv: -kv[1])[:top_n]
-    return {
-        "temperatures_c": {
-            "min": min(temps),
-            "max": max(temps),
-            "mean": sum(temps) / len(temps),
-        },
+    hottest = sorted(enumerate(temps), key=lambda kv: -kv[1])[:top_n]
+    out = {
+        "temperatures_c": summary(temps),
         "top_n_hot_nodes": [
             {"node": nodes[i] if i < len(nodes) else i, "temperature_c": t}
-            for i, t in indexed
+            for i, t in hottest
         ],
     }
+    steps = sorted((_result_time(o), o) for o in analysis.Group
+                   if o.isDerivedFrom("Fem::FemResultObject") and _result_time(o) >= 0)
+    solver = _solver_of(analysis)
+    if len(steps) > 1 and not getattr(solver, "ThermoMechSteadyState", True):
+        out["time_s"] = steps[-1][0]
+        out["history"] = [{"t_s": t, **summary(_temperatures_c(o))} for t, o in steps]
+    return out
+
+
+def _temperatures_c(result):
+    """The result's nodal temperatures; ccx solves in kelvin and every tool speaks °C."""
+    return [t - 273.15 for t in getattr(result, "Temperature", None) or []]
+
+
+def _result_time(o):
+    """The step time of a ccx result object, -1 when it has none."""
+    m = re.search(r"Time_(\d+)_(\d+)_Results", o.Name)
+    if m:
+        return float(f"{m.group(1)}.{m.group(2)}")
+    t = getattr(o, "Time", None)
+    return float(t) if t else -1.0
 
 
 def _select_final_mech_result(analysis):
@@ -15113,13 +15178,6 @@ def _select_final_mech_result(analysis):
     results = [o for o in analysis.Group if o.isDerivedFrom("Fem::FemResultObject")]
     if not results:
         raise RuntimeError("no result object on analysis (run fem_run first)")
-
-    def _result_time(o):
-        m = re.search(r"Time_(\d+)_(\d+)_Results", o.Name)
-        if m:
-            return float(f"{m.group(1)}.{m.group(2)}")
-        t = getattr(o, "Time", None)
-        return float(t) if t else -1.0
 
     if any(_result_time(o) >= 0 for o in results):
         return max(results, key=_result_time)
@@ -15154,7 +15212,7 @@ def _result_field_maps(result, field):
     vm = _col("vonMises")
     dl = _col("DisplacementLengths")
     dv = _col("DisplacementVectors")
-    temp = _col("Temperature")
+    temp = _temperatures_c(result)
 
     want = {
         "vonmises": field in ("auto", "vonmises"),
@@ -17430,7 +17488,7 @@ def _h_em_fullwave_submit(p):
             "cells_per_wl": float(p.get("cells_per_wl", 20)),
             "eps_r": float(p.get("eps_r", 1.0)),
             "decay_f_ratio": float(p.get("decay_f_ratio", 0.7)),
-            "end_criteria": float(p.get("end_criteria", 1e-6)),
+            "end_criteria": float(p.get("end_criteria", 1e-12)),
         }
     elif kind == "dipole_s11":
         problem = {
@@ -18468,8 +18526,8 @@ def _run_solver(solver, argv, cwd=None, **kw):
     return subprocess.run(solvers.solver_argv(solver, argv, cwd), cwd=cwd, **kw)
 
 
-def _ensure_unv_face_groups(unv_path, femmesh):
-    """Make sure the exported UNV carries the per-face element groups the geometry
+def _ensure_unv_groups(unv_path, femmesh):
+    """Make sure the exported UNV carries the face and solid element groups the geometry
     bridge's boundary contract rides on (tag i == shape.Faces[i-1]).
 
     The Windows FreeCAD 1.1.1 SMESH build DROPS mesh groups from ``FemMesh.write``
@@ -18485,17 +18543,16 @@ def _ensure_unv_face_groups(unv_path, femmesh):
         has_2467 = any(line.strip() == "2467" for line in f)
     if has_2467:
         return True
-    face_groups = []
+    groups = []
     for gid in femmesh.Groups:
-        name = femmesh.getGroupName(gid)
-        if (name.startswith("Face") and name[4:].isdigit()
-                and femmesh.getGroupElementType(gid) == "Face"):
-            face_groups.append((int(name[4:]), name, femmesh.getGroupElements(gid)))
-    if not face_groups:
+        m = re.fullmatch(r"(Face|Solid)(\d+)", femmesh.getGroupName(gid))
+        if m and femmesh.getGroupElementType(gid) == {"Face": "Face", "Solid": "Volume"}[m[1]]:
+            groups.append((m[1], int(m[2]), m[0], femmesh.getGroupElements(gid)))
+    if not any(g[0] == "Face" for g in groups):
         return False
-    face_groups.sort()
+    groups.sort()                                  # faces first, in face order
     lines = ["    -1", f"{2467:6d}"]
-    for gnum, (_idx, name, elems) in enumerate(face_groups, start=1):
+    for gnum, (_kind, _idx, name, elems) in enumerate(groups, start=1):
         lines.append(f"{gnum:10d}" + f"{0:10d}" * 6 + f"{len(elems):10d}")
         lines.append(name)
         for i in range(0, len(elems), 2):
@@ -18507,17 +18564,168 @@ def _ensure_unv_face_groups(unv_path, femmesh):
     return True
 
 
-def _thermal_body_submit(p, info):
-    """Geometry-driven transient thermal — the P3 M4 bridge. Gmsh-meshes a FreeCAD
-    solid on the MAIN thread (FemMesh + UNV export; the jobs.py contract keeps all
-    FreeCAD work out of the background fn), then ElmerGrid-converts and
-    ElmerSolver-solves in the background. FreeCAD's UNV export preserves per-face
-    groups, so `convection_faces` are the solid's 1-based face indices (boundary
-    tag i == shape.Faces[i-1], verified live); every unlisted face is adiabatic.
-    Degrades to {ok:false, reason, install} when ElmerGrid is missing."""
+def _outward_emissivity(shape, faces, emissivity):
+    """(emissivity to use, why it differs or None) for ``faces`` radiating to the room.
 
+    The solvers give each face a view factor of 1 to the room, but fins and pockets mostly
+    see themselves: only their envelope Ae radiates outward, with the apparent emissivity of
+    a gray cavity, 1/(1 + (Ae/A)(1/e - 1)). Spread over the real area A that is what each
+    face may use. Ae is the convex hull less what is not open (the covered base of a sink)."""
+    import Part
+    try:
+        from scipy.spatial import ConvexHull, QhullError
+    except ImportError:
+        return emissivity, None
+    area = sum(f.Area for f in faces)
+    pts = [tuple(v) for f in faces for v in f.tessellate(max(f.Area ** 0.5 / 20.0, 0.01))[0]]
+    try:
+        hull = ConvexHull(pts)
+    except (QhullError, ValueError):       # one flat face: nothing to see of itself
+        return emissivity, None
+    skin, envelope = Part.makeCompound(faces), 0.0
+    for tri in hull.simplices:
+        a, b, c = (App.Vector(*pts[i]) for i in tri)
+        mid = (a + b + c) * (1.0 / 3.0)
+        covered = shape.isInside(mid, 1e-4, True) and skin.distToShape(Part.Vertex(mid))[0] > 1e-3
+        envelope += 0.0 if covered else (b - a).cross(c - a).Length / 2.0
+    share = envelope / area
+    if share > 0.95:
+        return emissivity, None
+    used = share / (1.0 + share * (1.0 / emissivity - 1.0))
+    return used, (f"these faces partly see each other: {area:.4g} mm2 radiate through an envelope of "
+                  f"{envelope:.4g} mm2, so emissivity {used:.3g} was used on them instead of {emissivity:g}")
+
+
+def _bridge_shape(bodies):
+    """(object, shape, solids of each body) for the mesh bridge.
+
+    Several bodies become one shape whose touching faces are shared, so the mesh is conformal
+    and heat or current crosses from one to the next."""
+    objs = [_shape_handle_to_obj(b) for b in bodies]
+    for b, o in zip(bodies, objs):
+        if not getattr(o, "Shape", None) or not o.Shape.Solids:
+            raise ValueError(f"{b!r} has no solid to mesh")
+    if len(objs) == 1:
+        shape = objs[0].Shape
+        return objs, shape, [list(range(1, len(shape.Solids) + 1))]
+    whole, pieces = objs[0].Shape.generalFuse([o.Shape for o in objs[1:]])
+    total = sum(o.Shape.Volume for o in objs)
+    if abs(whole.Volume - total) > 1e-6 * total:
+        raise ValueError(f"the bodies overlap by about {total - whole.Volume:.4g} mm3, so the "
+                         "material there is ambiguous; cut one from the other with boolean_op")
+    groups = [[i for i, s in enumerate(whole.Solids, 1)
+               if any(s.isSame(q) for part in parts for q in part.Solids)] for parts in pieces]
+    return objs, whole, groups
+
+
+def _bridge_faces(refs, bodies, objs, shape, inner, exposed_only):
+    """1-based face indices of ``shape`` that the caller's face references cover. A reference
+    is an index, 'FaceN' or face tag of the only body, or {handle, face|tag}. A face another
+    solid touches is dropped when ``exposed_only``: no air or heater reaches it."""
+    found = set()
+    for r in refs if isinstance(refs, (list, tuple)) else [refs]:
+        if isinstance(r, dict):
+            handle, face = r.get("handle"), r.get("face") or r.get("tag")
+        elif len(bodies) == 1:
+            handle, face = bodies[0], r
+        else:
+            raise ValueError(f"face {r!r}: with several bodies name one, {{handle, face}}")
+        if handle not in bodies:
+            raise ValueError(f"face {r!r} is not on one of the bodies being solved")
+        obj = objs[bodies.index(handle)]
+        n = face if isinstance(face, int) else int(face) if str(face).isdigit() \
+            else int(re.sub(r"\D", "", _resolve_face_ref(handle, face)[1]))
+        if not 1 <= n <= len(obj.Shape.Faces):
+            raise ValueError(f"face {n} out of range 1..{len(obj.Shape.Faces)}")
+        if len(bodies) == 1:
+            hits = [n]
+        else:                             # sharing faces may have split this one
+            want = obj.Shape.Faces[n - 1]
+            box = App.BoundBox(want.BoundBox)
+            box.enlarge(1e-3)
+            hits = [i for i, f in enumerate(shape.Faces, 1) if box.isInside(f.BoundBox)
+                    and f.common(want).Area > 0.5 * f.Area]
+        kept = [i for i in hits if not (exposed_only and i in inner)]
+        if not kept:
+            raise ValueError(f"face {n} of {handle!r} lies against another solid, so no flux or "
+                             "convection reaches it; use an exposed face")
+        found.update(kept)
+    return sorted(found)
+
+
+def _field_material(spec, physics, transient):
+    """One solid's properties in SI for the body deck: a material name or a dict of
+    {material?, k, rho, cp, sigma, eps_r}, checked for what this physics needs."""
+    from ankusdrive.analysis import em as _em
+    from ankusdrive.analysis import materials as _materials
+    from ankusdrive.analysis import thermal as _thermal
+    spec = {"material": spec} if isinstance(spec, str) else dict(spec)
+    unknown = set(spec) - {"material", "k", "rho", "cp", "sigma", "eps_r"}
+    if unknown:
+        raise ValueError(f"materials: unknown {sorted(unknown)}; use material, k, rho, cp, sigma, eps_r")
+    name = spec.get("material")
+    card = _materials.get(name) if name else {}
+    if physics == "current":
+        out = {"sigma": spec.get("sigma") or (_em.conductor_conductivity(name) if name else None)}
+    elif physics == "electrostatic":
+        out = {"eps_r": spec.get("eps_r")}
+    else:
+        out = {"k": _thermal._thermal_property(spec.get("k"), card, "thermal_conductivity"),
+               "rho": _thermal._thermal_property(spec.get("rho"), card, "Density", "density"),
+               "cp": _thermal._thermal_property(spec.get("cp"), card, "specific_heat",
+                                                "specific_heat_j_kgk")}
+        if not transient:
+            out = {k: v for k, v in out.items() if k == "k" or v}
+    bad = [k for k, v in out.items() if not v or float(v) <= 0]
+    if bad:
+        raise ValueError(f"materials: need {bad} > 0 for a {physics} solve"
+                         + (f" ({name!r} does not carry it)" if name else ""))
+    return {k: float(v) for k, v in out.items()}
+
+
+def _mesh_to_unv(obj, char_length, element_order, case_dir):
+    """Gmsh ``obj`` and write body.unv with its face and solid groups; (nodes, tets).
+    Main thread. Meshes serially: threaded 3-D Delaunay differs run to run and under load can
+    fall back to a mesh that ignores the size cap."""
     from femmesh.gmshtools import GmshTools
+    doc = obj.Document
+    mesh = ObjectsFem.makeMeshGmsh(doc, "BridgeMesh")
+    mesh.Shape = obj
+    if char_length > 0:
+        mesh.CharacteristicLengthMax = char_length
+    if element_order is not None:
+        if element_order not in ("1st", "2nd"):
+            raise ValueError("element_order must be '1st' or '2nd'")
+        mesh.ElementOrder = element_order
+    doc.recompute()
+    with _gmsh_serial_meshing():
+        try:
+            err = GmshTools(mesh).create_mesh()
+            nodes, tets = mesh.FemMesh.NodeCount, mesh.FemMesh.TetraCount
+            if not tets:
+                raise RuntimeError(f"Gmsh produced no volume mesh ({err or 'no detail'})")
+            if char_length > 0:
+                achieved = (8.485 * obj.Shape.Volume / tets) ** (1.0 / 3.0)  # l of V = l^3/(6 sqrt 2)
+                if achieved > 4.0 * char_length:
+                    raise RuntimeError(
+                        f"Gmsh ignored the {char_length:.3g} mm size cap (elements of about "
+                        f"{achieved:.3g} mm), so the solve could not be trusted; re-run")
+            unv_path = os.path.join(case_dir, "body.unv")
+            mesh.FemMesh.write(unv_path)
+            if not _ensure_unv_groups(unv_path, mesh.FemMesh):
+                raise RuntimeError("the UNV export carries no face groups and the mesh has none to "
+                                   "rebuild them from, so no condition can be placed")
+            return nodes, tets
+        finally:
+            doc.removeObject(mesh.Name)
+            doc.recompute()
 
+
+def _body_field_submit(p, info, *, kind, physics, bodies, materials, conditions,
+                       duration_s=None, t_initial_c=25.0, n_steps=60, char_length=None,
+                       element_order="2nd"):
+    """Solve heat, current or an electrostatic field on real CAD: Gmsh on the main thread, then
+    ElmerGrid and ElmerSolver in the background (jobs.py: no FreeCAD off the main thread)."""
     from ankusdrive import jobs
     from ankusdrive.analysis import meshbridge as _mb
 
@@ -18528,139 +18736,190 @@ def _thermal_body_submit(p, info):
                 "reason": "ElmerGrid not found (converts the Gmsh UNV mesh for Elmer)",
                 "install": "ElmerGrid ships with Elmer — apt install elmerfem-csc, "
                            "or put ElmerGrid next to ElmerSolver on PATH"}
+    if duration_s is not None and physics != "thermal":
+        raise ValueError(f"duration_s: a {physics} solve is steady")
+    if duration_s is not None and (duration_s <= 0 or n_steps < 1):
+        raise ValueError("duration_s must be > 0 and n_steps >= 1")
+    if not t_initial_c > -273.15:
+        raise ValueError("t_initial_c is below absolute zero")
+    dt = duration_s / n_steps if duration_s is not None else None
+    _mb.check_conditions(physics, conditions, steady=dt is None)
+    if dt:
+        for c in conditions:
+            times = sorted({float(t) for t, _f in c.get("schedule") or []})
+            gaps = [b - a for a, b in zip(times, times[1:]) if a < duration_s]
+            if gaps and min(gaps) < dt:
+                raise ValueError(f"the schedule changes within {min(gaps):.4g} s but a time step is "
+                                 f"{dt:.4g} s; raise n_steps to at least "
+                                 f"{int(duration_s / min(gaps)) + 1}")
 
-    doc = _active_doc()
-    obj = _shape_handle_to_obj(p["body"])
-    faces = obj.Shape.Faces
-    conv = p.get("convection_faces")
-    if not conv:
-        raise ValueError("convection_faces (1-based face indices of `body`) is "
-                         "required for the geometry bridge")
-    conv = sorted({int(i) for i in conv})
-    if any(i < 1 or i > len(faces) for i in conv):
-        raise ValueError(f"convection_faces out of range 1..{len(faces)}")
-    if p.get("h_conv") is None or p.get("duration_s") is None:
-        raise ValueError("h_conv and duration_s are required")
-    k, rho, cp = _resolve_thermal_props(p)
-    h_conv = float(p["h_conv"])
-    duration_s = float(p["duration_s"])
-    t_initial_c = float(p.get("t_initial_c", 100.0))
-    t_ambient_c = float(p.get("t_ambient_c", 25.0))
-    n_steps = int(p.get("n_steps", 120))
-    char_length = float(p.get("char_length_mm", 0.0))
-    element_order = p.get("element_order")
+    objs, shape, groups = _bridge_shape(bodies)
+    n_solids = len(shape.Solids)
+    specs = materials if isinstance(materials, (list, tuple)) else [materials] * n_solids
+    if len(bodies) > 1 and len(specs) == len(bodies):        # one per body, not per solid
+        specs = [next(m for m, g in zip(specs, groups) if s in g) for s in range(1, n_solids + 1)]
+    if len(specs) != n_solids:
+        raise ValueError(f"{len(specs)} materials for {n_solids} solids; give one for all, or one "
+                         f"per {'body' if len(bodies) > 1 else 'solid'}")
+    mats = [_field_material(m, physics, dt is not None) for m in specs]
 
-    # mesh + export on the MAIN thread; the temp FemMesh never outlives this call
-    mesh = ObjectsFem.makeMeshGmsh(doc, "BridgeMesh")
-    mesh.Shape = obj
-    if char_length > 0:
-        mesh.CharacteristicLengthMax = char_length
-    # 2nd-order (quadratic) tets resolve a sharp transient gradient far better than
-    # linear C3D4 — a coarse linear box can under-resolve a high-Biot wall and report
-    # too little cooling. Default keeps Gmsh's choice.
-    if element_order is not None:
-        if element_order not in ("1st", "2nd"):
-            raise ValueError("element_order must be '1st' or '2nd'")
-        mesh.ElementOrder = element_order
-    doc.recompute()
+    owners = {}
+    for s in shape.Solids:
+        for f in s.Faces:
+            owners.setdefault(f.hashCode(), []).append(f)
+    inner = {i for i, f in enumerate(shape.Faces, 1)
+             if sum(f.isSame(g) for g in owners.get(f.hashCode(), ())) > 1}
+    placed, rest = {}, None
+    built = []
+    for n, c in enumerate(conditions, 1):
+        c = dict(c)
+        if c.get("power_w") is not None:
+            solids = c.get("solids")
+            if solids is None:
+                c["solids"] = list(range(1, n_solids + 1))
+            elif len(bodies) > 1:
+                if any(b not in bodies for b in solids):
+                    raise ValueError(f"condition {n}: solids must be handles from bodies")
+                c["solids"] = sorted(i for b in solids for i in groups[bodies.index(b)])
+            elif any(not 1 <= int(i) <= n_solids for i in solids):
+                raise ValueError(f"condition {n}: solids out of range 1..{n_solids}")
+            c["volume_m3"] = sum(shape.Solids[i - 1].Volume for i in c["solids"]) * 1e-9
+        elif c["faces"] == "rest":
+            if rest is not None:
+                raise ValueError("only one condition can take the rest of the faces")
+            rest = c
+        else:
+            fixed = c.get("temperature_c") is not None or c.get("voltage_v") is not None
+            c["tags"] = _bridge_faces(c["faces"], bodies, objs, shape, inner, not fixed)
+            for t in c["tags"]:
+                if t in placed:
+                    raise ValueError(f"conditions {placed[t]} and {n} share a face; put what acts "
+                                     "on one face in one condition")
+                placed[t] = n
+        built.append(c)
+    if rest is not None:
+        rest["tags"] = [i for i in range(1, len(shape.Faces) + 1) if i not in placed and i not in inner]
+        if not rest["tags"]:
+            raise ValueError("faces 'rest': every exposed face is already in another condition")
+    warnings = []
+    for c in built:
+        if "tags" in c:
+            c["area_m2"] = sum(shape.Faces[i - 1].Area for i in c["tags"]) * 1e-6
+            if c.get("emissivity") is not None:
+                c["emissivity"], note = _outward_emissivity(
+                    shape, [shape.Faces[i - 1] for i in c["tags"]], float(c["emissivity"]))
+                warnings += [note] if note else []
+
+    if char_length is None:                # about three elements across the thinnest section
+        diag = shape.BoundBox.DiagonalLength
+        char_length = min(max(3.0 * shape.Volume / shape.Area, diag / 60.0), diag / 10.0)
     case_dir = _cases.new("elmer_body")
-    # Mesh SERIALLY: Gmsh's parallel 3-D Delaunay (General.NumThreads, which
-    # FreeCAD defaults to the host core count) is non-deterministic and, under CPU
-    # contention, can silently fall back to a near-degenerate mesh that ignores the
-    # size cap entirely — the solve still returns ok:true but the coarse wall
-    # under-cools and over-reports the centre temperature (the env-flaky Heisler gate).
-    # Serial meshing is reproducible and host-load independent. Restore the pref after.
-    with _gmsh_serial_meshing():
-        try:
-            err = GmshTools(mesh).create_mesh()
-            nodes, tets = mesh.FemMesh.NodeCount, mesh.FemMesh.TetraCount
-            if not tets:
-                raise RuntimeError(f"Gmsh produced no volume mesh ({err or 'no detail'})")
-            # Adequacy guard: if the size cap was silently ignored the mesh comes out
-            # far coarser than requested and the physics is untrustworthy. Compare the
-            # achieved mean element edge (from the regular-tet volume relation) to the
-            # cap and fail loudly rather than handing back a wrong-but-ok solve.
-            if char_length > 0:
-                mean_tet_vol = obj.Shape.Volume / tets
-                achieved_h = (8.485 * mean_tet_vol) ** (1.0 / 3.0)  # ℓ for V=ℓ³/(6√2)
-                if achieved_h > 4.0 * char_length:
-                    raise RuntimeError(
-                        f"Gmsh ignored the {char_length:.3g} mm size cap — achieved "
-                        f"~{achieved_h:.3g} mm elements ({tets} tets) on a "
-                        f"{obj.Shape.Volume:.0f} mm³ body. The mesh is too coarse to "
-                        f"trust the solve; re-run (serial meshing is deterministic).")
-            unv_path = os.path.join(case_dir, "body.unv")
-            mesh.FemMesh.write(unv_path)
-            if not _ensure_unv_face_groups(unv_path, mesh.FemMesh):
-                raise RuntimeError(
-                    "UNV export carries no face groups and the FemMesh has none "
-                    "to rebuild them from — the convective faces cannot be "
-                    "identified (boundary contract tag i == Faces[i-1] broken)")
-        finally:
-            doc.removeObject(mesh.Name)
-            doc.recompute()
+    temp = None
+    try:
+        if len(objs) > 1:
+            temp = _active_doc().addObject("Part::Feature", "BridgeShape")
+            temp.Shape = shape
+        nodes, tets = _mesh_to_unv(temp or objs[0], char_length, element_order, case_dir)
+    finally:
+        if temp is not None:
+            _active_doc().removeObject(temp.Name)
 
-    built = _mb.write_body_transient_case(
-        case_dir, k=k, rho=rho, cp=cp, h_conv=h_conv, duration_s=duration_s,
-        convection_tags=conv, t_initial_c=t_initial_c, t_ambient_c=t_ambient_c,
-        n_steps=n_steps)
-    grid_argv = [elmergrid] + built["elmergrid_argv"][1:]
+    def write(names):
+        order = [names.get(f"Solid{i}", i) for i in range(1, n_solids + 1)]
+        deck = [dict(c, tags=[names.get(f"Face{t}", t) for t in c["tags"]]) if "tags" in c
+                else dict(c, solids=[order[i - 1] for i in c["solids"]]) for c in built]
+        text = _mb.body_field_sif(
+            physics, materials=[mats[order.index(i)] for i in range(1, n_solids + 1)],
+            conditions=deck, dt=dt, n_steps=n_steps, t_initial_c=t_initial_c)
+        with open(os.path.join(case_dir, "case.sif"), "w", encoding="utf-8") as f:
+            f.write(text)
 
-    bb = obj.Shape.BoundBox
-    key = _solve_key(p, "thermal_transient", {"body": {
-        "volume": round(obj.Shape.Volume, 6), "area": round(obj.Shape.Area, 6),
-        "bbox": [round(v, 6) for v in (bb.XLength, bb.YLength, bb.ZLength)],
-        "n_faces": len(faces), "conv": conv, "char": char_length,
-        "k": k, "rho": rho, "cp": cp, "h": h_conv, "ti": t_initial_c,
-        "ta": t_ambient_c, "t": duration_s, "ns": n_steps}})
+    write({})
+    with open(os.path.join(case_dir, "ELMERSOLVER_STARTINFO"), "w", encoding="utf-8") as f:
+        f.write("case.sif\n")
+    grid_argv = [elmergrid] + _mb.elmergrid_cmd("body.unv", "bodymesh")[1:]
+    key = _solve_key(p, kind, {"materials": mats, "char": char_length})
 
     def _work():
         grid = _run_solver("elmer", grid_argv, cwd=case_dir, capture_output=True, text=True)
+        tail = ((grid.stdout or "") + (grid.stderr or ""))[-2000:]
         if grid.returncode != 0:
             return {"ok": False, "returncode": grid.returncode, "solver": "elmergrid",
-                    "mode": "body", "case_dir": case_dir,
-                    "stdout_tail": ((grid.stdout or "") + (grid.stderr or ""))[-2000:]}
-        # ElmerGrid can succeed (rc=0) yet drop the boundary groups during UNV import
-        # (the silent-zero-boundary failure the .grd path hit). Then the convective BC
-        # binds to nothing, the body stays adiabatic, and the solve returns ok:true
-        # with physically wrong temperatures. Fail loudly instead.
-        if not _mb.mesh_boundary_count(case_dir, built["mesh_name"]):
+                    "mode": "body", "case_dir": case_dir, "stdout_tail": tail}
+        # rc=0 with the groups lost would leave every condition bound to nothing
+        if not _mb.mesh_boundary_count(case_dir, "bodymesh"):
             return {"ok": False, "returncode": grid.returncode, "solver": "elmergrid",
-                    "mode": "body", "case_dir": case_dir,
-                    "reason": "ElmerGrid produced 0 boundary elements — the convective "
-                              "faces would bind to nothing (adiabatic). The mesh's face "
-                              "groups did not survive UNV import; check the solid/mesh.",
-                    "stdout_tail": ((grid.stdout or "") + (grid.stderr or ""))[-2000:]}
-        # ElmerGrid v26 renumbers the UNV face groups (mesh.names carries its
-        # Face-name -> boundary-number mapping), so retarget the convection BC
-        # at the numbers it actually assigned; older ElmerGrids write no
-        # mesh.names and preserve tag order (the legacy contract).
-        name_map = _mb.boundary_name_map(case_dir, built["mesh_name"])
-        if name_map:
-            _mb.retarget_convection_boundaries(
-                case_dir, built["sif"],
-                [name_map.get(f"Face{i}", i) for i in conv])
-        proc = _run_solver("elmer", [elmer_bin, built["sif"]], cwd=case_dir,
-                              capture_output=True, text=True)
-        out = {
-            "ok": proc.returncode == 0,
-            "returncode": proc.returncode,
-            "solver": "elmer",
-            "mode": "body",
-            "case_dir": case_dir,
-            "nodes": nodes,
-            "tets": tets,
-            "dt": built["dt"],
-            "n_steps": built["n_steps"],
-            "stdout_tail": (proc.stdout or "")[-2000:],
-        }
-        parsed = _mb.parse_minmax_scalars(case_dir, built["scalars"])
+                    "mode": "body", "case_dir": case_dir, "stdout_tail": tail,
+                    "reason": "ElmerGrid produced 0 boundary elements: the mesh's face groups did "
+                              "not survive the import, so no condition would act"}
+        write(_mb.mesh_name_map(case_dir, "bodymesh"))
+        proc = _run_solver("elmer", [elmer_bin, "case.sif"], cwd=case_dir,
+                           capture_output=True, text=True)
+        out = {"ok": proc.returncode == 0, "returncode": proc.returncode, "solver": "elmer",
+               "mode": "body", "physics": physics}
+        parsed = _mb.parse_field_scalars(case_dir, physics, built)
         if parsed:
-            out.update(parsed)                       # t_max_c, t_min_c, ...
+            out.update(parsed)
+        elif out["ok"]:
+            out.update(ok=False, reason="ElmerSolver wrote no results")
+        notes = list(warnings)
+        if parsed and dt and physics == "thermal":
+            over = _mb.temperature_overshoot(parsed, conditions, t_initial_c)
+            if over > 0.01:
+                alpha = max(m["k"] / (m["rho"] * m["cp"]) for m in mats)
+                why = (f"temperatures leave the physically possible range by {over:.0%} of it: the "
+                       f"mesh is too coarse for this short a time. Use char_length_mm about "
+                       f"{1000.0 * (alpha * duration_s) ** 0.5 / 3.0:.2g} and element_order '2nd'")
+                if over > 0.05:
+                    out.update(ok=False, reason=why)
+                else:
+                    notes.append(why)
+        if notes:
+            out["warnings"] = notes
+        out.update({"nodes": nodes, "tets": tets, "char_length_mm": round(char_length, 4),
+                    "case_dir": case_dir, "stdout_tail": (proc.stdout or "")[-2000:]})
+        if dt:
+            out.update({"dt": dt, "n_steps": n_steps})
         return out
 
-    return jobs.submit("thermal_transient", _work, key=key,
-                       meta={"mode": "body", "duration_s": duration_s, "tets": tets})
+    return jobs.submit(kind, _work, key=key, meta={"mode": "body", "physics": physics, "tets": tets})
+
+
+def _thermal_body_submit(p, info):
+    """thermal_transient_submit's body mode: one solid cooled through convection_faces."""
+    if not p.get("convection_faces"):
+        raise ValueError("convection_faces (1-based face indices of `body`) is required")
+    if p.get("h_conv") is None or p.get("duration_s") is None:
+        raise ValueError("h_conv and duration_s are required")
+    k, rho, cp = _resolve_thermal_props(p)
+    return _body_field_submit(
+        p, info, kind="thermal_transient", physics="thermal", bodies=[p["body"]],
+        materials={"k": k, "rho": rho, "cp": cp},
+        conditions=[{"faces": [int(i) for i in p["convection_faces"]], "h": float(p["h_conv"]),
+                     "t_ambient_c": float(p.get("t_ambient_c", 25.0))}],
+        duration_s=float(p["duration_s"]), t_initial_c=float(p.get("t_initial_c", 100.0)),
+        n_steps=int(p.get("n_steps", 120)),
+        char_length=float(p.get("char_length_mm") or 0.0),
+        element_order=p.get("element_order"))
+
+
+@handler("body_conduction_submit")
+def _h_body_conduction_submit(p):
+    """Heat, electric current or an electrostatic field in real CAD solids (Elmer), as a job.
+    See the tool docstring in mcp_server.py for the inputs and results."""
+    info = _require_solver("elmer")
+    if not info["ok"]:                               # graceful degradation
+        return info
+    bodies = p["bodies"] if isinstance(p["bodies"], (list, tuple)) else [p["bodies"]]
+    if not bodies or p.get("materials") is None:
+        raise ValueError("bodies and materials are required")
+    return _body_field_submit(
+        p, info, kind="body_conduction", physics=p.get("physics", "thermal"),
+        bodies=list(bodies), materials=p["materials"], conditions=list(p["conditions"]),
+        duration_s=float(p["duration_s"]) if p.get("duration_s") is not None else None,
+        t_initial_c=float(p.get("t_initial_c", 25.0)), n_steps=int(p.get("n_steps", 60)),
+        char_length=(float(p["char_length_mm"]) if p.get("char_length_mm") is not None else None),
+        element_order=p.get("element_order", "2nd"))
 
 
 # --- injection-molding warpage (issue #113 Part B; CalculiX thermo-elastic) ---
@@ -19204,10 +19463,9 @@ def _h_thermal_radiation_submit(p):
       * **Build the two-plate enclosure case** — pass `t1_c`, `t2_c` and the two
         emissivities (`emissivity_1`, `emissivity_2`, default 0.8). The handler writes
         a 2-D two-parallel-plate case (each plate held isothermal, their facing faces
-        radiating across an unmeshed vacuum gap), runs **ViewFactors then ElmerSolver**,
-        and SaveScalars-extracts the net radiative exchange — directly gateable against
-        thermal_radiation's two-plate oracle q = σ(T₁⁴−T₂⁴)/(1/ε₁+1/ε₂−1). Geometry/
-        mesh knobs: `width_m` (1.0), `gap_m` (0.01), `plate_thickness_m` (0.01), `n_x`
+        radiating across an unmeshed vacuum gap open to a room at `t_surround_c`), runs
+        **ViewFactors then ElmerSolver**, and extracts the net exchange, compared with the
+        crossed-strings gray network of two finite strips (`oracle_ratio`). Geometry/mesh knobs: `width_m` (1.0), `gap_m` (0.01), `plate_thickness_m` (0.01), `n_x`
         (80), `k_plate` (400).
       * **Run a prepared `case_dir`** — a directory with its `.sif`+mesh+view factors;
         the handler runs ElmerSolver there (ViewFactors too if a *.dat is missing) and
@@ -19216,8 +19474,8 @@ def _h_thermal_radiation_submit(p):
     The background job runs ONLY the ViewFactors/ElmerSolver subprocesses (never touches
     FreeCAD). Returns the degradation dict, or {job_id, status, cache_hit}; poll
     job_result for {ok, returncode, solver, case_dir, stdout_tail} plus, for the plate
-    case, {flux_w_m2, q_net_w, two_plate_flux_w_m2, oracle_ratio, t1_c, t2_c,
-    emissivity_1, emissivity_2}."""
+    case, {flux_w_m2 (reaching plate 2), flux_out_1_w_m2, q_net_w, view_factor,
+    two_plate_flux_w_m2 (infinite plates), oracle_ratio, t_surround_c, ...}."""
 
     info = _require_solver("elmer")
     if not info["ok"]:                               # graceful degradation (verified)
@@ -19255,8 +19513,7 @@ def _h_thermal_radiation_submit(p):
     if p.get("t1_c") is None or p.get("t2_c") is None:
         raise ValueError(
             "provide a prepared `case_dir`, or the two-plate params (t1_c, t2_c, and "
-            "optionally emissivity_1/emissivity_2) to build the radiation enclosure "
-            "case gated against the σ(T₁⁴−T₂⁴)/(1/ε₁+1/ε₂−1) oracle")
+            "optionally emissivity_1/emissivity_2) to build the radiation enclosure case")
 
     # --- build the two-plate diffuse-gray enclosure case from physical params -----
     plates = {
@@ -19269,6 +19526,7 @@ def _h_thermal_radiation_submit(p):
         "plate_thickness_m": float(p.get("plate_thickness_m", 0.01)),
         "n_x": int(p.get("n_x", 80)),
         "k_plate": float(p.get("k_plate", 400.0)),
+        "t_surround_c": float(p.get("t_surround_c", 25.0)),
     }
     key = _solve_key(p, "thermal_radiation", {"plates": plates})
 
@@ -19293,17 +19551,20 @@ def _h_thermal_radiation_submit(p):
             "stdout_tail": (proc.stdout or "")[-2000:],
         }
         orc = _thermal.radiation_exchange(
-            plates["t1_c"], plates["t2_c"], plates["emissivity_1"],
-            plates["emissivity_2"], area_1_m2=built["area_1_m2"],
-            area_2_m2=built["area_1_m2"])
+            plates["t1_c"], plates["t2_c"], plates["emissivity_1"], plates["emissivity_2"])
         out["two_plate_flux_w_m2"] = orc["two_plate_flux_w_m2"]
+        strips = _thermal.strip_exchange(
+            plates["t1_c"], plates["t2_c"], plates["emissivity_1"], plates["emissivity_2"],
+            plates["width_m"], plates["gap_m"], plates["t_surround_c"])
+        out["t_surround_c"] = plates["t_surround_c"]
+        out["view_factor"] = round(strips["view_factor"], 5)
         parsed = _elmer.parse_radiation_flux(cdir, built["scalars"], built["area_1_m2"])
         if parsed:
             out["q_net_w"] = round(parsed["q_net_w"], 6)
             out["flux_w_m2"] = round(parsed["flux_w_m2"], 6)
-            if orc["two_plate_flux_w_m2"] != 0:
-                out["oracle_ratio"] = round(
-                    parsed["flux_w_m2"] / orc["two_plate_flux_w_m2"], 5)
+            out["flux_out_1_w_m2"] = round(parsed["flux_out_1_w_m2"], 6)
+            if strips["flux_w_m2"] != 0:
+                out["oracle_ratio"] = round(parsed["flux_w_m2"] / strips["flux_w_m2"], 5)
         return out
 
     return jobs.submit("thermal_radiation", _work, key=key,
@@ -19734,8 +19995,7 @@ def _h_em_skin_depth(p):
     from ankusdrive.analysis import em as _em
     return _em.skin_depth(float(p["frequency_hz"]),
                           conductivity_s_m=p.get("conductivity_s_m"),
-                          mu_r=float(p.get("mu_r", 1.0)),
-                          conductor=p.get("conductor"))
+                          mu_r=p.get("mu_r"), conductor=p.get("conductor"))
 
 
 @handler("em_dc_resistance")
@@ -19753,76 +20013,18 @@ def _h_em_dc_resistance(p):
 
 @handler("em_field")
 def _h_em_field(p):
-    """Exact magnetostatic field of the two canonical sources: kind='wire' is the
-    long straight wire B = μ₀·I/(2π·r) at `distance_mm`; kind='solenoid' is the
-    long-solenoid interior B = μ₀·μ_r·n·I with `turns_per_m`. Pure-Python, no
-    solver. Returns {b_t, b_mt, …}."""
+    """Magnetostatic field of the two canonical sources: kind='wire' is the long
+    straight wire B = μ₀·I/(2π·r) at `distance_mm`; kind='solenoid' the centre of a coil
+    (em.solenoid_field). Pure-Python, no solver. Returns {b_t, b_mt, …}."""
     from ankusdrive.analysis import em as _em
     kind = p.get("kind", "wire")
     if kind == "wire":
         return _em.wire_field(float(p["current_a"]), float(p["distance_mm"]))
     if kind == "solenoid":
         return _em.solenoid_field(float(p["turns_per_m"]), float(p["current_a"]),
-                                  mu_r=float(p.get("mu_r", 1.0)))
+                                  mu_r=float(p.get("mu_r", 1.0)),
+                                  length_mm=p.get("length_mm"), radius_mm=p.get("radius_mm"))
     raise ValueError(f"kind must be 'wire' or 'solenoid', got {kind!r}")
-
-
-@handler("em_conduction_submit")
-def _h_em_conduction_submit(p):
-    """DC current conduction via Elmer's StatCurrentSolver, OFF the MCP channel —
-    the first half of the P3 M6 EM family. Degrades to {ok:false, reason, install}
-    when ElmerSolver is absent.
-
-    Builds a rectangular strip (`length_m` × `width_m`, unit depth) with
-    `voltage_v` across its ends, runs the solve, and reads the electrode current
-    (the diffusive flux of Potential × conductivity), the total Joule heating and
-    Elmer's own effective resistance — all three machine-exact against R = L/(σ·A)
-    (verified live to 1e-6). σ from `conductivity_s_m` or a `conductor` name.
-
-    Returns the degradation dict or {job_id, status, cache_hit}; poll job_result
-    for {ok, current_a, joule_w, effective_resistance_ohm, resistance_exact_ohm,
-    current_exact_a, resistance_ratio (≈1), case_dir, stdout_tail}."""
-    info = _require_solver("elmer")
-    if not info["ok"]:                               # graceful degradation (verified)
-        return info
-
-    from ankusdrive import jobs
-    from ankusdrive.analysis import em as _em
-    elmer_bin = info["path"]
-    params = {k: float(p[k]) for k in ("voltage_v", "length_m", "width_m",
-                                       "conductivity_s_m") if p.get(k) is not None}
-    for k in ("nx", "ny"):
-        if p.get(k) is not None:
-            params[k] = int(p[k])
-    if p.get("conductor") is not None:
-        params["conductor"] = str(p["conductor"])
-    key = _solve_key(p, "em_conduction", {"strip": params})
-
-    def _work():
-        cdir = _cases.new("elmer_dc")
-        built = _em.write_dc_strip_case(cdir, **params)
-        proc = _run_solver("elmer", [elmer_bin, built["sif"]], cwd=cdir,
-                              capture_output=True, text=True)
-        orc = built["oracle"]
-        out = {
-            "ok": proc.returncode == 0,
-            "returncode": proc.returncode,
-            "solver": "elmer",
-            "case_dir": cdir,
-            "resistance_exact_ohm": orc["resistance_ohm"],
-            "current_exact_a": orc.get("current_a"),
-            "stdout_tail": (proc.stdout or "")[-2000:],
-        }
-        parsed = _em.parse_dc_scalars(cdir, built["scalars"])
-        if parsed:
-            out.update(parsed)
-            if parsed.get("effective_resistance_ohm") and orc["resistance_ohm"] > 0:
-                out["resistance_ratio"] = round(
-                    parsed["effective_resistance_ohm"] / orc["resistance_ohm"], 6)
-        return out
-
-    return jobs.submit("em_conduction", _work, key=key,
-                       meta={"mode": "strip", "voltage_v": params.get("voltage_v", 0.001)})
 
 
 @handler("em_induction_heating_submit")
@@ -19868,7 +20070,7 @@ def _h_em_induction_heating_submit(p):
                            meta={"case_dir": case_dir})
 
     params = {k: float(p[k]) for k in (
-        "frequency_hz", "conductivity_s_m", "mu_r", "a_surface",
+        "frequency_hz", "conductivity_s_m", "mu_r", "a_surface", "h_surface_a_m",
         "density_kg_m3", "cp_j_kgk", "k_thermal", "heat_duration_s",
         "depths") if p.get(k) is not None}
     if p.get("conductor") is not None:
@@ -19892,11 +20094,15 @@ def _h_em_induction_heating_submit(p):
             "p_total_exact_w_m": round(built["p_total_w_m"], 4),
             "dt_mean_exact_k": round(built["dt_mean_exact_k"], 5),
             "heat_duration_s": built["heat_duration_s"],
+            "properties": built["properties"],
+            **({"warnings": built["oracle"]["warnings"]} if "warnings" in built["oracle"] else {}),
             "stdout_tail": (proc.stdout or "")[-2000:],
         }
         parsed = _em.parse_induction_scalars(cdir, built["scalars"])
         if parsed:
             out["t_mean_final_k"] = round(parsed["t_mean_final_k"], 5)
+            if parsed["t_surface_final_k"] is not None:
+                out["t_surface_final_k"] = round(parsed["t_surface_final_k"], 5)
             if parsed["eddy_power_w_m"] is not None:
                 out["eddy_power_w_m"] = round(parsed["eddy_power_w_m"], 4)
                 out["joule_power_ratio"] = round(
@@ -19954,6 +20160,8 @@ def _h_em_induction_submit(p):
             "case_dir": cdir,
             "skin_depth_exact_m": delta,
             "frequency_hz": built["oracle"]["angular_frequency_rad_s"] / (2 * 3.141592653589793),
+            "mu_r": built["oracle"]["mu_r"],
+            **({"warnings": built["oracle"]["warnings"]} if "warnings" in built["oracle"] else {}),
             "stdout_tail": (proc.stdout or "")[-2000:],
         }
         pts = _em.parse_line_profile(cdir, built["line_file"])
