@@ -817,17 +817,19 @@ def check_insert(around, screw, names, outside):
     return out
 
 
-def removal(body, scene, directions, names, screws=(), best=3):
+def removal(body, scene, directions, names, screws=(), best=3, late=None):
     """Try ``directions`` (unit vectors): {ok, directions: [the best few], tried}. ``screws`` are
     the labels of fasteners, which come out first if nothing else is in the way."""
     tried = []
     for k, d in enumerate(directions):
+        if tried and late and late():
+            break
         hit = sweep(body, scene, d)
         now = [p for p, v in hit.items() if v[0] <= 0.0]
-        tried.append((len([p for p in hit if p not in screws]), len(hit), -min((v[0] for v in hit.values()), default=0.0),
-                      k, d, hit, now))
+        solid = [v[0] for p, v in hit.items() if p not in screws]
+        tried.append((len(solid), len(hit) and not solid, -min(solid, default=0.0), k, d, hit, now))
     tried.sort(key=lambda t: t[:4])
-    clear = [t for t in tried if not t[1]]
+    clear = [t for t in tried if not t[5]]
     shown = []
     for t in (clear or tried)[:best]:
         d, hit, now = t[4:]
@@ -841,19 +843,22 @@ def removal(body, scene, directions, names, screws=(), best=3):
                 row["and_more"] = len(first) - 8
             solid = [p for p in hit if p not in screws]
             if not solid:
-                row["ok_after_removing"] = [names[p] for p in hit]
+                row["ok_after_removing"] = sorted(names[p] for p in hit)
+                row.pop("and_more", None), row.pop("blocked_by")
             elif set(solid) <= set(now):
                 row["ok"] = None
                 row["why"] = ("already overlaps " + ", ".join(names[p] for p in solid[:4])
                               + " as modelled (press fit, thread or a modelling error), so this cannot tell")
         shown.append(row)
     for row in shown[:1]:
-        if row["ok"] is not None and "ok_after_removing" not in row:
+        if row["ok"] is not None and "ok_after_removing" not in row and not (late and late()):
             d, hit, _ = (clear or tried)[0][4:]
             g = give(body, scene if row["ok"] else scene.only(list(hit)), d)
-            row["clearance_mm" if row["ok"] else "overlap_mm"] = None if g is None else abs(round(g, 2))
+            if g is not None:
+                row["clearance_mm" if row["ok"] else "overlap_mm"] = abs(round(g, 2))
     state = [r["ok"] for r in shown]
-    return {"ok": True if True in state else None if None in state else False, "directions": shown, "tried": len(tried)}
+    ok = True if True in state else None if None in state or len(tried) < len(directions) else False
+    return {"ok": ok, "directions": shown, "tried": len(tried), "of": len(directions)}
 
 
 def check_hand(around, face_r, length, names, hand, outside, bore=0.0):

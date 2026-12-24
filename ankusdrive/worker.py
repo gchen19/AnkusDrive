@@ -18208,6 +18208,10 @@ def _h_access_check(p):
     import numpy as np
 
     from ankusdrive import access
+    started, budget = time.monotonic(), float(p.get("budget_s") or 75.0)
+
+    def late():
+        return time.monotonic() - started >= budget
     parts = _access_parts(p["target"])
     gone = {i for ref in p.get("ignore") or [] for i in _access_pick(parts, ref, "ignore")}
     parts = [q for i, q in enumerate(parts) if i not in gone]
@@ -18229,7 +18233,10 @@ def _h_access_check(p):
                              "lever_height_mm?, swing_deg?}")
         for t in given:
             access.custom_tool(t)
-    for q in parts:
+    for i, q in enumerate(parts):
+        if late():
+            raise ValueError(f"reading the shapes of {len(parts)} parts takes longer than budget_s = {budget:g}: {i} "
+                             "done. Give the handles of the parts around the place in question, or ignore the rest")
         q["body"] = _access_mesh(q["shape"])
         q["tris"] = q["body"].pts[q["body"].idx]
     tris = np.concatenate([q["tris"] for q in parts])
@@ -18249,7 +18256,7 @@ def _h_access_check(p):
             flats = _access_flats(q["shape"])
             q["screw"] = access.read_screw(flats, q["tris"]) if flats else None
     screws = {i for i, q in enumerate(parts) if q["screw"]}
-    out, warnings, verdicts = {"parts": len(parts)}, [], []
+    out, warnings, verdicts, skipped = {"parts": len(parts)}, [], [], []
 
     if asked["fasteners"]:
         if asked["fasteners"] == "all":
@@ -18261,9 +18268,18 @@ def _h_access_check(p):
             chosen = sorted({i for ref in asked["fasteners"] for i in _access_pick(parts, ref, "fasteners")})
             unknown = [i for i in chosen if not parts[i]["screw"]]
             chosen = [i for i in chosen if parts[i]["screw"]]
-        rows = [_access_fastener(parts, i, around, names, span, given) for i in chosen]
+        rows = []
+        for i in chosen:
+            if late():
+                skipped.append(names[i])
+            else:
+                rows.append(_access_fastener(parts, i, around, names, span, given))
         verdicts += [r["ok"] for r in rows] + [None] * len(unknown)
         rows.sort(key=lambda r: (r["ok"] is True, r["ok"] is None))
+        if len(rows) > 8:               # what is wrong in full, what is fine in a line
+            rows = [r if r["ok"] is not True else {
+                "part": r["part"], "size": r["size"], "ok": True, "smallest_tool": r["smallest_tool"],
+                "clearance_mm": r["tools_that_fit"][0]["clearance_mm"]} for r in rows]
         out["fasteners"] = rows[:_ACCESS_SHOWN]
         if len(rows) > _ACCESS_SHOWN:
             out["fasteners_not_shown"] = {"count": len(rows) - _ACCESS_SHOWN,
@@ -18272,13 +18288,16 @@ def _h_access_check(p):
             out["unknown"] = [{"part": names[i], "why": "no hexagon found on it, so neither its drive nor its tool is "
                                                         "known (slotted, cross and Torx drives are not read)"}
                               for i in unknown[:_ACCESS_SHOWN]]
-        if not rows and not unknown:
+        if not chosen and not unknown:
             warnings.append("no screw, bolt or nut found: none of the parts has a hexagon on its own axis. Name them in "
                             "`fasteners`, or give `holes` and `screw`")
 
     if asked["holes"]:
         out["holes"] = []
         for ref in asked["holes"]:
+            if late():
+                skipped.append(ref)
+                continue
             i, face = _access_face(parts, ref, "holes")
             row = _access_hole(parts, i, face, p["screw"], around, names, span, given)
             out["holes"].append({"hole": ref, **row})
@@ -18288,12 +18307,18 @@ def _h_access_check(p):
         out["remove"] = []
         for ref in ([asked["remove"]] if isinstance(asked["remove"], str) else asked["remove"]):
             picked = _access_pick(parts, ref, "remove", one=True)
+            if late():
+                skipped.append(ref)
+                continue
             body = parts[picked[0]]["body"] if len(picked) == 1 else access.Body(
                 np.concatenate([parts[i]["body"].pts for i in picked]),
                 np.concatenate([parts[i]["body"].idx + sum(len(parts[k]["body"].pts) for k in picked[:n])
                                 for n, i in enumerate(picked)]))
             scene = access.Scene({i: q["body"] for i, q in enumerate(parts) if i not in picked})
-            got = access.removal(body, scene, _access_directions(parts, picked, p.get("directions")), names, screws)
+            got = access.removal(body, scene, _access_directions(parts, picked, p.get("directions")), names, screws,
+                                 late=late)
+            if got["tried"] < got["of"]:
+                warnings.append(f"{ref}: only {got['tried']} of {got['of']} directions tried before budget_s ran out")
             out["remove"].append({"part": ref, **got})
             verdicts.append(got["ok"])
 
@@ -18306,7 +18331,11 @@ def _h_access_check(p):
         out["hand"] = [{"face": ref, **_access_hand(parts, ref, around, names, span, hand)} for ref in asked["hand_faces"]]
         verdicts += [r["ok"] for r in out["hand"]]
 
-    ok = False if False in verdicts else None if None in verdicts or not verdicts else True
+    if skipped:
+        out["not_checked"] = skipped
+        warnings.append(f"stopped at budget_s = {budget:g}; not_checked lists what is left. Ask for it alone, or raise "
+                        "budget_s")
+    ok = False if False in verdicts else None if None in verdicts or skipped or not verdicts else True
     basis = ["straight moves only; every part stands where it is modelled and nothing flexes",
              f"overlaps up to {access.SLACK} mm count as contact"]
     if asked["fasteners"] or asked["holes"]:

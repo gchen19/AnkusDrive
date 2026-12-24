@@ -5868,6 +5868,7 @@ def access_check(
     tools: list[dict] | None = None,
     hand: dict | None = None,
     ignore: list[str] | None = None,
+    budget_s: float = 75.0,
 ) -> dict:
     """Can it be assembled and serviced? Tool, screw, part and hand access on an assembly, a part
     or several handles (`target`). Give one or more of:
@@ -5885,7 +5886,8 @@ def access_check(
 
     `tools` replaces the catalogue with yours: [{diameter_mm, length_mm, lever_reach_mm?,
     lever_width_mm?, lever_height_mm?, swing_deg?, name?}], lengths from the screw head.
-    `ignore` lists parts not fitted yet, such as a lid.
+    `ignore` lists parts not fitted yet, such as a lid. After budget_s it stops and names what is
+    not_checked.
 
     Whole motions are checked, not positions along them, so thin obstacles count. Straight moves
     only. ok is null when it cannot tell.
@@ -5894,15 +5896,17 @@ def access_check(
     unlimited), needs_travel_mm, blocked_by}, smallest_tool, tools_that_fit: [{tool, clearance_mm,
     swing_deg}], tools_that_do_not: [{tool, why, blocked_by: [{part, overlap_mm, at_mm}],
     largest_dia_mm}], ok}], holes: [the same], remove: [{part, ok, directions: [the best 3:
-    {direction, ok, travel_mm, blocked_by, ok_after_removing, clearance_mm or overlap_mm}]}],
-    hand: [{ok, gap_around_mm, room_above_mm, blocked_by}], unknown, warnings, basis}."""
-    params: dict = {"target": target}
+    {direction, ok, travel_mm, blocked_by, ok_after_removing, clearance_mm or overlap_mm (left
+    out above 10)}]}],
+    hand: [{ok, gap_around_mm, room_above_mm, blocked_by}], unknown, not_checked, warnings, basis}.
+    With more than 8 screws, those that are fine are cut to one line each."""
+    params: dict = {"target": target, "budget_s": budget_s}
     for k, v in (("fasteners", fasteners), ("holes", holes), ("screw", screw), ("remove", remove),
                  ("directions", directions), ("hand_faces", hand_faces), ("tools", tools), ("hand", hand),
                  ("ignore", ignore)):
         if v is not None:
             params[k] = v
-    return _call("access_check", **params)
+    return _call("access_check", **params, _timeout=2.0 * budget_s + 1800.0)
 
 
 @mcp.tool()
