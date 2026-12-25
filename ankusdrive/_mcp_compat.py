@@ -100,11 +100,6 @@ def run_in_threads(manager, names) -> None:
             tool.fn, tool.is_async = threaded(tool.fn), True
 
 
-
-
-
-
-
 def as_tool_error(exc: BaseException) -> BaseException:
     """The exception to raise to the client for a failed tool call.
 
@@ -120,4 +115,3 @@ def as_tool_error(exc: BaseException) -> BaseException:
     rebuilt = ToolError(f"{exc}: {cause}")
     rebuilt.__cause__ = cause
     return rebuilt
-

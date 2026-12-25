@@ -39,50 +39,51 @@ refusals changed; read the "Changed" list before upgrading.
 - `tests/solver_panel/`: 18 analysis tasks for the same agent with the solvers and a
   shell, with those plus AnkusDrive, and with AnkusDrive alone. Reports pass rate, cost,
   time, tokens and which solvers each run used.
-- Solver panel: twelve harder tasks (`--tasks H`), five graded by analysing the submitted design again
-  and two that cannot be met as asked. Several models in one run; the report gives a pass rate with an
-  interval, and the cost per correct answer, per task set, model and arm. Not yet run on paid agents.
 - `mechanism_simulate_submit` runs on MuJoCo: closed loops, real CAD masses and
   inertias, springs, stops, friction, time-varying and saturating drives, gears, contact
   between links, joint and pin reactions. Its gates check loop closure, energy and the
   time step.
-- `mechanism_flex_submit`: mechanisms with links that bend, on Exudyn (the `mbd_flex` extra).
-  Takes the links and joints of `mechanism_simulate_submit`. Returns stress, tip deflection,
-  ringing after a move, how far the motion strays from the rigid one, natural
-  frequencies, and how near a link comes to buckling.
 - `impact_dynamics_submit` solves an elastic drop itself, in seconds rather than
   minutes, and follows the part until it leaves the floor.
-- `solve_deck_submit` runs a CalculiX, Elmer or OpenFOAM deck the caller wrote. It starts
-  only the solver's own programs, and refuses code inside a deck unless
-  `ANKUSDRIVE_ALLOW_RUN_SCRIPT` is on.
+- `solve_deck_submit` runs a CalculiX, Elmer, OpenFOAM or SU2 deck the caller wrote. It starts
+  only the solver's own programs, refuses code inside an OpenFOAM or Elmer deck, and holds a
+  CalculiX `*INCLUDE` or an SU2 config's file names to the case (neither loads deck-supplied code
+  of its own), unless `ANKUSDRIVE_ALLOW_RUN_SCRIPT` is on.
 - `body_conduction_submit`: heat, DC current and electrostatics on one or more CAD
   solids, each with its own material, steady or transient.
+- `acoustic_fem_submit kind='body'`: eigenfrequencies of a CAD air volume.
+- `mechanism_flex_submit`: mechanisms with links that bend, on Exudyn (the `mbd_flex` extra).
+  Takes the links and joints of `mechanism_simulate_submit`. Returns stress, tip deflection,
+  ringing after a move, how far the motion strays from the rigid one, natural frequencies, and
+  how near a link comes to buckling.
 - `em_cavity_modes_submit`: resonances of a CAD cavity with their Q from wall and dielectric
-  loss, symmetry planes, degenerate modes kept, layers of elements at sharp metal edges.
-  NGSolve, the new `em` extra.
-- `em_magnetostatic_submit`: coils, saturating iron and permanent magnets on CAD solids:
-  B, force, torque, flux, inductance and energy, in open space without an air box, each with
-  its own error. Named steels carry the source of their B-H curve.
-- `acoustic_fem_submit kind='body': eigenfrequencies of a CAD air volume.
+  loss, symmetry planes, degenerate modes kept, layers of elements at sharp metal edges. NGSolve,
+  the new `em` extra.
+- `em_magnetostatic_submit`: coils, saturating iron and permanent magnets on CAD solids: B,
+  force, torque, flux, inductance and energy, in open space without an air box, each with its own
+  error. Named steels carry the source of their B-H curve.
+- FEM: `fem_add_constraint` kinds `bolt_preload` (tightened first, then locked, so the bolt force
+  follows the load as in a real joint), `bearing` (a pin's push on a hole), `spring` (elastic
+  support) and `tie` (joins parts that contact keeps apart). Results give each bolt's force before
+  and after the load and the force across each contact. `fem_solve` takes `contacts`, so a bolted
+  joint is one call. A run in which a contact slips, or parts end up inside each other, says so or
+  is refused.
+- `access_check`: whether a key, driver, socket or wrench reaches each screw and can turn it,
+  whether the screw goes in, which way a part comes out, and room for a hand. It names what blocks
+  and by how much.
+- Solver panel: twelve harder tasks (`--tasks H`), five graded by analysing the submitted design
+  again and two that cannot be met as asked. Several models in one run; the report gives a pass
+  rate with an interval, and the cost per correct answer, per task set, model and arm.
 - `fem_solve`: a static, modal or buckling study of a part in one call, solved on two
   meshes, with how much the answer moved between them.
 - FEM: several bodies and materials in one mesh, bonded or in contact; gravity,
   centrifugal and remote loads; reactions; principal and component stresses;
   prestressed modes.
-- FEM: `fem_add_constraint` kinds `bolt_preload` (tightened first, then locked, so the bolt
-  force follows the load as in a real joint), `bearing` (a pin's push on a hole), `spring`
-  (elastic support) and `tie` (joins parts that contact keeps apart). Results give each
-  bolt's force before and after the load and the force across each contact. `fem_solve`
-  takes `contacts`, so a bolted joint is one call. A run in which a contact slips, or parts
-  end up inside each other, says so or is refused.
 - Topology optimisation of a real part (`body`, `fixed_faces`, loads in newtons, load
   cases). Integer, step and list variables in `optimize_submit`.
 - `dfm_check` screens a part for FDM, SLA and SLS: overhangs, bridges, supports, sealed
   voids and the best way up.
 - `mechanism_kinematics` returns how far a four-bar's crank can turn.
-- `access_check`: whether a key, driver, socket or wrench reaches each screw and can turn
-  it, whether the screw goes in, which way a part comes out, and room for a hand. It
-  names what blocks and by how much.
 
 ### Changed
 
@@ -96,8 +97,6 @@ refusals changed; read the "Changed" list before upgrading.
 - `fem_add_constraint` refuses a value its kind ignores, a missing one, and a displacement
   that holds nothing. A moment on a `force` was dropped.
 - A part its supports do not hold fully solves with a warning: its displacement is drift.
-- `tools/list` is 15,000 characters shorter with an `mcp` older than 2.4, which sent a title
-  for every parameter. Its size limit failed the heavy CI lane and passed everywhere else.
 - `job_status` and `job_result` wait for the job, up to `wait_s` (45 s unless told
   otherwise, 55 at most; 0 answers at once). An agent used to spend 40 to 60 calls on one solve.
 - A CalculiX deck with several materials is written in seconds. FreeCAD took 100 s for
@@ -107,8 +106,14 @@ refusals changed; read the "Changed" list before upgrading.
 - `fem_cantilever_demo` moved from the `fem` toolset to `simulation`.
 - FEM temperatures are in Celsius. A bare number used to be read as kelvin.
 - `cfd_*_flow_submit` with a `case_dir` runs only OpenFOAM's or SU2's own programs, and
-  OpenFOAM's `#calc`, `coded` and `systemCall` are off unless `ANKUSDRIVE_ALLOW_RUN_SCRIPT`
-  is on. `application` used to run any program.
+  OpenFOAM's `#calc`, `coded`, `systemCall` and libraries of the case's own (however it
+  names them: another `-case`, an include, a linked folder, or a plain library name the linker
+  would resolve from a user library directory) are off unless `ANKUSDRIVE_ALLOW_RUN_SCRIPT`
+  is on. The same for Elmer (MATC file calls, Lua, a library a deck names, a shell command a deck
+  reaches through `Mesh Command` or `Solver Input File`, and a mesh, restart, results directory or
+  output file it points outside the case). An SU2 config may name files — a mesh, a
+  restart, results, `CONFIG_LIST` sub-configs — only inside the case; like CalculiX, SU2 loads no
+  deck-supplied code of its own. `application` used to run any program.
 - PyBullet is gone; the `mbd` extra installs MuJoCo, which has wheels for every platform.
 - `drop_impact` counts the part's own weight: G = 1 + h/d.
 - `em_conduction_submit` is replaced by `body_conduction_submit physics='current'`.
@@ -120,20 +125,20 @@ refusals changed; read the "Changed" list before upgrading.
 
 ### Fixed
 
+- **Parts that touch in contact.** A support or load on one part also held or loaded the other
+  where their edges meet, so a contact could miss a third of its force. A force on a face with
+  round edges came out up to 1% short.
+- **Mechanisms.** The bending moment of a joint on a part that also carries a loop closure was
+  wrong: 5.9 N·m for 2.4 on a slider-crank's guide.
 - **Stale answers.** A solve was reused when only the position of a hole, the mesh order or
   the contents of a case file had changed. The key now covers everything a solve reads.
 - **Structural.** Buckling factors were wrong above about 1.4 times the critical load;
   thermal loads were left out of static runs, and tension out of modal ones; contact broke
   equilibrium on the CalculiX 2.23 that FreeCAD 1.1 bundles, and is solved another way there
   now; mode shapes were reported as stress.
-- **Parts that touch in contact.** A support or load on one part also held or loaded the
-  other where their edges meet, so a contact could miss a third of its force. A force on a
-  face with round edges came out up to 1% short.
 - **CalculiX's threads.** Its multi-threaded equation solver gave a wrong stress field in 9 of
   700 identical runs, with exit code 0. It now runs on one thread. Set
   `CCX_NPROC_EQUATION_SOLVER` if your build uses another solver.
-- **Mechanisms.** The bending moment of a joint on a part that also carries a loop closure
-  was wrong: 5.9 N·m for 2.4 on a slider-crank's guide.
 - **CFD.** Internal pressure drop was twice the mean pressure instead of the difference
   between the openings; an elbow could be meshed outside the pipe; a laminar solve at a
   turbulent Reynolds number was trusted.
@@ -150,27 +155,6 @@ refusals changed; read the "Changed" list before upgrading.
   its wall.
 - Pip-installed solvers were not found by the FreeCAD worker, so the tools that need them
   refused on machines that had them.
-
-
-
-
-- `solve_deck_submit` runs a CalculiX, Elmer, OpenFOAM or SU2 deck the caller wrote. It starts
-  only the solver's own programs, refuses code inside an OpenFOAM or Elmer deck, and holds a
-  CalculiX `*INCLUDE` or an SU2 config's file names to the case (neither loads deck-supplied code
-  of its own), unless `ANKUSDRIVE_ALLOW_RUN_SCRIPT` is on.
-- `acoustic_fem_submit kind='body'`: eigenfrequencies of a CAD air volume.
-
-
-  OpenFOAM's `#calc`, `coded`, `systemCall` and libraries of the case's own (however it
-  names them: another `-case`, an include, a linked folder, or a plain library name the linker
-  would resolve from a user library directory) are off unless `ANKUSDRIVE_ALLOW_RUN_SCRIPT`
-  is on. The same for Elmer (MATC file calls, Lua, a library a deck names, a shell command a deck
-  reaches through `Mesh Command` or `Solver Input File`, and a mesh, restart, results directory or
-  output file it points outside the case). An SU2 config may name files — a mesh, a
-  restart, results, `CONFIG_LIST` sub-configs — only inside the case; like CalculiX, SU2 loads no
-  deck-supplied code of its own. `application` used to run any program.
-
-
 
 ## [0.7.0] — 2026-12-22
 

@@ -79,21 +79,3 @@ land in `results/solver_panel/NAME/` (gitignored).
   right and is never the tool's credit.
 
 The first runs, and what they changed: [the audit](../../docs/SOLVER_AUDIT.md#the-agent-panel).
-
-18 engineering questions that need a solver, or need knowing that the usual formula is not enough.
-
-
-
-
-
-
-    python3 tests/solver_panel/agents.py run NAME --models MODEL --max-usd 20
-
-Running the same NAME again resumes it. `--tools-tag` runs the AnkusDrive arms on another image, to
-
-
-  `ref_duct.sh`, `ref_pod.py`).
-- S11 and S18 cannot be done as asked. Every task asks for a `status`, so nothing marks them.
-
-
-
