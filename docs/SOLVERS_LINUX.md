@@ -25,6 +25,7 @@ unwired:   openems
 | `slicing` | ✅ | prusa-slicer | `apt install prusa-slicer` |
 | `cfd` | ✅ | OpenFOAM v2512 + v2606 | apt, openfoam.com repo |
 | `mbd` | ✅ | mujoco | pip |
+| `em_fem` | ✅ | NGSolve (x86-64 only) | pip, extra `em` |
 | `topology` | ✅ | solidspy | pip |
 | `optics` | ✅ | rayoptics + optiland | pip |
 | `optics_nonseq` | ✅ | KrakenOS | pip |
@@ -208,6 +209,7 @@ implementation uses solidspy.
 | `cfd` | ✅ native | ✅ Multipass VM | ⚠️ WSL2 / SU2 only |
 | `mbd` | ✅ mujoco | ✅ mujoco | ✅ mujoco |
 | `mbd_flex` | ✅ exudyn | pip wheel, not run here yet | pip wheel, not run here yet |
+| `em_fem` | ✅ ngsolve (not ARM) | wheel, untested | wheel, untested |
 | `topology` / `optics` | ✅ | ✅ | ✅ |
 | `optics_nonseq` | ✅ | ✅ | ❌ |
 | `slicing` | ✅ apt | ✅ brew | ❌ |

@@ -1,6 +1,6 @@
 """Tool families an install can switch on and off (#377).
 
-Every registered tool costs the client context before the first call: all 281 come to
+Every registered tool costs the client context before the first call: all 283 come to
 ~456k characters of ``tools/list`` (~114k tokens). Anthropic's directory policy asks
 MCP servers to be "frugal with their use of tokens", and most sessions use a fraction
 of the surface — a CAD session never needs the external-solver submits, and a
@@ -101,6 +101,7 @@ FAMILIES: dict = {
         thermal_transient_submit thermal_radiation_submit cht_channel_submit cht_graetz_submit
         acoustic_fem_submit acoustic_radiation_submit harmonic_response_submit
         body_conduction_submit em_induction_submit em_induction_heating_submit
+        em_cavity_modes_submit em_magnetostatic_submit
         em_fullwave_submit cfd_internal_flow_submit cfd_external_flow_submit
         cfd_mesh_independence_submit solve_deck_submit fsi_pressure_plate_submit molding_fill_submit
         molding_warpage_submit impact_dynamics_submit dem_pack_submit dem_flow_submit mechanism_simulate_submit

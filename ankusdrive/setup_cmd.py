@@ -29,6 +29,7 @@ from . import config
 _WHEEL_EXTRAS = (
     ("mbd", "MuJoCo — mechanism dynamics"),
     ("mbd_flex", "Exudyn — mechanisms with flexible links"),
+    ("em", "NGSolve — cavity resonances, magnets, coils and iron on CAD"),
     ("topology", "solidspy — topology optimization"),
     ("optics", "optiland/rayoptics — lens design + sequential tracing"),
     ("fluids", "CoolProp — fluid properties f(T,P)"),

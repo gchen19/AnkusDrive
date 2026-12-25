@@ -6,7 +6,7 @@
 #
 # WHAT IT DOES
 #   Two solver shapes, two install paths:
-#     * pip-wheel solvers (MBD: MuJoCo, Exudyn; topology: solidspy/topopt; optics:
+#     * pip-wheel solvers (MBD: MuJoCo, Exudyn; EM: NGSolve; topology: solidspy/topopt; optics:
 #       rayoptics + optiland for sequential lens design/optimize; fluids: CoolProp
 #       for thermophysical f(T,P) props — the DEFAULT source behind the convection/
 #       CFD screens, issue #100) — a thin `pip install '.[<extra>]'` into the worker's
@@ -54,6 +54,7 @@
 #                                               # (Ubuntu 24.04 dropped the package — issue #280);
 #                                               # delegates to scripts/install-freecad-appimage.sh
 #   scripts/install-solvers.sh mbd              # just the mechanism-dynamics wheel (MuJoCo)
+#   scripts/install-solvers.sh em               # cavity modes and magnetostatics on CAD (NGSolve, LGPL-2.1)
 #   scripts/install-solvers.sh topology optics  # several extras
 #   scripts/install-solvers.sh optics_gpl       # opt-in GPL-3.0 non-sequential engine (KrakenOS)
 #   scripts/install-solvers.sh acoustics_bem    # opt-in exterior-acoustics BEM (bempp-cl, dedicated venv)
@@ -108,7 +109,7 @@ SOLVERS_DIR="${SOLVERS_DIR:-$HOME/Library/Application Support/AnkusDrive/solvers
 # install this script automates. Keep in lockstep with pyproject.toml. WHEEL_EXTRAS
 # are permissive-licensed and run by default; GPL_EXTRAS are GPL-3.0 and install ONLY
 # when named explicitly (never in the no-arg run).
-WHEEL_EXTRAS="mbd mbd_flex topology optics fluids"
+WHEEL_EXTRAS="mbd mbd_flex em topology optics fluids"
 GPL_EXTRAS="optics_gpl"
 
 # --- logging (matches install-renderers.sh) -----------------------------------
@@ -623,7 +624,7 @@ main() {
       --list|-l) do_list; exit 0 ;;
       --optics-gallery) build_optics_gallery; exit 0 ;;
       -h|--help) sed -n '2,42p' "$0"; exit 0 ;;
-      mbd|mbd_flex|topology|optics|fluids|optics_gpl) extras+=("$1"); do_all=0 ;;
+      mbd|mbd_flex|em|topology|optics|fluids|optics_gpl) extras+=("$1"); do_all=0 ;;
       acoustics_bem|bempp) build_bempp; exit 0 ;;
       dem_gpl|dem|yade)  build_dem_gpl; exit 0 ;;   # GPL-3.0 source build, never default
       em_gpl|openems)    build_openems; exit 0 ;;

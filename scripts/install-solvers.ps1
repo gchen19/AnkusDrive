@@ -7,7 +7,7 @@
   Windows splits into three install shapes, and this script automates the two that
   DON'T need a compiler or WSL:
 
-    * pip-wheel solvers (MBD: mujoco, exudyn; topology: solidspy; optics: rayoptics +
+    * pip-wheel solvers (MBD: mujoco, exudyn; EM: ngsolve; topology: solidspy; optics: rayoptics +
       optiland; fluids: CoolProp) - a plain `pip install '.[<extra>]'` into the venv that
       launches `python -m ankusdrive mcp`. Same as Linux; verified to install on py3.13.
 
@@ -170,9 +170,9 @@ function Get-Portable([string]$label, [string]$url, [string]$destName) {
 
 function Install-Pip {
     if (-not (Test-Path $venvPy)) { throw 'pip targets need the .venv (run tests\setup_local.ps1)' }
-    Write-Host '== pip-wheel solver extras (mbd, mbd_flex, topology, optics, fluids) =='
+    Write-Host '== pip-wheel solver extras (mbd, mbd_flex, em, topology, optics, fluids) =='
     $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-    foreach ($extra in 'mbd', 'mbd_flex', 'topology', 'optics', 'fluids') {
+    foreach ($extra in 'mbd', 'mbd_flex', 'em', 'topology', 'optics', 'fluids') {
         & $venvPy -m pip install --quiet -e ".[$extra]" *> $null
         if ($LASTEXITCODE -eq 0) { Write-Host "  [$extra] installed" }
         else { Write-Warning "  [$extra] no wheel for this Python - skipped (family degrades cleanly)" }

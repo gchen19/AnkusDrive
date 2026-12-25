@@ -66,7 +66,7 @@ AnkusDrive now runs the equation solver on one thread.
 | Manufacturability | Own geometry checks | One ray caster for walls, undercuts and tool reach; rules per process; additive screen; flat patterns keep their holes. `access_check`: tools, screws, parts and hands on assemblies | Straight moves only, in a finite list of directions: no tilting a part out, no room kept for the hand on a tool. A press fit is "cannot tell". Only hexagon drives; slotted, cross and Torx screws come back unknown. Most tool sizes are typical, not from a standard. DFX rules still work face by face. No casting depth or toolpath time |
 | Structural | Keep CalculiX | `fem_solve`, a study in one call with its convergence; buckling, thermal stress, prestress, contact, several bodies, reactions, principal stress. Since then bolt preload, pin loads on holes, springs and ties, in static and modal runs | A bolted joint takes minutes with friction, needs the bolt modelled as a solid, and cannot go into a buckling run; harmonic sweep of a CAD part; angled composite plies |
 | CFD | Keep OpenFOAM | Pressure between openings, mesh inside the pipe, regime checks, several outlets | Wing lift and drag, unsteady flow, rotating parts, heat transfer through a CAD body |
-| Heat and EM | Keep Elmer and openEMS | One tool for heat, current and electrostatics on CAD solids; radiation between faces | Magnetostatics with saturation, force, torque; properties that vary with temperature |
+| Heat and EM | Keep Elmer and openEMS, **add** NGSolve | One tool for heat, current and electrostatics on CAD solids; radiation between faces; cavity resonances with Q; magnetostatics with saturation, force and torque | Eddy currents and motion in CAD parts, lamination, magnets past their knee; open or coupled cavities; properties that vary with temperature |
 | Optimisation | Keep | Never returns a design that breaks a limit; discrete variables; real parts in topology | The search can stop 1.5 to 4 % short of the best when a limit is active |
 | Granular | Keep YADE | Hopper flow, wall friction | Size distributions, cones, cohesion. Slow |
 | Acoustics, optics, moulding | Own solvers replace Bempp and KrakenOS | Sound power in seconds, rays on exact CAD faces, fill time in under a second | Muffler transmission loss. The two-phase moulding solve was not run to the end |
@@ -83,7 +83,7 @@ documentation.
 | Joints, contact and flexible bodies in one | [Project Chrono](https://anaconda.org/conda-forge/pychrono) | BSD-3 | Tested, accurate. Conda only, and several of its solver settings fail silently |
 | Motion of FreeCAD assemblies | Ondsel, inside FreeCAD | LGPL | Worth a trial: runs headless and needs no retyped joints. Gives motion, not forces |
 | Crash, fracture | OpenRadioss | AGPL-3 | Wait. Reported closed in October 2026; the OpenCourant fork is months old |
-| EM resonances on CAD | [NGSolve](https://pypi.org/project/ngsolve/) | LGPL-2.1 | **Good next step.** Tested: cavity modes within 0.02 % in 0.3 s. Installs with pip, unlike openEMS |
+| EM resonances on CAD | [NGSolve](https://pypi.org/project/ngsolve/) | LGPL-2.1 | **Adopted**, for magnetostatics too. Installs with pip on Linux x86-64, macOS and Windows; no wheel for Linux on ARM |
 | Feature recognition for DFX | [quiddity](https://pypi.org/project/quiddity/) | Apache-2.0 | **Not adopted.** Tested, [below](#quiddity-for-feature-recognition) |
 | Machining time from real toolpaths | FreeCAD CAM | LGPL | Later. Already installed with FreeCAD |
 | Stress limits in topology | [pyMOTO](https://pypi.org/project/pymoto/) | MIT | Later |
@@ -161,7 +161,7 @@ How far to trust it:
    them solves in seconds. Bolt preload, bearing loads, springs and ties are done.
 2. **Mechanisms:** flexible CAD parts, reduced to their low modes; stops and contact with flexible links; flexible rods moving through a guide.
 3. **Manufacturability:** slotted, cross and Torx drives in `access_check`, then casting depth.
-4. **EM:** NGSolve for resonances and for magnetostatics with saturation and force.
+4. **EM:** eddy currents in CAD parts, and ports and openings on a cavity, both within reach of NGSolve.
 5. **Panel:** twelve harder tasks exist (H1 to H12). Five are designs that are analysed again, and two
    cannot be met as asked. Still missing: a paid run on them, so whether they separate the arms is
    not known; more trials; and a weaker model, which may gain more from checked tools.

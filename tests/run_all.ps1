@@ -230,6 +230,7 @@ Test-Module 'Low-frequency EM (oracles; Elmer gated)'               'test_em.py'
 # --- numpy-backed toys ----------------------------------------------------------
 Test-Module 'Mechanism dynamics (MuJoCo; skips if the mbd extra is absent)' 'test_mbd.py'
 Test-Module 'Mechanisms with flexible links (Exudyn; skips if absent)' 'test_mbd_flex.py'
+Test-Module 'Cavities and magnetostatics on CAD (NGSolve; solves skip if the em extra is absent)' 'test_em_ngsolve.py'
 Test-Module 'Wheel solvers through the worker (host interpreter)' 'test_worker_wheels.py'
 Test-Module 'Topology-optimization toys (SIMP; numpy)'   'test_topology.py'
 Test-Module 'Advanced cross-family toys (numpy)'         'test_toys_advanced.py'

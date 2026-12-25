@@ -495,6 +495,10 @@ echo "== Mechanisms with flexible links (Exudyn; skip if the mbd_flex extra is a
 $VENV_PY tests/test_mbd_flex.py
 
 echo
+echo "== Cavities and magnetostatics on CAD (NGSolve; solves skip if the em extra is absent) =="
+$VENV_PY tests/test_em_ngsolve.py
+
+echo
 echo "== Wheel solvers through the worker (host interpreter; a missing wheel skips its leg) =="
 $VENV_PY tests/test_worker_wheels.py
 
