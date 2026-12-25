@@ -319,6 +319,9 @@ jobs:
       - name: The solver panel's and benchmark's marking
         run: python tests/test_solver_panel.py
 
+      - name: Magnitude bands — no shipped material outside, no unit slip inside
+        run: python tests/test_plausibility.py
+
   introspection-image:
     # Glama builds the root Dockerfile and reads the tool list over stdio; a failed
     # build drops the listing from search, and awesome-mcp-servers needs it passing

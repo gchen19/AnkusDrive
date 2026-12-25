@@ -1,0 +1,111 @@
+"""Is this number physically possible? One table of bands, shared by every solver tool.
+
+A solver cannot tell 210000 MPa from 210000 Pa: it returns a confident answer for either. Most
+such answers trace back to a unit slip of 1e3 to 1e9, so each band here is the range of materials
+and parts that exist, not of good practice: outside it there is a wrong unit or a misread field.
+
+What a tool does with the message:
+  distrust  return the number, with the tool's trust field false and the message among its
+            warnings (``disown``). The default: a rare but real case still gets its answer.
+  refuse    raise ``ValueError`` (``require``). For a value with no meaning at all, such as a
+            refractive index of 0.5, or before a solve of minutes that would tell nobody anything.
+
+A value can be wrong inside its band (copper at 3.98 W/m/K is a fair ceramic). ``far_from`` catches
+those the caller gave a second opinion on: a named material, or a named fluid.
+"""
+from __future__ import annotations
+
+# quantity: (lowest, highest, unit, what sits at the ends, an everyday value)
+BANDS = {
+    "youngs_mpa": (0.01, 1.3e6, "MPa", "soft gel to diamond", "steel is 210000 MPa"),
+    "shear_modulus_mpa": (0.003, 5.5e5, "MPa", "soft gel to diamond", "steel is 79300 MPa"),
+    "strength_mpa": (0.01, 7000.0, "MPa", "foam to carbon fibre", "mild steel yields at 250 MPa"),
+    "density_kg_m3": (10.0, 23000.0, "kg/m3", "foam to osmium", "steel is 7850 kg/m3"),
+    "bulk_density_kg_m3": (10.0, 15000.0, "kg/m3", "foam beads to tungsten powder", "dry sand is 1600 kg/m3"),
+    "fluid_density_kg_m3": (0.01, 14000.0, "kg/m3", "a thin gas to mercury", "water is 998 kg/m3, air 1.2"),
+    "viscosity_pa_s": (5e-6, 1e5, "Pa.s", "hydrogen to pitch-like melts", "water is 1.0e-3 Pa.s, air 1.8e-5"),
+    "conductivity_w_mk": (0.004, 2500.0, "W/m/K", "a vacuum panel to diamond", "steel is 50 W/m/K, copper 398"),
+    "specific_heat_j_kgk": (100.0, 15000.0, "J/kg/K", "uranium to hydrogen", "steel is 480 J/kg/K, water 4180"),
+    "metal_conductivity_s_m": (1e4, 1e9, "S/m", "graphite to cold pure metal", "copper is 5.8e7 S/m"),
+    "relative_permittivity": (1.0, 1e5, "", "vacuum to barium titanate", "it is relative to vacuum: FR4 is 4.4"),
+    "refractive_index": (1.0, 4.2, "", "vacuum to germanium", "window glass is 1.52"),
+    "cte_per_k": (-2e-5, 1e-3, "1/K", "shrinking ceramics to soft rubber", "steel is 1.2e-5 /K, nylon 8e-5"),
+}
+
+
+def outside(quantity: str, value, name: str | None = None) -> str | None:
+    """Why ``value`` cannot be this ``quantity`` (a key of ``BANDS``), or None if it can.
+    ``name`` is the argument the caller wrote, for the message. None passes; NaN does not."""
+    if value is None:
+        return None
+    low, high, unit, ends, everyday = BANDS[quantity]
+    if low <= float(value) <= high:
+        return None
+    unit = unit and f" {unit}"
+    return (f"{name or quantity} = {float(value):.3g}{unit} is not physical: real values run from {low:.3g} to "
+            f"{high:.3g}{unit} ({ends}). Check the unit: {everyday}")
+
+
+def require(quantity: str, value, name: str | None = None) -> None:
+    """Raise ``ValueError`` with ``outside``'s message if there is one."""
+    if why := outside(quantity, value, name):
+        raise ValueError(why)
+
+
+def far_from(name: str, value, reference, source: str, unit: str = "", factor: float = 10.0) -> str | None:
+    """Why ``value`` contradicts ``reference``, the figure of what the caller named (``source``,
+    such as "Copper"): more than ``factor`` times above or below it. None when they agree."""
+    if value is None or not reference:
+        return None
+    ratio = float(value) / float(reference)
+    if 1.0 / factor <= ratio <= factor:
+        return None
+    unit = unit and f" {unit}"
+    return (f"{name} = {float(value):.3g}{unit} is {ratio:.2g} times the {float(reference):.3g}{unit} of {source}: "
+            "check the unit, or name the material it belongs to")
+
+
+def fluid(mu_pa_s, rho_kg_m3, mu_name: str = "mu_pa_s", rho_name: str = "rho_kg_m3") -> list:
+    """Why this viscosity and density cannot belong to one fluid: each out of its band, or a
+    gas's density with a liquid's viscosity, or the reverse. An empty list if they can."""
+    why = [w for w in (outside("viscosity_pa_s", mu_pa_s, mu_name),
+                       outside("fluid_density_kg_m3", rho_kg_m3, rho_name)) if w]
+    if why:
+        return why
+    mu, rho = float(mu_pa_s), float(rho_kg_m3)
+    if rho < 50.0 and mu > 2e-4:                     # hot gases stay under 1e-4 Pa.s
+        return [f"{rho_name} = {rho:.3g} kg/m3 is a gas's density and {mu_name} = {mu:.3g} Pa.s a liquid's viscosity: "
+                "no fluid has both. Check the unit: water is 998 kg/m3 (0.998 g/cm3) and 1.0e-3 Pa.s"]
+    if rho > 300.0 and mu < 3e-5:                    # dense supercritical CO2 is 4e-5 Pa.s
+        return [f"{rho_name} = {rho:.3g} kg/m3 is a liquid's density and {mu_name} = {mu:.3g} Pa.s a gas's viscosity: "
+                "no fluid has both. Check the unit: water is 998 kg/m3 and 1.0e-3 Pa.s, air 1.2 and 1.8e-5"]
+    return []
+
+
+def compressible(velocity_m_s, rho_kg_m3, sound_speed_m_s: float = 343.2) -> str | None:
+    """Why an incompressible answer does not hold: a gas past Mach 0.3, where its density changes
+    by 5 %. None for a liquid. The default speed of sound is air's at 20 C."""
+    mach = abs(float(velocity_m_s)) / sound_speed_m_s
+    if float(rho_kg_m3) >= 50.0 or not mach > 0.3:
+        return None
+    return (f"Mach {mach:.2f}: the flow is compressible above Mach 0.3 and this model is incompressible, "
+            "so pressure and drag are not to be relied on")
+
+
+def disown(out: dict, why) -> dict:
+    """Mark a tool's result ``out`` as not to be relied on, for each reason in ``why`` (None is
+    skipped), and return it. No field an agent could read as a yes stays true: ``gated``,
+    ``valid_range_ok``, ``pass`` and ``trust.trusted`` go false wherever they are. The reasons join
+    ``trust.reasons`` if there is a trust block, else ``warnings``. A result with none of the
+    three trust fields gets ``valid_range_ok``, true when there is no reason."""
+    why = [w for w in why if w]
+    trust = out.get("trust")
+    if not isinstance(trust, dict):
+        out["warnings"] = [*(out.get("warnings") or []), *why]
+        if "gated" not in out:
+            out["valid_range_ok"] = bool(out.get("valid_range_ok", True))
+    if why:
+        out.update({k: False for k in ("gated", "valid_range_ok", "pass") if k in out})
+        if isinstance(trust, dict):
+            trust.update(trusted=False, reasons=[*(trust.get("reasons") or []), *why])
+    return out

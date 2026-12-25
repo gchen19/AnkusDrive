@@ -28,7 +28,7 @@ def _specific_heat(c_p, material: str | None) -> float:
     """Resolve c_p (J/kg/K) from an explicit value/quantity-string, else the
     Materials DB. Raises ValueError when neither yields a number."""
     if c_p is not None:
-        return materials.parse_quantity(c_p)[0]
+        return materials.quantity_value(c_p)
     if material:
         try:
             val = materials.numeric(materials.get(material), "specific_heat_j_kgk")
@@ -227,10 +227,10 @@ def _thermal_property(explicit, card, *keys):
     """Resolve a thermal property (SI) from an explicit value/quantity-string, else
     the named Materials-DB card keys. Returns the number or None."""
     if explicit is not None:
-        return materials.parse_quantity(explicit)[0]
+        return materials.quantity_value(explicit)
     for key in keys:
         if key in card:
-            return materials.parse_quantity(card[key])[0]
+            return materials.quantity_value(card[key])
     return None
 
 

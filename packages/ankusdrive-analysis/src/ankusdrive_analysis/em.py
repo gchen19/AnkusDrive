@@ -484,7 +484,7 @@ def write_induction_heating_case(
     for name, field in (("density_kg_m3", "Density"), ("cp_j_kgk", "specific_heat"),
                         ("k_thermal", "thermal_conductivity")):
         if props[name] is None and field in card:
-            props[name] = materials.parse_quantity(card[field])[0]
+            props[name] = materials.quantity_value(card[field])
         if props[name] is None:
             raise ValueError(f"give {name}: {conductor!r} does not carry it")
     density_kg_m3, cp_j_kgk, k_thermal = props.values()

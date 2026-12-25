@@ -56,7 +56,7 @@ def _layer_conductivity(layer: dict) -> float:
         if val is None:
             raise ValueError(
                 f"material {layer['material']!r} has no thermal_conductivity")
-        k = materials.parse_quantity(val)[0]
+        k = materials.quantity_value(val)
     else:
         raise ValueError("each layer needs k (W/m·K) or a material name")
     if k <= 0:

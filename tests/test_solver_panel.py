@@ -164,14 +164,20 @@ def test_panel_design_checks():
 
 
 def test_bench_cases_are_complete():
-    n = 0
-    for family, cases in _bench().load().items():
+    import re
+    n, b = 0, _bench()
+    for family, cases in b.load().items():
         ids = [c["id"] for c in cases]
         assert len(ids) == len(set(ids)), f"{family}: repeated id"
         for c in cases:
             n += 1
             assert c["family"] == family and c["problem"] and c["reference"] and callable(c["run"]), c["id"]
-            if c["want"] != "refuse":
+            assert c.get("kind") in (None, *b.KINDS) and c.get("known_gap") != "", c["id"]
+            assert not c.get("fast") or not c.get("needs"), f"{c['id']}: --fast has no solvers"
+            if "not_trusted" in c["want"]:
+                assert "kind" in c and len(c["want"]) == 1, c["id"]
+                assert not re.search(c["want"]["not_trusted"], "", re.I), f"{c['id']}: matches any words"
+            elif c["want"] != "refuse":
                 assert c["want"], c["id"]
                 for value, tol in c["want"].values():
                     width = float(tol.rstrip("% ")) if isinstance(tol, str) else tol
@@ -198,6 +204,40 @@ def test_bench_marks_answers():
     assert verdict({"__error__": "no"}, "refuse") == "right"
     assert verdict({"status": "done", "result": {"ok": False}}, "refuse") == "right"
     assert verdict({"status": "done", "result": {"ok": True, "x": 1}}, "refuse") == "WRONG"
+
+
+def test_bench_marks_distrust():
+    """What must not be trusted passes only when the tool says no, or disowns its answer, for the right reason."""
+    import contextlib
+    import io
+    b = _bench()
+
+    def verdict(reply, **extra):
+        def run(_):
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+        return b.run_case(None, {"id": "c", "family": "f", "run": run, "want": {"not_trusted": "mach|compressib"}, **extra})["verdict"]
+
+    why = ["Mach 0.6: compressible"]
+    for refusal in ({"__error__": why[0]}, {"ok": False, "reason": why[0]}, RuntimeError(why[0]),
+                    {"status": "failed", "error": why[0]}, {"status": "done", "result": {"ok": False, "error": why[0]}}):
+        assert verdict(refusal) == "right", refusal
+    for disowned in ({"gated": False, "warnings": why}, {"valid_range_ok": False, "warnings": why[0]},
+                     {"trust": {"trusted": False, "reasons": why}}, {"in_band": False, "warnings": why},
+                     {"valid_range_ok": False, "pass": False, "warnings": why},
+                     {"status": "done", "result": {"ok": True, "gated": False, "trust": {"trusted": False, "reasons": why}}}):
+        assert verdict(disowned) == "right", disowned
+    for confident in ({"x": 1}, {"x": 1, "warnings": why}, {"gated": True, "warnings": why}, {"pass": False, "warnings": why},
+                      {"valid_range_ok": False, "pass": True, "warnings": why},
+                      {"gated": True, "trust": {"trusted": False, "reasons": why}},
+                      {"gated": False, "warnings": ["the mesh is coarse"]}, {"gated": False}):
+        assert verdict(confident) == "WRONG", confident
+    for beside in ({"__error__": "no argument 'velocty'"}, KeyError("mach"), {"available": False, "reason": why[0]}):
+        assert verdict(beside) == "no answer", beside
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        assert verdict({"gated": True}, known_gap="a reason") == "known gap" and not out.getvalue()
+        assert verdict({"gated": False, "warnings": why}, known_gap="a reason") == "right" and "drop its known_gap" in out.getvalue()
 
 
 if __name__ == "__main__":

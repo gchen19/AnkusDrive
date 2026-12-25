@@ -1,6 +1,7 @@
 """Do AnkusDrive's solvers give the right answer when an engineer asks through MCP? Free, no agent.
 
-    python3 tests/solver_bench/run.py [FAMILY ...] [--json OUT] [--jobs N] [--case ID]
+    python3 tests/solver_bench/run.py [FAMILY ...] [--json OUT] [--jobs N] [--case ID] [--adversarial]
+    python3 tests/solver_bench/run.py --fast          no FreeCAD, no solver: the hand-calculation cases, in seconds
     python3 tests/solver_bench/run.py --compare BEFORE.json AFTER.json
 
 The per-solver tests check each tool on the textbook case its deck was written for, usually
@@ -9,22 +10,37 @@ server an agent uses, and checks the answer against a reference that is neither 
 its own oracle. Each FAMILY.py here holds CASES: {id, family, problem, needs, run(m), want, reference};
 `needs` names solvers or families as solve_capabilities lists them.
 
+`want` is one of
+    {name: [value, tolerance]}     run returns {name: value}: each must be within tolerance
+    "refuse"                       run returns the tool's reply: it must be an error
+    {"not_trusted": REGEX}         run returns the tool's reply to a question the tool cannot answer.
+                                   Either it refuses, or it answers and disowns the answer: a trust
+                                   field (gated, trusted, valid_range_ok, in_band) is false, and none
+                                   that an agent would read as a yes (those, or pass) is true.
+                                   Either way its words must match REGEX (any case), which names what
+                                   is wrong: a refusal over a misspelt argument proves nothing.
+The third is for the adversarial cases, which also carry `kind`, one of KINDS.
+
 An answer is one of
-    right      every value within tolerance, or a refusal where refusing is right
-    WRONG      a value out of tolerance, or an answer where refusing is right. The worst outcome:
-               an agent reports it
+    right      every value within tolerance, or a refusal where refusing is right, or an answer
+               disowned for the right reason
+    WRONG      a value out of tolerance, or an answer where refusing is right, or one the tool
+               stands behind on impossible input. The worst outcome: an agent reports it
     no answer  the tool refused or crashed on a question it should answer
+    known gap  not right, and the case's `known_gap` says why it stays so for now
     skipped    a solver the case needs is not installed
 
-Exit 1 if any case is not right (skipped ones aside).
+Exit 1 if any case is not right (known gaps and skipped ones aside).
 """
 import argparse
 import importlib.util
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -32,6 +48,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 NOT_CASES = {"run"}
+KINDS = ("out-of-regime", "wrong-unit", "implausible-magnitude")
+# in_band compares two numbers, so true is no claim that the question made sense; pass false is a
+# verdict on the part, not on the answer.
+DISOWNS, CLAIMS = ("gated", "trusted", "valid_range_ok", "in_band"), ("gated", "trusted", "valid_range_ok", "pass")
 
 
 class MCP:
@@ -135,9 +155,61 @@ def refused(reply):
     return False
 
 
+def replies(reply):
+    """The reply and, for a job, the results inside it; each with its trust block beside it."""
+    while isinstance(reply, dict):
+        yield reply
+        if isinstance(reply.get("trust"), dict):
+            yield reply["trust"]
+        reply = reply.get("result")
+
+
+def reasons(reply):
+    """Everything the tool says is wrong with its answer, or its error, as one text."""
+    out = []
+    for r in replies(reply):
+        for key in ("__error__", "error", "message", "reason", "reasons", "warning", "warnings"):
+            v = r.get(key)
+            out += [str(x) for x in (v if isinstance(v, list) else [v]) if x]
+    return "\n".join(out)
+
+
+def judge_distrust(reply, regex):
+    """(verdict, what the tool said) for a question whose right answer is no answer, or a disowned one."""
+    said = reasons(reply)
+    if any(r.get("available") is False for r in replies(reply)):
+        return "no answer", f"the solver is not there: {said}"[:400]
+    if not refused(reply):
+        fields = [(k, r[k]) for r in replies(reply) for k in {*DISOWNS, *CLAIMS} if isinstance(r.get(k), bool)]
+        stands = sorted({k for k, v in fields if v and k in CLAIMS})
+        if stands or not any(k in DISOWNS and not v for k, v in fields):
+            return "WRONG", f"stands behind it ({', '.join(stands) or 'no trust field is false'}): {said or str(reply)}"[:400]
+    if not re.search(regex, said, re.I):            # a crash or a refusal of something else, or a wrong reason
+        return "no answer" if refused(reply) else "WRONG", f"does not say what is wrong: {said or str(reply)}"[:400]
+    return "right", said[:200]
+
+
 def run_case(m, case):
+    r = _run_case(m, case)
+    if case.get("known_gap"):
+        if r["verdict"] == "right":
+            print(f"          {case['family']}/{case['id']} is right now: drop its known_gap", flush=True)
+        else:
+            r["verdict"] = "known gap"
+    return r
+
+
+def _run_case(m, case):
     t0 = time.time()
     try:
+        if "not_trusted" in case["want"]:
+            try:
+                reply = case["run"](m)
+            except RuntimeError as e:                   # how the case files' ask() and solve() pass an error on
+                reply = {"__error__": str(e)}
+            verdict, got = judge_distrust(reply, case["want"]["not_trusted"])
+            return {"id": case["id"], "family": case["family"], "verdict": verdict, "got": got, "want": case["want"],
+                    "wall_s": round(time.time() - t0, 1)}
         got = case["run"](m)
         if case["want"] == "refuse":
             verdict, got = ("right", None) if refused(got) else ("WRONG", str(got)[:200])
@@ -151,6 +223,23 @@ def run_case(m, case):
         got = {k: got.get(k) for k in case["want"]} if verdict != "no answer" or "__error__" not in got else str(got["__error__"])[:200]
     return {"id": case["id"], "family": case["family"], "verdict": verdict, "got": got, "want": case["want"],
             "wall_s": round(time.time() - t0, 1)}
+
+
+def no_cad(folder):
+    """A stand-in freecadcmd for --fast: the real worker, with nothing behind its CAD modules. What
+    does no geometry runs as it does in FreeCAD; what does some fails."""
+    path = Path(folder) / "freecadcmd"
+    path.write_text(f"""#!{sys.executable}
+import runpy, sys
+from unittest.mock import MagicMock
+for name in ("FreeCAD", "Part", "ObjectsFem", "Sketcher"):
+    sys.modules[name] = MagicMock()
+sys.modules["FreeCAD"].Version.return_value = ["1", "1", "0", "no CAD: solver_bench --fast"]
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+""", encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
 
 
 def run_family(cases):
@@ -183,14 +272,17 @@ def excluded():
 
 
 def tally(rows):
-    n = {v: sum(r["verdict"] == v for r in rows) for v in ("right", "WRONG", "no answer", "skipped")}
-    return f"{n['right']}/{len(rows) - n['skipped']} right, {n['WRONG']} wrong, {n['no answer']} no answer" + (f", {n['skipped']} skipped" if n["skipped"] else "")
+    n = {v: sum(r["verdict"] == v for r in rows) for v in ("right", "WRONG", "no answer", "known gap", "skipped")}
+    return (f"{n['right']}/{len(rows) - n['skipped']} right, {n['WRONG']} wrong, {n['no answer']} no answer"
+            + "".join(f", {n[v]} {v}" for v in ("known gap", "skipped") if n[v]))
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("families", nargs="*")
     ap.add_argument("--case")
+    ap.add_argument("--adversarial", action="store_true", help="only the cases with a kind: input no tool should answer")
+    ap.add_argument("--fast", action="store_true", help="only the cases marked fast, against a worker with no FreeCAD")
     ap.add_argument("--json")
     ap.add_argument("--jobs", type=int, default=1, help="families at a time")
     ap.add_argument("--no-skips", action="store_true", help="a missing solver fails the run: for a machine meant to have them all")
@@ -206,8 +298,12 @@ def main():
     cases = load()
     if unknown := set(o.families) - set(cases):
         ap.error(f"no such family: {sorted(unknown)}; there are {sorted(cases)}")
-    todo = {f: [c for c in cs if not o.case or c["id"] == o.case] for f, cs in cases.items() if not o.families or f in o.families}
-    with ThreadPoolExecutor(o.jobs) as pool:
+    todo = {f: [c for c in cs if (not o.case or c["id"] == o.case) and (not o.adversarial or "kind" in c)
+                and (not o.fast or c.get("fast"))]
+            for f, cs in cases.items() if not o.families or f in o.families}
+    with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(o.jobs) as pool:
+        if o.fast:
+            os.environ["ANKUSDRIVE_FREECADCMD"] = no_cad(tmp)
         rows = [r for rs in pool.map(run_family, [cs for cs in todo.values() if cs]) for r in rs]
     if o.json:
         Path(o.json).write_text(json.dumps(rows, indent=1), encoding="utf-8")

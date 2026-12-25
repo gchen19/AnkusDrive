@@ -883,6 +883,12 @@
       "electrical_source": "CRC / IACS: generic cartridge brass (C260, 70Cu/30Zn) ~1.60e7 S/m (~28% IACS), non-magnetic.",
       "basis": "typical",
       "source": "ASM Metals Handbook Vol.2 (Copper Alloys, C26000 cartridge brass); CRC Handbook (electrical)."
+    },
+    {
+      "name": "Graphite",
+      "YoungsModulus": "11700 MPa",
+      "basis": "typical",
+      "source": "Corrects FreeCAD's Graphite.FCMat, whose 11.7 MPa is GPa in the datasheet it cites (Entegris); its other values stand"
     }
   ]
 }

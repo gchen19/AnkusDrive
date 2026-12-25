@@ -230,10 +230,25 @@ def parse_range(s) -> tuple[float, float]:
     return lo, hi
 
 
+# Units other than the one a property's values are counted in here (MPa, 1/K, J/kg/K, W/m/K,
+# kg/m^3, S/m), and what brings them to it. FreeCAD's own cards write some moduli in GPa and some
+# expansions in µm/m/K.
+_UNIT_SCALE = {"GPa": 1e3, "kPa": 1e-3, "Pa": 1e-6, "µm/m/K": 1e-6, "um/m/K": 1e-6, "ppm/K": 1e-6,
+               "kJ/kg/K": 1e3, "W/cm/K": 1e2, "g/cm^3": 1e3, "S/cm": 1e2, "MS/m": 1e6}
+
+
+def quantity_value(s) -> float:
+    """The number in an SI quantity string, counted in the unit the cards' properties use whatever
+    unit it is written in: ``"119 GPa"`` -> 119000.0 (MPa), ``"23.1 µm/m/K"`` -> 2.31e-5 (1/K).
+    A bare number is taken to be in that unit already. Raises ValueError on an unparseable value."""
+    value, unit = parse_quantity(s)
+    return value * _UNIT_SCALE.get(unit, 1.0)
+
+
 def numeric(card: dict, key: str):
     """Return a card property as a single float in canonical units (see _NUMERIC /
-    _NUMERIC_RANGE), or None if the card lacks that property. Returns a float or
-    None. Raises KeyError if key is not a known canonical accessor."""
+    _NUMERIC_RANGE), whatever unit the card writes it in, or None if the card lacks that
+    property. Returns a float or None. Raises KeyError if key is not a known canonical accessor."""
     if key in _NUMERIC_RANGE:
         field, end, scale, _unit = _NUMERIC_RANGE[key]
         if field not in card:
@@ -245,8 +260,7 @@ def numeric(card: dict, key: str):
     field, scale, _unit = _NUMERIC[key]
     if field not in card:
         return None
-    value, _u = parse_quantity(card[field])
-    return value * scale
+    return quantity_value(card[field]) * scale
 
 
 # --- public API ---------------------------------------------------------------
