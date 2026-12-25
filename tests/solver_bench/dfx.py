@@ -698,9 +698,7 @@ CASES += [
     _case("chain-roller-impact", "What a No. 60 chain carries on 17 teeth at 2000 rpm",
           lambda m: {"rated_w": m.call("chain_drive", teeth_small=17, speed_rpm=2000, chain_number="60").get("rated_power_w")},
           {"rated_w": [1000 * 17 * 17 ** 1.5 * 0.75 ** 0.8 / 2000 ** 1.5 * 745.7, "2%"]},
-          "Shigley 17-5 (ACA): K_r is 17 for No. 40 to 240, 29 for 25 and 35, 3.4 for 41", fast=True,
-          known_gap="the tool's K_r is 29 for every chain and 17 for No. 41, so where roller impact governs it rates 1.7 times "
-                    "too high (No. 41 five times); correcting the table changes the rating of every such drive"),
+          "Shigley 17-5 (ACA): K_r is 17 for No. 40 to 240, 29 for 25 and 35, 3.4 for 41", fast=True),
 
     _stands("bearing-heavy-but-rated", "A 6205 at 0.45 C, just inside", "bearing_life", {**M6205, "equivalent_load_p_n": 6300},
             {"l10_hours": [(14000 / 6300) ** 3 * 1e6 / 9e4, "1%"]}, "(C/P)^3 1e6 / (60 n)"),

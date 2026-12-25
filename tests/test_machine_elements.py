@@ -344,6 +344,20 @@ def test_chain_drive_speed_crossover_and_strands():
             raise AssertionError("expected ValueError on bad chain input")
 
 
+def test_chain_constants():
+    """Shigley eq. 17-32 and 17-33: 17 teeth of No. 40 at 3000 rpm, where the rollers govern, carry
+    1000 x 17 x 17^1.5 x 0.5^0.8 / 3000^1.5 = 4.16 hp."""
+    hp = 745.699872
+    assert abs(me.chain_drive(17, 3000, chain_number="40")["rated_power_w"] / hp - 4.16) < 0.02
+    assert me.chain_drive(17, 3000, chain_pitch_mm=12.7) == me.chain_drive(17, 3000, chain_number="40")
+    for number, k_r in (("25", 29.0), ("35", 29.0), ("41", 3.4), ("60", 17.0), ("240", 17.0)):
+        r = me.chain_drive(20, 200, chain_number=number)
+        want = 1000 * k_r * 20 ** 1.5 * (r["chain_pitch_mm"] / 25.4) ** 0.8 / 200 ** 1.5 * hp
+        assert abs(r["type2_power_w"] / want - 1) < 1e-4, (number, r["type2_power_w"], want)
+    light, full = (me.chain_drive(17, 100, chain_number=n)["type1_power_w"] for n in ("41", "40"))
+    assert abs(light / full - 0.55) < 1e-3
+
+
 def test_bolt_loose_or_twisted_fails():
     """M10 8.8 (At 58 mm2, proof 580 MPa). 3.4 Nm gives 1700 N, 5% of proof: loose. And the
     torsion of tightening counts: 16 T_thread / (pi d_s^3) beside the tension."""

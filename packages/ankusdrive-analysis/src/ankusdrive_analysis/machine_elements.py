@@ -748,25 +748,25 @@ def press_fit_stress(
 # --- chain / sprocket rating (ASME B29.1) -------------------------------------
 
 # ANSI standard roller-chain numbers: pitch (in), roller diameter (in) and the
-# roller-impact constant K_r used in the Type-II rating. K_r = 29 for the full
-# 25–240 series, 17 for the lightweight #41 (ANSI/ASME B29.1, Machinery's
-# Handbook 30th, "Roller Chain" horsepower ratings). Pitch is the defining
+# roller-impact constant K_r used in the Type-II rating: 29 for No. 25 and 35, 17
+# for No. 40 to 240, 3.4 for the lightweight No. 41 (American Chain Association;
+# Shigley eq. 17-33). Pitch is the defining
 # geometry the add_sprocket generator consumes (chain_pitch_mm = pitch·25.4).
 _ANSI_CHAIN = {
     # number: (pitch_in, roller_dia_in, k_r)
     "25":  (0.250, 0.130, 29.0),
     "35":  (0.375, 0.200, 29.0),
-    "40":  (0.500, 0.312, 29.0),
-    "41":  (0.500, 0.306, 17.0),   # lightweight
-    "50":  (0.625, 0.400, 29.0),
-    "60":  (0.750, 0.469, 29.0),
-    "80":  (1.000, 0.625, 29.0),
-    "100": (1.250, 0.750, 29.0),
-    "120": (1.500, 0.875, 29.0),
-    "140": (1.750, 1.000, 29.0),
-    "160": (2.000, 1.125, 29.0),
-    "200": (2.500, 1.562, 29.0),
-    "240": (3.000, 1.875, 29.0),
+    "40":  (0.500, 0.312, 17.0),
+    "41":  (0.500, 0.306, 3.4),   # lightweight
+    "50":  (0.625, 0.400, 17.0),
+    "60":  (0.750, 0.469, 17.0),
+    "80":  (1.000, 0.625, 17.0),
+    "100": (1.250, 0.750, 17.0),
+    "120": (1.500, 0.875, 17.0),
+    "140": (1.750, 1.000, 17.0),
+    "160": (2.000, 1.125, 17.0),
+    "200": (2.500, 1.562, 17.0),
+    "240": (3.000, 1.875, 17.0),
 }
 
 # Multiple-strand power factors (ASME B29.1): a chain of N strands transmits less
@@ -799,7 +799,7 @@ def chain_drive(
     at the LOWER of the two at the operating speed:
 
       * **Type I — link-plate fatigue** (governs at low/moderate speed):
-        ``HP1 = 0.004 · N1^1.08 · n1^0.9 · P^(3 − 0.07·P)``
+        ``HP1 = 0.004 · N1^1.08 · n1^0.9 · P^(3 − 0.07·P)`` (0.0022 for No. 41)
       * **Type II — roller/bushing impact** (governs at high speed):
         ``HP2 = 1000 · K_r · N1^1.5 · P^0.8 / n1^1.5``
 
@@ -823,6 +823,7 @@ def chain_drive(
     why, soft = [], []
     if strands not in _STRAND_FACTOR:
         raise ValueError(f"strands must be one of {sorted(_STRAND_FACTOR)}")
+    key = None
     if chain_number is not None:
         key = str(chain_number).strip().upper().lstrip("#")
         if key not in _ANSI_CHAIN:
@@ -838,8 +839,8 @@ def chain_drive(
             k_r = tbl_kr
     if chain_pitch_mm is None or chain_pitch_mm <= 0:
         raise ValueError("provide chain_pitch_mm (or a chain_number) > 0")
-    if k_r is None:
-        k_r = 29.0
+    if k_r is None:                                  # by the pitch alone: No. 25 and 35 are under 10 mm
+        k_r = 29.0 if chain_pitch_mm < 10.0 else 17.0
     elif not 2.0 <= k_r <= 50.0:
         why.append(f"k_r = {k_r:g} is no roller-impact constant: the ANSI chains have 3.4 to 29")
     # ISO 606 pitches end at 114.3 mm; the smallest precision chains have 3.7 mm
@@ -860,7 +861,7 @@ def chain_drive(
 
     n1 = float(teeth_small)
     p_in = chain_pitch_mm / 25.4
-    hp1 = 0.004 * n1 ** 1.08 * speed_rpm ** 0.9 * p_in ** (3.0 - 0.07 * p_in)
+    hp1 = (0.0022 if key == "41" else 0.004) * n1 ** 1.08 * speed_rpm ** 0.9 * p_in ** (3.0 - 0.07 * p_in)
     hp2 = 1000.0 * k_r * n1 ** 1.5 * p_in ** 0.8 / speed_rpm ** 1.5
 
     factor = _STRAND_FACTOR[strands]
