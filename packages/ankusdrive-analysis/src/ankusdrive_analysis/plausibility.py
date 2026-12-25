@@ -15,6 +15,8 @@ those the caller gave a second opinion on: a named material, or a named fluid.
 """
 from __future__ import annotations
 
+import math
+
 # quantity: (lowest, highest, unit, what sits at the ends, an everyday value)
 BANDS = {
     "youngs_mpa": (0.01, 1.3e6, "MPa", "soft gel to diamond", "steel is 210000 MPa"),
@@ -40,6 +42,18 @@ BANDS = {
                               "copper carries about 5 A/mm2 for long and melts within 4 ms at 5000"),
     "flux_density_t": (0.0, 50.0, "T", "none to the strongest steady magnet, 45 T",
                        "a strong permanent magnet has 0.5 T at its face, iron saturates near 2 T"),
+    "electric_field_v_m": (0.0, 2e9, "V/m", "none to the breakdown of diamond", "air breaks down at 3e6 V/m, plastics near 2e7"),
+    "relative_permeability": (0.99, 1e6, "", "a diamagnet to annealed metallic glass",
+                              "it is relative to vacuum: copper is 1, steel 100 to 5000"),
+    # copper's electrons collide every 25 fs: past 1 / (2 pi 25 fs) its DC conductivity is not what a wave meets
+    "conductor_frequency_hz": (1e-9, 5e12, "Hz", "the Earth's slowest induction to the infrared", "mains is 50 Hz, a hob 25000"),
+    "size_mm": (1e-5, 1e7, "mm", "a 10 nm coating to 10 km of rock", "1 m is 1000 mm, 1 um 0.001"),
+    "thermal_resistance_m2k_w": (1e-9, 1e4, "m2K/W", "two crystals grown together to a cryostat's blanket",
+                                 "a grease joint is 1e-5 m2K/W (0.1 cm2K/W), a house wall 3"),
+    "expansion_per_k": (-1e-3, 0.3, "1/K", "water near freezing to helium gas at 4 K", "water is 2.1e-4 /K, air 3.4e-3"),
+    # diamond holds 1.8e6, water 4.2e6, steel at 700 C 8e6
+    "heat_per_volume_j_m3k": (1.0, 1e7, "J/m3K", "a rarefied gas to more than any solid or liquid",
+                              "solids and liquids hold 1e6 to 5e6, air 1200"),
 }
 
 
@@ -60,6 +74,14 @@ def require(quantity: str, value, name: str | None = None) -> None:
     """Raise ``ValueError`` with ``outside``'s message if there is one."""
     if why := outside(quantity, value, name):
         raise ValueError(why)
+
+
+def positive(**values) -> None:
+    """Raise ``ValueError`` for the first of these arguments that is zero, negative or not finite.
+    None passes: it was not given."""
+    for name, value in values.items():
+        if value is not None and not 0.0 < float(value) < math.inf:
+            raise ValueError(f"{name} must be > 0, not {value}")
 
 
 def far_from(name: str, value, reference, source: str, unit: str = "", factor: float = 10.0) -> str | None:
@@ -118,4 +140,13 @@ def disown(out: dict, why) -> dict:
         out.update({k: False for k in ("gated", "valid_range_ok", "pass") if k in out})
         if isinstance(trust, dict):
             trust.update(trusted=False, reasons=[*(trust.get("reasons") or []), *why])
+    return out
+
+
+def undecided(out: dict, why: str | None) -> dict:
+    """Mark an answer ``disown`` let stand as one the tool cannot vouch for either way, for ``why`` (None
+    changes nothing): ``valid_range_ok`` goes from true to None, and the reason joins ``warnings``."""
+    if why:
+        out["warnings"] = [*(out.get("warnings") or []), why]
+        out["valid_range_ok"] = out.get("valid_range_ok", True) and None
     return out

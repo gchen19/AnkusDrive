@@ -49,7 +49,11 @@ def test_unit_slips_are_out_of_band():
                                      ("relative_permittivity", 1, (8.854e-12,)), ("refractive_index", 1.5, (1 / 3, 4)),
                                      ("film_coefficient_w_m2k", 10, (1e6,)), ("film_coefficient_w_m2k", 1e5, (10,)),
                                      ("thermal_diffusivity_m2_s", 1.3e-5, (1e6,)), ("current_density_a_mm2", 5, (1e4,)),
-                                     ("flux_density_t", 1.5, (1e3,)), ("temperature_c", 25, (-12, 1e3))):
+                                     ("flux_density_t", 1.5, (1e3,)), ("temperature_c", 25, (-12, 1e3)),
+                                     ("electric_field_v_m", 3e6, (1e6,)), ("relative_permeability", 100, (1.257e-6, 1e6)),
+                                     ("conductor_frequency_hz", 1e10, (1e9,)), ("size_mm", 10, (1e-9, 1e9)),
+                                     ("thermal_resistance_m2k_w", 1e-5, (1e10,)), ("expansion_per_k", 2.1e-4, (1e6,)),
+                                     ("heat_per_volume_j_m3k", 3.8e6, (1e-9, 10))):
         assert P.outside(quantity, right) is None, (quantity, right)
         for f in factors:
             why = P.outside(quantity, right * f, "arg")
@@ -76,6 +80,23 @@ def test_mach_and_contradictions():
     assert P.compressible(100, 1.2) is None and P.compressible(200, 998) is None
     assert P.far_from("k", 3.98, 398, "Copper") and P.far_from("k", 350, 398, "Copper") is None
     assert P.far_from("k", None, 398, "Copper") is None and P.far_from("k", 5, None, "Copper") is None
+
+
+def test_undecided():
+    assert P.undecided({"valid_range_ok": True, "warnings": []}, None) == {"valid_range_ok": True, "warnings": []}
+    assert P.undecided({"valid_range_ok": True, "warnings": ["a"]}, "b") == {"valid_range_ok": None, "warnings": ["a", "b"]}
+    assert P.undecided({"valid_range_ok": False}, "b") == {"valid_range_ok": False, "warnings": ["b"]}
+
+
+def test_positive():
+    P.positive(a=1, b=None, c=1e-300)
+    for bad in (0, -1, float("nan"), float("inf")):
+        try:
+            P.positive(a=1, mass_g=bad)
+        except ValueError as e:
+            assert "mass_g must be > 0" in str(e)
+        else:
+            raise AssertionError(bad)
 
 
 def test_disown():

@@ -500,6 +500,29 @@ def hot_wire(m):
                  coils=[{"handle": ring(m, 15, 17, 10), "current_a": 5000, "turns": 100, "axis": "z"}])
 
 
+def slab_again(keys=(), **a):
+    """A slab, then the case_dir it left run as a prepared case."""
+    def run(m):
+        first = solve(m, "thermal_transient_submit", half_thickness_mm=10, h_conv=500, duration_s=60, k=16, cp=500, **a)
+        return (stands if keys else said)("thermal_transient_submit", *keys, case_dir=first["case_dir"])(m)
+    return run
+
+
+def cooled_block_fem(film):
+    def run(m):
+        b, hot, wet = block(m)
+        return fem_heat(m, b, [(hot, {"flux_type": "DFlux", "flux": 4e3}), (wet, {"flux_type": "Convection", "ambient_temp": 25, "film_coef": film})], 10)
+    return run
+
+
+def iron_beside_magnet(mu_iron, mu_magnet=1.05):
+    def run(m):
+        ask(m, "new_document", name="d")
+        return m.job("em_magnetostatic_submit", timeout=600, tolerance_pct=5, iron=[{"handle": box(m, 10, 10, 5, (0, 0, 12)), "mu_r": mu_iron}],
+                     magnets=[{"handle": box(m, 10, 10, 10), "br_t": 0.2, "direction": "z", "mu_r": mu_magnet}])
+    return run
+
+
 def case(id, problem, run, want, reference, needs=(), **more):
     return {"id": id, "family": "thermal_em", "problem": problem, "needs": list(needs), "run": run,
             "want": want, "reference": reference, **more}
@@ -654,7 +677,7 @@ CASES += [
         "thermal", "AL6061-T6", {"flux_w": -200}, {"h": 500, "t_ambient_c": 25}), r"absolute zero",
         "at h = 500 over 1 cm2 the film would need 4000 K; from 25 C there are 298", ELMER),
     bad("fem-heat-flux-per-mm2", UNIT, "10 W into the aluminium block with the flux typed per mm2 (CalculiX)", hot_block_fem,
-        r"(melt|not physical)", "4e6 W/m2 for 4e3: a rise of 60 000 K", ["warpage"]),
+        r"max = .*not physical", "4e6 W/m2 for 4e3: a rise of 60 000 K", ["warpage"]),
     bad("conduction-density-g-cm3", UNIT, "Warm-up of a copper bar with rho = 8.96", cooled_bar(
         {"k": 398, "rho": 8.96, "cp": 385}, duration_s=20), r"rho.*kg/m3", "copper is 8960 kg/m3: it warms 1000 times too fast", ELMER),
     bad("quench-cp-in-kj", UNIT, "Quench of a steel cube with cp = 0.48 (thermal_transient_submit, CAD body)",
@@ -672,7 +695,7 @@ CASES += [
     bad("conduction-h-off-scale", SIZE, "A cooled bar with h = 1e6 W/m2K", cooled_bar("AL6061-T6", h=1e6), r"\bh = .*W/m2K",
         "steam condensing in drops, the best film measured, gives about 3e5", ELMER),
     bad("induction-saturated-steel", REGIME, "Mild steel in an induction coil of 1000 peak ampere-turns per cm at 10 kHz: how fast does it heat?",
-        said("em_induction_heating_submit", conductor="steel-mild", h_surface_a_m=1e5, heat_duration_s=0.01), r"saturat",
+        said("em_induction_heating_submit", conductor="steel-mild", h_surface_a_m=1e5, heat_duration_s=0.01), r"surface field of .* T, and steel saturates",
         "mu_r = 100 at 1e5 A/m is 12.6 T; steel stops near 2 T, where its mu_r is about 16", ELMER),
     bad("induction-sigma-ms-m", UNIT, "Skin effect in copper with sigma = 58 (MS/m)", said("em_induction_submit", conductivity_s_m=58),
         r"conductivity_s_m.*S/m", "copper is 5.8e7 S/m: the skin came out 1000 times too deep", ELMER),
@@ -691,14 +714,14 @@ CASES += [
     bad("cavity-eps-off-scale", SIZE, "First resonance of a box filled with eps_r = 1e6", filled_cavity(1e6), r"eps_r.*relative",
         "the best ferroelectrics reach 1e4 to 1e5", NGS),
     bad("linear-iron-no-saturation", REGIME, "A ring core of mu_r 5000 wound with 5000 ampere-turns: B?", linear_core(5000, 5000),
-        r"saturat", "a linear core gives mu0 mu_r NI/(2 pi r) = 200 T; steel stops near 2 T", NGS),
+        r"is saturated: ", "a linear core gives mu0 mu_r NI/(2 pi r) = 200 T; steel stops near 2 T", NGS),
     bad("linear-iron-just-saturated", REGIME, "A ring core of mu_r 1000 wound with 270 ampere-turns: B?", linear_core(270, 1000),
-        r"saturat", "2.16 T by the linear law, at 1700 A/m; steel is at 1.55 T there and needs 150 000 A/m for 2.2 T", NGS),
+        r"is saturated: ", "2.16 T by the linear law, at 1700 A/m; steel is at 1.55 T there and needs 150 000 A/m for 2.2 T", NGS),
     bad("magnet-br-impossible", SIZE, "Field of a 10 mm cube magnet of Br 2.0 T", one_magnet(2.0), r"Br = 2 T",
         "Nd2Fe14B itself is magnetised to 1.61 T; the best magnets reach 1.5", NGS),
     bad("applied-field-in-mt", UNIT, "A magnet in an outside field of 100 mT, typed as 100", one_magnet(applied_field_t=[0, 0, 100]),
         r"applied_field_t.*T is not physical", "the strongest steady magnet makes 45 T", NGS),
-    bad("coil-current-in-ma", UNIT, "A 100-turn coil of 20 mm2 at 5 A, typed as 5000", hot_wire, r"A/mm2",
+    bad("coil-current-in-ma", UNIT, "A 100-turn coil of 20 mm2 at 5 A, typed as 5000", hot_wire, r"current density.*A/mm2 is not physical",
         "25 000 A/mm2 melts copper in about 0.1 ms", NGS),
     bad("lumped-high-biot", REGIME, "200 W in a 100 x 100 x 50 mm block of 304 in fast water, h = 500: how hot?",
         said("thermal_lumped", material="SS304", h_conv=500, **_SS_BLOCK), r"Biot.*body_conduction_submit",
@@ -714,7 +737,7 @@ CASES += [
         known_gap="aluminium or copper of this mass and area would pass, and c_p does not say which metal it is: the answer comes "
                   "with valid_range_ok null and a warning that Biot is unchecked, not false"),
     bad("lumped-power-in-mw", UNIT, "A 120 g aluminium box losing 15 W, typed as 15000", said(
-        "thermal_lumped", material="AL6061-T6", mass_g=120, power_w=15000, area_mm2=2e4, h_conv=12), r"(melt|not physical)",
+        "thermal_lumped", material="AL6061-T6", mass_g=120, power_w=15000, area_mm2=2e4, h_conv=12), r"temperature with radiation = .*melted",
         "62 500 K above the room by convection, 1900 C with radiation, on 87 C"),
     bad("lumped-below-absolute-zero", REGIME, "A box cooled by drawing 100 W out of it", said(
         "thermal_lumped", material="AL6061-T6", mass_g=120, power_w=-100, area_mm2=2e4, h_conv=12), r"absolute zero",
@@ -749,7 +772,7 @@ CASES += [
     bad("composite-wall-thickness-m-films", UNIT, "The same wall between h = 500 films", said(
         "thermal_composite_wall", t_in_c=500, t_out_c=25, h_in=500, h_out=500,
         layers=[{"thickness_mm": 0.002, "k": 2}, {"thickness_mm": 0.006, "k": 398}]), r"thickness_mm.*(thick|metres)",
-        "the films hide the flux; 8 um is half a kitchen foil"),
+        "the films hide the flux; 8 um is thinner than cling film"),
     bad("composite-wall-flux-beyond-the-sun", UNIT, "20 mm of copper typed as 0.02 mm, 100 C to 20 C", said(
         "thermal_composite_wall", t_in_c=100, t_out_c=20, layers=[{"thickness_mm": 0.02, "k": 398}]), r"W/m2",
         "1.6 GW/m2; the surface of the Sun gives off 63 MW/m2"),
@@ -775,12 +798,71 @@ CASES += [
         "em_dc_resistance", length_mm=1000, area_mm2=10, conductor="copper", conductivity_s_m=5.8e5), r"conductivity_s_m.*Copper",
         "the card says 5.8e7 S/m"),
     bad("dc-resistance-fuse", REGIME, "Current of 48 V straight across 100 mm of 10 mm2 copper", said(
-        "em_dc_resistance", length_mm=100, area_mm2=10, conductor="copper", voltage_v=48), r"A/mm2",
+        "em_dc_resistance", length_mm=100, area_mm2=10, conductor="copper", voltage_v=48), r"current density.*A/mm2 is not physical",
         "28 000 A/mm2 melts copper in 0.1 ms"),
     bad("skin-depth-ms-m", UNIT, "Skin depth of copper at 10 kHz with sigma = 58 (MS/m)", said(
         "em_skin_depth", frequency_hz=1e4, conductivity_s_m=58), r"conductivity_s_m.*S/m", "0.66 mm, and came out 660"),
     bad("waveguide-eps-absolute", UNIT, "Cutoff of WR-90 with eps_r = 8.854e-12", said("waveguide_cutoff", a_mm=22.86, eps_r=8.854e-12),
         r"eps_r.*relative", "6.56 GHz, and came out 2.2 million"),
+    bad("electrostatic-past-breakdown", UNIT, "Energy in a 40 mm bar of plastic at 10 kV, typed in uV", bar_field(
+        "electrostatic", {"eps_r": 3}, {"voltage_v": 1e10}, {"voltage_v": 0}), r"mean field.*V/m",
+        "2.5e11 V/m; diamond breaks down at 2e9, plastics near 2e7", ELMER),
+    bad("prepared-case-of-a-disowned-one", UNIT, "The slab of rho 7.9 again, by the case_dir its first run left", slab_again(rho=7.9),
+        r"rho.*kg/m3", "the deck is the same, so is what is wrong with it", ELMER),
+    bad("cht-water-boils", REGIME, "A water cold plate at 20 W/cm2 and 5 mm/s: how hot is the wall?", said(
+        "cht_channel_submit", velocity_m_s=0.005, flux_w_m2=2e5, nx=40), r"water at .* C is steam", "the outlet alone would be 210 C", ELMER),
+    bad("induction-past-curie", REGIME, "Mild steel of mu_r 16 heated for 3 s at 1e5 A/m", said(
+        "em_induction_heating_submit", conductor="steel-mild", mu_r=16, h_surface_a_m=1e5, heat_duration_s=1.5), r"770 C|melted",
+        "iron is not magnetic above 770 C, so the skin deepens fourfold there", ELMER),
+    bad("induction-melts-copper", UNIT, "Copper at 1e4 A/m peak for 1 s, the field typed as 1e6", said(
+        "em_induction_heating_submit", conductor="copper", h_surface_a_m=1e6, heat_duration_s=1), r"t_surface_final_k.*(melted|not physical)",
+        "10 000 times the power: a rise far past copper's 1085 C", ELMER),
+    bad("fem-film-off-scale", UNIT, "The aluminium block cooled by h = 25 W/m2K typed per mm2 (CalculiX)", cooled_block_fem(25e6),
+        r"film_coef = .*W/m2K", "steam condensing in drops gives 3e5", ["warpage"]),
+    bad("magnet-of-soft-iron", SIZE, "A magnet of Br 0.2 T whose mu_r is given as 1000", iron_beside_magnet(1000, 1000), r"mu_r = 1000 is iron's",
+        "recoil permeability is 1.05 for NdFeB and at most about 5 for AlNiCo", NGS),
+    case("h-estimate-boiling-wall", "h of water at 1 atm along a plate at 170 C", said(
+        "h_estimate", geometry="flat_plate", characteristic_mm=100, t_surface_c=170, t_ambient_c=20, velocity_m_s=1, fluid="water"),
+        {"not_trusted": r"170 C, boils"}, "the film, 95 C, is liquid; at the wall it boils", kind=REGIME),       # needs CoolProp, so not fast
+    bad("skin-depth-mu-absolute", UNIT, "Skin depth of steel with mu = 1.26e-4 H/m given as mu_r", said(
+        "em_skin_depth", frequency_hz=1e4, conductivity_s_m=5e6, mu_r=1.26e-4), r"mu_r.*relative", "mu_r is 100: 2.3 mm, and came out 2 m"),
+    bad("skin-depth-at-x-rays", UNIT, "Skin depth of copper at 10 GHz, typed as 1e19", said(
+        "em_skin_depth", frequency_hz=1e19, conductor="copper"), r"frequency_hz.*infrared", "copper's DC conductivity holds to about 5e12 Hz"),
+    bad("waveguide-in-metres", UNIT, "Cutoff of WR-90, its width typed as 0.02286", said("waveguide_cutoff", a_mm=0.02286),
+        r"a_mm.*not metres", "6.56 GHz, and came out 6.56 THz; the smallest standard guide is 57 um wide"),
+    bad("waveguide-freq-in-hz", UNIT, "WR-90 at 10 GHz, typed as 1e10", said("waveguide_cutoff", a_mm=22.86, freq_ghz=1e10),
+        r"GHz.*not Hz", "1e19 Hz is a gamma ray"),
+    bad("solenoid-turns-per-mm", UNIT, "A 100 mm coil of 1 turn per mm, typed as 1", said(
+        "em_field", kind="solenoid", current_a=2, turns_per_m=1, length_mm=100, radius_mm=10), r"turns_per_m.*of one turn", "0.1 turn; it has 100"),
+    bad("h-estimate-buoyancy-dominates", REGIME, "h on a 100 mm plate 40 K above air that drifts at 0.05 m/s", said(
+        "h_estimate", geometry="flat_plate", characteristic_mm=100, t_surface_c=65, t_ambient_c=25, velocity_m_s=0.05), r"Gr / Re\^2.*buoyancy",
+        "Gr / Re^2 is about 50: the plate's own plume moves faster, and h is 6, not 2"),
+    bad("h-estimate-k-in-mw", UNIT, "h of water in a 10 mm bore with k = 600 (mW/m/K)", said(
+        "h_estimate", geometry="duct", characteristic_mm=10, length_mm=1000, t_surface_c=60, t_ambient_c=20, velocity_m_s=1, fluid="water",
+        k_w_mk=600, nu_m2_s=1e-6, pr=7), r"k_w_mk.*J/m3K", "k Pr / nu is 4.2e9 J/m3K, a thousand times what water holds"),
+    bad("h-estimate-beta-scaled", UNIT, "Natural convection in water with beta = 207 (1e-6 /K)", said(
+        "h_estimate", geometry="vertical_plate", characteristic_mm=100, t_surface_c=40, t_ambient_c=20, fluid="water",
+        k_w_mk=0.6, nu_m2_s=1e-6, pr=7, beta_per_k=207), r"beta_per_k.*1/K", "water is 2.07e-4 /K"),
+    bad("h-estimate-bore-in-metres", UNIT, "h of water at 1 m/s in 1 m of 10 mm bore, typed as 0.01 mm", said(
+        "h_estimate", geometry="duct", characteristic_mm=0.01, length_mm=1000, t_surface_c=60, t_ambient_c=20, velocity_m_s=1, fluid="water",
+        k_w_mk=0.6, nu_m2_s=1e-6, pr=7), r"J/kg.*characteristic_mm", "it would take 3200 bar"),
+    bad("h-estimate-fin-gap-in-metres", UNIT, "h of a heat sink with 8 mm gaps, typed as 0.008", said(
+        "h_estimate", geometry="fin_channel", characteristic_mm=0.008, length_mm=100, t_surface_c=65), r"narrow a gap.*in mm", "no air passes 8 um"),
+    bad("transient-1d-cp-tenfold", UNIT, "Cooling of a steel plate with cp = 4800", said(
+        "thermal_transient_1d", half_thickness_mm=20, h_conv=500, duration_s=60, k=16, rho=7900, cp=4800), r"rho x cp.*J/m3K",
+        "3.8e7 J/m3K; the most any solid holds is about 5e6, and steel's cp is 480"),
+    bad("composite-wall-r-off-scale", UNIT, "A grease joint of 1e-5 m2K/W typed as 1e5", said(
+        "thermal_composite_wall", t_in_c=80, t_out_c=40, layers=[{"r_m2k_w": 1e5}, {"thickness_mm": 5, "k": 16}]), r"r_m2k_w.*m2K/W",
+        "a cryostat's blanket is 1000"),
+    bad("composite-wall-hotter-than-any-solid", UNIT, "A furnace wall with 1500 C typed as 150000", said(
+        "thermal_composite_wall", t_in_c=150000, t_out_c=30, h_out=15, layers=[{"thickness_mm": 230, "k": 1.5}]), r"hottest surface = .*C is not physical",
+        "nothing is solid above 4000 C"),
+    bad("lumped-not-a-number", SIZE, "Warm-up with a power of NaN", said(
+        "thermal_lumped", material="AL6061-T6", mass_g=120, power_w=float("nan"), area_mm2=2e4, h_conv=12), r"power_w must be a finite",
+        "there is no answer"),
+    bad("h-estimate-not-a-number", SIZE, "h of a plate of length NaN", said(
+        "h_estimate", geometry="flat_plate", characteristic_mm=float("nan"), t_surface_c=65, velocity_m_s=5), r"characteristic_mm must be > 0",
+        "h came back NaN with valid_range_ok true"),
     # The controls: ordinary questions near those limits, which every guard must let through.
     good("ok-conduction-ceramic", "20 W along an alumina bar, k = 25, h = 2e4 below", cooled_bar({"k": 25}, h=2e4, keys=("t_max_c",)),
          {"t_max_c": [25 + 20 / 1e-4 * (0.04 / 25 + 1 / 2e4), "0.5%"]}, "q (L/k + 1/h) + 25 C", ELMER),
@@ -800,6 +882,14 @@ CASES += [
     good("ok-linear-iron", "The ring core of mu_r 1000 at 120 ampere-turns", linear_core(120, 1000, keep=True),
          {"b_t": [0.96, "1%"]}, "mu0 mu_r NI / (2 pi r) at 25 mm", NGS),
     good("ok-strongest-magnet", "A 10 mm cube of N55, Br 1.5 T", one_magnet(1.5, keys=("energy_j",)), {}, "N55 is 1.47 to 1.52 T", NGS),
+    good("ok-prepared-case-again", "The slab of rho 7900 again, by its case_dir", slab_again(rho=7900, keys=("scalars_final",)), {},
+         "the deck is as it was built", ELMER),
+    good("ok-charged-plastic", "A 40 mm bar of plastic at 10 kV", bar_field(
+        "electrostatic", {"eps_r": 3}, {"voltage_v": 1e4}, {"voltage_v": 0}, keys=("capacitance_f",)), {"capacitance_f": [6.641e-14, "0.5%"]},
+         "eps0 eps_r A / d", ELMER),
+    good("ok-resistance-by-one-volt", "Resistance of a 40 mm copper bar from 1 V across it", bar_field(
+        "current", "copper", {"voltage_v": 1}, {"voltage_v": 0}, keys=("resistance_ohm",)), {"resistance_ohm": [6.897e-6, "0.5%"]},
+         "L / (sigma A)", ELMER),
     good("ok-lumped-aluminium", "A 120 g aluminium box, 15 W, h = 12", stands(
         "thermal_lumped", "t_steady_c", material="AL6061-T6", mass_g=120, power_w=15, area_mm2=2e4, h_conv=12),
         {"t_steady_c": [87.5, 0.1]}, "Bi = 0.0003"),
@@ -823,6 +913,24 @@ CASES += [
     good("ok-composite-wall-bond-line", "A 25 um bond line alone, 1 K across it", stands(
         "thermal_composite_wall", "q_w_m2", t_in_c=81, t_out_c=80, layers=[{"thickness_mm": 0.025, "k": 3}]), {"q_w_m2": [1.2e5, "0.1%"]},
         "k dT / t"),
+    good("ok-composite-wall-cling-film", "Heat through 12 um of film between two airs", stands(
+        "thermal_composite_wall", "u_w_m2k", t_in_c=5, t_out_c=25, h_in=8, h_out=8, layers=[{"thickness_mm": 0.012, "k": 0.3}]),
+        {"u_w_m2k": [3.9994, "0.01%"]}, "1 / (2/8 + 4e-5)"),
+    good("ok-composite-wall-sintered-silver", "A 15 um die attach, 1 K across it", stands(
+        "thermal_composite_wall", "q_w_m2", t_in_c=81, t_out_c=80, layers=[{"thickness_mm": 0.015, "k": 200}]), {"q_w_m2": [1.3333e7, "0.1%"]}, "k dT / t"),
+    good("ok-transient-1d-cryogenic", "A copper plate at 20 K, k 2000 and cp 7", stands(
+        "thermal_transient_1d", half_thickness_mm=5, h_conv=500, duration_s=10, k=2000, rho=8960, cp=7, t_initial_c=-253, t_ambient_c=-269), {},
+        "copper loses its heat capacity and gains conductivity in the cold"),
+    good("ok-h-estimate-drift", "h on the plate at 1 m/s", stands(
+        "h_estimate", geometry="flat_plate", characteristic_mm=100, t_surface_c=65, t_ambient_c=25, velocity_m_s=1), {}, "Gr / Re^2 = 0.1"),
+    good("ok-h-estimate-rarefied", "h of a plate in air at 6 mbar, its properties given", stands(
+        "h_estimate", geometry="flat_plate", characteristic_mm=500, t_surface_c=60, t_ambient_c=20, velocity_m_s=50, k_w_mk=0.027, nu_m2_s=2.9e-3,
+        pr=0.71), {}, "nu goes as one over the pressure"),
+    good("ok-skin-depth-mu-metal", "Skin depth of mu-metal at 50 Hz", stands(
+        "em_skin_depth", "skin_depth_mm", frequency_hz=50, conductivity_s_m=1.7e6, mu_r=1e5), {"skin_depth_mm": [0.1726, "0.1%"]},
+        "sqrt(2 / (w mu0 mu_r sigma))"),
+    good("ok-waveguide-terahertz", "WM-57 at 4 THz", stands("waveguide_cutoff", "cutoff_ghz", a_mm=0.057, freq_ghz=4000),
+         {"cutoff_ghz": [2629.8, "0.01%"]}, "c / 2a"),
     good("ok-solenoid-core", "A short iron rod in a coil, 0.5 T", stands(
         "em_field", kind="solenoid", current_a=2, turns_per_m=20000, mu_r=2000, length_mm=60, radius_mm=20), {}, "N limits the rod's gain"),
     good("ok-wire-field", "Field 1 mm from a wire at 10 A", stands("em_field", "b_mt", kind="wire", current_a=10, distance_mm=1),

@@ -66,7 +66,7 @@ def _layer_conductivity(layer: dict) -> float:
     return k
 
 
-_THIN_WALL_MM = 0.02        # thinner than kitchen foil (16 um) or a thermal bond line (25 um) with anything beside it
+_FILM_MM = 0.01             # cling film, 10 um, is about the thinnest wall that stands between two fluids
 _SUN_W_M2 = 6.3e7           # sigma (5772 K)^4
 
 
@@ -95,14 +95,12 @@ def composite_wall(
     non-positive thickness/k/h/area, a temperature below absolute zero, or an unresolvable material."""
     if not layers:
         raise ValueError("at least one layer is required")
-    if area_m2 <= 0:
-        raise ValueError("area_m2 must be > 0")
-    if (h_in is not None and h_in <= 0) or (h_out is not None and h_out <= 0):
-        raise ValueError("film coefficients must be > 0 when given")
-    if min(t_in_c, t_out_c) <= -273.15:
+    _pl.positive(area_m2=area_m2, h_in=h_in, h_out=h_out)
+    if not (t_in_c > -273.15 and t_out_c > -273.15):
         raise ValueError("t_in_c and t_out_c must be above absolute zero (-273.15 C)")
 
     doubts = [_pl.outside("film_coefficient_w_m2k", h, name) for name, h in (("h_in", h_in), ("h_out", h_out))]
+    doubts.append(_pl.outside("size_mm", 1000.0 * math.sqrt(area_m2), "the side of a square of area_m2"))
     r_layers, solid_mm = [], []
     for n, layer in enumerate(layers, 1):
         extra = set(layer) - {"name"} - ({"r_m2k_w"} if layer.get("r_m2k_w") is not None
@@ -111,17 +109,18 @@ def composite_wall(
             raise ValueError(f"layer {layer}: cannot use {sorted(extra)}; a layer is {{thickness_mm, "
                              "k | material} or {r_m2k_w} alone")
         if layer.get("r_m2k_w") is not None:           # a contact or TIM known by resistance
-            if not float(layer["r_m2k_w"]) > 0:
-                raise ValueError("r_m2k_w must be > 0")
-            r_layers.append(float(layer["r_m2k_w"]))
+            r = float(layer["r_m2k_w"])
+            _pl.positive(r_m2k_w=r)
+            r_layers.append(r)
+            doubts.append(_pl.outside("thermal_resistance_m2k_w", r, f"layer {n}: r_m2k_w"))
             continue
         t_mm = float(layer.get("thickness_mm", 0.0))
-        if t_mm <= 0:
-            raise ValueError("each layer needs thickness_mm > 0")
+        _pl.positive(thickness_mm=t_mm)
         k = _layer_conductivity(layer)
         r_layers.append((t_mm / 1000.0) / k)
         solid_mm.append(t_mm)
-        doubts += [f"layer {n}: {w}" for w in _thermal.property_doubts(layer.get("material"), k=k)]
+        doubts.append(_pl.outside("size_mm", t_mm, f"layer {n}: thickness_mm"))
+        doubts += [f"layer {n}: {w}" for w in _thermal.property_doubts(layer.get("material"), t_c=min(t_in_c, t_out_c), k=k)]
 
     r_total = sum(r_layers)
     if h_in is not None:
@@ -131,9 +130,9 @@ def composite_wall(
     u = 1.0 / r_total
     q = u * (t_in_c - t_out_c)                        # W/m², in -> out
 
-    if solid_mm and sum(solid_mm) < _THIN_WALL_MM:
-        doubts.append(f"thickness_mm: the layers are {1000 * sum(solid_mm):.3g} um thick in all, less than a wall of anything "
-                      "but foil. It is in mm, not metres")
+    if h_in is not None and h_out is not None and len(solid_mm) == len(layers) and sum(solid_mm) < _FILM_MM:
+        doubts.append(f"thickness_mm: the layers are {1000 * sum(solid_mm):.3g} um thick in all, thinner than cling film, and hold two "
+                      "fluids apart. It is in mm, not metres")
     if abs(q) > _SUN_W_M2:
         doubts.append(f"{abs(q):.3g} W/m2 is more than the surface of the Sun gives off ({_SUN_W_M2:.2g}): no wall holds these "
                       "temperatures. Check thickness_mm (mm, not metres), or add the films h_in and h_out")
@@ -144,6 +143,11 @@ def composite_wall(
     for r in r_layers:
         t -= q * r
         temps.append(t)
+    doubts += _thermal.temperature_doubts({"the hottest surface": max(temps)})
+    if not any(doubts):
+        for n, (layer, *faces) in enumerate(zip(layers, temps, temps[1:]), 1):
+            if layer.get("material"):
+                doubts += _thermal.temperature_doubts({f"layer {n}: its hot face": max(faces)}, [materials.get(layer["material"])])
 
     return _pl.disown({
         "u_w_m2k": round(u, 6),
@@ -158,27 +162,54 @@ def composite_wall(
     }, doubts)
 
 
-def channel_doubts(params: dict, mu_fluid=None, result: dict | None = None) -> list:
-    """Why the laminar channel does not hold for ``params`` (write_cht_channel_case's arguments), or its
-    solved temperatures are no fluid's or wall's. Without ``mu_fluid`` the flow counts as turbulent only
-    when it is so at the highest viscosity the fluid can have."""
-    p = {**{"velocity_m_s": 0.001, "fluid_height_m": 0.005, "k_fluid": 0.6, "rho_fluid": 1000.0, "cp_fluid": 4180.0,
-            "k_solid": 1.0}, **params}
-    rho, cp = p["rho_fluid"], p["cp_fluid"]
-    why = [_pl.outside("conductivity_w_mk", p["k_fluid"], "k_fluid"), _pl.outside("conductivity_w_mk", p["k_solid"], "k_solid"),
-           _pl.outside("specific_heat_j_kgk", cp, "cp_fluid")]
-    if mu_fluid is not None:
-        why += _pl.fluid(mu_fluid, rho, "mu_fluid", "rho_fluid")
-    else:
-        why.append(_pl.outside("fluid_density_kg_m3", rho, "rho_fluid"))
-        name, mu = (("water at 0 C", 1.8e-3) if 950 <= rho <= 1050 and 4000 <= cp <= 4300 else
-                    ("the hottest gas", 1e-4) if rho < 50 else ("", math.inf))
-        re = 2.0 * p["fluid_height_m"] * p["velocity_m_s"] * rho / mu
-        if re > 2300.0:
-            why.append(f"Re is at least {re:.3g} on the hydraulic diameter, with the viscosity of {name}: turbulent, and this "
+def fluid_property_doubts(k, rho, cp, mu=None) -> list:
+    """Why these cannot be one fluid's, in the words of the channel tools' arguments."""
+    why = _pl.fluid(mu, rho, "mu_fluid", "rho_fluid") if mu is not None else [_pl.outside("fluid_density_kg_m3", rho, "rho_fluid")]
+    why += [_pl.outside("conductivity_w_mk", k, "k_fluid"), _pl.outside("specific_heat_j_kgk", cp, "cp_fluid")]
+    if not any(why):
+        why += _thermal.fluid_doubts(k, rho * cp, mu * cp / k if mu is not None else 0.0, "rho_fluid x cp_fluid")
+    return [w for w in why if w]
+
+
+def channel_doubts(params: dict, mu_fluid=None, result: dict | None = None) -> tuple:
+    """(why the laminar channel does not hold for ``params``, write_cht_channel_case's arguments, or its solved
+    temperatures are no fluid's or wall's; what stays unsettled, or None). Without ``mu_fluid`` the Reynolds
+    number is that of water or air, if the density and heat capacity are, or lies between a gas's extremes."""
+    p = {**{"velocity_m_s": 0.001, "fluid_height_m": 0.005, "length_m": 0.1, "solid_thickness_m": 0.002, "t_in_c": 20.0,
+            "k_fluid": 0.6, "rho_fluid": 1000.0, "cp_fluid": 4180.0, "k_solid": 1.0}, **params}
+    rho, cp, t_k = p["rho_fluid"], p["cp_fluid"], p["t_in_c"] + 273.15
+    water = 950 <= rho <= 1050 and 4000 <= cp <= 4300
+    why = fluid_property_doubts(p["k_fluid"], rho, cp, mu_fluid) + [
+        _pl.outside("conductivity_w_mk", p["k_solid"], "k_solid"), _pl.outside("temperature_c", p["t_in_c"], "t_in_c"),
+        *(_pl.outside("size_mm", 1000.0 * p[k], f"{k} (here in mm)") for k in ("length_m", "fluid_height_m", "solid_thickness_m"))]
+    if water:
+        why.append(_pl.far_from("k_fluid", p["k_fluid"], 0.6, "water", "W/m/K"))
+    unsettled = None
+    if mu_fluid is None and not any(why):
+        if water:                                    # Vogel's law, 2 % from 0 to 100 C
+            thick = thin = 2.414e-5 * 10.0 ** (247.8 / (max(t_k, 273.15) - 140.0))
+        elif 980.0 <= cp <= 1250.0 and 0.7 <= rho * t_k / 353.0 <= 1.4:      # air near 1 atm: Sutherland's law
+            thick = thin = 1.716e-5 * (t_k / 273.15) ** 1.5 * 383.55 / (t_k + 110.4)
+        elif rho < 50.0:                             # neon and butane vapour, the most and least viscous
+            thick, thin = (mu * (t_k / 293.15) ** 0.7 for mu in (3.2e-5, 7e-6))
+        else:                                        # liquid ammonia, one of the thinnest; an oil has no upper end
+            thick, thin = math.inf, 1.3e-4
+        flow = 2.0 * p["fluid_height_m"] * p["velocity_m_s"] * rho
+        if flow / thick > 2300.0:
+            why.append(f"Re is {'' if thick == thin else 'at least '}{flow / thick:.3g} on the hydraulic diameter: turbulent, and this "
                        "channel is laminar. Get h from h_estimate(geometry='duct') and use thermal_composite_wall")
+        elif flow / thin > 2300.0:
+            unsettled = (f"whether the flow is laminar is not settled: Re passes 2300 if the viscosity is below {flow / 2300.0:.2g} Pa.s. "
+                         "Pass mu_fluid")
     keys = ("t_interface_mean_c", "t_outer_mean_c", "t_outlet_mean_c")
-    return [w for w in why if w] + _thermal.temperature_doubts({k: result[k] for k in keys if result and result.get(k) is not None})
+    got = {k: result[k] for k in keys if result and result.get(k) is not None}
+    why += _thermal.temperature_doubts(got)
+    if water:
+        wet = [p["t_in_c"], *(got[k] for k in keys[::2] if k in got)]
+        if min(wet) < 0.0 or max(wet) > 150.0:       # 150 C takes 4.8 bar, more than a cooling circuit holds
+            why.append(f"water at {min(wet) if min(wet) < 0.0 else max(wet):.4g} C is {'ice' if min(wet) < 0.0 else 'steam below 4.8 bar'}"
+                       ": the solve knows no change of phase. Check flux_w_m2 (W/m2), the velocity and t_in_c")
+    return [w for w in why if w], unsettled
 
 
 def cht_channel_oracle(
@@ -734,6 +765,7 @@ End
         "mu_fluid": mu_fluid,
         "k_fluid": k_fluid,
         "cp_fluid": cp_fluid,
+        "t_in_c": t_in_c,
         "t_wall_c": t_wall_c,
     }
 

@@ -44,6 +44,24 @@ from . import plausibility as _pl
 C0 = 299_792_458.0
 
 
+_TOP_GHZ = 5000.0            # copper's electrons collide 4e13 times a second: well below that it is a mirror
+
+
+def frequency_doubt(*freqs_ghz) -> str | None:
+    """Why no metal guides or radiates the highest of these frequencies as a perfect conductor does."""
+    top = max((f for f in freqs_ghz if f is not None), default=0.0)
+    return (f"{top:.3g} GHz is past {_TOP_GHZ:g}, where the standard guides end and metal stops being a perfect mirror. "
+            "Frequencies are in GHz, not Hz or MHz, and sizes in mm, not metres") if top > _TOP_GHZ else None
+
+
+def guide_doubts(a_mm: float, eps_r: float, *freqs_ghz) -> list:
+    """Why no such guide exists, or no metal guides these frequencies."""
+    why = [_pl.outside("relative_permittivity", eps_r, "eps_r"), _pl.outside("size_mm", a_mm, "a_mm")]
+    if a_mm < 0.05:
+        why.append(f"a_mm = {a_mm:.3g} is narrower than the smallest standard guide, WM-57 (0.057 mm, for 5 THz). It is in mm, not metres")
+    return [w for w in (*why, frequency_doubt(*freqs_ghz)) if w]
+
+
 # --- rectangular-waveguide cutoff ---------------------------------------------
 
 def waveguide_cutoff(
@@ -77,12 +95,9 @@ def waveguide_cutoff(
     next_mode_cutoff_ghz, single_mode_band_ghz, probe_freq_ghz, regime, k_per_m,
     beta_per_m, alpha_per_m, guided_wavelength_mm, fidelity, band_pct,
     valid_range_ok, warnings, escalate_to}."""
-    if a_mm <= 0:
-        raise ValueError("a_mm must be > 0")
     b_mm = a_mm / 2.0 if b_mm is None else float(b_mm)
-    if b_mm <= 0:
-        raise ValueError("b_mm must be > 0")
-    if not eps_r >= 1.0:
+    _pl.positive(a_mm=a_mm, b_mm=b_mm, freq_ghz=freq_ghz)
+    if not 1.0 <= eps_r < math.inf:
         raise ValueError(_pl.outside("relative_permittivity", eps_r, "eps_r"))
 
     fam = mode[:2].upper()
@@ -115,7 +130,7 @@ def waveguide_cutoff(
             others.append(f)
     next_cut = min(others) if others else None
 
-    warnings: list[str] = [w for w in [_pl.outside("relative_permittivity", eps_r, "eps_r")] if w]
+    warnings: list[str] = guide_doubts(a_mm, eps_r, freq_ghz)
     if a_mm < b_mm:
         warnings.append(
             f"a_mm {a_mm:g} < b_mm {b_mm:g} — by convention a is the BROAD wall; "
@@ -145,8 +160,6 @@ def waveguide_cutoff(
     }
 
     if freq_ghz is not None:
-        if freq_ghz <= 0:
-            raise ValueError("freq_ghz must be > 0")
         f = freq_ghz * 1e9
         k = 2.0 * math.pi * f / c_eff               # free-space (filled) wavenumber
         out["probe_freq_ghz"] = round(freq_ghz, 9)
@@ -191,6 +204,7 @@ def dipole_resonance(
     fidelity, band_pct, valid_range_ok, warnings, escalate_to}."""
     if (length_mm is None) == (freq_ghz is None):
         raise ValueError("give exactly one of length_mm or freq_ghz")
+    _pl.positive(length_mm=length_mm, freq_ghz=freq_ghz)
     if not (0.40 < shortening < 0.52):
         raise ValueError("shortening must be in (0.40, 0.52) — physical end-effect")
 
@@ -199,8 +213,6 @@ def dipole_resonance(
     warnings: list[str] = []
 
     if length_mm is not None:
-        if length_mm <= 0:
-            raise ValueError("length_mm must be > 0")
         L = length_mm * 1e-3
         fr = shortening * C0 / L                     # f_r = k·c / L
         f_lo = k_lo * C0 / L                         # shorter k → lower resonance
@@ -217,8 +229,6 @@ def dipole_resonance(
             "length_hi_mm": None,
         }
     else:
-        if freq_ghz <= 0:
-            raise ValueError("freq_ghz must be > 0")
         f = freq_ghz * 1e9
         lam = C0 / f
         L = shortening * lam                         # resonant length
@@ -236,6 +246,7 @@ def dipole_resonance(
             "length_hi_mm": round(L_hi * 1e3, 6),
         }
 
+    warnings += [w for w in (frequency_doubt(out_freq / 1e9), _pl.outside("size_mm", L * 1e3, "the length")) if w]
     out.update({
         "shortening": round(shortening, 6),
         "half_wavelength_mm": round(half_lambda, 6),

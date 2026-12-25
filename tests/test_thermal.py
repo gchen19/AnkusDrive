@@ -7,6 +7,7 @@ docs/SIMULATION_EXAMPLES.md (family 4).
 
 Run:  python3 tests/test_thermal.py
 """
+import math
 import re
 import sys
 import time
@@ -141,6 +142,7 @@ def test_lumped_impossible_numbers():
     _trust(th.thermal_lumped(power_w=-100, h_conv=12, **box), "absolute zero")
     _trust(th.thermal_lumped(power_w=15, h_conv=1e6, **box), "h_conv = ")
     _trust(th.thermal_lumped(power_w=15, h_conv=12, k_w_mk=1.67, **box), "k_w_mk = 1.67.*AL6061")
+    _trust(th.thermal_lumped(power_w=15, h_conv=12, **{**box, "mass_g": 1.2e-7}), "mean thickness")
     # a short pulse of the same power does not get that far
     _trust(th.thermal_lumped(power_w=15000, h_conv=12, duration_s=1, **box))
 
@@ -157,6 +159,39 @@ def test_property_and_temperature_doubts():
     assert th.temperature_doubts({"t": 4500.0}, [{}]) and th.temperature_doubts({"t": -300.0})
 
 
+def test_properties_together():
+    doubts = th.property_doubts
+    # each value alone is some material's
+    assert "rho x cp" in doubts(None, k=16, rho=7900, cp=4800)[0] and "a gas's" in doubts(None, k=16, rho=10, cp=400)[0]
+    for ok in (dict(k=28, rho=7600, cp=650), dict(k=0.026, rho=1.2, cp=1005), dict(k=0.035, rho=15, cp=1400), dict(k=0.6, rho=1000, cp=4180)):
+        assert doubts(None, **ok) == [], (ok, doubts(None, **ok))
+    assert doubts(None, k=0.045, rho=0.12, cp=840) and doubts(None, k=0.1, rho=0.4, cp=1000)      # a foam and a concrete in g/cm3 are no air
+    cold = dict(rho=8960, cp=7)
+    assert doubts("Copper", t_c=-269, k=2000, **cold) == [] and doubts("Copper", k=2000, **cold)
+    for slip in (dict(k=16200), dict(cp=0.48), dict(rho=7.9)):
+        assert doubts(None, t_c=-196, **{**dict(k=16.2, rho=7900, cp=480), **slip}), slip
+    fluid = lambda k, heat, pr: th.fluid_doubts(k, heat, pr, "rho x cp")
+    for ok in ((0.6, 4.2e6, 7.0), (0.026, 1200.0, 0.71), (71.0, 1.1e6, 0.005), (0.06, 2e3, 0.23), (0.48, 2.9e6, 1.4)):
+        assert fluid(*ok) == [], (ok, fluid(*ok))
+    for bad in ((600.0, 4.2e9, 7.0), (0.6, 4.2e3, 7.0), (0.6, 4.2e4, 0.007)):
+        assert fluid(*bad), bad
+
+
+def test_not_a_number_is_refused():
+    nan, inf = math.nan, math.inf
+    lump = dict(mass_g=120, power_w=15, h_conv=12, area_mm2=2e4, material="AL6061-T6")
+    plate = dict(half_thickness_mm=20, h_conv=500, duration_s=60, k=16, rho=7900, cp=480)
+    for run, args, names in ((th.thermal_lumped, lump, ("mass_g", "power_w", "h_conv", "area_mm2", "t_ambient_c", "duration_s")),
+                             (th.thermal_transient_1d, plate, ("half_thickness_mm", "duration_s", "k", "rho", "cp", "t_initial_c"))):
+        for name in names:
+            for value in (nan, inf) if name not in ("t_ambient_c", "t_initial_c") else (nan,):
+                try:
+                    run(**{**args, name: value})
+                except ValueError:
+                    continue
+                raise AssertionError((name, value))
+
+
 def test_transient_1d_trust():
     plate = dict(half_thickness_mm=20, h_conv=500, duration_s=60)
     _trust(th.thermal_transient_1d(material="SS304", **plate))
@@ -165,6 +200,9 @@ def test_transient_1d_trust():
     _trust(th.thermal_transient_1d(material="SS304", alpha_m2_s=4.1e-4, **plate), "alpha_m2_s.*SS304")
     _trust(th.thermal_transient_1d(material="SS304", rho=8.0, **plate), "rho")
     _trust(th.thermal_transient_1d(material="SS304", **{**plate, "h_conv": 1e6}), "h_conv")
+    _trust(th.thermal_transient_1d(material="SS304", **{**plate, "half_thickness_mm": 1e8}), "half_thickness_mm")
+    _trust(th.thermal_transient_1d(material="SS304", **{**plate, "half_thickness_mm": 1e5}))         # 100 m of rock is a question
+    _trust(th.thermal_transient_1d(k=16, alpha_m2_s=4.1e-3, **plate), "k / alpha_m2_s")
     for cold in ({"t_ambient_c": -400}, {"t_initial_c": -273.15}):
         try:
             th.thermal_transient_1d(material="SS304", **plate, **cold)
@@ -221,7 +259,6 @@ def test_lumped_with_radiation_closes_the_energy_balance():
 def test_transient_1d_is_exact_at_early_times():
     # Fo = 0.002: the centre has not felt the surface, the surface follows the
     # semi-infinite solid: theta = exp(h^2 a t/k^2) erfc(h sqrt(a t)/k)
-    import math
     L, k, a, h = 0.05, 0.2, 1e-7, 100.0
     t = 0.002 * L * L / a
     r = th.thermal_transient_1d(half_thickness_mm=50, h_conv=h, duration_s=t, k=k,

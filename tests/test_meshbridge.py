@@ -156,6 +156,13 @@ def test_what_no_solid_has_is_doubted():
         assert len(why) == 1 and search(words, why[0]), (words, why)
     assert mb.result_doubts("thermal", {"t_max_c": 90.0, "t_min_c": 25.0}, [], ["AL6061-T6"]) == []
     assert "t_max_c" in mb.result_doubts("thermal", {"t_max_c": 5e5, "t_min_c": 25.0}, [], [None])[0]
+    assert "t_initial_c" in mb.input_doubts("thermal", [(None, al)], [film], 9000.0)[0]
+    # 1 mm of eps_r 3 at 10 kV, then at 10 GV
+    energy = [0.5 * 8.854e-12 * 3 * 1e-6 * (v / 1e-3) ** 2 for v in (1e4, 1e10)]
+    assert mb.result_doubts("electrostatic", {"energy_j": energy[0]}, [], [None], 3e-6) == []
+    assert "V/m" in mb.result_doubts("electrostatic", {"energy_j": energy[1]}, [], [None], 3e-6)[0]
+    volt = [{"voltage_v": 1, "area_m2": 1e-5}, {"voltage_v": 0, "area_m2": 1e-5}]
+    assert mb.driven_note({"current_a": 100.0}, volt) is None and "resistance_ohm holds" in mb.driven_note({"current_a": 1.4e5}, volt)
     bar = {"current_a": 100, "area_m2": 1e-5}
     assert mb.result_doubts("current", {}, [bar, {"voltage_v": 48, "area_m2": 1e-5}], [None]) == []
     assert "A/mm2" in mb.result_doubts("current", {}, [{**bar, "current_a": 1e5}], [None])[0]

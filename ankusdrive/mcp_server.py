@@ -4126,7 +4126,7 @@ def em_fullwave_submit(
     job_result for {fc_analytic_ghz, freq_ghz[], s21_db[], alpha_fdtd, alpha_exact, alpha_ratio,
     fc_ratio, mesh_res_mm, n_cells, ...} (waveguide) or {freq_ghz[], s11_db[], resonance_ghz
     (deepest S11; null with a warning when the window holds no dip), resonance_s11_db,
-    reactance_zero_ghz, zin_at_resonance_ohm} (dipole)."""
+    reactance_zero_ghz, zin_at_resonance_ohm} (dipole), and valid_range_ok and warnings."""
     params = {"problem": problem, "a_mm": a_mm, "eps_r": eps_r, "timeout": timeout}
     for k, v in (("b_mm", b_mm), ("length_mm", length_mm),
                  ("f_start_ghz", f_start_ghz), ("f_stop_ghz", f_stop_ghz),
@@ -4269,11 +4269,12 @@ def thermal_transient_submit(
     - `body` + `convection_faces` (1-based face indices; other faces are insulated), with
       `char_length_mm` and `element_order` ('1st'|'2nd', the default). Returns {t_max_c, t_min_c, history, nodes, tets}; ok:false when the mesh is
       too coarse for the time step.
-    - `case_dir` with its own `.sif` + mesh, run as it is. Returns {scalars_final}.
+    - `case_dir` with its own `.sif` + mesh, run as it is. Returns {scalars_final}, valid_range_ok
+      null: only a deck this tool built, unedited, is vouched for.
 
     The first two need `h_conv` (W/m2K), `duration_s`, and `material` or `k`+`rho`+`cp` (SI).
     Returns {job_id, status, cache_hit}, or {ok:false, reason, install} without ElmerSolver;
-    poll job_result; the first two also give valid_range_ok and warnings."""
+    poll job_result, which has valid_range_ok and warnings too."""
     params = {"sif": sif, "t_initial_c": t_initial_c, "t_ambient_c": t_ambient_c,
               "n_elements": n_elements, "n_steps": n_steps}
     for key, v in (("case_dir", case_dir), ("half_thickness_mm", half_thickness_mm),
@@ -4447,13 +4448,14 @@ def cht_channel_submit(
 
     `flux_w_m2` enters the wall's outer face, fluid enters at `t_in_c`, all else is
     adiabatic. `profile` 'laminar' is the developed parabola of mean `velocity_m_s`, 'plug'
-    a uniform velocity; `mu_fluid` has the Reynolds number checked (> 2300 is refused). The
+    a uniform velocity; a Reynolds number > 2300 by `mu_fluid` is refused. The
     outlet bulk temperature and the wall's drop have exact values, and a result more than
     3 % off either comes back ok:false. Also accepts a prepared `case_dir`.
 
     Returns the degradation dict or {job_id, status, cache_hit}; poll job_result for {ok,
     t_interface_mean_c, t_outer_mean_c, t_outlet_mean_c (flow-weighted), t_out_exact_c,
-    energy_balance_ratio, dt_solid_k, dt_solid_exact_k, solid_drop_ratio, valid_range_ok,
+    energy_balance_ratio, dt_solid_k, dt_solid_exact_k, solid_drop_ratio, valid_range_ok (null:
+    laminar or not depends on the mu_fluid not given),
     warnings, case_dir}."""
     params = {"flux_w_m2": flux_w_m2, "velocity_m_s": velocity_m_s,
               "t_in_c": t_in_c, "length_m": length_m,

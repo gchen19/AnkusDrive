@@ -35,6 +35,7 @@ from . import bh_curves as _bh
 from . import plausibility as _pl
 
 MU_0 = 4.0e-7 * math.pi  # vacuum permeability, H/m
+_EPS_0 = 8.8541878128e-12
 
 # Offline fallback ONLY (used when the Materials DB is unavailable). The DB is the
 # source of truth — test_em.py::test_conductors_come_from_materials_db asserts each
@@ -88,8 +89,7 @@ def _conductivity(conductivity_s_m, conductor: str | None) -> float:
         sigma = conductor_conductivity(conductor)
     else:
         raise ValueError("provide conductivity_s_m or a conductor name")
-    if sigma <= 0:
-        raise ValueError("conductivity must be > 0")
+    _pl.positive(conductivity_s_m=sigma)
     return sigma
 
 
@@ -127,8 +127,7 @@ def _permeability(mu_r, conductor: str | None) -> tuple[float, str | None]:
     """(μ_r, warning): the explicit value, else the named conductor's card, else 1. Leaving
     a steel at 1 makes its skin depth ten times too deep."""
     if mu_r is not None:
-        if mu_r <= 0:
-            raise ValueError("mu_r must be > 0")
+        _pl.positive(mu_r=mu_r)
         return float(mu_r), None
     card = 1.0
     if conductor:
@@ -153,8 +152,7 @@ def skin_depth(frequency_hz: float, conductivity_s_m: float | None = None,
     rule of thumb). Returns {skin_depth_m, skin_depth_mm, surface_resistance_ohm,
     angular_frequency_rad_s, conductivity_s_m, mu_r, valid_range_ok, warnings}: a warning when μ_r
     came from a ferromagnetic card, and ``valid_range_ok`` false when σ is no metal's. Raises ValueError on non-positive frequency/σ/μ_r."""
-    if frequency_hz <= 0:
-        raise ValueError("frequency_hz must be > 0")
+    _pl.positive(frequency_hz=frequency_hz)
     mu_r, note = _permeability(mu_r, conductor)
     sigma = _conductivity(conductivity_s_m, conductor)
     omega = 2.0 * math.pi * frequency_hz
@@ -167,7 +165,15 @@ def skin_depth(frequency_hz: float, conductivity_s_m: float | None = None,
         "conductivity_s_m": sigma,
         "mu_r": mu_r,
         "warnings": [note] if note else [],
-    }, [conductivity_doubt(sigma, conductor)])
+    }, [conductivity_doubt(sigma, conductor), _pl.outside("relative_permeability", mu_r, "mu_r"),
+        _pl.outside("conductor_frequency_hz", frequency_hz, "frequency_hz"),
+        f"at {frequency_hz:.3g} Hz a material of {sigma:.3g} S/m is no conductor: its displacement current, omega eps0 = "
+        f"{omega * _EPS_0:.3g} S/m, counts beside sigma, and this depth neglects it" if sigma < 10.0 * omega * _EPS_0 else None])
+
+
+def _short(mm: float, name: str) -> str | None:
+    """Why a conductor is not this small. A long one is only long: there are cables across oceans."""
+    return _pl.outside("size_mm", mm, name) if mm < 1.0 else None
 
 
 def dc_resistance(length_mm: float, area_mm2: float,
@@ -180,8 +186,7 @@ def dc_resistance(length_mm: float, area_mm2: float,
     With ``voltage_v`` the Ohm/Joule pair is included: I = V/R, P = V·I. Returns
     {resistance_ohm, conductivity_s_m, length_m, area_m2, current_a?, joule_w?, valid_range_ok,
     warnings}; ``valid_range_ok`` is false for a σ that is no metal's or a current that melts it. Raises ValueError on non-positive geometry/σ."""
-    if length_mm <= 0 or area_mm2 <= 0:
-        raise ValueError("length_mm and area_mm2 must be > 0")
+    _pl.positive(length_mm=length_mm, area_mm2=area_mm2)
     sigma = _conductivity(conductivity_s_m, conductor)
     L = length_mm / 1000.0
     A = area_mm2 * 1e-6
@@ -196,7 +201,8 @@ def dc_resistance(length_mm: float, area_mm2: float,
         out["current_a"] = voltage_v / R
         out["joule_w"] = voltage_v * voltage_v / R
     return _pl.disown(out, [conductivity_doubt(sigma, conductor),
-                            current_doubt(out.get("current_a", 0.0), area_mm2)])
+                            current_doubt(out.get("current_a", 0.0), area_mm2), _short(length_mm, "length_mm"),
+                            _short(math.sqrt(area_mm2), "the side of a square of area_mm2")])
 
 
 def wire_field(current_a: float, distance_mm: float) -> dict:
@@ -204,8 +210,7 @@ def wire_field(current_a: float, distance_mm: float) -> dict:
     B(r) = μ₀·I/(2π·r). Returns {b_t, b_mt, current_a, distance_m, valid_range_ok, warnings};
     ``valid_range_ok`` is false inside the thinnest wire that could carry the current. Raises
     ValueError on a non-positive distance."""
-    if distance_mm <= 0:
-        raise ValueError("distance_mm must be > 0")
+    _pl.positive(distance_mm=distance_mm)
     r = distance_mm / 1000.0
     b = MU_0 * current_a / (2.0 * math.pi * r)
     wire = math.sqrt(abs(current_a) / (math.pi * _pl.BANDS["current_density_a_mm2"][1]))
@@ -241,8 +246,7 @@ def solenoid_field(turns_per_m: float, current_a: float, mu_r: float = 1.0,
     demagnetising factor (an estimate, spheroid model). Iron stops near 1.6 T, so a linear
     answer above that is refused, and past the knee of its curve, 1.3 T, ``valid_range_ok`` is false.
     Returns {b_t, b_mt, turns_per_m, current_a, mu_r, valid_range_ok, warnings}."""
-    if turns_per_m <= 0 or mu_r <= 0:
-        raise ValueError("turns_per_m and mu_r must be > 0")
+    _pl.positive(turns_per_m=turns_per_m, mu_r=mu_r, length_mm=length_mm, radius_mm=radius_mm)
     if (length_mm is None) != (radius_mm is None):
         raise ValueError("a short coil needs both length_mm and radius_mm")
     b, gain = MU_0 * turns_per_m * current_a, mu_r
@@ -265,7 +269,25 @@ def solenoid_field(turns_per_m: float, current_a: float, mu_r: float = 1.0,
     knee = mu_r >= 2.0 and abs(b) > _KNEE_T and (
         f"the core would carry {abs(b):.3g} T, past the knee of iron's curve (about {_KNEE_T:g} T), where mu_r falls as B rises: "
         "the real field is lower. Use em_magnetostatic_submit with a steel or its B-H table")
-    return _pl.disown(out, [knee or None, _pl.outside("flux_density_t", abs(b), "b_t")])
+    turns = turns_per_m * length_mm / 1000.0 if length_mm is not None else 1.0
+    return _pl.disown(out, [
+        knee or None, _pl.outside("flux_density_t", abs(b), "b_t"), _pl.outside("relative_permeability", mu_r, "mu_r"),
+        _pl.outside("size_mm", length_mm, "length_mm"), _pl.outside("size_mm", radius_mm, "radius_mm"),
+        f"turns_per_m x length_mm is {turns:.2g} of one turn: no coil. turns_per_m counts the turns in a metre, 1000 for a 1 mm "
+        "wire wound close" if turns < 0.99 else None])
+
+
+def heating_doubts(rise_k, mu_r: float, card: dict) -> list:
+    """Why a surface that got ``rise_k`` hotter has not the properties the solve kept: molten, or iron
+    past its Curie point. The rise is from room temperature."""
+    from . import thermal as _thermal
+    if rise_k is None:
+        return []
+    why = _thermal.temperature_doubts({"t_surface_final_k (a rise)": rise_k}, [card])
+    if not why and mu_r >= 2.0 and rise_k > 750.0:
+        why.append(f"t_surface_final_k is a rise of {rise_k:.4g} K: iron stops being magnetic at 770 C, and mu_r was {mu_r:g} throughout. "
+                   "Beyond it the skin is far deeper and the heating slower: solve that part with mu_r = 1")
+    return why
 
 
 # --- rectangle mesh of the skin slab --------------------------------
@@ -530,7 +552,7 @@ def write_induction_heating_case(
     (Wb/m, default 1e-3). Properties not given come from the conductor's card. Returns
     {case_dir, sif, mesh_name, scalars, length_m, width_m, oracle:{skin...}, p_area_w_m2,
     p_total_w_m, dt_mean_exact_k, heat_duration_s, properties, doubts: why the result will not
-    hold}. Raises ValueError on non-positive
+    hold, card: the conductor's, {} for one given by its numbers}. Raises ValueError on non-positive
     inputs or a slab too shallow for the closed form."""
     from . import materials
     from . import thermal as _thermal
@@ -543,11 +565,13 @@ def write_induction_heating_case(
         if props[name] is None:
             raise ValueError(f"give {name}: {conductor!r} does not carry it")
     density_kg_m3, cp_j_kgk, k_thermal = props.values()
-    if min(density_kg_m3, cp_j_kgk, k_thermal, heat_duration_s) <= 0 or n_steps < 2:
-        raise ValueError("thermal properties, duration and n_steps must be positive")
+    _pl.positive(density_kg_m3=density_kg_m3, cp_j_kgk=cp_j_kgk, k_thermal=k_thermal, heat_duration_s=heat_duration_s)
+    if n_steps < 2:
+        raise ValueError("n_steps must be at least 2")
     if depths < 4.0:
         raise ValueError("depths < 4 — the closed-form P'' assumes a deep slab")
-    orc = skin_depth(frequency_hz, conductivity_s_m, mu_r, _named(conductor, conductivity_s_m))
+    named = _named(conductor, conductivity_s_m)
+    orc = skin_depth(frequency_hz, conductivity_s_m, mu_r, named)
     sigma, mu_r = orc["conductivity_s_m"], orc["mu_r"]
     if a_surface is not None and h_surface_a_m is not None:
         raise ValueError("give a_surface or h_surface_a_m, not both")
@@ -555,7 +579,7 @@ def write_induction_heating_case(
         a_surface = h_surface_a_m * MU_0 * mu_r * orc["skin_depth_m"] / math.sqrt(2.0)
     elif a_surface is None:
         a_surface = 1.0e-3
-    doubts = _thermal.property_doubts(names={"k": "k_thermal", "rho": "density_kg_m3", "cp": "cp_j_kgk"},
+    doubts = _thermal.property_doubts(named, names={"k": "k_thermal", "rho": "density_kg_m3", "cp": "cp_j_kgk"},
                                       k=k_thermal, rho=density_kg_m3, cp=cp_j_kgk)
     h0 = abs(a_surface) * math.sqrt(2.0) / (MU_0 * mu_r * orc["skin_depth_m"])
     if MU_0 * mu_r * h0 > _bh.saturation_t(mu_r):
@@ -672,6 +696,7 @@ End
         "heat_duration_s": heat_duration_s,
         "properties": {"conductivity_s_m": sigma, "mu_r": mu_r, **props},
         "doubts": [w for w in doubts if w],
+        "card": materials.get(named) if named else {},
     }
 
 

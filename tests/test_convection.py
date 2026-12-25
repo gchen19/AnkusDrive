@@ -8,6 +8,7 @@ identities, plus the SIMULATION_NEXT.md fidelity contract
 
 Run:  python3 tests/test_convection.py
 """
+import importlib.util
 import math
 import sys
 import time
@@ -133,15 +134,47 @@ def test_outside_the_data_is_disowned():
     for ok in ({**plate, "velocity_m_s": 100}, {**plate, **water, "nu_m2_s": 1e-6},
                dict(geometry="horizontal_cylinder", characteristic_mm=0.1, t_surface_c=65),
                dict(geometry="vertical_plate", characteristic_mm=3, t_surface_c=65),
-               dict(geometry="vertical_plate", characteristic_mm=100, t_surface_c=-150, t_ambient_c=-160)):
+               dict(geometry="vertical_plate", characteristic_mm=100, t_surface_c=-150, t_ambient_c=-160),
+               {**plate, "velocity_m_s": 0.4}, {**plate, "velocity_m_s": 5, "k_w_mk": 0.026, "nu_m2_s": 1.6e-3, "pr": 0.71},      # air at 10 mbar
+               dict(geometry="vertical_plate", characteristic_mm=100, t_surface_c=40, **{**water, "velocity_m_s": 0}, nu_m2_s=1e-6, beta_per_k=2.1e-4),
+               dict(geometry="fin_channel", characteristic_mm=2, length_mm=100, t_surface_c=65),
+               dict(geometry="duct", characteristic_mm=0.1, length_mm=20, t_surface_c=60, **water, nu_m2_s=1e-6)):
         r = cv.h_estimate(**ok)
         assert r["valid_range_ok"] is True, (ok, r["warnings"])
     for words, bad in (("nu_m2_s", {**plate, **water, "nu_m2_s": 1.0}), ("k_w_mk", {**plate, **water, "nu_m2_s": 1e-6, "k_w_mk": 6e3}),
                        ("Mach 0.7", {**plate, "velocity_m_s": 250}), ("Re = ", {**plate, "characteristic_mm": 0.1, "velocity_m_s": 1}),
                        ("Ra = ", dict(geometry="vertical_plate", characteristic_mm=0.1, t_surface_c=65)),
+                       ("Mach 0.7", {**plate, "velocity_m_s": 250, "k_w_mk": 0.026, "nu_m2_s": 1.6e-5, "pr": 0.71}),
+                       ("Gr / Re^2", {**plate, "velocity_m_s": 0.05}), ("k_w_mk x pr", {**plate, **water, "nu_m2_s": 1e-6, "k_w_mk": 600}),
+                       ("k_w_mk x pr", {**plate, **water, "nu_m2_s": 1e-3}),
+                       ("beta_per_k", dict(geometry="vertical_plate", characteristic_mm=100, t_surface_c=40, **{**water, "velocity_m_s": 0},
+                                           nu_m2_s=1e-6, beta_per_k=0.21)),
+                       ("so narrow a gap", dict(geometry="fin_channel", characteristic_mm=0.008, length_mm=100, t_surface_c=65)),
+                       ("J/kg", dict(geometry="duct", characteristic_mm=0.01, length_mm=1000, t_surface_c=60, **water, nu_m2_s=1e-6)),
+                       ("less than the bore", dict(geometry="duct", characteristic_mm=100, length_mm=10, t_surface_c=60, velocity_m_s=1)),
                        ("liquid", dict(geometry="vertical_plate", characteristic_mm=100, t_surface_c=-220, t_ambient_c=-200))):
         r = cv.h_estimate(**bad)
         assert r["valid_range_ok"] is False and any(words in w for w in r["warnings"]), (words, r["warnings"])
+
+
+def test_not_a_number_is_refused():
+    for bad in ({"characteristic_mm": math.nan}, {"t_surface_c": math.nan}, {"velocity_m_s": math.inf}, {"nu_m2_s": math.nan}):
+        try:
+            cv.h_estimate(**{**dict(geometry="flat_plate", characteristic_mm=100, t_surface_c=60, velocity_m_s=5), **bad})
+        except ValueError:
+            continue
+        raise AssertionError(bad)
+
+
+def test_the_wall_has_its_own_phase():
+    if importlib.util.find_spec("CoolProp") is None:
+        print("    SKIP: no CoolProp")
+        return
+    duct = dict(geometry="duct", characteristic_mm=10, length_mm=500, t_ambient_c=20, velocity_m_s=1, fluid="water")
+    assert cv.h_estimate(t_surface_c=80, **duct)["valid_range_ok"] is True
+    for t, words in ((170, "boils"), (-15, "solid")):
+        r = cv.h_estimate(t_surface_c=t, **duct)
+        assert r["valid_range_ok"] is False and any(words in w for w in r["warnings"]), (t, r["warnings"])
 
 
 def test_non_air_fluid_never_gets_air_properties():
