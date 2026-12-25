@@ -84,8 +84,10 @@ refusals changed; read the "Changed" list before upgrading.
 - FEM temperatures are in Celsius. A bare number used to be read as kelvin.
 - `cfd_*_flow_submit` with a `case_dir` runs only OpenFOAM's or SU2's own programs, and
   OpenFOAM's `#calc`, `coded`, `systemCall` and libraries of the case's own (however it
-  names them: another `-case`, an include, a linked folder) are off unless `ANKUSDRIVE_ALLOW_RUN_SCRIPT`
-  is on. `application` used to run any program.
+  names them: another `-case`, an include, a linked folder, or a plain library name the linker
+  would resolve from a user library directory) are off unless `ANKUSDRIVE_ALLOW_RUN_SCRIPT`
+  is on. The same for Elmer (MATC file calls, Lua, a library a deck names, a shell command a deck
+  reaches through `Mesh Command` or `Solver Input File`). `application` used to run any program.
 - PyBullet is gone; the `mbd` extra installs MuJoCo, which has wheels for every platform.
 - `drop_impact` counts the part's own weight: G = 1 + h/d.
 - `em_conduction_submit` is replaced by `body_conduction_submit physics='current'`.

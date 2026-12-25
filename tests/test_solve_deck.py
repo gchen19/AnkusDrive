@@ -242,6 +242,20 @@ def test_openfoam_cases_name_no_library_of_their_own():
             assert foam_code.in_case(str(case), env), "a linked folder"
         for args in (["-case", t], ["-case=x"], ["-lib", "x"], ["-dict", theirs], ["-dict", "../other/system/controlDict"]):
             assert foam_code.in_commands(str(case), [["simpleFoam", *args]]), args
+    with tempfile.TemporaryDirectory() as t:                   # a plain name the linker resolves from a user lib dir
+        plain_case, userbin, instbin = Path(t, "case"), Path(t, "userlib"), Path(t, "lib")
+        (plain_case / "system").mkdir(parents=True)
+        userbin.mkdir()
+        instbin.mkdir()
+        control = plain_case / "system" / "controlDict"
+        (userbin / "libevil.so").write_bytes(b"\x7fELF")       # a library the caller planted in its own bin
+        (instbin / "libfieldFunctionObjects.so").write_bytes(b"\x7fELF")   # one OpenFOAM ships
+        libenv = {"FOAM_USER_LIBBIN": str(userbin), "FOAM_LIBBIN": str(instbin), "LD_LIBRARY_PATH": f"{userbin}:{instbin}"}
+        for plain in ('libs ("evil");', 'libs (evil);', 'functions { f { libs ("evil"); } }', 'libs ("libevil.so");'):
+            control.write_text(plain + "\n", encoding="utf-8")
+            assert foam_code.in_case(str(plain_case), libenv), plain
+        control.write_text('libs ("fieldFunctionObjects");\nlibs (utilityFunctionObjects);\n', encoding="utf-8")
+        assert foam_code.in_case(str(plain_case), libenv) is None, "OpenFOAM's own libraries, and ones it does not ship, are fine"
         assert not foam_code.in_commands(str(case), [["blockMesh", "-dict", "system/more"], ["simpleFoam", "-postProcess", "-func", "yPlus"]])
 
 
@@ -276,6 +290,41 @@ def test_elmer_decks_hold_no_code():
                     'include more.sif', '$ source("more.sif")', '$ f = fopen("/tmp/x", "w")', 'include /etc/passwd'):
             Path(d, "c.sif").write_text(SIF + bad + "\n", encoding="utf-8")
             refused(w, "holds code: ", solver="elmer", case_dir=d, input="c.sif")
+
+
+def test_elmer_decks_run_nothing_of_their_own():
+    """Each of these ran the caller's code, or wrote its file, in Elmer 26.2. Needs no Elmer."""
+    from ankusdrive import elmer_code
+    with tempfile.TemporaryDirectory() as t:
+        case = Path(t, "case")
+        case.mkdir()
+        own, save = f"{Path(t, 'own')}", 'save("/tmp/x",a)'
+        Path(t, "own.so").write_bytes(b"\x7fELF")
+        for name, text in (("more.sif", f"$ a=1; {save}\n"), ("two words", f"$ {save}\n"), ("more.sif ! x", f"$ {save}\n"),
+                           ("write.m", f"a=1; {save}\n"), ("shell.m", "a=1\n$ id\n"), ("sub/in.sif", f"$ {save}\n"),
+                           ("fine.m", "function f(x) { _f = x*2 }\n"), ("fine.sif", "$ n = 2\n")):
+            Path(case, name).parent.mkdir(exist_ok=True)
+            Path(case, name).write_text(text, encoding="utf-8")
+        for bad in (f"$ a=1; {save}", '$ a=1; save["/tmp/x",a]', '$ f=freopen(1,"/tmp/x","w")', '$ gopen(2,"/tmp/x")',
+                    f'$ a=1; \\\n b="!"; {save}', f"! hello \\\n$ {save}", '$ a=1; \\\n ! # os.execute("id")',
+                    '$ x=sprintf("%c id",36)', 'Density = Real MATC "eval(q)"', '$ n="write.m"; source(n)', '$ source("write.m")',
+                    '$ source("shell.m")', '$ source("../x.m")', "include more.sif", 'include "two words"', "include more.sif ! x",
+                    "include path sub\ninclude in.sif", "include in.sif\ninclude path sub", 'include $"more.sif"$',
+                    'include path "sub/x"\ninclude path ""', "include path /tmp", f'Before Linsolve = File "{own}" "f"',
+                    f'Matrix Vector Proc = String "{own} f"', f'Procedure = String {own} f', f'Procedure\n  File "{own}" "f"',
+                    'Procedure = File "lib$n$/x" "f"', f'$ n="{own}"', f'$ a="Proc"\n$a$edure = File "{own}" "f"',
+                    '$ a="Mesh Com"\n $ b="mand"\n $a$$b$ = String "id"', '$ a="Mesh Command"\n x = 1; $a$ = String "id"',
+                    'Mesh Command = String "id"', "Mesh  \\\n Command = id", 'Mesh [ Command = "id"', 'Mesh Input File = "x; id"'):
+            Path(case, "c.sif").write_text(SIF + bad + "\n", encoding="utf-8")
+            assert elmer_code.in_deck(str(case), "c.sif"), bad
+        for fine in ("", "! see item #3, or the mesh command; $x", 'include path ""\ninclude fine.sif', '$ source("fine.m")',
+                     '$ t="tet"\n Mesh DB "." "mesh_$t$"\n File = "out$t$.dat"', '$ fprintf(stderr, "case 1\\n")',
+                     '$ C.1.name.1 = "i_component(1)"', '$ load = 5\n Density = Real MATC "load*tx(0)"', 'Name = "Mesh & Flow"'):
+            Path(case, "c.sif").write_text(SIF + fine + "\n", encoding="utf-8")
+            assert elmer_code.in_deck(str(case), "c.sif") is None, (fine, elmer_code.in_deck(str(case), "c.sif"))
+        assert elmer_code.in_deck(str(case), "c.sif;id"), "a file name for the shell"
+        Path(case, "zz").write_bytes(b"\x7fELF")
+        assert elmer_code.in_deck(str(case), "c.sif"), "a library in the case"
 
 
 def refused(w, why, **p):

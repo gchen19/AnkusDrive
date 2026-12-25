@@ -21673,38 +21673,6 @@ def _case_code_allowed():
         return False
 
 
-def _elmer_code(case_dir, deck):
-    """What in an Elmer deck would run code, or None: Lua, a library that is not Elmer's own, or MATC
-    writing files."""
-    todo, seen = [deck], set()
-    while todo:
-        name = todo.pop()
-        full = os.path.join(case_dir, name)
-        if name in seen or not os.path.isfile(full):
-            continue
-        seen.add(name)
-        with open(full, encoding="utf-8", errors="replace") as fh:
-            text = re.sub(r"\\[ \t]*\n", " ", fh.read())
-        for line in text.splitlines():
-            if re.search(r"\blua\b", line, re.I):                    # "!---LUA BEGIN" is a comment that runs
-                return f"Lua in {name}"
-            line = line.split("!")[0].strip()
-            if "#" in line:                                          # "# os.execute(...)" is Lua too
-                return f"Lua ('#') in {name}"
-            if re.search(r"\b(?:fopen|save|system)\s*\(", line, re.I):   # MATC writes files anywhere
-                return f"a MATC call that writes files in {name}"
-            lib = re.search(r"""\bprocedure\b[^"']*["']([^"']+)["']""", line, re.I)
-            if lib and (re.search(r"[/\\]", lib[1]) or any(
-                    os.path.exists(os.path.join(case_dir, lib[1] + ext)) for ext in ("", ".so", ".dll", ".dylib"))):
-                return f"the library {lib[1]!r} in {name}"
-            inc = re.match(r"""(?:include\s+|.*\bsource\s*\(\s*)["']?([^"')\s]+)""", line, re.I)
-            if inc:
-                if re.search(r"[/\\]", inc[1]):
-                    return f"an include from elsewhere ({inc[1]}) in {name}"
-                todo.append(inc[1])
-    return None
-
-
 def _foam_env(case_dir):
     """The environment OpenFOAM's programs run in, or {} without OpenFOAM."""
     import subprocess
@@ -21722,8 +21690,8 @@ def _refuse_case_code(solver, case_dir, deck=None, steps=()):
     """ValueError when a caller's case would run code of its own and the install does not allow it."""
     if _case_code_allowed():
         return
-    from ankusdrive import foam_code
-    code = _elmer_code(case_dir, deck) if solver == "elmer" else \
+    from ankusdrive import elmer_code, foam_code
+    code = elmer_code.in_deck(case_dir, deck) if solver == "elmer" else \
         foam_code.in_commands(case_dir, steps) or foam_code.in_case(case_dir, _foam_env(case_dir)) if solver == "openfoam" else None
     if code:
         from ankusdrive import script_policy
