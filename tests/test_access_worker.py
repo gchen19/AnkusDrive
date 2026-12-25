@@ -293,6 +293,7 @@ def test_refusals(w):
     _refused(w, "a tool without a length", "length_mm", target=a, tools=[{"diameter_mm": 5}])
     s = _screw(w, (50, 0, 0))
     _refused(w, "no time to read the parts", "budget_s", target=[a, s], budget_s=1e-9)
+    _refused(w, "a zero budget is refused, not defaulted", "budget_s", target=[a, s], budget_s=0)
     many = [_screw(w, (20 * i, 40, 0), length=10) for i in range(9)]
     f = w.call("access_check", target=many)["fasteners"]
     _check("nine free screws are listed in short", len(f) == 9 and all(q["ok"] and "tools_that_fit" not in q for q in f), f[:2])
