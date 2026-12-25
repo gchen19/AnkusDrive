@@ -68,6 +68,11 @@ def _ring(inner, outer, h, z=0.0):
     return _cut(_prim("cylinder", (0, 0, z), r=outer, h=h), _prim("cylinder", (0, 0, z - 1), r=inner, h=h + 2))
 
 
+def _compound(*parts):
+    """One handle holding several solids, as an imported file gives them. ``parts``: Part code."""
+    return W.call("run_script", code=f"Part.show(Part.makeCompound([{', '.join(parts)}]))")["registered"][0]["handle"]
+
+
 def _close(got, want, rel, what=""):
     assert abs(got - want) <= rel * abs(want), f"{what}: got {got:.6g}, want {want:.6g} within {100 * rel:g} %"
 
@@ -91,13 +96,40 @@ def test_bh_curves_rise_and_never_beat_vacuum_twice():
 
 def test_bad_bh_tables_are_refused():
     from ankusdrive.analysis import bh_curves as bh
-    for table, needle in (("unobtainium", "ss400"), ([[100, 1.0], [50, 1.2]], "ris"), ([[1.0, 100], [1.5, 1000]], "T")):
+    for table, needle in (("unobtainium", "ss400"), ([[100, 1.0], [50, 1.2]], "ris"), ([[1.0, 100], [1.5, 1000]], "T"),
+                          ([[0.1, 0.5], [1, 1.5], [10, 2.0]], "kA/m"),        # H in kA/m
+                          ([[5, 0.8], [15, 1.6], [90, 1.9]], "A/m")):
         try:
             bh.curve(table)
         except ValueError as e:
             assert needle in str(e), (needle, str(e))
         else:
             raise AssertionError(f"accepted {table}")
+
+
+def test_a_doubtful_bh_unit_is_named():
+    """A possible curve that looks like kA/m is passed with a warning; real steels are not doubted."""
+    from ankusdrive.analysis import bh_curves as bh
+    for name in bh.STEELS:
+        assert bh.doubts(bh.curve(name)[0]) == "", name
+    assert "A/m" in bh.doubts([[0, 0], [2, 0.6], [100, 1.4]])          # a relative permeability of 240 000
+    assert "A/m" in bh.doubts([[0, 0], [25, 1.2], [250, 1.9]])
+
+
+# --- how an answer is judged ---------------------------------------------------------------------
+
+def test_each_answer_is_judged_on_its_own_size():
+    """A weak probe 20 % off is not saved by a strong one; one lost in the error of nothing is zero."""
+    from ankusdrive.analysis import em_magnetostatic as mag
+    assert mag._verdict(7.6e-4, 1.5e-4, 0.01, 1.0) == "bad"
+    assert mag._verdict(7.6e-4, 5e-6, 0.01, 1.0) == "ok"
+    assert mag._verdict(1e-9, 1e-6, 0.01, 1.0) == "zero"
+    # two ways to the same field: the steadier counts, but a gap between them is an error
+    now, last = ({"probes": [[0, 0, z]], "summed": [[0, 0, s]]} for z, s in ((1.00, 0.900), (1.05, 0.901)))
+    value, move, err = mag._probe(0, now, last)
+    assert value == [0, 0, 0.900] and move < 0.002 and err >= 0.002, (value, move, err)
+    now["probes"], last["probes"] = [[0, 0, 1.0]], [[0, 0, 1.0001]]
+    assert mag._probe(0, now, last)[2] > 0.09
 
 
 # --- what the tools refuse, solver or not -----------------------------------------------------
@@ -122,6 +154,9 @@ def test_bad_magnetic_requests_are_refused_by_name():
         ({"coils": [{"handle": a, "current_a": 1, "axis": "z"}]}, "hole"),
         ({"coils": [{"handle": coil, "current_a": 1, "axis": "z", "toroidal": True}]}, "hollow"),
         ({"coils": [{"handle": coil, "axis": "z"}]}, "current_a"),
+        ({"magnets": [{**magnet, "br_t": 1200}]}, "tesla"),
+        ({"iron": [iron], "applied_field_t": [0, 0, 0]}, "nothing makes a field"),
+        ({"iron": [{"handle": b, "bh": [[0.1, 0.5], [1, 1.5], [10, 2.0]]}], "magnets": [magnet]}, "kA/m"),
     ):
         msg = _refusal("em_magnetostatic_submit", **p)
         assert needle in msg, (needle, msg)
@@ -139,6 +174,8 @@ def test_bad_cavity_requests_are_refused_by_name():
         ({"cavity": box, "walls": [{"faces": [1], "symmetry": "odd"}]}, "magnetic"),
         ({"cavity": box, "walls": [{"faces": [1], "symmetry": "magnetic"}, {"faces": [1], "sigma": 1e6}]}, "share a face"),
         ({"cavity": box, "n_modes": 0}, "n_modes"),
+        ({"cavity": box, "wall": {"sigma": 58}}, "S/m"),                      # copper in MS/m
+        ({"cavity": _compound("Part.makeBox(40,30,20)", "Part.makeSphere(4,App.Vector(20,15,10))")}, "solid inside another"),
     ):
         msg = _refusal("em_cavity_modes_submit", **p)
         assert needle in msg, (needle, msg)
@@ -190,6 +227,41 @@ def test_floating_metal_adds_no_mode_at_zero():
     assert 5.0 < r["modes"][0]["f_ghz"] < 7.0, r["modes"]
 
 
+def test_loose_metal_in_a_housing_counts():
+    """A metal ball of 8 mm hung in a 20 mm spherical void, as its own solid: the space between two
+    concentric spheres, whose TM101 modes come from spherical Bessel functions. Left out, the empty
+    ball gives 6.5456 GHz."""
+    _need()
+    r = _solve("em_cavity_modes_submit", n_modes=3, housing=_compound(
+        "Part.makeBox(60,60,60,App.Vector(-30,-30,-30)).cut(Part.makeSphere(20))", "Part.makeSphere(8)"))
+    assert r["gated"], r["gates"]
+    _close(r["modes"][0]["f_ghz"], 5.210388, 5e-4, "f")
+    _close(r["modes"][0]["q_unloaded"], 13234.9, 0.01, "Q")
+    assert any("separate solid" in w for w in r["warnings"]), r["warnings"]
+
+
+def test_a_cavity_of_overlapping_solids_is_one_space():
+    """The 40 x 30 x 20 box in two overlapping halves: TM110, and the steel wall's mu_r is asked for."""
+    _need()
+    r = _solve("em_cavity_modes_submit", n_modes=1, wall={"conductor": "steel-mild"},
+               cavity=_compound("Part.makeBox(25,30,20)", "Part.makeBox(20,30,20,App.Vector(20,0,0))"))
+    assert r["gated"], r["gates"]
+    _close(r["modes"][0]["f_ghz"], 6.245676, 5e-4, "f")
+    assert any("mu_r" in w for w in r["warnings"]) and any("2 solids" in w for w in r["warnings"]), r["warnings"]
+
+
+def test_reentrant_edge_is_resolved():
+    """The square of side 2 less a quarter, extruded: the first Dirichlet eigenvalue of the L is
+    9.6397238 (Fox, Henrici and Moler 1967), so f = c sqrt(9.6397238) / 2 pi for a half side of 10 mm.
+    The wall loss of the 270 degree edge comes from a 2-D solve graded to 2 um at the corner."""
+    _need()
+    box, tool = _prim("box", w=20, d=20, h=10), _prim("box", (10, 10, -1), w=11, d=11, h=12)
+    r = _solve("em_cavity_modes_submit", cavity=_cut(box, tool), n_modes=1)
+    assert r["gated"], r["gates"]
+    _close(r["modes"][0]["f_ghz"], C0 * math.sqrt(9.6397238) / (2 * math.pi * 0.01) / 1e9, 5e-4, "f")
+    _close(r["modes"][0]["q_unloaded"], 6383, 0.02, "Q")
+
+
 # --- magnets and iron -----------------------------------------------------------------------
 
 def test_torque_on_a_magnet_in_a_uniform_field():
@@ -239,6 +311,70 @@ def test_flux_and_inductance_of_one_coil_agree():
     _close(r["probes"][0]["b_t"][2], want, 2e-3, "B at the centre")
     flux = r["fluxes"][0]
     assert flux["flux_wb"] > 0 and 1.0 < flux["b_mean_t"] / want < 1.2, (flux, want)
+
+
+def _bar(half, br, at):
+    """Field of a block magnetised along z in air: the charge on its two pole faces."""
+    out = [0.0, 0.0, 0.0]
+    for sx in (-1, 1):
+        for sy in (-1, 1):
+            for sz in (-1, 1):
+                x, y, z = (q - s * h for q, s, h in zip(at, (sx, sy, sz), half))
+                r, k = math.sqrt(x * x + y * y + z * z), sx * sy * sz * br / (4 * math.pi)
+                out = [out[0] - k * math.log(y + r), out[1] - k * math.log(x + r), out[2] + k * math.atan(x * y / (z * r))]
+    return out
+
+
+def test_weak_far_probe_and_a_magnet_of_two_solids():
+    """Two touching 10 mm cubes in one handle are one 10 x 10 x 20 magnet. Its field on the axis and,
+    a thousand times weaker, 100 mm to the side, against the exact field of a block."""
+    _need()
+    h = _compound("Part.makeBox(10,10,10)", "Part.makeBox(10,10,10,App.Vector(0,0,10))")
+    at = [[5, 5, 25], [105, 5, 10]]
+    r = _solve("em_magnetostatic_submit", magnets=[{"handle": h, "br_t": 1.2, "direction": "z", "mu_r": 1}], probes_mm=at)
+    assert r["gated"], r["gates"]
+    for p, q in zip(at, r["probes"]):
+        want = _bar((5, 5, 10), 1.2, (p[0] - 5, p[1] - 5, p[2] - 10))[2]
+        assert abs(q["b_t"][2] - want) <= max(q["uncertainty_t"], 1e-4 * abs(want)), (p, q, want)
+        _close(q["b_t"][2], want, 0.002, f"B at {p}")
+
+
+def test_two_bodies_of_one_size_and_centre():
+    """A disc magnet in an iron ring of the same volume and centre are told apart (own axisymmetric
+    solve, 2000 mm of air: 0.57161 T in the middle)."""
+    _need()
+    disc, ring = _prim("cylinder", r=10, h=10), _ring(12, math.sqrt(244), 10)
+    r = _solve("em_magnetostatic_submit", magnets=[{"handle": disc, "br_t": 1.2, "direction": "z"}], probes_mm=[[0, 0, 5]],
+               iron=[{"handle": ring, "mu_r": 100}], forces_on=[])
+    _close(r["probes"][0]["b_t"][2], 0.57161, 0.003, "B in the middle")
+
+
+def test_what_the_request_leaves_open_is_said():
+    """Two coils in one handle share the turns; a probe on a magnet's side; far too much current."""
+    _need()
+    pair = _compound(*(f"Part.makeCylinder(12,5,App.Vector(0,0,{z})).cut(Part.makeCylinder(10,5,App.Vector(0,0,{z})))" for z in (0, 10)))
+    magnet = _prim("box", (30, -5, 0), w=10, d=10, h=10)
+    r = _solve("em_magnetostatic_submit", coils=[{"handle": pair, "current_a": 1000, "turns": 20, "axis": "z"}], forces_on=[],
+               magnets=[{"handle": magnet, "br_t": 1.2, "direction": "z"}], probes_mm=[[30, 0, 5]])
+    for needle in ("turns 20 is their total", "lies on the surface", "A/mm2"):
+        assert any(needle in w for w in r["warnings"]), (needle, r["warnings"])
+
+
+def test_a_small_torque_carries_its_error():
+    """Two bar magnets 3 mm apart, one turned 2 degrees from rest: 0.0042489 Nm from the charge on their
+    pole faces, beside a gross torque many times that. The error claimed covers the real one."""
+    _need()
+    low = _prim("box", (-15, -5, 0), w=30, d=10, h=5)
+    high = W.call("run_script", code="b=Part.makeBox(30,10,5,App.Vector(-15,-5,8)); b.rotate(App.Vector(0,0,0),"
+                  "App.Vector(0,0,1),2); Part.show(b)")["registered"][0]["handle"]
+    c, s, want = math.cos(math.radians(2)), math.sin(math.radians(2)), 0.0042489
+    r = _solve("em_magnetostatic_submit", magnets=[{"handle": low, "br_t": 1.2, "direction": "x", "mu_r": 1},
+                                                   {"handle": high, "br_t": 1.2, "direction": [c, s, 0], "mu_r": 1}])
+    for f in r["forces"]:
+        err = abs(abs(f["torque_nm"][2]) - want)
+        assert err <= f["uncertainty_nm"], (f, err)
+        if f["uncertainty_nm"] > 0.02 * want:
+            assert not r["gated"] or any("torque" in w for w in r["warnings"]), r["warnings"]
 
 
 def test_gates_can_fail():

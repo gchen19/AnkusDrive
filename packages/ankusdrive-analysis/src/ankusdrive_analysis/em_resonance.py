@@ -110,7 +110,7 @@ def _eigen(mesh, order, pec, eps, inv_mu, n_want, scale, most):
         if not len(open_) and len(lam) >= first + n_want:
             return lam[first:first + n_want], c[:, first:first + n_want].T @ basis, fes
         fresh = rest[open_[:block]] if len(open_) else m_new
-    raise RuntimeError("the eigenvalue iteration did not settle in 60 sweeps")
+    raise RuntimeError("the eigenvalue iteration did not settle in 200 sweeps")
 
 
 def _clusters(freqs, tol):
@@ -258,7 +258,8 @@ def run(spec: dict) -> dict:
     layers = (1, 3, 4, 5) if lossy else (1, 2, 3, 4)
     f, elements, edge = 1.0, 0, 0.0
     q_tol = max(20 * tol, 0.02)
-    for level in range(4):
+    level = 0
+    while level < 4:
         if edges:
             mesher.levels = layers[level]
             if level:                   # layers added shrink the last element 8 times each
@@ -268,7 +269,13 @@ def run(spec: dict) -> dict:
             now, info = _solve(mesh, spec, order, min(1e-3, max(1e-5, 2 * shift)) if shift else 1e-3,
                                _MAX_DOF if history else _MAX_DOF // 2)      # a second, finer one must fit too
         if now is None:
-            break
+            if last is not None or order == 2:
+                break
+            # no two meshes to compare: small fillets or many edges hold most elements, so start again with simpler ones
+            order, level, f, elements, modes = 2, 0, 1.0, 0, None
+            history.clear()
+            mesher.focus.clear()
+            continue
         elements, last, modes = mesher.elements, modes, now
         mesher.focus += info.pop("_poor")
         info.update(mesh_mm=h / f, element_shape=form, f_ghz=[round(m["f_hz"] * 1e-9, 7) for m in now[:n]])
@@ -280,6 +287,7 @@ def run(spec: dict) -> dict:
             if shift <= tol and q_shift <= q_tol:
                 break
         f *= 1.2
+        level += 1
     if last is None:
         raise ValueError(f"two meshes to compare need more than {_MAX_DOF} unknowns; cut the model at its planes of "
                          "symmetry (walls with symmetry), take a shorter piece of a long uniform line, leave out small "

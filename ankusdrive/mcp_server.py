@@ -4697,7 +4697,8 @@ def em_cavity_modes_submit(
     out of the cavity. `bodies`: dielectrics inside [{handle, eps_r,
     loss_tangent?, mu_r?}]; do not cut them out. `fill` {eps_r, loss_tangent, mu_r}: what fills the
     rest (default vacuum). `wall`: the metal, a name ('copper', 'aluminum', 'silver'), {sigma (S/m,
-    copper 5.8e7), mu_r?} or 'perfect'. `walls` changes some faces: [{faces: [index, tag or {handle, face}],
+    copper 5.8e7), mu_r?} or 'perfect'. `walls` changes some faces: [{faces: [index, tag or
+    {handle, face}],
     conductor | sigma, or symmetry: 'electric' | 'magnetic'}]; use symmetry on a cut plane.
     Openings and ports are not modelled: the cavity is closed.
 
@@ -4734,7 +4735,8 @@ def em_magnetostatic_submit(
     extra. The air is made for you and reaches to infinity: pass no air box. No eddy currents.
 
     - coils [{handle, current_a, turns (1; the handle's total if it holds several rings), axis,
-      center_mm?, toroidal?}]: a ring-like solid of any outline. axis 'z', '-x' or [x, y, z] is the field direction inside it (right-hand rule). The
+      center_mm?, toroidal?}]: a ring-like solid of any outline. axis 'z', '-x' or [x, y, z] is the
+      field direction inside it (right-hand rule). The
       axis passes through the hole at the solid's centre, or at center_mm. toroidal true: a hollow
       ring wound round a ring core; current runs along the axis through the hole.
     - iron [{handle, steel | bh | mu_r}]: steel 'ss400' (structural), 'm400-50a', 'm19'

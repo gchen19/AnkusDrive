@@ -49,10 +49,11 @@ refusals changed; read the "Changed" list before upgrading.
 - `body_conduction_submit`: heat, DC current and electrostatics on one or more CAD
   solids, each with its own material, steady or transient.
 - `em_cavity_modes_submit`: resonances of a CAD cavity with their Q from wall and dielectric
-  loss, symmetry planes, degenerate modes kept. NGSolve, the new `em` extra.
+  loss, symmetry planes, degenerate modes kept, layers of elements at sharp metal edges.
+  NGSolve, the new `em` extra.
 - `em_magnetostatic_submit`: coils, saturating iron and permanent magnets on CAD solids:
-  B, force, torque, flux, inductance and energy, in open space without an air box. Named
-  steels carry the source of their B-H curve.
+  B, force, torque, flux, inductance and energy, in open space without an air box, each with
+  its own error. Named steels carry the source of their B-H curve.
 - `acoustic_fem_submit kind='body': eigenfrequencies of a CAD air volume.
 - `fem_solve`: a static, modal or buckling study of a part in one call, solved on two
   meshes, with how much the answer moved between them.

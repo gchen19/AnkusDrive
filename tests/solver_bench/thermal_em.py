@@ -351,6 +351,55 @@ def split_iron(m):
                   forces_on=[b])
 
 
+def l_cavity(m):
+    ask(m, "new_document", name="d")
+    r = modes(m, cavity=combine(m, "cut", box(m, 20, 20, 10), box(m, 11, 11, 12, (10, 10, -1))), n_modes=1)[0]
+    return {"f_ghz": r["f_ghz"], "q": r["q_unloaded"]}
+
+
+def reentrant_cavity(m):
+    ask(m, "new_document", name="d")
+    r = modes(m, cavity=combine(m, "cut", cylinder(m, 30, 30), cylinder(m, 10, 30.5, (0, 0, -1))), wall="perfect", n_modes=1)
+    return {"f_ghz": r[0]["f_ghz"]}
+
+
+def ball_in_void(m):
+    ask(m, "new_document", name="d")
+    r = modes(m, n_modes=3, housing=combine(m, "fuse", combine(
+        m, "cut", box(m, 60, 60, 60, (-30, -30, -30)), sphere(m, 20)), sphere(m, 8)))
+    return {"f_ghz": r[0]["f_ghz"], "q": r[0]["q_unloaded"]}
+
+
+def far_probe(m):
+    ask(m, "new_document", name="d")
+    r = field(m, magnets=[{"handle": box(m, 10, 10, 10), "br_t": 1.2, "direction": "z", "mu_r": 1}],
+              probes_mm=[[5, 5, 10.2], [30, 5, 5], [80, 5, 5]])
+    return {f"b{i + 1}_mt": 1e3 * p["b_t"][2] for i, p in enumerate(r["probes"])}
+
+
+def magnet_on_sheet(m):
+    ask(m, "new_document", name="d")
+    magnet, sheet = cylinder(m, 5, 3), cylinder(m, 15, 0.35, (0, 0, -1.35))
+    r = field(m, iron=[{"handle": sheet, "steel": "m400-50a"}], forces_on=[magnet], probes_mm=[[0, 0, 5]],
+              magnets=[{"handle": magnet, "br_t": 1.2, "direction": "z", "mu_r": 1.05}])
+    return {"pull_n": -r["forces"][0]["force_n"][2], "above_t": r["probes"][0]["b_t"][2]}
+
+
+def magnet_in_ring(m):
+    ask(m, "new_document", name="d")
+    r = field(m, magnets=[{"handle": cylinder(m, 10, 10), "br_t": 1.2, "direction": "z"}], forces_on=[],
+              iron=[{"handle": ring(m, 12, math.sqrt(244), 10), "mu_r": 100}], probes_mm=[[0, 0, 5]])
+    return {"middle_t": r["probes"][0]["b_t"][2]}
+
+
+def ka_per_m(m):
+    ask(m, "new_document", name="d")
+    core = ring(m, 20, 30, 20)
+    wire = combine(m, "cut", ring(m, 16, 34, 28, -4), ring(m, 19, 31, 22, -1))
+    return m.call("em_magnetostatic_submit", iron=[{"handle": core, "bh": [[0.1, 0.5], [1, 1.5], [10, 2.0]]}],
+                  coils=[{"handle": wire, "current_a": 1, "turns": 100, "axis": "z", "toroidal": True}])
+
+
 def case(id, problem, run, want, reference, needs=()):
     return {"id": id, "family": "thermal_em", "problem": problem, "needs": list(needs), "run": run,
             "want": want, "reference": reference}
@@ -454,6 +503,24 @@ CASES = [
          "H = NI / 2 pi r and the steel's published B-H points by hand", ["ngsolve"]),
     case("team-20", "TEAM problem 20: pull on the centre pole at 5000 ampere-turns, deep in saturation", team20(5000),
          {"force_n": [80.1, "5%"]}, "measured value of the TEAM workshop", ["ngsolve"]),
+    case("cavity-l-shape", "An L-shaped copper cavity, 20 x 20 less 10 x 10, 10 mm high: first resonance and Q", l_cavity,
+         {"f_ghz": [14.81403, "0.05%"], "q": [6383, "2%"]}, "first eigenvalue of the L, 9.6397238 (Fox, Henrici and Moler "
+         "1967); Q from own 2-D 7th-order solve graded to 2 um at the corner", ["ngsolve"]),
+    case("cavity-reentrant", "A 60 mm can, 30 mm deep, with a 20 mm post that stops 0.5 mm short of the lid: first resonance",
+         reentrant_cavity, {"f_ghz": [0.726378, "0.05%"]}, "own axisymmetric solve graded to the post's edge", ["ngsolve"]),
+    case("cavity-ball-in-void", "A housing with a 40 mm spherical void and a loose 16 mm metal ball in its middle: "
+         "first resonance and Q", ball_in_void, {"f_ghz": [5.210388, "0.05%"], "q": [13234.9, "1%"]},
+         "TM101 between concentric spheres: spherical Bessel functions, losses integrated over both", ["ngsolve"]),
+    case("far-probe", "Field of a 10 mm cube magnet 0.2 mm over its pole, and 25 and 75 mm from its centre to the side",
+         far_probe, {"b1_mt": [503.933, "0.3%"], "b2_mt": [-6.07855, "0.5%"], "b3_mt": [-0.226338, "0.5%"]},
+         "charge on the two pole faces, closed form", ["ngsolve"]),
+    case("sheet-iron", "A disc magnet 1 mm over a 0.35 mm lamination, 30 mm wide: pull, and field above", magnet_on_sheet,
+         {"pull_n": [4.5947, "2%"], "above_t": [0.227865, "1%"]}, "own axisymmetric solve, two meshes and two orders "
+         "(4.5947, 4.5947)", ["ngsolve"]),
+    case("magnet-in-ring", "A disc magnet in an iron ring of the same volume and centre: field in the middle", magnet_in_ring,
+         {"middle_t": [0.57161, "0.5%"]}, "own axisymmetric solve with air to 2 m", ["ngsolve"]),
+    case("bh-in-ka-per-m", "A ring core whose B-H table was typed in kA/m", ka_per_m, "refuse",
+         "0.5 T at 0.1 A/m is a relative permeability of 4 million", ["ngsolve"]),
     case("touching-iron", "Force on iron stuck to a magnet, no gap", split_iron, "refuse",
          "the force between touching bodies needs a gap to act across", ["ngsolve"]),
 ]

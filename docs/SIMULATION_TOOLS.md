@@ -642,8 +642,11 @@ returns life / safety-factor, turning "I drew a gear" into "this gear survives."
   ```
   Elements of second or third order, curved to the CAD face. Every answer is solved on two or more
   meshes, each with at least 1.7 times the elements of the one before, and reported with its
-  change. Force is virtual work over all the air round a body, taken two ways; the sum over all
-  bodies must be zero. `ANKUSDRIVE_NGSOLVE_THREADS` fixes the thread count (default: the idle cores, up to 4).
+  change. Where metal sticks into a cavity (a post, a vane, a step) the field has no limit at the
+  edge: layers of elements shrink towards it, eight times each. Outside the bodies B comes from the
+  mesh and from a sum over the magnetisation and currents; the steadier counts, and the gap
+  between them is part of `uncertainty_t`. Force is virtual work over all the air round a body,
+  taken two ways; the sum over all bodies must be zero. `ANKUSDRIVE_NGSOLVE_THREADS` fixes the thread count (default: the idle cores, up to 4).
 - Gates in `tests/test_em.py`; acceptance Example J + `em.png`. RF/wave (full-wave)
   EM shipped separately via openEMS (issue #93, `analysis/em_fullwave.py`).
 

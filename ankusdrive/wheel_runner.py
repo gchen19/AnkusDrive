@@ -9,6 +9,7 @@ from ``ankusdrive``. TARGETS is the whole list of what it will run.
 """
 import importlib
 import json
+import os
 import sys
 
 HEAD, TAIL = "@@JSON@@", "@@END@@"
@@ -25,6 +26,9 @@ def call(target, kwargs):
     if target not in TARGETS:
         raise ValueError(f"{target!r} is not a wheel target")
     module, _, function = target.partition(":")
+    if module.startswith("em_"):        # NGSolve brings its own threads; numpy's fight them, at twice the time
+        for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+            os.environ.setdefault(name, "1")
     return getattr(importlib.import_module("ankusdrive_analysis." + module), function)(**kwargs)
 
 
