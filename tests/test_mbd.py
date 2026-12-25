@@ -363,6 +363,7 @@ def test_the_tool_refuses_what_it_would_have_ignored():
            (dict(links=[box], base=dict(mass_kg=3)), "mass_kg"),
            (dict(links=[dict(box, com_mm=[math.nan, 0, 0])]), "links[0].com_mm[0] is nan"),
            (dict(links=[box], drivers=[dict(link=0, rate_dps=math.inf)]), "drivers[0].rate_dps is inf"),
+           (dict(links=[box], drivers=[dict(link=0, angle_deg=dict(amplitude=3, freq_hz=-2))]), "freq_hz must be >= 0"),
            (dict(links=[dict(box, damping=-0.1)]), "must be >= 0"),
            (dict(links=[box], loads=[dict(link=0, force_n=[1, 0, 0], t_start_s=0.05, t_end_s=6e-5)]), "loads[0] is never on"),
            (dict(links=[box], springs=[dict(link_a=0, link_b=-1, at_a_mm=[0, 0, 0], at_b_mm=[0, 0, 9], stiffness_n_mm=1, free_length_mm=9, damping_n_s_mm=-1)]), "springs[0]"))

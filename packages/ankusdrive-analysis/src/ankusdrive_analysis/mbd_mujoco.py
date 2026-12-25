@@ -973,6 +973,8 @@ def validate(spec: dict) -> None:
     for k, dr in enumerate(spec.get("drivers") or []):
         if dr.get("max_force") is not None and not dr["max_force"] > 0:
             raise ValueError(f"drivers[{k}]: max_force must be > 0")
+        if isinstance(dr["law"], dict) and float(dr["law"].get("freq_hz", 0)) < 0:
+            raise ValueError(f"drivers[{k}]: freq_hz must be >= 0; turn a sine round with phase_deg or a negative amplitude")
     if not float(spec.get("friction", 0.3)) >= 0 or not float(spec.get("contact_time_s", 0.002)) > 0:
         raise ValueError("friction must be >= 0 and contact_time_s > 0")
     if len(driven) != len(set(driven)):
