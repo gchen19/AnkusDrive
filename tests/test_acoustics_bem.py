@@ -286,6 +286,17 @@ def test_bempp_scattering_gate():
     assert "bempp_cl" not in sys.modules
 
 
+def test_monopole_disowns_what_linear_acoustics_cannot_hold():
+    ball = dict(a_m=0.05, freq_hz=1000.0)
+    for kw in (ball, dict(ball, u_amp=10.0), dict(ball, rho=998.0, c=1480.0), dict(a_m=0.05, freq_hz=59000.0), dict(a_m=1e-3, freq_hz=20.0)):
+        out = ab.monopole_sphere(**kw)
+        assert out["valid_range_ok"] is True, (kw, out["warnings"])
+    for kw, word in ((dict(ball, u_amp=50.0), "u_amp"), (dict(ball, c=1480.0), "gas's density"), (dict(ball, rho=998.0), "liquid's density"),
+                     (dict(ball, a_m=50.0), "a_m"), (dict(ball, a_m=0.05, freq_hz=61000.0), "breathe")):
+        out = ab.monopole_sphere(**kw)
+        assert out["valid_range_ok"] is False and word in " ".join(out["warnings"]), (kw, out)
+
+
 # --- runner -------------------------------------------------------------------
 
 def _discover():

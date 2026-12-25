@@ -201,6 +201,62 @@ def test_fsi_coupled_plate_deflects():
           f"0 → {mags[-1]*1e3:.4f} mm (monotone into the flow)")
 
 
+FLAP = dict(inlet_velocity_m_s=0.6, nu_m2_s=2e-3, rho_kg_m3=900.0, youngs_pa=4e8, poisson=0.3, density_kg_m3=3000.0,
+            end_time_s=0.16, time_window_s=0.01)
+
+
+def _refused(fn, *words, **kw):
+    try:
+        out = fn(**kw)
+    except ValueError as e:
+        assert all(w in str(e) for w in words), (words, str(e))
+        return
+    raise AssertionError(f"{kw} was let through: {out}")
+
+
+def test_flap_limits_let_ordinary_flaps_by():
+    tutorial = dict(FLAP, inlet_velocity_m_s=10.0, nu_m2_s=1.0, rho_kg_m3=1.0, youngs_pa=4e6)
+    for case in (FLAP, tutorial, dict(FLAP, inlet_velocity_m_s=0.69)):
+        assert fsi.flap_limits(**case)["why"] == [], (case, fsi.flap_limits(**case))
+    assert abs(fsi.flap_limits(**FLAP)["reynolds"] - 1200) < 1e-6
+    assert abs(fsi.flap_limits(**FLAP)["period_s"] - 0.162) < 0.003
+
+
+def test_flap_limits_refuse_what_no_solve_can_answer():
+    _refused(fsi.flap_limits, "turbulent", "fsi_plate_deflection", **dict(FLAP, inlet_velocity_m_s=1.6))
+    _refused(fsi.flap_limits, "turbulent", **dict(FLAP, inlet_velocity_m_s=-10.0, nu_m2_s=1e-6, rho_kg_m3=1000.0))
+    _refused(fsi.flap_limits, "youngs_pa", "GPa", **dict(FLAP, youngs_pa=70.0))
+    _refused(fsi.flap_limits, "youngs_pa", **dict(FLAP, youngs_pa=2.1e14))
+    _refused(fsi.flap_limits, "density_kg_m3", **dict(FLAP, density_kg_m3=7.85))
+    _refused(fsi.flap_limits, "poisson", **dict(FLAP, poisson=0.5))
+    _refused(fsi.flap_limits, "nu_m2_s must be > 0", **dict(FLAP, nu_m2_s=0.0))
+
+
+def test_flap_limits_disown_the_borderline():
+    for change, word in ((dict(inlet_velocity_m_s=0.75), "transition"), (dict(time_window_s=0.02), "period"),
+                         (dict(inlet_velocity_m_s=150.0, nu_m2_s=0.6, rho_kg_m3=1.0), "compressible"),
+                         (dict(inlet_velocity_m_s=0.1, nu_m2_s=1.1e-3, rho_kg_m3=1.26), "gas's density")):
+        why = fsi.flap_limits(**dict(FLAP, **change))["why"]
+        assert word in " ".join(why), (change, why)
+    assert fsi.flap_bent_too_far(0.29) is None and fsi.flap_bent_too_far(None) is None
+    assert "small deflection" in fsi.flap_bent_too_far(0.31)
+
+
+def test_closed_forms_disown_and_refuse():
+    strip = dict(length_mm=20.0, width_mm=20.0, thickness_mm=2.0, material="AL6061-T6")
+    assert fsi.plate_deflection(pressure_pa=9.0e5, **strip)["valid_range_ok"] is True          # 270 of 276 MPa
+    past = fsi.plate_deflection(pressure_pa=9.5e5, **strip)
+    assert past["valid_range_ok"] is False and "yield" in past["warnings"][-1]
+    assert fsi.plate_deflection(pressure_pa=1e3, youngs_gpa=72.0, **strip)["valid_range_ok"] is True
+    other = fsi.plate_deflection(pressure_pa=1e3, youngs_gpa=0.0689, **strip)
+    assert other["valid_range_ok"] is False and "AL6061-T6" in " ".join(other["warnings"])
+    _refused(fsi.plate_deflection, "youngs_gpa", pressure_pa=1e3, length_mm=100.0, width_mm=20.0, thickness_mm=2.0, youngs_gpa=7e4)
+    gap = dict(length_mm=10.0, gap_mm=0.1, mu_pa_s=1.8e-5, rho_kg_m3=1.2)
+    assert fsi.channel_pressure_load(velocity_m_s=60.0, **gap)["valid_range_ok"] is True
+    fast = fsi.channel_pressure_load(velocity_m_s=150.0, **gap)
+    assert fast["valid_range_ok"] is False and "compressible" in " ".join(fast["warnings"])
+
+
 # --- runner -------------------------------------------------------------------
 
 def _discover():

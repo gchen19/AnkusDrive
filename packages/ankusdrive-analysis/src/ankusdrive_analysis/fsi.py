@@ -46,7 +46,9 @@ laminar flow) are stated in each return's ``warnings`` / ``escalate_to``.
 """
 from __future__ import annotations
 
-from . import materials
+import math
+
+from . import materials, plausibility
 
 
 def _resolve(explicit, material, accessor, what):
@@ -64,6 +66,61 @@ def _resolve(explicit, material, accessor, what):
         if val:
             return val
     raise ValueError(f"provide {what} or a material that carries it")
+
+
+# --- the coupled flap's limits ---------------------------------------------------
+
+# the fixed geometry of fsi_pressure_plate_submit, m
+FLAP_HEIGHT, FLAP_THICKNESS, CHANNEL_HEIGHT = 1.0, 0.1, 4.0
+
+
+def flap_limits(*, inlet_velocity_m_s: float, nu_m2_s: float, rho_kg_m3: float, youngs_pa: float, poisson: float,
+                density_kg_m3: float, end_time_s: float, time_window_s: float, **_) -> dict:
+    """What the coupled flap solve cannot answer, known before its minutes are spent. Raises
+    ``ValueError`` where the answer would mean nothing; returns {reynolds, period_s, why}, ``why``
+    the reasons not to rely on it."""
+    for name, v in (("nu_m2_s", nu_m2_s), ("rho_kg_m3", rho_kg_m3), ("youngs_pa", youngs_pa), ("density_kg_m3", density_kg_m3),
+                    ("end_time_s", end_time_s), ("time_window_s", time_window_s)):
+        if not v > 0:
+            raise ValueError(f"{name} must be > 0, got {v:g}")
+    if not -1.0 < poisson < 0.5:
+        raise ValueError(f"poisson = {poisson:g} must be under 0.5 (0.49 for rubber) and over -1")
+    if low := plausibility.outside("youngs_mpa", youngs_pa / 1e6, f"youngs_pa = {youngs_pa:.3g} Pa: E"):
+        raise ValueError(f"{low}. youngs_pa is in Pa, 2.1e11 for steel; only fsi_plate_deflection takes GPa")
+    plausibility.require("density_kg_m3", density_kg_m3, "density_kg_m3")
+    mu = nu_m2_s * rho_kg_m3
+    # plane channel flow is laminar to about 1400 and fully turbulent from 3000 (Patel & Head 1969)
+    re = abs(inlet_velocity_m_s) * CHANNEL_HEIGHT / nu_m2_s
+    if re > 3000.0:
+        raise ValueError(
+            f"the flow is turbulent: Reynolds number {re:.3g} in the {CHANNEL_HEIGHT:g} m channel, laminar only to about 1400, and this "
+            "solve is laminar. Get the load from cfd_external_flow_submit(turbulence='kOmegaSST') and the bending from "
+            f"fsi_plate_deflection. nu_m2_s = {nu_m2_s:.3g} is in m2/s: water is 1e-6, a heavy oil 1e-3")
+    plausibility.require("fluid_density_kg_m3", rho_kg_m3, "rho_kg_m3")
+    plausibility.require("viscosity_pa_s", mu, "nu_m2_s x rho_kg_m3")
+    why = []
+    if re > 1400.0:
+        why.append(f"Reynolds number {re:.4g} in the {CHANNEL_HEIGHT:g} m channel is in transition to turbulence, from about "
+                   "1400, and this solve is laminar")
+    if (nu_m2_s, rho_kg_m3) != (1.0, 1.0):           # the benchmark's own dimensionless fluid, the default
+        why += plausibility.fluid(mu, rho_kg_m3, "nu_m2_s x rho_kg_m3")
+    why.append(plausibility.compressible(inlet_velocity_m_s, rho_kg_m3))
+    stiff = youngs_pa / (1.0 - poisson ** 2) * FLAP_THICKNESS ** 3 / 12.0
+    period = 2.0 * math.pi * FLAP_HEIGHT ** 2 / (1.8751 ** 2 * math.sqrt(stiff / (density_kg_m3 * FLAP_THICKNESS)))
+    if time_window_s > period / 10.0:                # the trapezoidal rule stretches a period 3 % at ten steps
+        why.append(f"time_window_s = {time_window_s:g} is too long for the flap's first period, {period:.2g} s: its swing is not "
+                   f"resolved. Take {period / 10.0:.1g} s or less")
+    return {"reynolds": round(re, 3), "period_s": period, "why": [w for w in why if w]}
+
+
+def flap_bent_too_far(tip_peak_m) -> str | None:
+    """Why the coupled answer does not hold once run: its solid is geometrically linear, and at 0.3
+    of the height a linear cantilever tip is 10 % off the elastica."""
+    if tip_peak_m is None or tip_peak_m <= 0.3 * FLAP_HEIGHT:
+        return None
+    return (f"the flap's tip moved {tip_peak_m:.3g} m of its {FLAP_HEIGHT:g} m height: this solve holds for a small deflection, "
+            "to about 0.3 m. Take a stiffer flap or a slower flow, and check that youngs_pa is in Pa and nu_m2_s in m2/s, "
+            "1e-6 for water")
 
 
 # --- the fluid side: a physically-sourced uniform traction --------------------
@@ -102,7 +159,7 @@ def channel_pressure_load(
         warnings.append(
             f"Re={re:.0f} ≥ 1400 — plane channel likely transitional/turbulent; "
             "the laminar Δp=12μUL/h² is no longer exact, escalate to a RANS solve")
-    return {
+    return plausibility.disown({
         "pressure_pa": round(dp, 6),
         "pressure_drop_pa": round(dp, 6),
         "reynolds": round(re, 3),
@@ -113,7 +170,7 @@ def channel_pressure_load(
         "valid_range_ok": laminar,
         "warnings": warnings,
         "escalate_to": "fsi_pressure_plate_submit",
-    }
+    }, [*plausibility.fluid(mu_pa_s, rho_kg_m3), plausibility.compressible(velocity_m_s, rho_kg_m3)])
 
 
 # --- the solid side: the exact small-deflection plate tip ----------------------
@@ -158,6 +215,7 @@ def plate_deflection(
         raise ValueError("support must be 'cantilever' or 'clamped-clamped'")
 
     e_mpa = _resolve(youngs_gpa, material, "youngs_gpa", "youngs_gpa") * 1e3
+    plausibility.require("youngs_mpa", e_mpa, f"youngs_gpa = {e_mpa / 1e3:.3g} GPa: E")
     if i_mm4 is not None:
         if i_mm4 <= 0:
             raise ValueError("i_mm4 must be > 0")
@@ -196,7 +254,19 @@ def plate_deflection(
             f"L/t={slenderness:.1f} < 8 — stocky strip, shear deflection not "
             "captured by Euler–Bernoulli")
 
-    return {
+    def on_card(key):
+        try:
+            return materials.numeric(materials.get(material), key) if material else None
+        except materials.MaterialNotFound:
+            return None
+    yield_mpa, why = on_card("yield_mpa"), []
+    if youngs_gpa is not None:
+        why.append(plausibility.far_from("youngs_gpa", youngs_gpa, on_card("youngs_gpa"), material, "GPa"))
+    if yield_mpa and max_stress > yield_mpa:
+        why.append(f"the bending stress, {max_stress:.3g} MPa, is past {material}'s yield, {yield_mpa:.3g} MPa: the strip "
+                   "stays bent, and further than this elastic formula says. plastic_collapse gives the load it carries")
+
+    return plausibility.disown({
         "support": support,
         "pressure_pa": float(pressure_pa),
         "line_load_n_per_mm": round(q, 8),
@@ -213,7 +283,7 @@ def plate_deflection(
         "valid_range_ok": small_defl and slenderness >= 8.0,
         "warnings": warnings,
         "escalate_to": "fsi_pressure_plate_submit",
-    }
+    }, why)
 
 
 # --- the partitioned interface conservation gate -------------------------------

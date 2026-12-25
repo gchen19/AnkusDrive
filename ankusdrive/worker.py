@@ -19231,20 +19231,24 @@ def _h_optics_raytrace(p):
     n_rays, n1, n2, critical_angle_deg, efficiency, leakage_fraction,
     absorbed_fraction, tir_fraction, energy_balance, oracle_max_dev_deg,
     exit_distribution:[{angle_deg,intensity}], hotspot_locations:[…]}."""
-    info = _require_solver("rayoptics")
-    if not info["ok"]:
-        return info
     from ankusdrive.analysis import optics
 
     model = p.get("model") or {}
     n2 = float(p.get("n_refractive", model.get("n_refractive", model.get("n2", 1.49062))))
+    for k in ("n_refractive", "n2"):                 # the argument, or its default, would win in silence
+        if k in model and float(model[k]) != n2:
+            raise ValueError(f"model has {k} = {model[k]} but n_refractive is {n2:g}: give the index as n_refractive only")
     n1 = float(model.get("n1", 1.0))
     n_rays = int(p.get("n_rays", 64))
     absorption = float(model.get("absorption", p.get("absorption", 0.0)))
     target = model.get("target_half_angle_deg", p.get("target_half_angle_deg"))
     source = p.get("source_config") or {"kind": "collimated", "angle_deg": 0.0}
 
+    optics.check_slab(n1, n2, absorption, "n_refractive")
     angles, weights = optics.sample_source(source, n_rays)
+    info = _require_solver("rayoptics")
+    if not info["ok"]:
+        return info
     if n1 != 1.0:
         raise ValueError(
             "optics_raytrace's rayoptics flat-interface trace expects an air-incident "
@@ -19378,6 +19382,8 @@ def _refractive_index(p):
     if p.get("n_refractive") is not None:
         if p.get("glass"):
             raise ValueError("give either n_refractive or a glass, not both")
+        from ankusdrive.analysis import plausibility
+        plausibility.require("refractive_index", p["n_refractive"], "n_refractive")
         return float(p["n_refractive"])
     if not p.get("glass"):
         raise ValueError("give n_refractive, or a glass name such as 'N-BK7'")
@@ -19401,6 +19407,7 @@ def _h_optics_solid_trace(p):
                          "([{origin:[x,y,z], dir:[l,m,n]}])")
     if any(set(r) != {"origin", "dir"} for r in rays):
         raise ValueError("every ray is {origin:[x,y,z], dir:[l,m,n]}, nothing else")
+    n = _refractive_index(p)
     handle = p.get("model") or p.get("handle")
     if handle and p.get("stl_path"):
         raise ValueError("give either a `model` or an `stl_path`, not both")
@@ -19417,7 +19424,6 @@ def _h_optics_solid_trace(p):
         box = mesh.BoundBox
     else:
         raise ValueError("optics_solid_trace needs a `model` handle or an `stl_path`")
-    n = _refractive_index(p)
     t0 = time.time()
     traced = optics.trace_solid(hit, rays, n, size)
     count = {k: sum(r["status"] == k for r in traced) for k in ("exited", "missed", "trapped")}
@@ -19620,6 +19626,20 @@ def _h_fsi_pressure_plate_submit(p):
     for {ok, time_windows, tip_disp_m, tip_history, coupling_converged} — the tip
     displacement is the field the fsi.plate_deflection oracle gates."""
     from ankusdrive import solvers
+    from ankusdrive.analysis import fsi, plausibility
+
+    params = {
+        "inlet_velocity_m_s": float(p.get("inlet_velocity_m_s", 10.0)),
+        "nu_m2_s": float(p.get("nu_m2_s", 1.0)),
+        "rho_kg_m3": float(p.get("rho_kg_m3", 1.0)),
+        "youngs_pa": float(p.get("youngs_pa", 4.0e6)),
+        "poisson": float(p.get("poisson", 0.3)),
+        "density_kg_m3": float(p.get("density_kg_m3", 3000.0)),
+        "end_time_s": float(p.get("end_time_s", 5.0)),
+        "time_window_s": float(p.get("time_window_s", 0.01)),
+        "max_iterations": int(p.get("max_iterations", 50)),
+    }
+    limits = fsi.flap_limits(**params)
     gate = solvers.require_solver("precice")
     if not gate.get("ok"):
         gate["stack"] = solvers.fsi_stack_status()
@@ -19637,17 +19657,6 @@ def _h_fsi_pressure_plate_submit(p):
     from ankusdrive import jobs
     from ankusdrive.analysis import fsi_case
 
-    params = {
-        "inlet_velocity_m_s": float(p.get("inlet_velocity_m_s", 10.0)),
-        "nu_m2_s": float(p.get("nu_m2_s", 1.0)),
-        "rho_kg_m3": float(p.get("rho_kg_m3", 1.0)),
-        "youngs_pa": float(p.get("youngs_pa", 4.0e6)),
-        "poisson": float(p.get("poisson", 0.3)),
-        "density_kg_m3": float(p.get("density_kg_m3", 3000.0)),
-        "end_time_s": float(p.get("end_time_s", 5.0)),
-        "time_window_s": float(p.get("time_window_s", 0.01)),
-        "max_iterations": int(p.get("max_iterations", 50)),
-    }
     timeout = int(p.get("timeout", 900))
     key = _solve_key(p, "fsi_pressure_plate", params)
 
@@ -19659,7 +19668,8 @@ def _h_fsi_pressure_plate_submit(p):
         out["params"] = built["params"]
         out["backend"] = ("preCICE OpenFOAM↔CalculiX "
                           "(subprocess-isolated, LGPL coupling)")
-        return out
+        out["reynolds"] = limits["reynolds"]
+        return plausibility.disown(out, [*limits["why"], fsi.flap_bent_too_far(out.get("tip_peak_m"))])
 
     return jobs.submit("fsi_pressure_plate", _work, key=key,
                        meta={"backend": "precice-openfoam-calculix"})
@@ -19976,7 +19986,7 @@ def _h_acoustic_radiation_submit(p):
     of a CAD `model`, at `freq_hz` with normal velocity `u_amp`; 'scattering' a rigid sphere
     in a plane wave over `ka_list` and `theta_deg`. See analysis/acoustics_bem.py."""
     from ankusdrive import jobs
-    from ankusdrive.analysis import acoustics_bem as _bem
+    from ankusdrive.analysis import acoustics_bem as _bem, plausibility
     import numpy as np
     kind = p.get("problem", "radiation")
     if p.get("model") and kind != "mesh_solve":
@@ -19987,6 +19997,7 @@ def _h_acoustic_radiation_submit(p):
         raise ValueError(f"problem={kind!r} does not use {', '.join(unused)}: leave them out or change `problem`")
     if kind == "scattering":
         a = float(p.get("a_m") or 1.0)
+        why = []
         ka_list = [float(x) for x in p.get("ka_list") or [1.0, 2.0, 3.0, 4.0]]
         theta = [float(t) for t in p.get("theta_deg") or [180.0]]
         per_wl = float(p.get("h_per_wl", 10.0))
@@ -20035,6 +20046,7 @@ def _h_acoustic_radiation_submit(p):
         # flat elements cut the corners of a thin rod: keep the volume it moves
         u_amp *= area / (0.5 * float(np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1).sum()))
         meta = {"n_faces": len(tri)}
+        why = _bem.doubts(rho, c, float(p.get("u_amp", 1.0)))
 
         def _solve():
             out = _bem.radiation(tri, freq, u_amp, [centre[0], centre[1], centre[2] + r_m], rho, c)
@@ -20048,8 +20060,8 @@ def _h_acoustic_radiation_submit(p):
     def _work():
         t0 = time.time()
         out = _solve()
-        return {"ok": True, "problem": kind, "backend": "boundary elements (numpy)", **out,
-                "wall_s": round(time.time() - t0, 2)}
+        return plausibility.disown({"ok": True, "problem": kind, "backend": "boundary elements (numpy)", **out,
+                                    "wall_s": round(time.time() - t0, 2)}, why)
 
     return jobs.submit("acoustic_bem", _work, key=_solve_key(p, "acoustic_bem", {}), meta={"problem": kind, **meta})
 
@@ -21325,28 +21337,14 @@ def _resolve_warpage_props(p):
     defaults. ``used_defaults`` lists which props fell back (the caller warns)."""
     from ankusdrive.analysis import materials as _materials
     card = _materials.get(p["material"]) if p.get("material") else {}
-
-    def _num(key):
-        v = card.get(key)
-        try:
-            return float(v) if v is not None else None
-        except (TypeError, ValueError):
-            return None
-
-    E = p.get("youngs_mpa")
-    if E is None:
-        gpa = _num("youngs_gpa")
-        E = gpa * 1000.0 if gpa else None
-    nu = p.get("poisson") if p.get("poisson") is not None else _num("poisson")
-    cte = p.get("cte_per_k") if p.get("cte_per_k") is not None else _num("cte_per_k")
-    used = []
-    if E is None:
-        E = _WARPAGE_PROP_DEFAULTS["youngs_mpa"]; used.append("youngs_mpa")
-    if nu is None:
-        nu = _WARPAGE_PROP_DEFAULTS["poisson"]; used.append("poisson")
-    if cte is None:
-        cte = _WARPAGE_PROP_DEFAULTS["cte_per_k"]; used.append("cte_per_k")
-    return float(E), float(nu), float(cte), used
+    got, used = [], []
+    for key, default in _WARPAGE_PROP_DEFAULTS.items():
+        v = p[key] if p.get(key) is not None else _materials.numeric(card, key)
+        if v is None:
+            v = default
+            used.append(key)
+        got.append(float(v))
+    return *got, used
 
 
 def _warp_dT_from_cooling(p):
@@ -21447,7 +21445,7 @@ def _molding_warpage_submit(p, info):
     from femmesh.gmshtools import GmshTools
 
     from ankusdrive import jobs
-    from ankusdrive.analysis import warpage as _warp
+    from ankusdrive.analysis import plausibility, warpage as _warp
 
     ccx_bin = info["path"]
     doc = _active_doc()
@@ -21470,6 +21468,7 @@ def _molding_warpage_submit(p, info):
             "molding_fill_submit(stages='fill_pack') cooling solve")
     dT = float(dT)
     E, nu, cte, used_defaults = _resolve_warpage_props(p)
+    why = _warp.check_inputs(youngs_mpa=E, poisson=nu, cte_per_k=cte, dT_through_k=dT, material=p.get("material"))
     ref_temp_c = p.get("ref_temp_c")
     char_length = float(p.get("char_length_mm", 0.0))
     axis = p.get("thickness_axis")
@@ -21557,7 +21556,10 @@ def _molding_warpage_submit(p, info):
                 " (no corpus/explicit value) — treat the absolute warp as "
                 "order-of-magnitude; pass youngs_mpa/poisson/cte_per_k to calibrate")
         out["gate"] = gate
-        return out
+        doubts = [w for w in (*why, _warp.bowed_too_far(gate["max_warp_mm"], span_mm)) if w]
+        if doubts:
+            gate["pass"] = None                      # no verdict on the part
+        return plausibility.disown(out, doubts)
 
     return jobs.submit("molding_warpage", _work, key=key,
                        meta={"dT_through_k": dT, "span_mm": span_mm, "tets": tets})
@@ -22319,19 +22321,21 @@ def _acoustic_body_modes_submit(p):
     if missing:
         return missing
     from ankusdrive import jobs
-    from ankusdrive.analysis import acoustics as _ac
+    from ankusdrive.analysis import acoustics as _ac, plausibility
     _, shape = _shape_of(p["body"])
     if not shape.Solids:
         raise ValueError(f"{p['body']} has no solid: model the air itself (the inside of the box), not its walls")
     c, n_modes = float(p.get("c_m_s", 343.0)), int(p.get("n_modes", 6))
     if not 1 <= n_modes <= 50 or c <= 0:
         raise ValueError("n_modes must be 1..50 and c_m_s > 0")
+    why = _ac.medium(c)
     open_faces = sorted({int(str(f).replace("Face", "")) for f in p.get("open_faces") or []})
     if any(not 1 <= f <= len(shape.Faces) for f in open_faces):
         raise ValueError(f"open_faces out of range 1..{len(shape.Faces)}")
     # five quadratic elements to the shortest wavelength asked for, read off the mode count
     bb = shape.BoundBox
     longest = max(bb.XLength, bb.YLength, bb.ZLength)
+    why.append(_ac.room_too_large(longest / 1e3, c, "the model is in millimetres"))
     k = max((6 * math.pi ** 2 * (n_modes + 1) / shape.Volume) ** (1 / 3), math.pi * (n_modes + 1) / longest / 3)
     edge = min(2 * math.pi / k / 5, longest / 6)
     # a mesh much coarser than the radius of a pipe folds over; small fillets do not matter
@@ -22385,10 +22389,10 @@ def _acoustic_body_modes_submit(p):
 
     def _work():
         t0 = time.time()
-        return {"ok": True, "kind": "body", "f_hz": [round(f, 4) for f in
-                                                     _ac.body_modes(nodes, tets, c, n_modes, at_open)],
-                "c_m_s": c, "nodes": len(nodes), "tets": len(tets), "element_mm": round(edge, 3),
-                "wall_s": round(time.time() - t0, 2)}
+        return plausibility.disown({
+            "ok": True, "kind": "body", "f_hz": [round(f, 4) for f in _ac.body_modes(nodes, tets, c, n_modes, at_open)],
+            "c_m_s": c, "nodes": len(nodes), "tets": len(tets), "element_mm": round(edge, 3),
+            "wall_s": round(time.time() - t0, 2)}, why)
 
     return jobs.submit("acoustic_fem", _work, key=_solve_key(p, "acoustic_fem", {}), meta={"kind": "body"})
 
@@ -22418,7 +22422,7 @@ def _h_acoustic_fem_submit(p):
         return info
 
     from ankusdrive import jobs
-    from ankusdrive.analysis import acoustics as _ac
+    from ankusdrive.analysis import acoustics as _ac, plausibility
     elmer_bin = info["path"]
 
     case_dir = p.get("case_dir")
@@ -22479,7 +22483,10 @@ def _h_acoustic_fem_submit(p):
                 if abs(out["p_end_ratio"] - 1.0) > 0.02:
                     out["ok"] = False
                     out["reason"] = "the solved end pressure is over 2 % from the exact one"
-            return out
+            c, length = params.get("c_m_s", 343.0), params.get("length_m", 1.0)
+            # a pipeline driven at an audible high mode is an ordinary duct
+            slow = built["frequency_hz"] < 1.0 and _ac.room_too_large(length, c, "length_m is in metres")
+            return plausibility.disown(out, [*_ac.medium(c), slow])
 
         return jobs.submit("acoustic_fem", _work, key=key,
                            meta={"kind": "duct"})
@@ -22520,7 +22527,9 @@ def _h_acoustic_fem_submit(p):
                     out["ok"] = False
                     out["reason"] = ("no resonance sign-flip captured in the sweep "
                                      "window: raise nx and ny")
-            return out
+            c = params.get("c_m_s", 343.0)
+            return plausibility.disown(out, [*_ac.medium(c), _ac.room_too_large(
+                max(params.get("lx_m", 0.5), params.get("ly_m", 0.4)), c, "lx_m and ly_m are in metres")])
 
         return jobs.submit("acoustic_fem", _work_cavity, key=key,
                            meta={"kind": "cavity"})
@@ -25060,11 +25069,13 @@ def _molding_lubrication_submit(p):
     """The fill from the front equation of a thin plaque: milliseconds, against the better part
     of an hour for the two-phase solve, and the same physics while the walls do not freeze it."""
     from ankusdrive import jobs
-    from ankusdrive.analysis import molding_fill as _mf
+    from ankusdrive.analysis import molding_fill as _mf, plausibility
     length, wall = float(p.get("length_mm", 20.0)) / 1e3, float(p.get("wall_thickness_mm", 1.0)) / 1e3
     melt_c, mold_c = float(p.get("melt_temp_c", 220.0)), float(p.get("mold_temp_c", 60.0))
     peak = float(p.get("peak_pressure_mpa", 2.0)) * 1e6
     resin, stop_c = p.get("resin", "PS"), 100.0               # no-flow temperature of the solve below
+    why = _mf.fill_limits(length_mm=length * 1e3, wall_mm=wall * 1e3, peak_pressure_mpa=peak / 1e6, melt_temp_c=melt_c,
+                          mold_temp_c=mold_c, resin=resin)
     # the front must arrive before the wall's middle has cooled to the no-flow temperature
     freeze = None
     if mold_c < stop_c < melt_c:
@@ -25082,6 +25093,9 @@ def _molding_lubrication_submit(p):
            "peak_pressure_mpa": peak / 1e6, "flow_length_ratio": round(length / wall, 2),
            "freeze_time_s": freeze and round(freeze, 4), "fill": fill, "gate": gate,
            "next": "application='openInjMoldSim' adds wall cooling and compression, 20 min or more"}
+    if why:
+        gate["pass"] = None                                  # no verdict on the part
+    plausibility.disown(out, why)
     return jobs.submit("molding_fill", lambda: out, key=_solve_key(p, "molding_fill", {"quick": True}),
                        meta={"backend": "lubrication"})
 
@@ -25111,6 +25125,9 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
     fill_pass = float(p.get("fill_fraction_pass", 0.97))
     fill_end = float(p.get("fill_end", 0.98))
     from ankusdrive.analysis import molding_fill as _mf1
+    if why := _mf1.fill_limits(length_mm=length_m * 1e3, wall_mm=height_m * 1e3, peak_pressure_mpa=peak_pa / 1e6,
+                               melt_temp_c=melt_k - 273.15, mold_temp_c=mold_k - 273.15, resin=resin):
+        raise ValueError("; ".join(why))                     # not worth the hour
     expected = _mf1.lubrication_fill(resin=resin, length_m=length_m, height_m=height_m, melt_temp_k=melt_k,
                                      peak_pressure_pa=peak_pa)["fill_time_s"]
     end_time_s = float(p.get("end_time_s", max(0.6, 2.5 * expected)))   # 0.6 s cut a slow fill short
@@ -25268,6 +25285,20 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
                              "stages": stages})
 
 
+def _refuse_melt(p):
+    """Refuse a velocity-driven fill, minutes of solve, by a melt or a plaque that cannot be."""
+    from ankusdrive.analysis import molding_fill as _mf, plausibility
+    rho = float(p.get("melt_rho_kg_m3", 900.0))
+    nu = p.get("carreau", {}).get("nu0") if p.get("carreau") else p.get("melt_nu_m2_s")
+    name = "carreau nu0" if p.get("carreau") else "melt_nu_m2_s"
+    why = _mf.fill_limits(length_mm=float(p.get("length_mm", 100.0)), wall_mm=float(p.get("wall_thickness_mm", 2.0)))
+    why += plausibility.fluid(float(1.0e-3 if nu is None else nu) * rho, rho, f"{name} x melt_rho_kg_m3", "melt_rho_kg_m3")
+    if p.get("inject_velocity_m_s") is not None:             # the solver's air cannot be squeezed ahead of the front
+        why.append(plausibility.compressible(float(p["inject_velocity_m_s"]), 1.2))
+    if any(why):
+        raise ValueError("; ".join(w for w in why if w))
+
+
 @handler("molding_fill_submit")
 def _h_molding_fill_submit(p):
     """Injection-molding FILL solve via VOF (interFoam) — the higher-fidelity twin
@@ -25317,6 +25348,8 @@ def _h_molding_fill_submit(p):
         if unused:
             raise ValueError(f"{', '.join(unused)} are not used by the velocity-driven interFoam fill: leave them "
                              "out, or drop the velocity and melt_nu inputs to run the resin")
+        if not p.get("case_dir"):
+            _refuse_melt(p)
     if app is None and not p.get("case_dir") and stages == "fill" and p.get("wall_h_w_m2k") is None:
         mesh = [k for k in ("nx", "ny", "fill_end") if p.get(k) is not None]
         if mesh:

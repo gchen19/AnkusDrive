@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import math
 
-from . import materials
+from . import materials, plausibility
 
 # SINGLE SOURCE OF TRUTH (issue #106): the per-resin melt/mold/eject
 # temperatures are NOT stored here — they live, cited, on the polymer cards in
@@ -71,6 +71,25 @@ def _build_polymers() -> dict:
 
 # Derived from the cards at import (the cards win — no duplicated temperatures).
 _POLYMERS = _build_polymers()
+
+
+def melt_too_hot(t_melt_c, material=None, name: str = "t_melt_c") -> str | None:
+    """Why no resin is molded this hot: 100 K over the named one's melt temperature, or past 450 C,
+    where every thermoplastic has decomposed (PEEK runs at 380 to 400 C)."""
+    card = _card_for(material)
+    usual = materials.numeric(card, "melt_temp_c") if card else None
+    limit = min(450.0, usual + 100.0) if usual else 450.0
+    if t_melt_c <= limit:
+        return None
+    return (f"{name} = {t_melt_c:g} C: {material or 'every thermoplastic'} decomposes below that"
+            + (f", it is molded at {usual:g} C" if usual else "") + ". Check that it is in C, not kelvin")
+
+
+def flow_too_short(flow_length_mm: float, wall_mm: float, name: str = "flow_length_mm") -> str | None:
+    if flow_length_mm >= wall_mm:
+        return None
+    return (f"{name} = {flow_length_mm:g} mm is shorter than the wall is thick, {wall_mm:g} mm: that is no flow path. "
+            "Check the unit")
 
 
 def molding_screen(
@@ -130,6 +149,10 @@ def molding_screen(
         8.0 * (t_melt - t_mold) / (math.pi ** 2 * (t_eject - t_mold)))
     t_cool = max(t_cool, 0.0)  # an eject temp very near melt can drive ln below 0
 
+    why = [plausibility.outside("molded_wall_mm", s, "wall_thickness_mm"),
+           plausibility.outside("melt_diffusivity_mm2_s", alpha, "alpha_mm2_s"),
+           plausibility.far_from("alpha_mm2_s", alpha_mm2_s, defaults[3], material, "mm2/s"),
+           melt_too_hot(t_melt, _SCREEN_CHART[material][0] if material else None)]
     warnings: list[str] = []
     fidelity, band = "exact", None
     flow_ratio = fill_ok = None
@@ -139,6 +162,7 @@ def molding_screen(
         if lt_limit is None:
             raise ValueError(
                 "fill check needs a material or an explicit flow_ratio_limit")
+        why.append(flow_too_short(flow_length_mm, s))
         flow_ratio = flow_length_mm / s
         fill_ok = flow_ratio <= lt_limit
         fidelity, band = "correlation", 30.0
@@ -152,7 +176,7 @@ def molding_screen(
             f"wall {s:g} mm is thick for injection molding — cooling t ∝ s² "
             f"({t_cool:.1f} s) dominates the cycle; consider coring it out")
 
-    return {
+    return plausibility.disown({
         "material": material,
         "wall_thickness_mm": s,
         "t_melt_c": t_melt,
@@ -173,7 +197,7 @@ def molding_screen(
         # the real flow front; cooling-only stays exact with nothing to escalate to.
         "escalate_to": ("molding_fill_submit" if flow_length_mm is not None
                         else None),
-    }
+    }, why)
 
 
 # ============================================================================
@@ -343,7 +367,7 @@ def thickness_screen(
     fail, and no sink flag. Returns {material, nominal_mm, min_mm, mean_mm,
     max_mm, uniformity_ratio, recommended_wall_mm, wall_band_source, in_range,
     sink_risk_samples, cooling_time_s, pass, score, fidelity, band_pct,
-    warnings, escalate_to}. Raises ValueError when neither samples nor nominal
+    valid_range_ok, warnings, escalate_to}. Raises ValueError when neither samples nor nominal
     are given, or a sample/nominal is non-positive."""
     samples: list[float] = []
     if wall_samples is not None:
@@ -413,7 +437,7 @@ def thickness_screen(
     score = max(0.0, score)
 
     passed = in_range and uniformity_ratio <= fail_ratio and not sink_risk_samples
-    return {
+    return plausibility.disown({
         "material": material,
         "nominal_mm": round(nominal, 4),
         "min_mm": round(t_min, 4),
@@ -431,7 +455,7 @@ def thickness_screen(
         "band_pct": 30.0,
         "warnings": warnings,
         "escalate_to": ("molding_fill_submit" if not passed else None),
-    }
+    }, [plausibility.outside("molded_wall_mm", nominal, "the wall")])
 
 
 def _resin_key_to_polymer(material) -> str | None:
@@ -514,7 +538,7 @@ def shrinkage_estimate(
     Returns {material, alpha_per_k, t_solidify_c, t_ambient_c, delta_t_c,
     linear_shrinkage_pct, volumetric_shrinkage_pct, cavity_scale_factor,
     cavity_scale_basis, predicted_final_mm, published_shrinkage_pct, model_underpredicts,
-    warpage_risk, fidelity, band_pct, warnings, escalate_to}. Raises ValueError
+    warpage_risk, fidelity, band_pct, valid_range_ok, warnings, escalate_to}. Raises ValueError
     when alpha cannot be resolved or ΔT ≤ 0."""
     card = _card_for(material)
 
@@ -529,6 +553,7 @@ def shrinkage_estimate(
             "shrinkage_estimate could not resolve a CTE; pass alpha_per_k or a "
             "material with a known cte")
     alpha = float(alpha)
+    plausibility.require("cte_per_k", alpha, "alpha_per_k")
 
     t_solidify = _solidification_temp(material, card, t_solidify_c)
     if t_solidify is None:
@@ -577,7 +602,13 @@ def shrinkage_estimate(
         warnings.append(
             "non-uniform wall section → differential shrink → warp risk")
 
-    return {
+    on_card = (materials.numeric(card, "cte_per_k") if card else None) or _GENERIC_CTE_PER_K.get(_resin_key(material))
+    melt = (materials.numeric(card, "melt_temp_c") if card else None) or 450.0      # none survives past 450 C
+    why = [plausibility.far_from("alpha_per_k", alpha_per_k, on_card, material, "1/K")]
+    if t_solidify > melt:
+        why.append(f"t_solidify_c = {t_solidify:g} C is hotter than {material or 'any resin'}'s melt, {melt:g} C. Check that it "
+                   "is in C, not kelvin")
+    return plausibility.disown({
         "material": material,
         "alpha_per_k": alpha,
         "t_solidify_c": round(t_solidify, 3),
@@ -595,7 +626,7 @@ def shrinkage_estimate(
         "band_pct": 50.0,
         "warnings": warnings,
         "escalate_to": ("molding_fill_submit" if model_underpredicts else None),
-    }
+    }, why)
 
 
 def moldability_screen(
@@ -623,7 +654,7 @@ def moldability_screen(
     at the higher-fidelity fill/warp solve.
 
     Returns {thickness:{…}, shrinkage:{…}, material, pass, score, fidelity,
-    band_pct, warnings, escalate_to}."""
+    band_pct, valid_range_ok, warnings, escalate_to}."""
     th = thickness_screen(
         wall_samples=wall_samples, nominal_mm=nominal_mm, material=material,
         sink_factor=sink_factor, warn_ratio=warn_ratio, fail_ratio=fail_ratio)
@@ -639,7 +670,8 @@ def moldability_screen(
         sh_score -= 0.4
     score = 0.5 * (th["score"] + sh_score)
 
-    passed = th["pass"] and not sh["warpage_risk"]
+    valid = th["valid_range_ok"] and sh["valid_range_ok"]
+    passed = valid and th["pass"] and not sh["warpage_risk"]
     return {
         "material": material,
         "thickness": th,
@@ -648,6 +680,7 @@ def moldability_screen(
         "score": round(score, 4),
         "fidelity": "correlation",
         "band_pct": 50.0,
+        "valid_range_ok": valid,
         "warnings": warnings,
         "escalate_to": "molding_fill_submit",
     }

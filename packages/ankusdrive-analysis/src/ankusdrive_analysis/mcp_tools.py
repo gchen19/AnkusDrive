@@ -1177,7 +1177,7 @@ def moldability_screen(
     escalate_to='molding_fill_submit'.
 
     Returns {thickness:{…}, shrinkage:{…}, material, pass, score, fidelity,
-    band_pct, warnings, escalate_to}."""
+    band_pct, valid_range_ok, warnings, escalate_to}."""
     params: dict[str, Any] = {"t_ambient_c": t_ambient_c, "sink_factor": sink_factor,
                               "warn_ratio": warn_ratio, "fail_ratio": fail_ratio}
     for k, v in (("wall_samples", wall_samples), ("nominal_mm", nominal_mm),

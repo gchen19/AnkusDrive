@@ -51,9 +51,42 @@ from __future__ import annotations
 
 import os
 
+from . import materials, plausibility
+
 # Mid-span sagitta of a free strip bent to uniform curvature κ over a chord L is
 # κ·L²/8 — the analytic oracle the ccx warp solve is gated against.
 _SAGITTA_COEFF = 8.0
+
+
+# --- what no moulding can be -------------------------------------------------
+
+def check_inputs(*, youngs_mpa: float, poisson: float, cte_per_k: float, dT_through_k: float,
+                 material: str | None = None) -> list:
+    """Raises ``ValueError`` on a property no solid has; returns why the warp is not to be relied
+    on: a property far from the named ``material``'s, or a ``dT_through_k`` no mould can give."""
+    plausibility.require("youngs_mpa", youngs_mpa, "youngs_mpa")
+    plausibility.require("cte_per_k", cte_per_k, "cte_per_k")
+    if not 0.0 <= poisson < 0.5:
+        raise ValueError(f"poisson = {poisson:g} must be from 0 to below 0.5")
+    card = materials.get(material) if material else {}
+    why = [plausibility.far_from(name, v, materials.numeric(card, name) if card else None, material, unit)
+           for name, v, unit in (("youngs_mpa", youngs_mpa, "MPa"), ("cte_per_k", cte_per_k, "1/K"))]
+    # the bow freezes in once both skins are solid, the colder no colder than the coolant, some 20 C;
+    # the hottest-freezing thermoplastic, PEEK, is solid by 270 C
+    solid = (materials.numeric(card, "eject_temp_c") if card else None) or 270.0
+    if abs(dT_through_k) > solid - 20.0:
+        why.append(f"dT_through_k = {dT_through_k:g} K is more than can freeze in: {material or 'a resin'} is solid only below "
+                   f"{solid:g} C and the coolant is some 20 C. A mould gives 1 to 40 K")
+    return [w for w in why if w]
+
+
+def bowed_too_far(warp_mm, span_mm: float) -> str | None:
+    """Why a linear bow is no shape: at a quarter of the span the ends have turned 60 degrees and
+    the arc is 8 % flatter than its parabola."""
+    if warp_mm is None or warp_mm <= 0.25 * span_mm:
+        return None
+    return (f"the part bows {warp_mm:.3g} mm over a {span_mm:.4g} mm span: this solve is linear and holds for small rotations, to about a "
+            "quarter of the span. Check dT_through_k (1 to 40 K is usual) and cte_per_k (8e-5 is usual)")
 
 
 # --- the analytic twin -------------------------------------------------------

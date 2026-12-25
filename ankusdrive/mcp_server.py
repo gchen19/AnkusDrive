@@ -4078,7 +4078,7 @@ def acoustic_radiation_submit(
 
     Returns a job_id; job_result has {ok, ka, radiated_power_w, farfield_pressure_abs (at r_m),
     farfield_pressure_x_r, surface_pressure_abs_mean, n_elements,
-    elements_per_wavelength, wall_s} or, for scattering, {results:[{ka,
+    elements_per_wavelength, valid_range_ok, warnings, wall_s} or, for scattering, {results:[{ka,
     form_function_abs:{angle: value}, backscatter_abs, n_elements}]}."""
     params = {"problem": problem, "freq_hz": freq_hz, "u_amp": u_amp, "rho": rho, "c": c,
               "h_per_wl": h_per_wl, "scale_to_m": scale_to_m}
@@ -4160,14 +4160,15 @@ def fsi_pressure_plate_submit(
     The geometry is fixed: a flap 1 m high, 0.1 m thick and 1 m deep, clamped to the floor
     of a channel 6 m long and 4 m high (preCICE's perpendicular flap); no `model` is read.
     `inlet_velocity_m_s`, `nu_m2_s`, `rho_kg_m3`: fluid, laminar. `youngs_pa`, `poisson`,
-    `density_kg_m3`: solid. `end_time_s`, `time_window_s`, `max_iterations`: coupling. The
+    `density_kg_m3`: solid. Refused past Re 3000 (velocity x 4 m / nu): turbulent.
+    `end_time_s`, `time_window_s`, `max_iterations`: coupling. The
     flow starts at once, so the flap swings about its steady position.
 
     Returns a job_id; job_result has {ok, time_windows, tip_disp_m (at the end), tip_peak_m,
     tip_history: [[t, dx, dy]], coupling_converged, unconverged_windows, force_balance:
     {fluid_force_n, solid_load_n, interface_error_pct, load_impulse_ns, clamp_impulse_ns,
     flap_moved_mm, flap_expected_mm, momentum_error_pct, momentum_settled (false: the run is too
-    short to judge it), balanced}, case_dir}."""
+    short to judge it), balanced}, reynolds, valid_range_ok, warnings, case_dir}."""
     return _call("fsi_pressure_plate_submit",
                  inlet_velocity_m_s=inlet_velocity_m_s, nu_m2_s=nu_m2_s,
                  rho_kg_m3=rho_kg_m3, youngs_pa=youngs_pa, poisson=poisson,
@@ -4540,7 +4541,8 @@ def acoustic_fem_submit(
     kind='body': the first `n_modes` eigenfrequencies of a CAD air volume (`body`: a solid
     of the AIR inside the enclosure, duct or room, not its walls). Walls are rigid;
     `open_faces` (1-based) are held at p=0, an opening without end correction. Needs no
-    solver install. Returns {f_hz:[...], nodes, tets, element_mm}.
+    solver install. Returns {f_hz:[...], nodes, tets, element_mm}. Every kind has
+    valid_range_ok and warnings: false for a room of kilometres or a sound speed no fluid has.
 
     The other kinds check Elmer (needs ElmerSolver) against closed forms. 'duct': a
     closed duct driven p=1 at x=0 at f = kl·c/(2π·length_m): {p_end_re, p_end_exact
@@ -5353,7 +5355,8 @@ def molding_fill_submit(
     `machine_max_pressure_pa` (180 MPa) and `fill_fraction_pass` (0.97) set the gate.
     Returns a job_id; job_result has {ok, backend, fill:{filled_fraction, front_x_frac, max_pressure_pa,
     ...}, gate:{pass, score, fidelity, short_shot, fill_time_s (null on a short shot),
-    expected_fill_time_s, max_pressure_pa, pressure_ok, warnings}, flow_length_ratio}."""
+    expected_fill_time_s, max_pressure_pa, pressure_ok, warnings}, flow_length_ratio, valid_range_ok
+    (false: pass is null, see warnings), warnings}."""
     params: dict = {}
     for k, v in (("length_mm", length_mm), ("wall_thickness_mm", wall_thickness_mm),
                  ("depth_mm", depth_mm), ("nx", nx), ("ny", ny),
@@ -5423,7 +5426,7 @@ def molding_warpage_submit(
     solution), score, band_pct, max_warp_mm (out of plane from the three pinned corners;
     with walls facing several ways, what is left after the best rigid fit),
     flatness_tol_mm, warp_per_span, max_disp_mm, warp_faithful, analytic_bow_mm (flat
-    plates), warnings}}."""
+    plates), warnings}, valid_range_ok (false: pass is null, see warnings), warnings}."""
     params: dict = {"body": body}
     for k, v in (("dT_through_k", dT_through_k),
                  ("material", material), ("youngs_mpa", youngs_mpa),
@@ -5570,8 +5573,9 @@ def optics_lens_design(
     `fno`. `wavelengths_um` (first is primary, [0.5876]), `field_angles_deg` ([0]).
     `image_solve` puts the image at the paraxial focus.
 
-    Returns {ok, efl_mm, bfl_mm, fno, n_surfaces, rms_spot_um: [per field, all
-    wavelengths together], oracle_efl_mm and oracle_dev_pct (lensmaker, single lens)}."""
+    Returns {ok, efl_mm, bfl_mm, fno, n_surfaces, rms_spot_um: [per field, all wavelengths
+    together; an index has no dispersion, so name the glass], oracle_efl_mm and
+    oracle_dev_pct (lensmaker, single lens), valid_range_ok, warnings}."""
     params: dict = {"surfaces": surfaces, "image_solve": image_solve,
                     "want_spot": want_spot}
     for k, v in (("epd", epd), ("fno", fno), ("wavelengths_um", wavelengths_um),
@@ -5601,7 +5605,8 @@ def optics_lens_optimize(
 
     Returns {ok, converged, n_fev, before:{efl_mm, rss}, after:{efl_mm, rss}, targets:
     [{operand, target, value}], surfaces: [optimized]}; ok is false, with a reason, when a
-    target is missed by over 1 % (spot target 0: as small as it gets)."""
+    target is missed by over 1 % (spot target 0: as small as it gets). Also valid_range_ok,
+    warnings."""
     params: dict = {"surfaces": surfaces, "variables": variables, "targets": targets,
                     "maxiter": maxiter}
     for k, v in (("epd", epd), ("wavelengths_um", wavelengths_um),

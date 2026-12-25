@@ -25,6 +25,8 @@ from __future__ import annotations
 import functools
 import math
 
+from . import plausibility
+
 
 def dist_version(dist: str, module=None) -> str:
     """Installed version of distribution ``dist``, read from its metadata. A module's
@@ -105,6 +107,7 @@ def _build(system: dict):
             raise ValueError(f"surface {i}: radius 0; leave radius out for a flat surface")
         material = s.get("material", "air")
         if isinstance(material, (int, float)):
+            plausibility.require("refractive_index", material, f"surface {i}: the index given as material")
             material = IdealMaterial(n=float(material))
         elif str(material).lower() not in ("air", "mirror"):
             _check_glass(material, wls)
@@ -146,6 +149,19 @@ def _spot(lens, field, fields, wls):
         raise ValueError(f"{100 * lost / len(pts):.0f} % of the rays at field {field} deg miss a surface or are "
                          "totally reflected: the aperture is too large for these radii")
     return pts - pts.mean(axis=0)
+
+
+def _doubts(system: dict, wls, fno: float, spot: bool) -> list:
+    """Why this lens's figures do not hold: colours an index says nothing of, or an impossible cone."""
+    why = []
+    if spot and len({float(w) for w in wls}) > 1 and any(
+            isinstance(s.get("material"), (int, float)) and s["material"] != 1 for s in system["surfaces"]):
+        why.append("a material given as an index has no dispersion, so the spot over several wavelengths leaves out the "
+                   "colour error: name the glass, such as 'N-BK7'")
+    if abs(fno) < 0.5:
+        why.append(f"f/{abs(fno):.2g} is wider than light allows: a lens in air ends at f/0.5, a cone of 90 degrees to each side. "
+                   "Take a smaller epd")
+    return why
 
 
 def _rms(pts) -> float:
@@ -192,7 +208,7 @@ def analyze(system: dict, want_spot: bool = True) -> dict:
         if math.isfinite(oracle):
             out["oracle_efl_mm"] = round(oracle, 6)
             out["oracle_dev_pct"] = round(100.0 * (efl - oracle) / oracle, 6)
-    return out
+    return plausibility.disown(out, _doubts(system, wls, float(lens.paraxial.FNO()), want_spot))
 
 
 def optimize(system: dict, variables: list, targets: list,
@@ -320,7 +336,7 @@ def optimize(system: dict, variables: list, targets: list,
         out["reason"] = ("these variables do not reach " + ", ".join(
             f"{r['operand']} = {r['target']:g} (best {r['value']:g})" for r in missed)
             + ": free another radius or thickness, or start closer")
-    return out
+    return plausibility.disown(out, _doubts({"surfaces": best}, wls, float(lens.paraxial.FNO()), "rms_spot_size" in names))
 
 
 def glass_index(glass: str, wavelength_um: float) -> float:

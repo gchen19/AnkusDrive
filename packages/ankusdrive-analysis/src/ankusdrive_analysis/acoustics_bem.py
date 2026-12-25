@@ -36,6 +36,9 @@ from __future__ import annotations
 
 import math
 
+from . import plausibility
+from .acoustics import medium
+
 # Air at 20 °C, 1 atm (defaults; both are arguments).
 RHO_AIR = 1.204          # kg/m³
 C_AIR = 343.0            # m/s
@@ -96,6 +99,15 @@ def _nmax_for(ka: float) -> int:
     """Mie truncation order: ka + a generous tail so the series is converged well
     past test tolerance (Wiscombe rule, padded)."""
     return max(8, int(math.ceil(ka + 4.0 * ka ** (1.0 / 3.0) + 12)))
+
+
+def doubts(rho: float, c: float, u_amp: float) -> list:
+    """Why linear acoustics in this fluid does not hold: no such fluid, or a skin too fast."""
+    why = medium(c, rho, "c", "rho")
+    if abs(u_amp) > 0.03 * c:                        # a loudspeaker cone reaches 3 m/s, an ultrasonic horn 12
+        why.append(f"u_amp = {u_amp:g} m/s is {abs(u_amp) / c:.2g} of the speed of sound: past 0.03 the wave steepens into "
+                   "shocks and linear acoustics does not hold. Check the unit: u_amp is in m/s")
+    return why
 
 
 # --- pulsating (monopole) sphere ----------------------------------------------
@@ -169,7 +181,11 @@ def monopole_sphere(
     if r_m is not None:
         out["r_m"] = round(r_m, 9)
         out["farfield_pressure_abs"] = p_surf * (a_m / r_m)
-    return out
+    why = doubts(rho, c, u_amp)
+    if freq_hz * a_m > 3000.0:                       # its breathing resonance: c_solid / 2 pi a * sqrt(2 (1 + nu))
+        why.append(f"a_m = {a_m:g} m cannot breathe as one at {freq_hz:g} Hz: even a ceramic shell stops at about "
+                   f"{3000.0 / a_m:.3g} Hz and breaks into patches above. Check the unit: a_m is in metres")
+    return plausibility.disown(out, why)
 
 
 # --- rigid-sphere plane-wave scattering (Mie series) --------------------------

@@ -460,6 +460,32 @@ def test_kraken_prism_tir_gate():
     assert abs(res["mean_turn_deg"] - 90.0) < 0.5, res  # TIR corner-turn oracle
 
 
+def test_slab_and_source_refuse_the_impossible():
+    optics.check_slab(1.0, 1.49, 0.0)
+    optics.check_slab(1.0, 4.0, 1.0)
+    optics.sample_source({"kind": "collimated", "angle_deg": 89.0}, 4)
+    for fn, word in ((lambda: optics.check_slab(1.0, 0.5, 0.0, "n_refractive"), "n_refractive"),
+                     (lambda: optics.check_slab(1.0, 6.0, 0.0), "n2"), (lambda: optics.check_slab(1.0, 1.5, 5.0), "fraction"),
+                     (lambda: optics.sample_source({"kind": "collimated", "angle_deg": 100.0}, 4), "90"),
+                     (lambda: optics.sample_source({"kind": "lambertian", "max_angle_deg": 120.0}, 4), "90")):
+        try:
+            fn()
+        except ValueError as e:
+            assert word in str(e), (word, str(e))
+        else:
+            raise AssertionError(f"{word} was let through")
+
+
+def test_lens_doubts():
+    from ankusdrive.analysis import optics_design as od
+    glass, index = [{"material": "N-BK7"}, {}], [{"material": 1.5168}, {}]
+    white = [0.4861, 0.5876, 0.6563]
+    assert od._doubts({"surfaces": glass}, white, 5.0, True) == [] and od._doubts({"surfaces": index}, white[:1], 0.6, True) == []
+    assert od._doubts({"surfaces": index}, white, 5.0, False) == []
+    assert "dispersion" in od._doubts({"surfaces": index}, white, 5.0, True)[0]
+    assert "f/0.5" in od._doubts({"surfaces": glass}, white, -0.33, True)[0]
+
+
 # --- runner (mirrors tests/test_cfd.py) ---------------------------------------
 
 def _discover():

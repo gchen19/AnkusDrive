@@ -30,6 +30,11 @@ BANDS = {
     "relative_permittivity": (1.0, 1e5, "", "vacuum to barium titanate", "it is relative to vacuum: FR4 is 4.4"),
     "refractive_index": (1.0, 4.2, "", "vacuum to germanium", "window glass is 1.52"),
     "cte_per_k": (-2e-5, 1e-3, "1/K", "shrinking ceramics to soft rubber", "steel is 1.2e-5 /K, nylon 8e-5"),
+    "sound_speed_m_s": (20.0, 5000.0, "m/s", "bubbly water to molten metal", "air is 343 m/s, water 1480"),
+    "molded_wall_mm": (0.05, 100.0, "mm", "a micro-molded film to a thick lens", "most walls are 1 to 4 mm"),
+    "melt_diffusivity_mm2_s": (0.03, 10.0, "mm2/s", "foamed resin to metal-filled feedstock",
+                               "a plain resin is 0.1 mm2/s, which is 1e-7 m2/s"),
+    "injection_pressure_mpa": (0.01, 500.0, "MPa", "a pour to the strongest machine", "machines give 50 to 200 MPa"),
 }
 
 

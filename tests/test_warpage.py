@@ -284,6 +284,24 @@ def test_ccx_warpage_matches_analytic_and_balanced_is_flat():
         shutil.rmtree(base, ignore_errors=True)
 
 
+def test_inputs_no_moulding_has():
+    pp = dict(youngs_mpa=1500.0, poisson=0.35, cte_per_k=1.0e-4, dT_through_k=40.0)
+    assert W.check_inputs(**pp) == [] and W.check_inputs(**pp, material="PP") == []
+    assert W.check_inputs(**dict(pp, dT_through_k=-70.0), material="PP") == []
+    for change, word in ((dict(dT_through_k=-75.0), "dT_through_k"), (dict(cte_per_k=8e-6), "cte_per_k"), (dict(youngs_mpa=1.5), "youngs_mpa")):
+        why = W.check_inputs(**dict(pp, **change), material="PP")
+        assert len(why) == 1 and word in why[0] and "PP" in why[0], (change, why)
+    assert "dT_through_k" in W.check_inputs(**dict(pp, dT_through_k=5000.0))[0]
+    for change, word in ((dict(cte_per_k=80.0), "cte_per_k"), (dict(youngs_mpa=2.5e9), "youngs_mpa"), (dict(poisson=0.5), "poisson")):
+        try:
+            W.check_inputs(**dict(pp, **change))
+        except ValueError as e:
+            assert word in str(e)
+        else:
+            raise AssertionError(f"{change} was let through")
+    assert W.bowed_too_far(24.0, 100.0) is None and "rotation" in W.bowed_too_far(26.0, 100.0)
+
+
 if __name__ == "__main__":
     for name in sorted(n for n in dir() if n.startswith("test_")):
         print(name)

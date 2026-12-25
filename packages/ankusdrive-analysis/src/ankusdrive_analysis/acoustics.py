@@ -25,6 +25,8 @@ import glob
 import math
 import os
 
+from . import plausibility
+
 # speed of sound in dry air: c = sqrt(gamma*R*T)
 _GAMMA_AIR = 1.400
 _R_AIR = 287.05  # J/kg/K
@@ -33,6 +35,37 @@ _R_AIR = 287.05  # J/kg/K
 def speed_of_sound(t_ambient_c: float = 20.0) -> float:
     """c = √(γ·R·T) for dry air — 343.2 m/s at 20 °C (exact ideal-gas form)."""
     return math.sqrt(_GAMMA_AIR * _R_AIR * (t_ambient_c + 273.15))
+
+
+def medium(c_m_s, rho_kg_m3=None, c_name: str = "c_m_s", rho_name: str = "rho") -> list:
+    """Why no fluid carries sound at this speed, or none of this density does; empty if one can."""
+    if why := [w for w in (plausibility.outside("sound_speed_m_s", c_m_s, c_name),
+                           plausibility.outside("fluid_density_kg_m3", rho_kg_m3, rho_name)) if w]:
+        return why
+    if rho_kg_m3 is None:
+        return []
+    c, rho = float(c_m_s), float(rho_kg_m3)
+    usual = f"Give both: air is {rho_name} 1.2, {c_name} 343; water 998 and 1480"
+    if 0.7 < rho < 1.5 and c > 1400.0:               # air left in place, or g/cm3; denser gas can be hydrogen at 100 bar
+        return [f"{rho_name} = {rho:.3g} kg/m3 is a gas's density and {c_name} = {c:.4g} m/s a liquid's speed of sound. {usual}"]
+    if rho > 800.0 and 320.0 < c < 360.0:            # air left in place; slower can be bubbly water, lighter dense CO2
+        return [f"{rho_name} = {rho:.4g} kg/m3 is a liquid's density and {c_name} = {c:.3g} m/s a gas's speed of sound. {usual}"]
+    return []
+
+
+def friction_layer_m(f_hz: float, c_m_s: float) -> float:
+    """Thickness of the viscous layer sound drags along a wall, sqrt(nu / pi f), in air or a liquid."""
+    return math.sqrt((1.5e-5 if c_m_s < 1000.0 else 1.0e-6) / (math.pi * f_hz))
+
+
+def room_too_large(length_m: float, c_m_s: float, sizes: str) -> str | None:
+    """Why a room this long is no closed rigid box: its first mode, c/2L, is under 1 Hz, where the
+    measured infrasound range ends (ISO 7196) and any door or duct lets the pressure out."""
+    f = c_m_s / (2.0 * length_m)
+    if f >= 1.0:
+        return None
+    return (f"the first resonance is at {f:.2g} Hz: under 1 Hz sound ends (ISO 7196) and no room is closed and rigid. "
+            f"Check the unit: {sizes}")
 
 
 def _cavity_modes(lx_m, ly_m, lz_m, c, n_modes):
@@ -90,10 +123,19 @@ def acoustic_screen(
     helmholtz → {f_resonance_hz, neck_radius_mm, l_eff_mm}; mass_law → {tl_db,
     fm_product}; duct_cutoff → {f_cutoff_hz, geometry}. Raises ValueError on an
     unknown kind, missing inputs for the kind, or non-positive dimensions."""
-    c = float(c_m_s) if c_m_s is not None else speed_of_sound(t_ambient_c)
-    if c <= 0:
-        raise ValueError("c_m_s must be > 0")
     warnings: list[str] = []
+    if c_m_s is not None:
+        c = float(c_m_s)
+        if c <= 0:
+            raise ValueError("c_m_s must be > 0")
+        warnings += medium(c)
+    else:
+        if t_ambient_c <= -273.15:
+            raise ValueError(f"t_ambient_c = {t_ambient_c:g} is below absolute zero, -273.15 C")
+        c = speed_of_sound(t_ambient_c)
+        if not -190.0 <= t_ambient_c <= 1000.0:      # liquid below; above, gamma falls and c is 4 % high
+            warnings.append(f"t_ambient_c = {t_ambient_c:g} C is outside -190 to 1000 C, where air is a gas of "
+                            "constant specific heat: give c_m_s")
     out = {
         "kind": kind,
         "c_m_s": round(c, 2),
@@ -113,6 +155,8 @@ def acoustic_screen(
         out["fidelity"] = "exact"
         out["modes"] = [{"f_hz": round(f, 3), "n": n} for f, n in modes]
         out["f_fundamental_hz"] = round(modes[0][0], 3)
+        if why := room_too_large(max(lx_mm, ly_mm, lz_mm) / 1e3, c, "lx_mm, ly_mm and lz_mm are in millimetres"):
+            warnings.append(why)
 
     elif kind == "helmholtz":
         if not (neck_area_mm2 and neck_length_mm and cavity_volume_mm3) or \
@@ -136,6 +180,15 @@ def acoustic_screen(
             warnings.append(
                 "cavity dimension is not small vs wavelength/4 — the lumped "
                 "Helmholtz model degrades toward a cavity-mode problem")
+        if a_m2 * l_eff > 0.5 * v_m3:                # lowers f by 1/6 of the ratio (Rayleigh): the band is 10 %
+            warnings.append(
+                f"the neck holds {a_m2 * l_eff / v_m3:.2g} times the air of cavity_volume_mm3 = {cavity_volume_mm3:g}: "
+                "that is a pipe, not a resonator. Check the unit: a litre is 1e6 mm3")
+        layer = friction_layer_m(f, c)
+        if r_m < layer:
+            warnings.append(
+                f"the neck's radius, {r_m * 1e3:.2g} mm, is inside the wall's friction layer, {layer * 1e3:.2g} mm at "
+                f"{f:.3g} Hz: the motion is damped out and nothing resonates. Check the units: mm, mm2 and mm3")
 
     elif kind == "mass_law":
         if not (frequency_hz and surface_density_kg_m2) or \
@@ -156,7 +209,8 @@ def acoustic_screen(
             warnings.extend(
                 [] if tl < 60 else
                 ["TL > 60 dB — flanking/coincidence limits real walls below "
-                 "the mass-law line"])
+                 f"the mass-law line. surface_density_kg_m2 = {surface_density_kg_m2:g} "
+                 "is density times thickness: 2 mm of steel is 15.7"])
 
     elif kind == "duct_cutoff":
         if duct_width_mm is not None and duct_diameter_mm is not None:
@@ -176,6 +230,15 @@ def acoustic_screen(
             raise ValueError("duct_cutoff needs duct_width_mm or duct_diameter_mm")
         out["fidelity"] = "exact"
         out["f_cutoff_hz"] = round(f_c, 3)
+        name = "duct_width_mm" if duct_width_mm is not None else "duct_diameter_mm"
+        size = duct_width_mm if duct_width_mm is not None else duct_diameter_mm
+        layer = friction_layer_m(100.0, c)           # a probe tube, 0.5 mm, still carries sound
+        if size / 2e3 < layer:
+            warnings.append(
+                f"{name} = {size:g} is a bore filled by the wall's friction layer, {layer * 1e3:.2g} mm at 100 Hz: "
+                "sound is damped out in it. Check the unit: it is in millimetres")
+        if why := room_too_large(size / 1e3, c, f"{name} is in millimetres"):
+            warnings.append(why)
 
     else:
         raise ValueError(

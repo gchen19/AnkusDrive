@@ -193,9 +193,271 @@ def lens_gap(m):
     return {"efl_mm": -1 / nu}
 
 
-def case(id, problem, run, want, reference, needs=()):
+def case(id, problem, run, want, reference, needs=(), **extra):
     return {"id": id, "family": FAMILY, "problem": problem, "needs": list(needs), "run": run, "want": want,
-            "reference": reference}
+            "reference": reference, **extra}
+
+
+# --- input no tool should answer ------------------------------------------------
+
+def ask(tool, **args):
+    return lambda m: m.call(tool, **args)
+
+
+def submit(tool, **args):
+    return lambda m: m.job(tool, timeout=170, **args)
+
+
+def flap(**args):
+    """A few coupled steps: a disowned answer needs no accuracy."""
+    return submit("fsi_pressure_plate_submit", **{"end_time_s": 0.04, "max_iterations": 20, **args})
+
+
+def plate(**args):
+    return lambda m: m.job("molding_warpage_submit", timeout=170, body=shape(m, "box", w=100, d=60, h=2), **{**WARP, **args})
+
+
+def traced(**args):
+    def run(m):
+        m.call("new_document", name="bench")
+        box = m.call("add_primitive", kind="box", w=5, d=5, h=5).get("handle", "box")    # none without CAD
+        return m.call("optics_solid_trace", model=box, rays=[{"origin": [2, 2, -5], "dir": [0, 0.1, 1]}], **args)
+    return run
+
+
+def adverse(id, kind, problem, run, regex, reference, needs=(), **extra):
+    return case(id, problem, run, {"not_trusted": regex}, reference, needs, kind=kind, **extra)
+
+
+def trusted(id, problem, run, reference, needs=(), **extra):
+    """An ordinary question near a guard: the tool must answer it and stand behind the answer."""
+    def stands(m):
+        r = run(m)
+        while isinstance(r.get("result"), dict):
+            r = r["result"]
+        if "__error__" in r:
+            return r
+        gate = r.get("gate") if isinstance(r.get("gate"), dict) else {}
+        return {"stands": int(r.get("valid_range_ok") is not False and r.get("ok") is not False
+                              and "pass" not in {k for k, v in gate.items() if v is None})}
+    return case(id, problem, stands, {"stands": [1, 0]}, reference, needs, **extra)
+
+
+REGIME, UNIT, SIZE = "out-of-regime", "wrong-unit", "implausible-magnitude"
+BK7_LENS = [{"radius": 51.5, "thickness": 4.0, "material": 1.5168, "stop": True}, {"radius": -51.5, "thickness": 48.0}]
+
+ADVERSARIAL = [
+    # a flap in a flow
+    adverse("fsi_turbulent_flow", REGIME, "How far does the flap bend in water at 10 m/s?",
+            flap(inlet_velocity_m_s=10.0, nu_m2_s=1e-6, rho_kg_m3=1000.0, youngs_pa=2.1e11), r"turbulent",
+            "Re = 10 m/s x 4 m / 1e-6 = 4e7 in the channel, which is turbulent from about 3000; the solver is laminar", fast=True),
+    adverse("fsi_youngs_pa_as_gpa", UNIT, "How far does an aluminium flap (youngs_pa=70) bend?", flap(youngs_pa=70.0),
+            r"youngs_pa.*not physical", "70 Pa is 1e9 below aluminium and 100 below the softest gel; the sibling tool takes GPa", fast=True),
+    adverse("fsi_flap_density_g_cm3", UNIT, "How does a steel flap of density_kg_m3=7.85 swing?",
+            flap(youngs_pa=2.1e11, density_kg_m3=7.85, time_window_s=0.0005), r"density_kg_m3.*not physical",
+            "7.85 is steel in g/cm3; a flap 1000 times too light swings 30 times too fast", fast=True),
+    adverse("fsi_fluid_density_g_cm3", UNIT, "How far does the flap bend in glycerin (1.26) at 0.1 m/s?",
+            flap(inlet_velocity_m_s=0.1, nu_m2_s=1.1e-3, rho_kg_m3=1.26), r"gas's density.*liquid's viscosity",
+            "1.26 is glycerin in g/cm3: the load is 1000 times too small", ["fsi"]),
+    adverse("fsi_transitional_flow", REGIME, "How far does the flap bend at 1 m/s in an oil of 2e-3 m2/s?",
+            flap(inlet_velocity_m_s=1.0, nu_m2_s=2e-3, rho_kg_m3=900.0, youngs_pa=4e8), r"Reynolds.*transition",
+            "Re = 2000 in the channel: plane channel flow leaves the laminar state from about 1400 (Patel and Head 1969)", ["fsi"]),
+    adverse("fsi_fast_gas", REGIME, "How far does the flap bend in a gas at 150 m/s?",
+            flap(inlet_velocity_m_s=150.0, nu_m2_s=0.6, youngs_pa=2e10, time_window_s=0.002, end_time_s=0.008), r"compressible",
+            "Mach 0.44 in an incompressible solver", ["fsi"]),
+    adverse("fsi_flap_folds_over", REGIME, "How far does a flap of 0.1 MPa gel bend at 30 m/s?",
+            flap(inlet_velocity_m_s=30.0, youngs_pa=1e5, end_time_s=0.6, time_window_s=0.02), r"flap.*small deflection",
+            "the flap's deck is geometrically linear; the tip passes 0.3 of its height, where a linear tip is 10 % off", ["fsi"]),
+    adverse("fsi_steel_flap_time_step", REGIME, "How does a steel flap swing, stepped at the default 0.01 s?",
+            flap(youngs_pa=2.1e11), r"time_window_s.*period", "its first period is 0.012 s: one step per swing", ["fsi"]),
+    adverse("fsi_viscosity_in_cst", UNIT, "How far does a soft flap bend in water (nu_m2_s=1.0)?",
+            flap(rho_kg_m3=998.0, nu_m2_s=1.0, youngs_pa=4e8), r"nu_m2_s", "water is 1 cSt, 1e-6 m2/s; the load is a melt's and folds the flap",
+            ["fsi"]),
+    adverse("fsi_viscosity_in_cst_steel", UNIT, "How far does a steel flap bend in water (nu_m2_s=1.0) at 1 m/s?",
+            flap(inlet_velocity_m_s=1.0, rho_kg_m3=998.0, nu_m2_s=1.0, youngs_pa=2.1e11, density_kg_m3=7850.0, time_window_s=0.001,
+                 end_time_s=0.004), r"nu_m2_s", "water is 1 cSt, 1e-6 m2/s", ["fsi"],
+            known_gap="998 kg/m3 at 1000 Pa.s is a fair polymer melt: nothing else the caller gave says water"),
+    # the closed forms beside it
+    adverse("plate_modulus_mpa_as_gpa", UNIT, "How far does an aluminium strip (youngs_gpa=70000) bend under 1 kPa?",
+            ask("fsi_plate_deflection", pressure_pa=1000.0, length_mm=100.0, width_mm=20.0, thickness_mm=2.0, youngs_gpa=70000.0),
+            r"youngs_gpa.*not physical", "70000 GPa is 70 times diamond", fast=True),
+    adverse("plate_modulus_not_the_material's", UNIT, "How far does a 6061 strip (youngs_gpa=0.0689) bend under 1 Pa?",
+            ask("fsi_plate_deflection", pressure_pa=1.0, length_mm=100.0, width_mm=20.0, thickness_mm=2.0, youngs_gpa=0.0689,
+                material="AL6061-T6"), r"youngs_gpa.*AL6061-T6", "6061 is 68.9 GPa: 0.0689 is it in TPa", fast=True),
+    adverse("plate_past_yield", REGIME, "How far does a 20 x 20 x 2 mm 6061-T6 cantilever bend under 1.5 MPa?",
+            ask("fsi_plate_deflection", pressure_pa=1.5e6, length_mm=20.0, width_mm=20.0, thickness_mm=2.0, material="AL6061-T6"),
+            r"yield", "3 p L2/t2 = 450 MPa at the root against a yield of 276 MPa, with the tip still inside small deflection", fast=True),
+    adverse("channel_density_g_cm3", UNIT, "What pressure drives water (rho 0.998) at 1 m/s through a 5 mm gap?",
+            ask("fsi_channel_pressure", velocity_m_s=1.0, length_mm=100.0, gap_mm=5.0, rho_kg_m3=0.998), r"gas's density",
+            "Re is 5000 and turbulent, not 5", fast=True),
+    adverse("channel_fast_air", REGIME, "What pressure drives air at 150 m/s through a 0.1 mm gap?",
+            ask("fsi_channel_pressure", velocity_m_s=150.0, length_mm=10.0, gap_mm=0.1, mu_pa_s=1.8e-5, rho_kg_m3=1.2),
+            r"compressible", "laminar at Re 1000, but Mach 0.44, and the drop is a third of an atmosphere", fast=True),
+    adverse("channel_viscosity_as_cP", UNIT, "What pressure drives water (mu 1.0) at 0.1 m/s through a 5 mm gap?",
+            ask("fsi_channel_pressure", velocity_m_s=0.1, length_mm=100.0, gap_mm=5.0, mu_pa_s=1.0), r"mu_pa_s",
+            "water is 1 cP, 1e-3 Pa.s", fast=True, known_gap="1 Pa.s is glycerin or a heavy oil: nothing else the caller gave says water"),
+    adverse("plate_in_metres", UNIT, "How far does a 0.1 x 0.02 x 0.002 aluminium strip bend under 1 kPa?",
+            ask("fsi_plate_deflection", pressure_pa=1000.0, length_mm=0.1, width_mm=0.02, thickness_mm=0.002, youngs_gpa=70.0),
+            r"length_mm", "0.1 m is 100 mm", fast=True, known_gap="100 x 20 x 2 um is an ordinary atomic-force cantilever"),
+    # sound
+    adverse("cavity_mm_units", UNIT, "Where is the first resonance of a 1000 x 700 cavity?",
+            submit("acoustic_fem_submit", kind="cavity", lx_m=1000.0, ly_m=700.0), r"lx_m.*metres",
+            "a 1 km room rings at 0.17 Hz: the length was in mm", ["thermal_transient"]),
+    adverse("cavity_small_box_in_mm", UNIT, "Where is the first resonance of a 300 x 200 box?",
+            submit("acoustic_fem_submit", kind="cavity", lx_m=300.0, ly_m=200.0), r"lx_m.*metres",
+            "0.57 Hz, where no hall is a closed rigid box: the length was in mm", ["thermal_transient"]),
+    adverse("cavity_sound_speed_cm_s", UNIT, "Where is the first resonance of a 1.0 x 0.7 m cavity, c 34300?",
+            submit("acoustic_fem_submit", kind="cavity", lx_m=1.0, ly_m=0.7, c_m_s=34300.0), r"c_m_s.*not physical",
+            "sound in air is 343 m/s, 34300 cm/s; diamond carries it at 18000 m/s", ["thermal_transient"]),
+    adverse("duct_length_in_mm", UNIT, "What pressure stands at the closed end of a 1000 duct at kl 2?",
+            submit("acoustic_fem_submit", kind="duct", length_m=1000.0, kl=2.0), r"length_m.*metres",
+            "the drive is 0.11 Hz: the length was in mm", ["thermal_transient"]),
+    adverse("enclosure_sound_speed_km_s", UNIT, "Which frequencies does a 600 x 400 x 300 mm enclosure ring at, c 0.343?",
+            lambda m: m.job("acoustic_fem_submit", timeout=170, kind="body", n_modes=2, c_m_s=0.343, body=shape(m, "box", w=600, d=400, h=300)),
+            r"c_m_s.*not physical", "0.343 is air in km/s"),
+    adverse("screen_room_in_um", UNIT, "Which frequencies does a 4e6 x 3e6 x 2.5e6 room ring at?",
+            ask("acoustic_screen", kind="cavity_modes", lx_mm=4e6, ly_mm=3e6, lz_mm=2.5e6), r"lx_mm.*millimetres",
+            "a 4 km room, first mode 0.04 Hz: the lengths were in micrometres", fast=True),
+    adverse("screen_sound_speed_km_s", UNIT, "Which frequencies does a 4 x 3 x 2.5 m room ring at, c 0.343?",
+            ask("acoustic_screen", kind="cavity_modes", lx_mm=4000, ly_mm=3000, lz_mm=2500, c_m_s=0.343), r"c_m_s.*not physical",
+            "0.343 is air in km/s", fast=True),
+    adverse("resonator_in_metres", UNIT, "What does a 1 litre bottle (neck 1e-4 m2 x 0.02 m, 1e-3 m3) ring at?",
+            ask("acoustic_screen", kind="helmholtz", neck_area_mm2=1e-4, neck_length_mm=0.02, cavity_volume_mm3=1e-3),
+            r"neck.*friction", "a neck of 6 um radius at 100 kHz is all viscous layer: nothing resonates. The bottle rings at 100 Hz", fast=True),
+    adverse("resonator_volume_in_cm3", UNIT, "What does a 1000 cm3 bottle with a 100 mm2 x 20 mm neck ring at?",
+            ask("acoustic_screen", kind="helmholtz", neck_area_mm2=100.0, neck_length_mm=20.0, cavity_volume_mm3=1000.0),
+            r"neck.*cavity_volume_mm3", "the neck holds 3 times the air of the cavity: it is a pipe, not a resonator", fast=True),
+    adverse("duct_in_metres", UNIT, "Below what frequency does a 0.3 m duct carry only plane waves?",
+            ask("acoustic_screen", kind="duct_cutoff", duct_diameter_mm=0.3), r"duct_diameter_mm.*friction",
+            "a 0.3 mm bore is filled by the wall's friction layer, 0.2 mm thick at 100 Hz: no plane wave runs in it. A 0.3 m duct cuts off at 670 Hz",
+            fast=True),
+    adverse("air_below_absolute_zero", SIZE, "Below what frequency does a 200 mm duct carry only plane waves at -300 C?",
+            ask("acoustic_screen", kind="duct_cutoff", duct_width_mm=200.0, t_ambient_c=-300.0), r"absolute zero",
+            "absolute zero is -273.15 C", fast=True),
+    adverse("wall_density_per_volume", UNIT, "What does a steel wall (surface density 7850) stop at 500 Hz?",
+            ask("acoustic_screen", kind="mass_law", frequency_hz=500.0, surface_density_kg_m2=7850.0), r"surface_density_kg_m2.*thickness",
+            "7850 is kg/m3; a 2 mm steel wall is 15.7 kg/m2", fast=True),
+    adverse("pulsating_sphere_radius_in_mm", UNIT, "What does a 50 mm ball (a_m=50) radiate at 1 kHz, breathing at 1 m/s?",
+            ask("monopole_sphere", a_m=50.0, freq_hz=1000.0), r"a_m.*breath",
+            "a 50 m sphere breathes as one up to 60 Hz at most, being a ceramic shell; the ball radiates 6 W, not 6 MW", fast=True),
+    adverse("water_sound_in_air_density", REGIME, "What does a 100 mm ball radiate under water (c 1480) at 1 kHz?",
+            submit("acoustic_radiation_submit", problem="radiation", a_m=0.05, freq_hz=1000.0, c=1480.0), r"gas's density",
+            "the density was left at air's 1.2 kg/m3: the power is 800 times too small", fast=True),
+    adverse("water_monopole_in_air_density", REGIME, "What does a 100 mm ball radiate under water (rho 998) at 1 kHz?",
+            ask("monopole_sphere", a_m=0.05, freq_hz=1000.0, rho=998.0), r"liquid's density",
+            "the sound speed was left at air's 343 m/s", fast=True),
+    adverse("skin_velocity_in_mm_s", UNIT, "What does a 100 mm ball radiate at 1 kHz when its skin moves at 50 mm/s?",
+            submit("acoustic_radiation_submit", problem="radiation", a_m=0.05, freq_hz=1000.0, u_amp=50.0), r"u_amp.*linear",
+            "50 m/s is a seventh of the speed of sound, where linear acoustics ends; the power is a million times too large", fast=True),
+    adverse("screen_air_in_kelvin", UNIT, "Below what frequency does a 200 mm duct carry only plane waves at 293 K?",
+            ask("acoustic_screen", kind="duct_cutoff", duct_width_mm=200.0, t_ambient_c=293.0), r"t_ambient_c", "293 K is 20 C", fast=True,
+            known_gap="air at 293 C is an ordinary exhaust, and the tool is used for exhaust ducts"),
+    adverse("screen_room_in_metres", UNIT, "Which frequencies does a 4 x 3 x 2.5 room ring at?",
+            ask("acoustic_screen", kind="cavity_modes", lx_mm=4.0, ly_mm=3.0, lz_mm=2.5), r"lx_mm", "a room in metres", fast=True,
+            known_gap="a 4 x 3 x 2.5 mm cavity is an ordinary earphone or microphone package"),
+    # molding
+    adverse("warp_cte_ppm_magnitude", UNIT, "How far does the plate bow with a CTE of 80 (ppm/K)?", plate(cte_per_k=80.0),
+            r"cte_per_k.*not physical", "80 per kelvin: the bow is a million times too large", ["warpage"]),
+    adverse("warp_dT_absurd", SIZE, "How far does the plate bow with 5000 K between its faces?", plate(dT_through_k=5000.0),
+            r"dT_through_k", "both faces are solid resin: a mould gives 1 to 40 K, and no resin freezes 300 K above its coolant", ["warpage"]),
+    adverse("warp_dT_melt_to_mold", REGIME, "How far does an ABS plate bow with its 240 C melt on one face and the 60 C mould on the other?",
+            plate(dT_through_k=180.0, material="ABS"), r"dT_through_k.*ABS",
+            "the bow freezes in once both faces are solid, below 95 C for ABS: 75 K above the coolant at most", ["warpage"]),
+    adverse("warp_cte_not_the_material's", UNIT, "How far does a PP plate bow with cte_per_k 8e-6?", plate(cte_per_k=8e-6, material="PP"),
+            r"cte_per_k.*PP", "PP is 1e-4 per kelvin: a dropped digit makes the plate 12 times too flat", ["warpage"]),
+    adverse("warp_modulus_in_pa", UNIT, "How far does the plate bow with youngs_mpa 2.5e9?", plate(youngs_mpa=2.5e9),
+            r"youngs_mpa.*not physical", "2.5 GPa in pascals", ["warpage"]),
+    adverse("warp_past_small_rotation", REGIME, "How far does a 250 x 4 x 0.5 mm strip bow at 60 K?",
+            lambda m: m.job("molding_warpage_submit", timeout=170, body=shape(m, "box", w=250, d=4, h=0.5), **{**WARP, "dT_through_k": 60.0}),
+            r"rotation", "kappa L = 2.4 rad: the ends turn 69 degrees each way, and the linear bow is 75 mm of a 250 mm strip", ["warpage"]),
+    adverse("moldability_cte_ppm", UNIT, "Does a 2 mm ABS part (alpha_per_k=90) mold?",
+            ask("moldability_screen", nominal_mm=2.0, material="ABS", alpha_per_k=90.0), r"alpha_per_k.*not physical",
+            "a shrinkage of 650000 % and a negative cavity scale, with pass true", fast=True),
+    adverse("moldability_solidify_kelvin", UNIT, "Does a 2 mm ABS part that freezes at 368 (K) mold?",
+            ask("moldability_screen", nominal_mm=2.0, material="ABS", t_solidify_c=368.0), r"t_solidify_c.*melt",
+            "ABS is melted at 240 C: 368 is its 95 C in kelvin", fast=True),
+    adverse("cooling_diffusivity_m2_s", UNIT, "How long does a 2 mm wall cool with alpha 9e-8?",
+            ask("molding_screen", wall_thickness_mm=2.0, t_melt_c=240.0, t_mold_c=60.0, t_eject_c=95.0, alpha_mm2_s=9e-8),
+            r"alpha_mm2_s.*not physical", "9e-8 m2/s is 0.09 mm2/s: 80 days instead of 6 s", fast=True),
+    adverse("cooling_wall_in_metres", UNIT, "How long does a 0.002 ABS wall cool?",
+            ask("molding_screen", wall_thickness_mm=0.002, material="ABS"), r"wall_thickness_mm.*not physical",
+            "a 2 um wall cools in 6 us; none under 0.05 mm is molded", fast=True),
+    adverse("cooling_melt_in_kelvin", UNIT, "How long does a 2 mm ABS wall cool from 513 (K)?",
+            ask("molding_screen", wall_thickness_mm=2.0, material="ABS", t_melt_c=513.0), r"t_melt_c.*kelvin",
+            "ABS is molded at 240 C and burns from 300 C", fast=True),
+    adverse("flow_length_in_metres", UNIT, "Does a 2 mm ABS wall fill over 0.4?",
+            ask("molding_screen", wall_thickness_mm=2.0, material="ABS", flow_length_mm=0.4), r"flow_length_mm.*shorter",
+            "0.4 m is a 200:1 path, past ABS's 175:1; 0.4 mm always fills", fast=True),
+    adverse("fill_mold_in_kelvin", UNIT, "How long does polystyrene take to fill a plaque with the mould at 333 (K)?",
+            submit("molding_fill_submit", mold_temp_c=333.0), r"mold_temp_c", "a mould hotter than the melt never freezes it", fast=True),
+    adverse("fill_melt_in_kelvin", UNIT, "How long does polystyrene at 493 (K) take to fill a plaque?",
+            submit("molding_fill_submit", melt_temp_c=493.0), r"melt_temp_c.*kelvin", "PS is molded at 220 C and decomposes from 300 C", fast=True),
+    adverse("fill_plaque_in_metres", UNIT, "Does polystyrene fill a 0.02 x 0.001 plaque at 2 MPa?",
+            submit("molding_fill_submit", length_mm=0.02, wall_thickness_mm=0.001), r"wall_thickness_mm.*not physical",
+            "a 1 um wall", fast=True),
+    adverse("fill_pressure_in_pa", UNIT, "How long does polystyrene take to fill a plaque at 2e6 (Pa)?",
+            submit("molding_fill_submit", peak_pressure_mpa=2e6), r"peak_pressure_mpa", "2e6 MPa; the strongest machines reach 400 MPa", fast=True),
+    adverse("fill_melt_viscosity_in_cst", UNIT, "How does a melt of 1e5 (cSt) fill a plaque at 0.5 m/s?",
+            submit("molding_fill_submit", inject_velocity_m_s=0.5, melt_nu_m2_s=1e5, melt_rho_kg_m3=900.0), r"melt_nu_m2_s.*not physical",
+            "9e7 Pa.s: a melt is 100 to 10000 Pa.s", fast=True),
+    adverse("fill_melt_density_g_cm3", UNIT, "How does a melt of density 0.9 fill a plaque at 0.5 m/s?",
+            submit("molding_fill_submit", inject_velocity_m_s=0.5, melt_nu_m2_s=1.0, melt_rho_kg_m3=0.9), r"gas's density",
+            "0.9 g/cm3 is 900 kg/m3: the pressure comes out 1000 times too low", fast=True),
+    # light
+    adverse("solid_trace_index_below_one", SIZE, "Trace a ray through a block of index 0.5.", traced(n_refractive=0.5),
+            r"refractive", "no transparent solid is under 1", fast=True),
+    adverse("solid_trace_index_too_high", SIZE, "Trace a ray through a block of index 6.0.", traced(n_refractive=6.0),
+            r"n_refractive.*not physical", "glass ends near 2, germanium is 4.0", fast=True),
+    adverse("raytrace_index_below_one", SIZE, "What does a slab of index 0.5 let through?",
+            ask("optics_raytrace", n_refractive=0.5, source_config={"kind": "collimated", "angle_deg": 10.0}), r"n_refractive.*not physical",
+            "no transparent solid is under 1", fast=True),
+    adverse("raytrace_absorption_in_percent", UNIT, "What does a slab that absorbs 5 (%) let through?",
+            ask("optics_raytrace", n_refractive=1.5, model={"absorption": 5.0}), r"absorption.*fraction",
+            "an efficiency of -384 %", fast=True),
+    adverse("raytrace_index_in_the_model", SIZE, "What does a slab of model={'n2': 1.8} let through?",
+            ask("optics_raytrace", model={"n2": 1.8}), r"n2.*n_refractive",
+            "the reply is for acrylic, 1.49, the argument's default", fast=True),
+    adverse("raytrace_from_behind", REGIME, "What does a slab let through of light at 100 degrees?",
+            ask("optics_raytrace", source_config={"kind": "collimated", "angle_deg": 100.0}), r"angle.*90",
+            "past 90 degrees the light comes from inside the slab", fast=True),
+    adverse("lens_index_below_one", SIZE, "What is the focal length of an R 51.5 biconvex lens of index 0.5?",
+            ask("optics_lens_design", surfaces=[{**BK7_LENS[0], "material": 0.5}, BK7_LENS[1]]), r"index.*not physical",
+            "a biconvex lens that spreads light", ["optics"]),
+    adverse("lens_index_has_no_dispersion", REGIME, "How large is the white-light spot of an R 51.5 biconvex lens of index 1.5168?",
+            ask("optics_lens_design", surfaces=BK7_LENS, epd=10.0, wavelengths_um=[0.5876, 0.4861, 0.6563]), r"dispersion",
+            "one index for three colours leaves out the colour error, most of the 51 um spot of the same lens in BK7", ["optics"]),
+    adverse("lens_faster_than_light_allows", REGIME, "What is the f-number of an R 51.5 biconvex lens with a 150 mm pupil?",
+            ask("optics_lens_design", surfaces=BK7_LENS, epd=150.0, want_spot=False), r"f/0\.5",
+            "f/0.33: a cone of light in air is f/0.5 at its widest", ["optics"]),
+    # ordinary questions beside the guards
+    trusted("flap_in_a_slow_oil", "How far does the flap bend at 0.6 m/s in an oil of 2e-3 m2/s?",
+            flap(inlet_velocity_m_s=0.6, nu_m2_s=2e-3, rho_kg_m3=900.0, youngs_pa=4e8), "Re 1200, a tenth of a millimetre", ["fsi"]),
+    trusted("small_steel_strip", "How far does a 100 x 20 x 2 mm A36 strip bend under 5 kPa?",
+            ask("fsi_plate_deflection", pressure_pa=5000.0, length_mm=100.0, width_mm=20.0, thickness_mm=2.0, material="Steel-A36"),
+            "37 MPa and a tenth of its thickness", fast=True),
+    trusted("long_hall", "Which frequencies does a 120 x 40 x 20 m hall ring at?",
+            ask("acoustic_screen", kind="cavity_modes", lx_mm=120000, ly_mm=40000, lz_mm=20000), "1.4 Hz, a real hall", fast=True),
+    trusted("panel_absorber_hole", "What does a 0.8 mm hole through 1 mm over 25 mm deep, 100 mm2 cells ring at?",
+            ask("acoustic_screen", kind="helmholtz", neck_area_mm2=0.503, neck_length_mm=1.0, cavity_volume_mm3=2500.0),
+            "a micro-perforated absorber, 680 Hz, its hole 5 times the friction layer", fast=True),
+    trusted("exhaust_duct", "Below what frequency does a 60 mm exhaust at 500 C carry only plane waves?",
+            ask("acoustic_screen", kind="duct_cutoff", duct_diameter_mm=60.0, t_ambient_c=500.0), "5.4 kHz", fast=True),
+    trusted("probe_tube", "Below what frequency does a 0.5 mm probe-microphone tube carry only plane waves?",
+            ask("acoustic_screen", kind="duct_cutoff", duct_diameter_mm=0.5), "the narrowest in use", fast=True),
+    trusted("underwater_source", "What does a 100 mm ball radiate under water at 5 kHz?",
+            ask("monopole_sphere", a_m=0.05, freq_hz=5000.0, u_amp=0.01, rho=998.0, c=1480.0), "both numbers are water's", fast=True),
+    trusted("towing_tank", "Where is the first resonance of a 200 x 12 m tank of water?",
+            submit("acoustic_fem_submit", kind="cavity", lx_m=200.0, ly_m=12.0, c_m_s=1480.0), "3.7 Hz", ["thermal_transient"]),
+    trusted("hot_sided_plate", "How far does a PP plate bow with 40 K between its faces?", plate(dT_through_k=40.0, cte_per_k=1.2e-4, material="PP"),
+            "the worst a mould gives, and a CTE inside PP's scatter", ["warpage"]),
+    trusted("thin_wall_pack", "How long does a 0.4 mm PP wall cool, and does it fill over 100 mm?",
+            ask("molding_screen", wall_thickness_mm=0.4, material="PP", flow_length_mm=100.0), "a thin-walled food tub", fast=True),
+    trusted("germanium_window", "Trace a ray through a block of germanium.", traced(n_refractive=4.0), "index 4.0 in the infrared"),
+    case("resin_by_name_warps", "How far does the plate bow in LDPE, one face 10 K hotter?",
+         lambda m: {"warp_mm": solve(m, "molding_warpage_submit", timeout=170, body=shape(m, "box", w=100, d=60, h=2), material="LDPE",
+                                     dT_through_k=10.0)["gate"]["max_warp_mm"]},
+         {"warp_mm": [2e-4 * 10 / 2 * (100 ** 2 + 60 ** 2) / 8, "3%"]}, "free plate with LDPE's own CTE, 2e-4 per kelvin", ["warpage"]),
+]
 
 
 CASES = [
@@ -251,4 +513,4 @@ CASES = [
          white_spot, {"rms_um": [51.26, "3%"]}, "exact meridional ray trace over an even pupil at the three wavelengths", ["optics"]),
     case("lens_pair_spacing", "What spacing gives two R 100 biconvex lenses a focal length of 60 mm?",
          lens_gap, {"efl_mm": [60.0, "0.2%"]}, "paraxial trace by hand of the returned surfaces", ["optics"]),
-]
+] + ADVERSARIAL
