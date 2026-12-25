@@ -107,8 +107,9 @@ SOLVERS_DIR="${SOLVERS_DIR:-$HOME/Library/Application Support/AnkusDrive/solvers
 
 # Wheel-installable extras (pyproject [project.optional-dependencies]) -> the pip
 # install this script automates. Keep in lockstep with pyproject.toml. WHEEL_EXTRAS
-# are permissive-licensed and run by default; GPL_EXTRAS are GPL-3.0 and install ONLY
-# when named explicitly (never in the no-arg run).
+# are permissively licensed (except em, whose NGSolve is LGPL-2.1 weak copyleft) and run
+# by default; GPL_EXTRAS are GPL-3.0 and install ONLY when named explicitly (never in the
+# no-arg run).
 WHEEL_EXTRAS="mbd mbd_flex em topology optics fluids"
 GPL_EXTRAS="optics_gpl"
 

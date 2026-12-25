@@ -611,7 +611,7 @@ def edit(text, deck, items, held, loads, thermal=False, grounded=True):
         warmth = "".join("*TEMPERATURE\n" + "\n".join(map(",".join, data)) + "\n" for key, par, data in _cards(head)
                          if key == "INITIAL CONDITIONS" and par.get("TYPE", "").upper() == "TEMPERATURE")
         step = _two_steps(step, warmth + tighten, lock, "".join(prints), loads)
-    return head + nodes + "".join(model) + step, info
+    return _friction_slope(head + nodes + "".join(model) + step), info
 
 
 def _held_by_contact(deck, piece, where, pairs, faces, held, info, joined):
@@ -675,6 +675,19 @@ def _soften_contact(text, length):
     slope = stiff * min(50.0, max(1.0, 100.0 / length))
     return re.sub(r"(\*SURFACE BEHAVIOR,\s*PRESSURE-OVERCLOSURE=LINEAR\n)\s*0(?:\.0*)?\s*\n",
                   lambda m: f"{m[1]}{slope:.6G}\n", text)
+
+
+def _friction_slope(text):
+    """Give friction left with no stick slope one, so ccx builds up the tangential force instead of
+    sliding free. FreeCAD writes '*FRICTION\\n<mu>, 0'; ccx fills in a default normal penalty when that
+    is left 0, but reads a 0 stick slope as frictionless, so the friction carries no shear (#609). Tie
+    the slope to the stiffest material (E per mm of slip, below ccx's own normal penalty, so a stick
+    stays stiff enough that its elastic slip is negligible without hurting convergence)."""
+    stiff = max((float(data[0][0]) for key, _, data in _cards(text) if key == "ELASTIC"), default=0.0)
+    if stiff <= 0.0 or "*FRICTION" not in text:
+        return text
+    return re.sub(r"(\*FRICTION\b[^\n]*\n[ \t]*[-+0-9.eE]+[ \t]*,[ \t]*)0(?:\.0*)?([ \t]*\n)",
+                  lambda m: f"{m[1]}{stiff:.6G}{m[2]}", text)
 
 
 def _two_steps(step, tighten, lock, prints, loads):

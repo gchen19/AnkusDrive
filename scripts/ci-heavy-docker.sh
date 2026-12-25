@@ -42,10 +42,10 @@ exec docker run --rm "${tty_flag[@]}" \
     # The pinned image predates the mbd extra moving from PyBullet to MuJoCo, mbd_flex and the em
     # extra. A rebuilt image has them, so these do nothing once the pin in heavy-solves.yml is bumped.
     python3 -c "import mujoco" 2>/dev/null || pip install -q "mujoco==4.2.0"
-    python3 -c "import exudyn" 2>/dev/null || pip install -q "exudyn>=1.15"
+    python3 -c "import exudyn" 2>/dev/null || pip install -q "exudyn>=1.15,<2"
     # PyPI has no NGSolve for Linux on ARM.
     if [ "$(uname -m)" = x86_64 ]; then
-      python3 -c "import ngsolve" 2>/dev/null || pip install -q "ngsolve>=6.2.2608"
+      python3 -c "import ngsolve" 2>/dev/null || pip install -q "ngsolve>=6.2.2608,<6.3"
     elif ! grep -qs "^ngsolve" "${ANKUSDRIVE_HEAVY_EXCLUSIONS:-/dev/null}"; then
       printf "ngsolve\tno arm64 wheel on PyPI\n" >> "${ANKUSDRIVE_HEAVY_EXCLUSIONS:-/dev/null}"
     fi
