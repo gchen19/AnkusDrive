@@ -92,6 +92,18 @@ def test_trust_demands_can_only_remove_a_pass():
     assert pf.check_trust({"trust": {"mesh": {"ok": False}}}, {"mesh_ok": True})
 
 
+def test_an_answer_its_own_tool_disowns_is_not_evidence():
+    for bad in ({"valid_range_ok": False, "warnings": ["Re"]}, {"gated": False, "warnings": ["Re"]},
+                {"trust": {"trusted": False, "reasons": ["Re"]}, "warnings": ["cosmetic"]}):
+        assert pf.disowned(bad) == ["Re"] == pf.check_trust(bad, None), bad
+        assert pf.check_trust(bad, {"band_max_pct": 5})[0] == "Re"
+    assert pf.disowned({"gated": False}) and pf.disowned({"trust": {"trusted": False}})
+    # a warning, an absent oracle beside a passed audit, and a part that fails are no disowning
+    for good in ({}, None, 3.0, {"warnings": ["x"]}, {"valid_range_ok": True, "warnings": ["x"]}, {"pass": False},
+                 {"gated": False, "trust": {"trusted": True, "reasons": []}, "warnings": ["no oracle"]}):
+        assert pf.disowned(good) == [], good
+
+
 def test_requirement_schema_is_policed():
     ok = pf.validate_requirement({
         "name": "dp", "metric": "pressure_drop_pa", "tool": "cfd_internal_flow_submit",

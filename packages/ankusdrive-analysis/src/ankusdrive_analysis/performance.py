@@ -204,6 +204,22 @@ def evaluate_limit(measured, limit: dict, band_pct=None) -> dict:
     }
 
 
+def disowned(payload) -> list:
+    """Why the tool that returned ``payload`` does not stand behind it; empty when it does.
+    It does not when ``valid_range_ok`` or ``trust.trusted`` is false, or ``gated`` is and there
+    is no trust block: beside one, ``gated`` only says whether an oracle covers that solve
+    path, which a requirement can demand."""
+    if not isinstance(payload, dict):
+        return []
+    trust = payload.get("trust") if isinstance(payload.get("trust"), dict) else None
+    out_of_range = payload.get("valid_range_ok") is False or (trust is None and payload.get("gated") is False)
+    if not out_of_range and (trust is None or trust.get("trusted") is not False):
+        return []
+    why = [str(w) for w in (*((trust or {}).get("reasons") or []),
+                            *((payload.get("warnings") or []) if out_of_range else []))]
+    return why or ["the tool marks its own answer as not to be relied on"]
+
+
 def check_trust(payload: dict, trust: dict | None) -> list:
     """Reasons a measurement is not admissible as proof, given the requirement's ``trust``
     demands. Empty list = admissible.
@@ -214,10 +230,12 @@ def check_trust(payload: dict, trust: dict | None) -> list:
       ``mesh_ok``      — require checkMesh to have passed
       ``gated``        — require the solve path to have a verified oracle
 
-    A demand the payload cannot answer is itself a reason: silence is not evidence."""
+    A demand the payload cannot answer is itself a reason: silence is not evidence. An answer
+    its own tool disowns is never admissible, demand or none."""
     if not trust:
-        return []
-    reasons = []
+        return disowned(payload)
+    # a demand for `gated` words that failure itself, below
+    reasons = disowned({**payload, "gated": None} if trust.get("gated") else payload)
     if trust.get("converged"):
         conv = _get_path(payload, "trust.converged")
         if conv is None:

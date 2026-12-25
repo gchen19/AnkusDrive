@@ -5033,7 +5033,8 @@ def study_submit(
     point that failed is a row with ok: false. Result: {ok, n_points, n_evaluated, n_cached,
     n_failed, points: [{index, params, handle?, ok, responses: {name: {ok, value, band_pct?,
     converged?, state?, detail?}}, warnings}], responses: {name: {n, n_missing, min, max, mean,
-    argmin, argmax}}, best?, warnings?}."""
+    argmin, argmax}}, best?, valid_range_ok (false: it rests on a number its own tool disowns),
+    warnings}."""
     params = {"variables": variables, "responses": responses,
               "max_points": max_points}
     _check_conditions(*(responses if isinstance(responses, list) else [responses]))
@@ -5083,7 +5084,8 @@ def optimize_submit(
     Returns {job_id, status}; job_result has {ok, proven, optimum, stop_reason, best_params,
     best_value, objective, constraints: [{name, state, measured, limit, band_pct, margin_pct,
     detail, unverified?}], phases, history: [{i, tier, params, value, violation, feasible,
-    cached}], n_evals, n_cached, budget, warnings}."""
+    cached}], n_evals, n_cached, budget, valid_range_ok (false when the winner rests on a number
+    its own tool disowns), warnings}."""
     params = {"variables": variables, "objective": objective, "tier": tier}
     _check_conditions(objective, *(constraints if isinstance(constraints, list) else [constraints]))
     for k, v in (("constraints", constraints), ("budget", budget),
@@ -5691,8 +5693,8 @@ def granular_screen(
       'beverloo_exponent' (outlet1_m, flow1_kg_s, outlet2_m, flow2_kg_s
           [, particle_d_m]) — recover the log-log flow exponent from two
           (outlet, flow) points; granular 2.5 (band 2.2–2.8) vs Torricelli 2.0.
-      'repose' (friction_coeff[, saturation]) — poured-pile repose angle
-          θ ≈ atan(μ) + ±25% band.
+      'repose' (friction_coeff[, saturation: the share of it a pile shows, 0.8-1]) —
+          poured-pile repose angle θ ≈ atan(μ) + ±25% band.
       'repose_monotone' (mu_low, repose_low_deg, mu_high, repose_high_deg) —
           the steeper-with-friction monotonicity gate.
 
@@ -5727,11 +5729,12 @@ def dem_pack_submit(
     shapes, cohesion or rolling resistance.
 
     `box_m` = [Lx, Ly] floor (default [0.06, 0.06]); the column is sized to hold n_spheres.
-    `friction_deg` grain friction angle, `young_pa` contact modulus, `density` of the grain.
+    `friction_deg` friction angle of a contact (glass 15, sand 30), `young_pa` contact modulus (overlaps
+    over 1 % are disowned), `density` of the grain.
     Returns {job_id, status, oracle}; job_result has {packing_fraction_bulk (clear of walls
     and surface; null when the bed is too small), packing_fraction (whole bed), in_band
     (against the band grains of this friction settle in), gated_on, oracle, n_settled,
-    settled_height_m, mean_coordination, positions: [[x,y,z,r]], warnings}. Without YADE:
+    settled_height_m, mean_coordination, positions: [[x,y,z,r]], valid_range_ok, warnings}. Without YADE:
     {ok: false, reason, install, oracle}."""
     params = {"n_spheres": n_spheres, "radius_m": radius_m,
               "box_m": box_m or [0.06, 0.06], "friction_deg": friction_deg,
@@ -5760,7 +5763,7 @@ def dem_flow_submit(
     Returns {job_id, status, oracle}; job_result has {mass_flow_kg_s (slope while 15-50 % of
     the bed drains; 0 when jammed), ratio_to_beverloo, oracle (Beverloo at the measured bulk
     density), flow_window_s, n_in_window, n_placed, bed_height_m, bulk_density_kg_m3,
-    n_discharged, jammed, drained, restitution, positions, warnings}. Without YADE:
+    n_discharged, jammed, drained, restitution, positions, valid_range_ok, warnings}. Without YADE:
     {ok: false, reason, install, oracle}."""
     params = {"n_spheres": n_spheres, "radius_m": radius_m,
               "box_m": box_m or [0.10, 0.10, 0.20], "outlet_m": outlet_m,
@@ -6312,13 +6315,16 @@ def topology_optimize_submit(
     cell_mm: float | None = None,
     fixed_faces: list | None = None,
     youngs_gpa: float | None = None,
+    yield_mpa: float | None = None,
+    material: str | None = None,
 ) -> dict:
     """Stiffest layout using `keep_fraction` of the design space (SIMP, in-house). Build the
     result with topology_to_solid(job_id=...).
 
     A real part: `body` (the design space), `fixed_faces`=[tag], `loads`=[{"face": tag,
     "force_n": [Fx,Fy,Fz]}] (the cells behind a loaded face stay solid), optional `keep_out`/`keep_in`=[body handle], `cell_mm`
-    (default ~3000 cells; about a minute), `youngs_gpa` (gives deflection_mm).
+    (default ~3000 cells; about a minute), `youngs_gpa` (gives deflection_mm), `yield_mpa`, or a
+    `material` that has both.
 
     Or a box of unit cells, E=1: 2-D `nelx`×`nely` (default 60×20), 3-D with `nelz`
     (16×8). Default: x=0 face clamped, unit load down at mid far face. Indices count from
@@ -6330,18 +6336,19 @@ def topology_optimize_submit(
 
     `loads` act together; alternatives go in `load_cases`=[{"loads": [...], "weight": 1}].
     `penal` SIMP penalty, `rmin` filter radius in cells (>=1). Minimizes compliance only:
-    no stress limit.
+    a body's stress is compared with yield afterwards.
 
     Returns {job_id, status}; job_result has {density (2-D rows top to bottom; 3-D
     density[k][j][i]), mass_fraction, compliance, compliance_per_case, deflection_mm,
-    iterations, converged, gray_fraction, warnings}."""
+    max_von_mises_mpa, strength, valid_range_ok (body), iterations, converged, gray_fraction,
+    warnings}."""
     params = {"keep_fraction": keep_fraction,
               "penal": penal, "rmin": rmin, "max_iter": max_iter, "tol": tol}
     for k, v in (("nelx", nelx), ("nely", nely), ("nelz", nelz), ("load", load),
                  ("fixed_dofs", fixed_dofs), ("loads", loads), ("fixed_nodes", fixed_nodes),
                  ("keep_out", keep_out), ("keep_in", keep_in), ("load_cases", load_cases),
                  ("body", body), ("cell_mm", cell_mm), ("fixed_faces", fixed_faces),
-                 ("youngs_gpa", youngs_gpa)):
+                 ("youngs_gpa", youngs_gpa), ("yield_mpa", yield_mpa), ("material", material)):
         if v is not None:
             params[k] = v
     return _call("topology_optimize_submit", **params)
