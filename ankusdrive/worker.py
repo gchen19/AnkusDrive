@@ -15270,11 +15270,15 @@ def _fem_edit_deck(fea, analysis, kind, loads_deck, supports):
         part_nodes = _fem_part_nodes(analysis, femmesh, deck["elems"])
         if apart and deck["solid"]:
             base = _fem_keep_parts(base, analysis, part_nodes, deck["elems"])
-    # after the other part's nodes are out of the loads, or their share goes with them
+    # after the other part's nodes are out of the loads, or their share goes with them.
+    # a free-vibration modal run (frequency, no prestress step) applies no forces, so its deck
+    # carries no force loads to rescale — skip it, or the mismatch would warn about reaction
+    # totals a modal result does not have
     force_warn = []
-    base = _ccx_deck.whole_forces(base, [
-        o.Force.getValueAs("N").Value for o in analysis.Group if o.isDerivedFrom("Fem::ConstraintForce")],
-        force_warn)
+    if not (kind == "frequency" and not loads_deck):
+        base = _ccx_deck.whole_forces(base, [
+            o.Force.getValueAs("N").Value for o in analysis.Group if o.isDerivedFrom("Fem::ConstraintForce")],
+            force_warn)
     if deck:
         if not deck["solid"]:
             if joints:
