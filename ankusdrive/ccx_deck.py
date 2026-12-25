@@ -381,8 +381,13 @@ def _springs_in_buckling(text, ccx):
         inp = os.path.join(d, "column.inp")
         with open(inp, "w", encoding="utf-8") as f:
             f.write(_hinged_column(1.0))
-        run(ccx, inp, 1)
+        probe = run(ccx, inp, 1)
         found = [r[0] for r in tables(read_dat(inp)).get("BUCKLINGFACTOROUTPUT", {}).values()]
+    if probe["returncode"] != 0 or not found:
+        raise RuntimeError(f"the spring-in-buckling calibration probe did not solve (CalculiX exit "
+                           f"{probe['returncode']}, no buckling factor returned), so a sprung part in a "
+                           "buckling step cannot be calibrated here. Replace the springs by supports, or "
+                           "use CalculiX 2.21 or 2.23")
     times = min((x for x in found if x > 0), default=0.0) / 40.0
     if not any(abs(times - n) < 0.01 for n in (1, 2)):
         raise RuntimeError(f"this CalculiX counts a spring {times:.3g} times in a buckling step, so its answer "
