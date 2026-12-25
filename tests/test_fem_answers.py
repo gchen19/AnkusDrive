@@ -273,6 +273,16 @@ def test_buckling_past_half_of_yield_is_johnsons():
     assert fem_trust.inelastic_buckling(4.0, 1000.0, none) is None and fem_trust.inelastic_buckling(5.0, 1000.0, none)
 
 
+def test_a_brittle_column_is_crushed_and_does_not_yield():
+    get, judge = fem_trust.strength, fem_trust.inelastic_buckling
+    iron, glass = get({"youngs_mpa": 124000.0}, "CastIron-GrayClass40"), get({"youngs_mpa": 82000.0}, "N-BK7")
+    assert judge(4.0, 100.0, iron) is None and "crushed at 965 MPa" in judge(6.0, 100.0, iron)        # half of 965
+    assert judge(4.0, 10.0, glass) is None and "crushed first is open" in judge(6.0, 10.0, glass)
+    soft = get({"youngs_mpa": 70000.0}, "Aluminum Generic")
+    assert judge(1.5, 100.0, soft) is None and "breaks at 310 MPa" in judge(1.6, 100.0, soft)
+    assert "yields or is crushed" in judge(30.0, 100.0, get({"youngs_mpa": 210000.0}, "Steel"))
+
+
 def test_large_deflection_is_a_turn_or_a_stretch():
     xyz, tets = _block((300, 10, 1), (60, 2, 1))
     x = xyz[:, 0] / 300
@@ -382,6 +392,12 @@ def test_a_steel_with_no_grade_leaves_the_question_open():
         assert trust["trusted"] == trusted and (said or "") in " ".join(trust["reasons"] + warned), (name, mpa, trust, warned)
         assert trust.get("unsettled", False) == bool(warned) == (trusted and said is not None), (name, mpa, trust, warned)
         assert "no yield_strength" in trust["not_checked"][0]
+    # concrete with its class alone: held where it is pressed, open where it is pulled
+    for mpa, trusted in ((-20, True), (-60, False)):
+        fields = [{"DISP": (ids, mpa / 32000 * xyz * [1, -0.2, -0.2]), "STRESS": (ids, _stress(xyz, mpa))}]
+        cards = {"M": {"props": {"youngs_mpa": 32000.0, "poisson": 0.2, "ucs_mpa": 35.0}, "name": "C35", "plastic": None}}
+        trust, _ = fem_trust.judge("static", deck, fields, cards)
+        assert trust["trusted"] == trusted and ("C35 is crushed at 35 MPa" in " ".join(trust["reasons"])) != trusted, trust
 
 
 def test_a_card_has_to_be_of_a_material():

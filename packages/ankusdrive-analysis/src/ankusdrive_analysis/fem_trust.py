@@ -854,7 +854,9 @@ def _judge_fields(kind, deck, fields, cards, supports, linear, held, factors, mo
         checks = [past_strength(xyz, own, t, limit)]
         if limit["kind"] == "ultimate":
             checks.append(past_crushing(xyz, own, t, limit))
-        elif real and not checks[0][0] and measure(t[on[name]]).max() > limit.get("soft_mpa", math.inf):
+        elif limit["kind"] == "strain" and card["props"].get("ucs_mpa"):                       # concrete, by its class
+            checks.append(past_strength(xyz, own, t, {**limit, "kind": "crushing", "limit_mpa": card["props"]["ucs_mpa"]}))
+        if real and not any(doubt for doubt, _ in checks) and measure(t[on[name]]).max() > limit.get("soft_mpa", math.inf):
             value = measure(t)
             checks.append((None, unheld(max(nominal(xyz, own, t, i) for i in hot_spots(xyz, own, value, 5)), limit)))
             unsettled = unsettled or bool(checks[-1][1])
