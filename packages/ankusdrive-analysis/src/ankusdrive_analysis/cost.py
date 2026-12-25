@@ -29,7 +29,7 @@ mass kg, cost USD — matching the rest of ``analysis/``. See
 """
 from __future__ import annotations
 
-from . import materials, tolerance_cost
+from . import materials, plausibility, tolerance_cost
 
 
 # --- shared helper ------------------------------------------------------------
@@ -179,6 +179,7 @@ def cost_estimate(
         )
 
     if density_kg_m3 is not None:
+        plausibility.require("density_kg_m3", density_kg_m3, "density_kg_m3")
         density, density_basis = density_kg_m3, "explicit"
     else:
         density = _mat_value(material, "density_kg_m3")

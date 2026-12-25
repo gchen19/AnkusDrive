@@ -21,6 +21,7 @@ Lengths are mm, masses grams, temperatures °C — matching the rest of
 from __future__ import annotations
 
 from . import materials
+from . import plausibility as P
 
 
 # --- shared helper ------------------------------------------------------------
@@ -272,8 +273,9 @@ def pack_check(
     of the two — what a carrier actually charges.
 
     Returns {fits, void_fraction, dim_weight_kg, actual_mass_kg,
-    billable_weight_kg, pass}. Raises ValueError on a non-positive carton
-    dimension or negative mass."""
+    billable_weight_kg, pass, warnings, valid_range_ok}. valid_range_ok and pass are
+    false when the part would be denser than osmium or dim_factor is not a metric one.
+    Raises ValueError on a non-positive carton dimension or negative mass."""
     if len(part_bbox_mm) != 3 or len(carton_mm) != 3:
         raise ValueError("part_bbox_mm and carton_mm must each be [l, w, h]")
     if any(c <= 0 for c in (*part_bbox_mm, *carton_mm)):
@@ -284,6 +286,15 @@ def pack_check(
     part_sorted = sorted(part_bbox_mm)
     carton_sorted = sorted(carton_mm)
     fits = all(p <= c for p, c in zip(part_sorted, carton_sorted))
+    why = []
+    # g/mm3 to kg/m3; the bounding box is the most room the part can take
+    density = mass_g / (part_bbox_mm[0] * part_bbox_mm[1] * part_bbox_mm[2]) * 1e6
+    if density > P.BANDS["density_kg_m3"][1]:
+        why.append(f"{mass_g:g} g in {part_bbox_mm} mm is denser than any metal ({density:.3g} kg/m3; osmium is 22600): check "
+                   "that part_bbox_mm is in mm and mass_g in g")
+    if not 1000.0 <= dim_factor <= 10000.0:         # carriers use 4000 to 7000 cm3/kg
+        why.append(f"dim_factor = {dim_factor:g} is not in cm3/kg, 5000 or 6000 for most carriers: 139 and 166 are for "
+                   "inches and pounds")
 
     part_vol = part_bbox_mm[0] * part_bbox_mm[1] * part_bbox_mm[2]
     carton_vol = carton_mm[0] * carton_mm[1] * carton_mm[2]
@@ -294,11 +305,11 @@ def pack_check(
     dim_weight_kg = carton_vol_cm3 / dim_factor
     actual_mass_kg = mass_g / 1000.0
     billable_weight_kg = max(actual_mass_kg, dim_weight_kg)
-    return {
+    return P.disown({
         "fits": fits,
         "void_fraction": (round(void_fraction, 4) if void_fraction is not None else None),
         "dim_weight_kg": round(dim_weight_kg, 4),
         "actual_mass_kg": round(actual_mass_kg, 4),
         "billable_weight_kg": round(billable_weight_kg, 4),
         "pass": fits,
-    }
+    }, why)

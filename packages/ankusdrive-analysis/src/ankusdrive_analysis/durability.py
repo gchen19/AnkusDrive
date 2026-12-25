@@ -6,7 +6,8 @@ hand number) plus a material name and it returns life / safety-factor / a `pass`
 bool that drops into a merge gate. Strengths, endurance, toughness and service
 temperature are read from the Materials DB (``ankusdrive_analysis.materials``) by
 name, with explicit overrides and documented fallbacks so every call works
-standalone.
+standalone. A question the method cannot answer comes back with `valid_range_ok` and
+`pass` false and the reason in `warnings`.
 
 Methods (textbook closed-form, documented per function):
     fatigue_check   — S-N (Basquin) life + Goodman mean-stress correction
@@ -22,6 +23,10 @@ from __future__ import annotations
 import math
 
 from . import materials
+from . import plausibility as P
+
+# The card a call falls back on when the caller names no material.
+_DEFAULT_MATERIAL = "Steel-1045"
 
 
 # --- shared helper ------------------------------------------------------------
@@ -38,6 +43,15 @@ def _mat_value(material: str | None, accessor: str):
     try:
         return materials.numeric(card, accessor)
     except KeyError:
+        return None
+
+
+def _category(material: str | None):
+    if not material:
+        return None
+    try:
+        return materials.get(material).get("category")
+    except materials.MaterialNotFound:
         return None
 
 
@@ -67,9 +81,24 @@ def fatigue_check(
 
     Returns {stress_amplitude_mpa, mean_stress_mpa, endurance_mpa, uts_mpa,
     equiv_reversed_mpa, safety_factor, life_cycles, required_cycles, pass,
-    governing_mode, endurance_basis}. Raises ValueError without a usable σ_uts."""
+    governing_mode, endurance_basis, warnings, valid_range_ok}. valid_range_ok and `pass`
+    are false where stress-life does not apply: a peak past the card's yield, a life under
+    1000 cycles, or an endurance that belongs to another strength. Raises ValueError without
+    a usable σ_uts."""
+    if not 0.0 <= stress_range_mpa < math.inf or not math.isfinite(mean_stress_mpa):
+        raise ValueError(f"stress_range_mpa = {stress_range_mpa} is maximum less minimum stress, so it is >= 0, and both "
+                         "stresses must be finite")
+    if not 1e3 < endurance_cycles < math.inf:
+        raise ValueError(f"endurance_cycles = {endurance_cycles:g} is where the S-N line levels off, past 1000: 1e6 for steel, "
+                         "5e8 for aluminium")
+    if not 0.0 < s1000_fraction <= 1.0:
+        raise ValueError(f"s1000_fraction = {s1000_fraction:g} is a fraction of the ultimate strength, such as 0.9")
+    P.positive(cycles=cycles)
+    P.require("strength_mpa", uts_mpa, "uts_mpa")
+    P.require("strength_mpa", endurance_mpa, "endurance_mpa")
     sa = stress_range_mpa / 2.0
     sm = mean_stress_mpa
+    why = []
 
     uts = uts_mpa if uts_mpa is not None else _mat_value(material, "uts_mpa")
     if not uts:
@@ -83,30 +112,47 @@ def fatigue_check(
             basis = "material"
         else:
             se, basis = 0.4 * uts, "estimated_0.4_uts"
+    # Two numbers of two materials make an S-N line of neither
+    if basis == "material" and P.far_from("uts_mpa", uts_mpa, _mat_value(material, "uts_mpa"), material, "MPa", 1.5):
+        why.append(f"the endurance limit of {se:.3g} MPa is {material}'s, whose ultimate strength is "
+                   f"{_mat_value(material, 'uts_mpa'):.3g} MPa and not {uts:.3g}: name the material, or pass endurance_mpa "
+                   "with uts_mpa")
+    elif se >= s1000_fraction * uts:
+        why.append(f"an endurance limit of {se:.3g} MPa is over the strength at 1000 cycles, {s1000_fraction * uts:.3g} MPa: they "
+                   "are not of one material (steel's is about half its ultimate strength)")
+    # Stress-life is for nominal stresses that stay elastic (Langer's line)
+    y = _mat_value(material, "yield_mpa") if uts_mpa is None else None
+    if y and abs(sm) + sa > y:
+        why.append(f"the peak stress of {abs(sm) + sa:.3g} MPa is past {material}'s yield of {y:.3g} MPa: the part yields in the "
+                   "first cycle, which this stress-life method does not see. Lower the stress, or use strain life")
 
     goodman_denom = sa / se + max(sm, 0.0) / uts
     sf = (1.0 / goodman_denom) if goodman_denom > 0 else float("inf")
 
     # static-overload screen: a tensile mean (or peak) at/above UTS fails outright.
     if sm >= uts or (sm + sa) >= uts:
-        return _fatigue_result(sa, sm, se, uts, None, min(sf, 0.99), 0.0, cycles,
-                               False, "static_overload", basis)
+        return P.disown(_fatigue_result(sa, sm, se, uts, None, min(sf, 0.99), 0.0, cycles,
+                                        False, "static_overload", basis), why)
 
     # equivalent fully-reversed amplitude (Goodman) -> S-N line.
     s_ar = sa / (1.0 - sm / uts) if sm < uts else float("inf")
-    if s_ar <= se:
-        # below the endurance limit: infinite life.
-        return _fatigue_result(sa, sm, se, uts, s_ar, sf, None, cycles,
-                               True, "infinite_life", basis)
-
     s1000 = s1000_fraction * uts
+    if s_ar <= se or se >= s1000:
+        # below the endurance limit: infinite life. (A line that rises has no life to read off.)
+        return P.disown(_fatigue_result(sa, sm, se, uts, s_ar, sf, None, cycles,
+                                        s_ar <= se, "infinite_life" if s_ar <= se else "fully_reversed_fatigue",
+                                        basis), why)
+
     b = math.log10(se / s1000) / math.log10(endurance_cycles / 1e3)
     log_n = 3.0 + (math.log10(s_ar) - math.log10(s1000)) / b
     life = 10.0 ** log_n
 
+    if life < 1e3:
+        why.append(f"a life under 1000 cycles is low-cycle fatigue: the S-N line starts at 1000 and {life:.3g} is read off its "
+                   "extension. Use strain life")
     ok = life >= cycles
     mode = "goodman_mean_stress" if sm > 0 else "fully_reversed_fatigue"
-    return _fatigue_result(sa, sm, se, uts, s_ar, sf, life, cycles, ok, mode, basis)
+    return P.disown(_fatigue_result(sa, sm, se, uts, s_ar, sf, life, cycles, ok, mode, basis), why)
 
 
 def _fatigue_result(sa, sm, se, uts, s_ar, sf, life, cycles, ok, mode, basis):
@@ -142,22 +188,42 @@ def fracture_check(
     same relation: a_c = (K_IC/(Y·σ))²/π.
 
     Returns {k_applied_mpa_sqrt_m, k_ic_mpa_sqrt_m, geometry_factor,
-    safety_factor, margin, critical_crack_mm, pass}. `pass` = K < K_IC. A crack
-    past a_c yields safety_factor < 1 and a negative margin (never a false-positive
-    SF). Raises ValueError without a usable K_IC or for a non-positive crack."""
-    if crack_len_mm <= 0:
-        raise ValueError("crack_len_mm must be > 0")
+    safety_factor, margin, critical_crack_mm, pass, warnings, valid_range_ok}. `pass` =
+    K < K_IC. A crack past a_c yields safety_factor < 1 and a negative margin (never a
+    false-positive SF). valid_range_ok and `pass` are false where K does not decide: stress
+    over 0.8 of the card's yield, compression, or a metal crack under 0.02 mm. Raises
+    ValueError without a usable K_IC or for a non-positive crack."""
+    P.positive(crack_len_mm=crack_len_mm, geometry_factor=geometry_factor)
+    if not math.isfinite(stress_mpa):
+        raise ValueError("stress_mpa must be finite")
+    P.require("fracture_toughness_mpa_sqrt_m", fracture_toughness_mpa_sqrt_m, "fracture_toughness_mpa_sqrt_m")
     kic = (fracture_toughness_mpa_sqrt_m if fracture_toughness_mpa_sqrt_m is not None
            else _mat_value(material, "fracture_mpa_sqrt_m"))
     if not kic:
         raise ValueError(
             f"no fracture toughness for {material!r}; pass fracture_toughness_mpa_sqrt_m"
         )
+    why = []
+    # A toughness given on its own says nothing of the default card's yield
+    y = (_mat_value(material, "yield_mpa")
+         if fracture_toughness_mpa_sqrt_m is None or material != _DEFAULT_MATERIAL else None)
+    if stress_mpa < 0:
+        why.append("a compressive stress closes the crack, so it has no K: pass the tensile stress across it, or check the "
+                   "part for yield and buckling")
+    elif y and stress_mpa > 0.8 * y:
+        why.append(f"the stress of {stress_mpa:.3g} MPa is over 0.8 of {material}'s yield, {y:.3g} MPa: the section goes plastic "
+                   "and fails by collapse before K reaches the toughness")
+    if crack_len_mm < 0.02 and kic >= 10.0:         # brittle glass and ceramics do fail from such flaws
+        why.append(f"crack_len_mm = {crack_len_mm:.3g} is smaller than a metal's grain, where K does not govern, and than any "
+                   "inspection finds. Check the unit: it is mm, not m")
+    if not 0.3 <= geometry_factor <= 10.0:
+        why.append(f"geometry_factor = {geometry_factor:g}: Y is 0.64 for a penny crack, 1.12 at an edge and under 10 even for "
+                   "a nearly broken section")
     a_m = crack_len_mm / 1000.0
     k = geometry_factor * stress_mpa * math.sqrt(math.pi * a_m)
     sf = kic / k if k > 0 else float("inf")
     a_c_m = (kic / (geometry_factor * stress_mpa)) ** 2 / math.pi if stress_mpa > 0 else float("inf")
-    return {
+    return P.disown({
         "k_applied_mpa_sqrt_m": round(k, 3),
         "k_ic_mpa_sqrt_m": round(kic, 2),
         "geometry_factor": geometry_factor,
@@ -165,7 +231,7 @@ def fracture_check(
         "margin": (round(sf - 1.0, 3) if math.isfinite(sf) else None),
         "critical_crack_mm": (round(a_c_m * 1000.0, 3) if math.isfinite(a_c_m) else None),
         "pass": k < kic,
-    }
+    }, why)
 
 
 # --- 3. wear ------------------------------------------------------------------
@@ -180,15 +246,6 @@ _WEAR_COEF = {
     ("polymer", "polymer"): 1e-6,
 }
 _WEAR_COEF_DEFAULT = 1e-4
-
-
-def _category(material: str | None):
-    if not material:
-        return None
-    try:
-        return materials.get(material).get("category")
-    except materials.MaterialNotFound:
-        return None
 
 
 def wear_estimate(
@@ -209,7 +266,26 @@ def wear_estimate(
     reported, gated against max_depth_mm.
 
     Returns {wear_coef, hardness_mpa, volume_loss_mm3, depth_loss_mm,
-    coef_basis, hardness_basis, pass}. Raises ValueError on non-positive H."""
+    coef_basis, hardness_basis, pass, warnings, valid_range_ok}. valid_range_ok and
+    `pass` are false when the contact pressure passes H/3, where wear stops being
+    proportional to load, or when max_depth_mm has no area to be checked with. Raises
+    ValueError on non-positive H."""
+    P.positive(wear_coef=wear_coef, hardness_mpa=hardness_mpa, apparent_area_mm2=apparent_area_mm2,
+               max_depth_mm=max_depth_mm)
+    P.require("hardness_mpa", hardness_mpa, "hardness_mpa")
+    if not (0.0 <= load_n < math.inf and 0.0 <= sliding_dist_m < math.inf):
+        raise ValueError("load_n and sliding_dist_m must be >= 0")
+    if material_pair and len(material_pair) != 2:
+        raise ValueError(f"material_pair is two names, not {len(material_pair)}")
+    why = []
+    if material_pair and (wear_coef is None or hardness_mpa is None):
+        missing = [m for m in material_pair if _category(m) is None]
+        if missing:
+            why.append(f"{' and '.join(map(repr, missing))} not in the materials list, so a default wear coefficient or "
+                       "hardness was assumed: name a card from material_list, or pass wear_coef and hardness_mpa")
+    if wear_coef is not None and wear_coef > 0.1:
+        why.append(f"wear_coef = {wear_coef:.3g} is past the worst seizing metals (0.01 to 0.03): K is dimensionless, 1e-8 to "
+                   "1e-2, and not mm3/N/m")
     cats = [(_category(m) or "?") for m in (material_pair or [])]
 
     if wear_coef is not None:
@@ -231,15 +307,19 @@ def wear_estimate(
             h, h_basis = 1000.0, "default"
     else:
         h, h_basis = 1000.0, "default"
-    if h <= 0:
-        raise ValueError("hardness_mpa must be > 0")
+    # Burwell and Strang (1952): wear is proportional to load up to a pressure of H/3
+    if apparent_area_mm2 is not None and load_n / apparent_area_mm2 > h / 3.0:
+        why.append(f"a contact pressure of {load_n / apparent_area_mm2:.3g} MPa is over a third of the hardness, {h:.3g} MPa: the "
+                   "softer part yields and wear runs away, faster than this law. Spread the load")
+    if max_depth_mm is not None and apparent_area_mm2 is None:
+        why.append("max_depth_mm was checked against nothing: pass apparent_area_mm2, which the depth is worked out from")
 
     h_pa = h * 1e6
     vol_m3 = k * load_n * sliding_dist_m / h_pa
     vol_mm3 = vol_m3 * 1e9
     depth_mm = (vol_mm3 / apparent_area_mm2) if apparent_area_mm2 else None
     ok = True if (max_depth_mm is None or depth_mm is None) else depth_mm <= max_depth_mm
-    return {
+    return P.disown({
         "wear_coef": k,
         "hardness_mpa": round(h, 1),
         "volume_loss_mm3": round(vol_mm3, 4),
@@ -247,7 +327,7 @@ def wear_estimate(
         "coef_basis": coef_basis,
         "hardness_basis": h_basis,
         "pass": ok,
-    }
+    }, why)
 
 
 # --- 4. creep screen ----------------------------------------------------------
@@ -264,17 +344,34 @@ def creep_flag(
     This is a *screen*, not a Larson-Miller life model: it flags when sustained
     load at temperature warrants a real creep analysis. `pass` = operating temp is
     below the service limit. Returns {operating_temp_c, service_temp_c, margin_c,
-    stress_mpa, creep_risk, pass, reason}. Raises ValueError without a service
+    stress_mpa, creep_risk, pass, reason, warnings, valid_range_ok}. valid_range_ok and
+    `pass` are false where temperature alone does not decide: stress past the card's yield,
+    or a polymer held at over a quarter of it. Raises ValueError without a service
     temperature."""
+    if not (temp_c > -273.15 and math.isfinite(temp_c) and math.isfinite(stress_mpa)):
+        raise ValueError(f"temp_c = {temp_c} is in degrees Celsius, above -273.15, and stress_mpa must be finite")
     t_svc = (max_service_temp_c if max_service_temp_c is not None
              else _mat_value(material, "service_temp_c"))
     if t_svc is None:
         raise ValueError(
             f"no service temperature for {material!r}; pass max_service_temp_c"
         )
+    why = []
+    y = (_mat_value(material, "yield_mpa")
+         if max_service_temp_c is None or material != _DEFAULT_MATERIAL else None)
+    if y and abs(stress_mpa) >= y:
+        why.append(f"{abs(stress_mpa):.3g} MPa is past {material}'s yield of {y:.3g} MPa at room temperature: it yields at once, "
+                   "before it can creep")
+    elif y and _category(material) == "polymer" and abs(stress_mpa) > 0.25 * y:
+        # plastics design allows a sustained load of about a quarter of the short-term yield
+        why.append(f"{abs(stress_mpa):.3g} MPa held on {material} is over a quarter of its yield of {y:.3g} MPa: polymers creep at "
+                   "any temperature under such a load, so its service temperature says nothing. Use its creep-rupture curve")
+    card_t = _mat_value(material, "service_temp_c")
+    if max_service_temp_c is not None and card_t is not None and abs(max_service_temp_c - card_t - 273.15) < 5.0:
+        why.append(f"max_service_temp_c = {max_service_temp_c:g} is {material}'s {card_t:g} C in kelvin: pass it in degrees Celsius")
     margin = t_svc - temp_c
     risk = temp_c >= t_svc
-    return {
+    return P.disown({
         "operating_temp_c": round(temp_c, 1),
         "service_temp_c": round(t_svc, 1),
         "margin_c": round(margin, 1),
@@ -283,4 +380,4 @@ def creep_flag(
         "pass": not risk,
         "reason": ("operating temp at/above service limit — run a creep analysis"
                    if risk else "below service temperature"),
-    }
+    }, why)

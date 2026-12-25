@@ -427,6 +427,208 @@ def test_weld_group_direct_and_torsional_shear():
         raise AssertionError("expected ValueError for empty weld group")
 
 
+# --- questions the hand calculation cannot answer -----------------------------
+
+def _stands(r, **near):
+    """The tool stands behind r, and its numbers are these to 1 %."""
+    assert r["valid_range_ok"] is True and r["pass"] is True, r
+    for k, v in near.items():
+        assert abs(r[k] / v - 1) < 0.01, (k, r[k], v)
+
+
+def _disowned(r, words):
+    assert r["valid_range_ok"] is False and r["pass"] is False, r
+    assert any(words in w for w in r["warnings"]), (words, r["warnings"])
+
+
+def _refused(words, fn, *a, **k):
+    try:
+        r = fn(*a, **k)
+    except ValueError as e:
+        assert words in str(e), (words, str(e))
+        return
+    raise AssertionError(f"accepted {a} {k}: {r}")
+
+
+def test_bearing_life_ends_where_fatigue_does():
+    def rate(p, n=1500, **k):
+        return me.bearing_life(equivalent_load_p_n=p, speed_rpm=n, **{"designation": "6205", **k})
+    _stands(rate(6990), l10_million_rev=8.03)               # 0.499 C, s0 = 1.12
+    _disowned(rate(7010), "0.5 C")
+    _disowned(rate(12000), "static safety factor 0.65")
+    # a 6000 has C0 = 0.41 C, so C0 comes first
+    _stands(rate(1950, designation="6000"))
+    _disowned(rate(1970, designation="6000"), "C0 = 1960")
+    _stands(rate(7000, designation=None, dynamic_load_c_n=14000), load_ratio=2.0)
+    _disowned(rate(3000, designation=None, dynamic_load_c_n=14), "kN")
+    # light: a word under 0.01 C, distrust under C/1000
+    light = rate(100)
+    _stands(light)
+    assert "skid" in light["warnings"][0]
+    assert rate(200)["warnings"] == []
+    _disowned(rate(3), "kN")
+    # n dm: 38.5 mm at 25000 rpm is 0.96e6
+    _stands(rate(500, 25000))
+    _disowned(rate(500, 27000), "speed")
+    # a rating that is not this bearing's, and an exponent that is not a ball's
+    _stands(rate(1000, dynamic_load_c_n=17800))
+    _disowned(rate(1000, dynamic_load_c_n=140000), "a 6205")
+    _disowned(rate(1000, kind="roller"), "ball bearing")
+    assert me.bearing_life(30000, 3000, 1500, kind="tapered_roller")["exponent"] > 3.3
+    _refused("kind", me.bearing_life, 30000, 3000, 1500, kind="bush")
+    for bad in (0, -1, float("nan"), float("inf")):
+        _refused("equivalent_load_p_n must be > 0", rate, bad)
+        _refused("speed_rpm must be > 0", rate, 1000, bad)
+
+
+def test_gear_teeth_and_form_factor():
+    def rate(z, **k):
+        return me.gear_rating(2.0, z, 20.0, tangential_force_n=500.0, **k)
+    assert rate(17)["warnings"] == []
+    few = rate(12)
+    _stands(few, lewis_form_factor=0.2448)
+    assert "undercut" in few["warnings"][0]
+    _disowned(rate(11), "undercut")
+    _stands(rate(8, lewis_form_factor=0.25), bending_stress_mpa=50)      # a shifted tooth, rated by the caller
+    _refused("form factor", rate, 5)
+    _disowned(rate(20, lewis_form_factor=2.8), "ISO 6336")
+    _disowned(rate(20, lewis_form_factor=0.1), "Y/pi")
+    _refused("must be > 0", rate, 20, lewis_form_factor=0)
+    _disowned(me.gear_rating(0.003, 20, 30, tangential_force_n=500), "module")
+
+
+def test_gear_dynamic_factor():
+    """Barth, hobbed: Kv = (3.56 + sqrt(V)) / 3.56."""
+    def rate(n, p=15000.0, **k):
+        return me.gear_rating(3.0, 20, 30.0, power_w=p, pinion_speed_rpm=n, **k)
+    below, above = rate(3150), rate(3250)                   # 9.9 and 10.2 m/s
+    _stands(below, dynamic_factor_estimate=1.88)
+    assert below["dynamic_factor"] == 1.0 and below["warnings"] == []
+    _disowned(above, "dynamic")
+    _stands(rate(6000, dynamic_factor=2.2), bending_stress_mpa=2.2 * rate(6000)["bending_stress_mpa"])
+    _refused("dynamic_factor", rate, 6000, dynamic_factor=0.45)
+    # a verdict that hangs on the static stress says so
+    close = rate(1500, 60000.0)
+    _stands(close, bending_sf=1.13)
+    assert "0.7" in close["warnings"][0], close["warnings"]
+
+
+def test_gear_load_in_the_wrong_unit():
+    _disowned(me.gear_rating(3.0, 20, 30.0, power_w=15, pinion_speed_rpm=1500), "kW")
+    _disowned(me.gear_rating(3.0, 20, 30.0, tangential_force_n=3.2), "kN")
+    _stands(me.gear_rating(3.0, 20, 30.0, power_w=150, pinion_speed_rpm=1500))
+    _stands(me.gear_rating(3.0, 20, 30.0, power_w=15, pinion_speed_rpm=10))      # a slow small drive
+    _disowned(me.gear_rating(3.0, 20, 30.0, tangential_force_n=30, power_w=15000, pinion_speed_rpm=1500), "power_w")
+    _stands(me.gear_rating(3.0, 20, 30.0, tangential_force_n=3000, power_w=15000, pinion_speed_rpm=1500))
+    _refused("allowable_bending_mpa", me.gear_rating, 3.0, 20, 30.0, tangential_force_n=500, allowable_bending_mpa=2e8)
+    _disowned(me.gear_rating(3.0, 20, 30.0, tangential_force_n=500, material="Unobtanium"), "material_list")
+
+
+def test_belt_centrifugal_tension():
+    """80 mm at 15000 rpm is 62.8 m/s; 0.1 kg/m of belt adds m V^2 = 395 N to both sides."""
+    def rate(n, **k):
+        return me.belt_drive(5000, 80, 160, 300, n, **k)
+    _stands(rate(7100))                                     # 29.7 m/s
+    bare = rate(15000)
+    _disowned(bare, "centrifugal")
+    heavy = rate(15000, belt_mass_kg_m=0.1)
+    _stands(heavy, centrifugal_tension_n=394.8, tight_side_n=bare["tight_side_n"] + 394.8, slack_side_n=bare["slack_side_n"] + 394.8)
+    assert rate(15000, belt_mass_kg_m=0.1, tight_side_limit_n=500)["pass"] is False
+    limited = rate(15000, belt_mass_kg_m=0.1, tight_side_limit_n=700)
+    r = limited["tension_ratio"]
+    _stands(limited, transmissible_power_w=(700 - 394.8) * (r - 1) / r * 62.83)
+    assert rate(15000, belt_mass_kg_m=0.2, tight_side_limit_n=700)["transmissible_power_w"] == 0
+    _disowned(rate(15000, belt_mass_kg_m=0.1, vbelt_groove_deg=38), "V-belts")
+
+
+def test_belt_geometry_and_units():
+    _refused("overlap", me.belt_drive, 5000, 100, 300, 199, 1450)
+    _stands(me.belt_drive(5000, 100, 300, 201, 1450))
+    _refused("radians", me.belt_drive, 5000, 100, 300, 500, 1450, vbelt_groove_deg=0.663)
+    _stands(me.belt_drive(5000, 100, 300, 500, 1450, vbelt_groove_deg=34))
+    _refused("friction_coef", me.belt_drive, 5000, 100, 300, 500, 1450, friction_coef=30)
+    _disowned(me.belt_drive(5000, 300, 100, 500, 1450), "larger")
+    _disowned(me.belt_drive(5, 100, 200, 400, 1450, tight_side_limit_n=1500), "kW")
+    _stands(me.belt_drive(50, 100, 200, 400, 1450, tight_side_limit_n=1500))
+    _refused("power_w must be > 0", me.belt_drive, 0, 100, 200, 400, 1450)
+
+
+def test_spring_index_and_modulus():
+    def rate(d=2.0, dm=16.0, n=10, **k):
+        return me.spring_check(d, dm, n, **{"force_n": 20.0, "allowable_shear_mpa": 700.0, **k})
+    assert rate()["warnings"] == [] and rate()["valid_range_ok"] is True
+    for c, word in ((3.0, "hard to wind"), (20.0, "buckle")):
+        edge = rate(dm=2.0 * c)
+        _stands(edge, spring_index=c)
+        assert word in edge["warnings"][0]
+    _disowned(rate(dm=5.8), "index")
+    _disowned(rate(dm=41.0), "index")
+    _refused("index", rate, dm=2.0)
+    _disowned(rate(n=1.5), "active coils")
+    _refused("shear_modulus_mpa", rate, shear_modulus_mpa=79.3e9)
+    _disowned(rate(shear_modulus_mpa=79.3), "GPa")
+    _stands(rate(shear_modulus_mpa=1100.0, force_n=5.0))    # acetal
+    _disowned(rate(0.002, 0.016, force_n=1e-6), "wire_dia_mm")
+    # 40 mm free with 20 mm of wire in it
+    _stands(rate(force_n=None, deflection_mm=19.9, free_length_mm=40.0))
+    _disowned(rate(force_n=None, deflection_mm=20.1, free_length_mm=40.0), "solid")
+    _refused("force_n must be > 0", rate, force_n=0)
+
+
+def test_press_fit_outside_elastic_theory():
+    def rate(i, **k):
+        return me.press_fit_stress(50, 100, i, 40, **k)
+    _stands(rate(0.099))                                    # 248 of 250 MPa
+    _disowned(rate(0.101), "hub yields")
+    _stands(rate(0.001))
+    _disowned(rate(5e-5), "rough")
+    _disowned(rate(0.0), "rough")
+    _disowned(rate(50, material="Fused-Silica", youngs_modulus_mpa=73000), "strain")
+    _refused("clearance", rate, -0.02)
+    _disowned(rate(0.05, youngs_modulus_mpa=200), "youngs_modulus_mpa")
+    _refused("youngs_modulus_mpa", rate, 0.05, youngs_modulus_mpa=2e11)
+    _disowned(rate(0.05, friction_coef=15), "friction_coef")
+
+
+def test_chain_speed_teeth_and_units():
+    _stands(me.chain_drive(17, 2700, chain_number="80"))
+    _disowned(me.chain_drive(17, 3400, chain_number="80"), "gall")
+    _stands(me.chain_drive(17, 900, chain_number="160"))    # the last speed in makers' tables
+    _disowned(me.chain_drive(17, 500, chain_number="60", power_w=7.5), "kW")
+    _stands(me.chain_drive(17, 500, chain_number="60", power_w=75))
+    _disowned(me.chain_drive(8, 500, chain_number="60"), "teeth")
+    _stands(me.chain_drive(9, 500, chain_number="60"))
+    _disowned(me.chain_drive(17, 500, chain_pitch_mm=0.5), "chain_pitch_mm")
+    _disowned(me.chain_drive(17, 500, chain_pitch_mm=19.05, chain_number="40"), "No. 40")
+
+
+def test_weld_and_bolt_and_seal_units():
+    seg = [((0, 0), (0, 100)), ((60, 0), (60, 100))]
+    ok = me.weld_group(seg, [0, -20000], [30, 50], leg_mm=6)
+    _stands(ok, throat_stress_mpa=23.57)
+    assert ok["warnings"] == []
+    small = [((0, 0), (0, 0.1)), ((0.06, 0), (0.06, 0.1))]
+    _disowned(me.weld_group(small, [0, -20], [0.03, 0.05], leg_mm=6), "4 times its leg")
+    _disowned(me.weld_group(small, [0, -20000], [0.03, 0.05]), "4 times its leg")
+    assert me.weld_group(seg, [0, -20000], [30, 50])["pass"] is None
+    _refused("allowable_shear_mpa", me.weld_group, seg, [0, -20000], [30, 50], allowable_shear_mpa=96e6)
+    assert "kN" in me.weld_group(seg, [0, -20], [30, 50], leg_mm=6)["warnings"][0]
+    assert me.weld_group(seg, [0, 0], [30, 50], leg_mm=6)["shear_sf"] is None
+
+    _refused("pitch_mm", me.bolted_joint_check, bolt_dia_mm=8, pitch_mm=20, preload_n=15000)
+    m10 = {"bolt_size": "M10", "property_class": "8.8"}
+    _stands(me.bolted_joint_check(**m10, torque_nm=50))
+    _disowned(me.bolted_joint_check(**m10, torque_nm=50000), "N.mm")
+    _disowned(me.bolted_joint_check(**m10, preload_n=25), "kN")
+    _disowned(me.bolted_joint_check(**m10, torque_nm=4.5, k_factor=0.02), "k_factor")
+    _disowned(me.bolted_joint_check(**m10, bolt_dia_mm=8, preload_n=25000), "bolt_dia_mm")
+    _refused("proof_strength_mpa", me.bolted_joint_check, bolt_dia_mm=10, preload_n=25000, proof_strength_mpa=5.8e8)
+
+    _stands(me.seal_check(0.5, 0.385, 0.68))
+    _disowned(me.seal_check(0.139, 0.108, 0.187), "0.139 in")
+    _refused("max_gland_fill_pct", me.seal_check, 3.0, 2.4, 3.9, max_gland_fill_pct=0.9)
+
+
 # --- runner -------------------------------------------------------------------
 
 def _discover():

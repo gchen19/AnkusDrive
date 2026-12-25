@@ -15,11 +15,15 @@ those the caller gave a second opinion on: a named material, or a named fluid.
 """
 from __future__ import annotations
 
+import math
+
 # quantity: (lowest, highest, unit, what sits at the ends, an everyday value)
 BANDS = {
     "youngs_mpa": (0.01, 1.3e6, "MPa", "soft gel to diamond", "steel is 210000 MPa"),
     "shear_modulus_mpa": (0.003, 5.5e5, "MPa", "soft gel to diamond", "steel is 79300 MPa"),
     "strength_mpa": (0.01, 7000.0, "MPa", "foam to carbon fibre", "mild steel yields at 250 MPa"),
+    "hardness_mpa": (1.0, 1.2e5, "MPa", "soft rubber to diamond", "mild steel is 1300 MPa, hardened steel 7000"),
+    "fracture_toughness_mpa_sqrt_m": (0.05, 600.0, "MPa.sqrt(m)", "foam to ductile stainless", "steel is 50 MPa.sqrt(m), glass 0.8"),
     "density_kg_m3": (10.0, 23000.0, "kg/m3", "foam to osmium", "steel is 7850 kg/m3"),
     "bulk_density_kg_m3": (10.0, 15000.0, "kg/m3", "foam beads to tungsten powder", "dry sand is 1600 kg/m3"),
     "fluid_density_kg_m3": (0.01, 14000.0, "kg/m3", "a thin gas to mercury", "water is 998 kg/m3, air 1.2"),
@@ -50,6 +54,14 @@ def require(quantity: str, value, name: str | None = None) -> None:
     """Raise ``ValueError`` with ``outside``'s message if there is one."""
     if why := outside(quantity, value, name):
         raise ValueError(why)
+
+
+def positive(**values) -> None:
+    """Raise ``ValueError`` for the first of these arguments that is zero, negative or not finite.
+    None passes: it was not given."""
+    for name, value in values.items():
+        if value is not None and not 0.0 < float(value) < math.inf:
+            raise ValueError(f"{name} must be > 0, not {value}")
 
 
 def far_from(name: str, value, reference, source: str, unit: str = "", factor: float = 10.0) -> str | None:

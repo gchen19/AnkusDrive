@@ -177,6 +177,22 @@ def test_billet_is_what_is_bought():
     _raises(cost.cost_estimate, 48992.0, stock_volume_mm3=40000.0, **kw)
 
 
+def test_units_a_screen_cannot_take():
+    # 1500 g in a box of 0.012 mm3: metres; a solid lead brick is 11340 kg/m3 and stands
+    slip = dfx.pack_check([0.4, 0.2, 0.15], [310, 210, 160], mass_g=1500)
+    assert slip["pass"] is False and slip["valid_range_ok"] is False and "denser" in slip["warnings"][0], slip
+    lead = dfx.pack_check([200, 100, 50], [310, 210, 160], mass_g=11340)
+    assert lead["pass"] is True and lead["valid_range_ok"] is True and lead["warnings"] == [], lead
+    inches = dfx.pack_check([200, 100, 50], [310, 210, 160], mass_g=500, dim_factor=139)
+    assert inches["valid_range_ok"] is False and "dim_factor" in inches["warnings"][0], inches
+    assert dfx.pack_check([200, 100, 50], [310, 210, 160], mass_g=500, dim_factor=7000)["valid_range_ok"] is True
+    # g/cm3 into kg/m3, and the reverse
+    assert "density_kg_m3" in _raises(cost.cost_estimate, 48992.0, "Ti-6Al-4V", density_kg_m3=4.43)
+    assert cost.cost_estimate(48992.0, "foam", density_kg_m3=30.0, price_usd_kg=5.0)["mass_kg"] > 0
+    assert "density_g_cc" in _raises(slicing.slice_estimate, 5400.0, [80, 10, 33], density_g_cc=1240)
+    assert slicing.slice_estimate(5400.0, [80, 10, 33], density_g_cc=4.0)["mass_g"] == 21.6
+
+
 def test_slice_estimate_against_a_slicer():
     # PrusaSlicer 2.7.2, stock profile, 20 % infill: (volume, area, bbox) -> grams, seconds
     for vol, area, box, grams, secs in (

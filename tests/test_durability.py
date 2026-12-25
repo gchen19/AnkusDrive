@@ -129,6 +129,84 @@ def test_creep_screen_two_sided():
         raise AssertionError("expected ValueError without a service temperature")
 
 
+# --- questions the method cannot answer ----------------------------------------
+
+def _stands(r):
+    assert r["valid_range_ok"] is True and r["pass"] is True, r
+
+
+def _disowned(r, words):
+    assert r["valid_range_ok"] is False and r["pass"] is False, r
+    assert any(words in w for w in r["warnings"]), (words, r["warnings"])
+
+
+def _refused(words, fn, *a, **k):
+    try:
+        r = fn(*a, **k)
+    except ValueError as e:
+        assert words in str(e), (words, str(e))
+        return
+    raise AssertionError(f"accepted {a} {k}: {r}")
+
+
+def test_fatigue_needs_elastic_stress():
+    # 1045 yields at 310 MPa
+    _stands(dur.fatigue_check(300, 155))
+    _disowned(dur.fatigue_check(300, 165), "yield")
+    _disowned(dur.fatigue_check(300, -165), "yield")
+    # 6061 at +/- 270: under its 276 of yield, and under 0.9 UTS = 279
+    _stands(dur.fatigue_check(540, cycles=100, material="AL6061-T6"))
+    _disowned(dur.fatigue_check(285, uts_mpa=310, endurance_mpa=96, cycles=100, mean_stress_mpa=160), "1000 cycles")
+    for bad, words in (({"stress_range_mpa": -100}, "stress_range_mpa"), ({"cycles": 0}, "cycles"), ({"endurance_cycles": 1000}, "endurance_cycles"),
+                       ({"s1000_fraction": 90}, "s1000_fraction"), ({"uts_mpa": 5.65e8}, "uts_mpa"), ({"endurance_mpa": 2.75e8}, "endurance_mpa")):
+        _refused(words, dur.fatigue_check, **{"stress_range_mpa": 100, **bad})
+
+
+def test_fatigue_strengths_are_of_one_material():
+    _disowned(dur.fatigue_check(200, uts_mpa=310), "Steel-1045")
+    _stands(dur.fatigue_check(200, uts_mpa=310, endurance_mpa=124))
+    _stands(dur.fatigue_check(200, uts_mpa=620))            # a stronger temper of the same steel
+    _disowned(dur.fatigue_check(200, uts_mpa=310, endurance_mpa=290), "not of one material")
+
+
+def test_fracture_where_k_does_not_decide():
+    a36 = {"crack_len_mm": 0.5, "material": "Steel-A36"}
+    _stands(dur.fracture_check(199, **a36))                 # 0.8 of 250 MPa is 200
+    _disowned(dur.fracture_check(201, **a36), "yield")
+    _disowned(dur.fracture_check(-100, **a36), "compressive")
+    _disowned(dur.fracture_check(100, 0.01), "crack_len_mm")
+    _stands(dur.fracture_check(100, 0.02))
+    _stands(dur.fracture_check(40, 0.005, fracture_toughness_mpa_sqrt_m=0.85))      # a scratch in glass
+    # a toughness on its own does not borrow the default steel's yield
+    _stands(dur.fracture_check(500, 0.5, fracture_toughness_mpa_sqrt_m=100))
+    _refused("fracture_toughness", dur.fracture_check, 100, 1, fracture_toughness_mpa_sqrt_m=29e6)
+    _disowned(dur.fracture_check(100, 1, geometry_factor=112), "geometry_factor")
+
+
+def test_wear_where_archard_does_not_hold():
+    bush = {"sliding_dist_m": 1000, "wear_coef": 1e-6, "hardness_mpa": 300}
+    _stands(dur.wear_estimate(990, apparent_area_mm2=10, **bush))       # 99 MPa of 100
+    _disowned(dur.wear_estimate(1010, apparent_area_mm2=10, **bush), "pressure")
+    _disowned(dur.wear_estimate(100, max_depth_mm=0.1, **bush), "apparent_area_mm2")
+    _stands(dur.wear_estimate(100, max_depth_mm=0.1, apparent_area_mm2=10, **bush))
+    _disowned(dur.wear_estimate(100, 1000, material_pair=["Steel-1045", "Unobtanium"]), "Unobtanium")
+    _disowned(dur.wear_estimate(100, 1000, wear_coef=0.5), "wear_coef")
+    _refused("hardness_mpa", dur.wear_estimate, 100, 1000, hardness_mpa=2.2e9)
+    _refused("apparent_area_mm2", dur.wear_estimate, 100, 1000, apparent_area_mm2=0, max_depth_mm=1)
+    _refused("two names", dur.wear_estimate, 100, 1000, material_pair=["Steel-1045"])
+
+
+def test_creep_screen_reads_the_stress_too():
+    _disowned(dur.creep_flag(260, 100, "Steel-A36"), "yield")
+    _stands(dur.creep_flag(240, 100, "Steel-A36"))
+    y = dur._mat_value("PP", "yield_mpa")
+    _stands(dur.creep_flag(0.24 * y, 23, "PP"))
+    _disowned(dur.creep_flag(0.26 * y, 23, "PP"), "creep-rupture")
+    _disowned(dur.creep_flag(50, 300, "AL6061-T6", max_service_temp_c=443), "kelvin")
+    _stands(dur.creep_flag(50, 190, "AL6061-T6", max_service_temp_c=200))
+    _refused("-273.15", dur.creep_flag, 50, -300)
+
+
 # --- runner -------------------------------------------------------------------
 
 def _discover():

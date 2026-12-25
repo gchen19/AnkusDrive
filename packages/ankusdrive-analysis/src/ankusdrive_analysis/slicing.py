@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import math
 
-from . import materials
+from . import materials, plausibility
 
 
 # --- shared helper ------------------------------------------------------------
@@ -119,6 +119,9 @@ def slice_estimate(
     if not (0.0 <= infill_fraction <= 1.0):
         raise ValueError("infill_fraction must be in [0, 1]")
 
+    if density_g_cc is not None and plausibility.outside("density_kg_m3", density_g_cc * 1e3):
+        raise ValueError(f"density_g_cc = {density_g_cc:g} is no filament's density: PLA is 1.24 g/cm3, metal-filled ones up "
+                         "to 8. Check the unit: 1240 kg/m3 is 1.24")
     rho = density_g_cc if density_g_cc is not None else _mat_value(material, "density_g_cc")
     if not rho:
         # Both exits, or the instruction is unfollowable (#264, the sibling of #238):

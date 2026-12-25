@@ -66,7 +66,8 @@ def bolted_joint_check(
     property_class ("8.8") when given. Preload from torque via T=K*F*d (pass
     torque_nm OR preload_n). Returns {preload_n, tensile_stress_area_mm2,
     bolt_stress_mpa, preload_pct_proof, bolt_stress_with_load_mpa,
-    tightening_stress_mpa, separation_load_n, separation_margin, pass, governing}.
+    tightening_stress_mpa, separation_load_n, separation_margin, pass, governing,
+    warnings, valid_range_ok (false: not a bolt's numbers, see warnings)}.
     `preload_target_pct` is the preload aimed for, as a fraction of proof (0.75 default;
     0.65 for a reused bolt, 0.90 for a permanent joint): under 0.7 of it fails, and so does
     torque_nm whose torsion adds up past proof, which 0.90 reaches at K = 0.2."""
@@ -94,8 +95,9 @@ def bearing_life(
     L10h=L10*1e6/(60n). Supply the dynamic rating C as dynamic_load_c_n, or pull it
     from the deep-groove ball catalog by designation (e.g. "6205" -> C=14.0 kN, also
     reporting bore/OD/width, C0 and static safety factor). Returns {l10_million_rev,
-    l10_hours, load_ratio, dynamic_load_c_n, exponent, pass, ...} (pass vs
-    target_hours when given)."""
+    l10_hours, load_ratio, dynamic_load_c_n, exponent, pass, warnings, valid_range_ok,
+    ...} (pass vs target_hours when given). valid_range_ok and pass are false past 0.5 C
+    or C0, under C/1000, or over speed: the life does not hold there."""
     params = {"equivalent_load_p_n": equivalent_load_p_n,
               "speed_rpm": speed_rpm, "kind": kind}
     for k, v in (("dynamic_load_c_n", dynamic_load_c_n),
@@ -119,7 +121,9 @@ def spring_check(
     """Rate a helical compression spring (Wahl). rate k=G d^4/(8 D^3 Na); corrected
     shear tau=Kw 8FD/(pi d^3). Pass force_n OR deflection_mm. Returns
     {spring_index, wahl_factor, rate_n_mm, force_n, deflection_mm, shear_stress_mpa,
-    slenderness, buckling_flag, allowable_shear_mpa, shear_sf, pass}.
+    slenderness, buckling_flag, allowable_shear_mpa, shear_sf, pass, warnings,
+    valid_range_ok}; the last and pass are false for an index outside 3-20 or a spring
+    pushed solid.
 
     G and the allowable come from `material` unless overridden. `shear_modulus_mpa`
     sets G directly; `allowable_shear_mpa` replaces the 0.45·UTS estimate, which
@@ -146,11 +150,15 @@ def gear_rating(
     material: str = "Steel-4140-QT",
     lewis_form_factor: float | None = None,
     allowable_bending_mpa: float | None = None,
+    dynamic_factor: float | None = None,
 ) -> dict:
-    """Rate spur-gear tooth bending (Lewis): sigma=Ft/(b*m*Y). Pass
+    """Rate spur-gear tooth bending (Lewis): sigma=Kv*Ft/(b*m*Y). Pass
     tangential_force_n, or power_w + pinion_speed_rpm. Returns {tangential_force_n,
-    pitch_dia_mm, pitch_line_velocity_m_s, lewis_form_factor, bending_stress_mpa,
-    allowable_bending_mpa, bending_sf, pass}. First-order screen, not full AGMA.
+    pitch_dia_mm, pitch_line_velocity_m_s, lewis_form_factor, dynamic_factor,
+    dynamic_factor_estimate, bending_stress_mpa, allowable_bending_mpa, bending_sf,
+    pass, warnings, valid_range_ok}. First-order screen, not full AGMA. Kv is
+    `dynamic_factor`, 1 (static) if left out: then above 10 m/s valid_range_ok and pass
+    are false, as under 12 teeth without lewis_form_factor.
     The allowable defaults to the material's fatigue endurance (else 0.3·UTS);
     `allowable_bending_mpa` overrides it with an AGMA/spec number."""
     params = {"module_mm": module_mm, "teeth": teeth,
@@ -158,7 +166,8 @@ def gear_rating(
     for k, v in (("tangential_force_n", tangential_force_n), ("power_w", power_w),
                  ("pinion_speed_rpm", pinion_speed_rpm),
                  ("lewis_form_factor", lewis_form_factor),
-                 ("allowable_bending_mpa", allowable_bending_mpa)):
+                 ("allowable_bending_mpa", allowable_bending_mpa),
+                 ("dynamic_factor", dynamic_factor)):
         if v is not None:
             params[k] = v
     return _run("gear_rating", **params)
@@ -173,17 +182,20 @@ def belt_drive(
     friction_coef: float = 0.3,
     vbelt_groove_deg: float | None = None,
     tight_side_limit_n: float | None = None,
+    belt_mass_kg_m: float | None = None,
 ) -> dict:
     """Rate a belt drive (Eytelwein/capstan). Wrap theta=pi-2asin((D-d)/2C),
     Fe=P/V, T1/T2=e^(mu*theta) (V-belt divides mu by sin(beta/2)). Returns
-    {wrap_angle_deg, belt_speed_m_s, effective_force_n, tension_ratio, tight_side_n,
-    slack_side_n, transmissible_power_w, pass}."""
+    {wrap_angle_deg, belt_speed_m_s, effective_force_n, tension_ratio,
+    centrifugal_tension_n, tight_side_n, slack_side_n, transmissible_power_w, pass,
+    warnings, valid_range_ok}. `belt_mass_kg_m` adds the centrifugal tension mV^2; above
+    30 m/s without it valid_range_ok and pass are false."""
     params = {"power_w": power_w, "small_pulley_dia_mm": small_pulley_dia_mm,
               "large_pulley_dia_mm": large_pulley_dia_mm,
               "center_distance_mm": center_distance_mm,
               "small_pulley_rpm": small_pulley_rpm, "friction_coef": friction_coef}
     for k, v in (("vbelt_groove_deg", vbelt_groove_deg),
-                 ("tight_side_limit_n", tight_side_limit_n)):
+                 ("tight_side_limit_n", tight_side_limit_n), ("belt_mass_kg_m", belt_mass_kg_m)):
         if v is not None:
             params[k] = v
     return _run("belt_drive", **params)
@@ -213,7 +225,7 @@ def press_fit_stress(
 
     Returns {contact_pressure_mpa, hub_hoop_stress_mpa, torque_capacity_nm,
     axial_force_n, hub_yield_sf, youngs_modulus_mpa, youngs_basis, hub_yield_basis,
-    pass, warnings}."""
+    pass, warnings, valid_range_ok (false once the hub yields: the rest is elastic)}."""
     return _run("press_fit_stress", shaft_dia_mm=shaft_dia_mm,
                  hub_outer_dia_mm=hub_outer_dia_mm, interference_mm=interference_mm,
                  engagement_length_mm=engagement_length_mm, material=material,
@@ -232,7 +244,7 @@ def seal_check(
     (pi/4 W^2)/(width*depth). Squeeze must sit in the application band (static_radial,
     static_axial 15-30%; dynamic, i.e. reciprocating, 10-20%; others are refused), fill
     below max_gland_fill_pct. Returns {squeeze_mm, squeeze_pct, gland_fill_pct,
-    squeeze_range_pct, within_squeeze, within_fill, pass}."""
+    squeeze_range_pct, within_squeeze, within_fill, pass, warnings, valid_range_ok}."""
     return _run("seal_check", cross_section_dia_mm=cross_section_dia_mm,
                  groove_depth_mm=groove_depth_mm, groove_width_mm=groove_width_mm,
                  application=application, max_gland_fill_pct=max_gland_fill_pct)
@@ -253,7 +265,8 @@ def chain_drive(
     inches. Give chain_pitch_mm (matching add_sprocket) OR a chain_number
     ("40","60",...) for pitch+Kr; strands scale by the B29.1 factor. Powers in W.
     Returns {rated_power_w, type1_power_w, type2_power_w, governing, strands,
-    strand_factor, ..., power_sf?, pass}. `k_r` overrides the roller-impact
+    strand_factor, ..., power_sf?, pass, warnings, valid_range_ok}; the last and pass are
+    false where the pins gall (too fast for the pitch). `k_r` overrides the roller-impact
     constant the chain_number lookup supplies (29 for the 25-240 series, 17 for
     the lightweight #41) — needed for a chain outside the ANSI table."""
     params = {"teeth_small": teeth_small, "speed_rpm": speed_rpm, "strands": strands}
@@ -279,7 +292,8 @@ def weld_group(
     required_leg = f_r/(0.707*allowable); given leg_mm, throat stress f_r/(0.707*leg)
     is checked vs allowable. Returns {weld_length_mm, centroid_mm, Ix_mm3, Iy_mm3,
     J_mm3, direct_shear_n_per_mm, max_shear_n_per_mm, worst_point_mm,
-    required_leg_mm, throat_stress_mpa?, shear_sf?, pass (null without leg_mm)}.
+    required_leg_mm, throat_stress_mpa?, shear_sf?, pass (null without leg_mm), warnings,
+    valid_range_ok}.
     `weld_type` only labels the group."""
     params = {"segments": segments, "force_n": force_n, "load_point_mm": load_point_mm,
               "allowable_shear_mpa": allowable_shear_mpa, "weld_type": weld_type}
@@ -305,7 +319,8 @@ def fatigue_check(
     infinite life); a tensile mean ≥ σ_uts fails outright. Returns
     {stress_amplitude_mpa, mean_stress_mpa, endurance_mpa, uts_mpa,
     equiv_reversed_mpa, safety_factor, life_cycles, required_cycles, pass,
-    governing_mode, endurance_basis}.
+    governing_mode, endurance_basis, warnings, valid_range_ok}; the last and pass are false
+    when the peak passes yield or the life is under 1000 cycles.
 
     The S-N line runs from (1e3, `s1000_fraction`·UTS) to (`endurance_cycles`, σ_e).
     Both default to the steel convention (0.9 and 1e6); aluminium and other
@@ -332,7 +347,8 @@ def fracture_check(
     mm; Y (geometry_factor) defaults 1.12 (edge crack), 1.0 for a centre crack.
     K_IC from the material (or override). Critical crack a_c = (K_IC/(Y·σ))²/π.
     Returns {k_applied_mpa_sqrt_m, k_ic_mpa_sqrt_m, geometry_factor, safety_factor,
-    margin, critical_crack_mm, pass}; a crack past a_c gives SF<1 and margin<0."""
+    margin, critical_crack_mm, pass, warnings, valid_range_ok}; a crack past a_c gives SF<1
+    and margin<0. valid_range_ok and pass are false over 0.8 of yield (not fracture)."""
     params = {"stress_mpa": stress_mpa, "crack_len_mm": crack_len_mm,
               "material": material, "geometry_factor": geometry_factor}
     if fracture_toughness_mpa_sqrt_m is not None:
@@ -354,7 +370,8 @@ def wear_estimate(
     magnitude). H (hardness_mpa) defaults to Tabor 3·σ_y of the softer member.
     With apparent_area_mm2 a mean depth is reported and gated by max_depth_mm.
     Returns {wear_coef, hardness_mpa, volume_loss_mm3, depth_loss_mm, coef_basis,
-    hardness_basis, pass}."""
+    hardness_basis, pass, warnings, valid_range_ok}; the last and pass are false when the
+    pressure passes H/3 or max_depth_mm has no area."""
     params = {"load_n": load_n, "sliding_dist_m": sliding_dist_m}
     for k, v in (("material_pair", material_pair), ("wear_coef", wear_coef),
                  ("hardness_mpa", hardness_mpa),
@@ -375,7 +392,8 @@ def creep_flag(
     service temperature (Materials DB, or an override). A screen, not a
     Larson-Miller life model. pass = below the service limit. Returns
     {operating_temp_c, service_temp_c, margin_c, stress_mpa, creep_risk, pass,
-    reason}."""
+    reason, warnings, valid_range_ok}; the last and pass are false past yield, or for a
+    polymer held over a quarter of it."""
     params = {"stress_mpa": stress_mpa, "temp_c": temp_c, "material": material}
     if max_service_temp_c is not None:
         params["max_service_temp_c"] = max_service_temp_c
@@ -1222,7 +1240,7 @@ def pack_check(
     compare). void_fraction = 1−vol(part)/vol(carton); dim_weight_kg =
     vol(carton cm³)/dim_factor (default 5000 metric DIM); billable_weight_kg =
     max(actual, dimensional). Returns {fits, void_fraction, dim_weight_kg,
-    actual_mass_kg, billable_weight_kg, pass}."""
+    actual_mass_kg, billable_weight_kg, pass, warnings, valid_range_ok}."""
     return _run("pack_check", part_bbox_mm=part_bbox_mm, carton_mm=carton_mm,
                  mass_g=mass_g, dim_factor=dim_factor)
 

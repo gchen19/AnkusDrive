@@ -9000,6 +9000,8 @@ def _gate_press_fit(by_name, links_by_inst, chk):
                              f"strength, so the {worst_stress['hub_hoop_stress_mpa']} "
                              "MPa hoop stress at max interference was compared "
                              "against nothing — this is NOT a pass"})
+    elif worst_stress["pass"] is False and not (worst_stress["hub_yield_sf"] or 1.0) < 1.0:
+        out.append({**chk, "error": "press_fit_stress: " + "; ".join(worst_stress["warnings"])})
     elif worst_stress["pass"] is False:
         out.append({**chk, "interference_band_mm": [band["min_mm"], band["max_mm"]],
                     "hub_hoop_stress_mpa": worst_stress["hub_hoop_stress_mpa"],
