@@ -154,8 +154,12 @@ def in_deck(case_dir, deck):
             if re.search(r"\blua\b", line, re.I):              # "Real LUA \"...\"" and other live Lua
                 return f"Lua in {name}"
             sif_in = re.match(r"\s*solver\s+input\s+file\s*=(.*)", line, re.I)
-            if sif_in and re.search(r"[^\w .,/\\:+=@~\"-]", sif_in[1]):   # it reaches ViewFactors' shell line
-                return f"a Solver Input File that reaches a shell in {name}: {sif_in[1].strip()[:80]}"
+            if sif_in:
+                if re.search(r"[^\w .,/\\:+=@~\"-]", sif_in[1]):   # it reaches ViewFactors' shell line
+                    return f"a Solver Input File that reaches a shell in {name}: {sif_in[1].strip()[:80]}"
+                for target in _out_targets(sif_in[1]):            # a relative `..` reads a .sif outside the case
+                    if target and "$" not in target and not _inside(os.path.join(case_dir, target), case_dir):
+                        return f"a Solver Input File outside the case ({target}) in {name}"
             outpath = _OUTPATH.match(line)                    # a mesh, restart, results dir or output file
             if outpath:                                       # must stay in the case, like SU2's file names
                 for target in _out_targets(line[outpath.end():]):

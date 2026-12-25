@@ -155,8 +155,9 @@ def in_case(case_dir, env=None):
                 return f"#include {target} in {name}, which cannot be checked"
             found = [os.path.join(base, target) + packed for packed in ("", ".gz")
                      for base in (os.path.dirname(path), os.path.dirname(full), case)]
-            if target.startswith("/") and not _inside(target, case) and not any(map(os.path.isfile, found)):   # perhaps only in the VM
-                return f"#include {target} in {name}, which is not on this computer"
+            resolved = target if os.path.isabs(target) else os.path.join(os.path.dirname(path), target)
+            if not _inside(resolved, case):              # absolute or a relative `..` that leaves the case
+                return f"#include {target} in {name}, from outside the case"
             todo += [(f, case) for f in found]
 
         # every path, by both readings of the quotes, so that no stray one can hide it

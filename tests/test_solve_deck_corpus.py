@@ -40,7 +40,7 @@ for inline ``#calc`` / ``codeStream`` compiled snippets; those are covered by Op
 covers what the static scan owns: a library named by path or by a user-lib-dir name, an
 ``#include*`` / ``FOAM_CASE`` escape, a library file inside the case, and an out-of-case
 command argument. See MAINTAINER_NOTES at the foot of this file for two relative-``..``
-escape gaps found while building this corpus, left as-is (a scanner-hardening decision).
+escape gaps found while building this corpus and since fixed in the scanners.
 """
 import contextlib
 import os
@@ -148,6 +148,7 @@ BAD_FOAM = {
     "includeFunc angle parent": '#includeFunc <../x>',
     "includeEtc env": '#includeEtc "$HOME/x"',
     "include unresolved var": '#include "$a/b"',
+    "include parent relative": '#include "../../outside"',
 }
 # A library FILE dropped into the case (binary magic, any name) is refused by the case walk.
 BAD_FOAM_PLANTED = {
@@ -220,6 +221,7 @@ BAD_ELMER = {
     "mesh conversion command": 'Mesh Conversion Command = "id"',
     "mesh input file shell": 'Mesh Input File = "x; id"',
     "solver input file shell": 'Solver Input File = x; id',
+    "solver input file parent": 'Solver Input File = "../../other.sif"',
     # include reaching outside the case
     "include absolute": 'include /etc/passwd',
     "include parent": 'include "../x"',
@@ -627,17 +629,19 @@ def _safe_extract(tf, members, dest):
 
 # =========================================================================== MAINTAINER_NOTES
 MAINTAINER_NOTES = """
-Two relative-`..` escapes found while building this corpus are NOT caught, and are left as-is
-(hardening them is a scanner decision, not part of this regression):
+Two relative-`..` escapes were found while building this corpus and are now FIXED (the scanners
+refuse them, and the BAD_* seeds above cover each):
 
-  1. foam_code: a plain `#include "../../outside"` (relative `..`, target not on disk) is not
-     refused -- only an ABSOLUTE out-of-case `#include`, and `..` in `#includeEtc`/`#includeFunc`,
-     are. If the relative target exists, in_case reads and follows it (an out-of-case READ)
-     without refusing. Consistent containment would refuse any `#include` whose target resolves
-     outside the case, as ccx_code/su2_code/elmer_code already do for their includes.
-  2. elmer_code: `Solver Input File = "../../other.sif"` (relative `..`) is not refused -- only
-     the shell-reaching form (a `;`/`|`/... in the value) is. A relative `..` reads a .sif
-     outside the case.
+  1. foam_code: a plain `#include "../../outside"` (relative `..`) now refused -- in_case resolves
+     the target against the including file's directory and refuses any `#include` that lands
+     outside the case, matching the absolute case and ccx_code/su2_code/elmer_code. ("include
+     parent relative" in BAD_FOAM.)
+  2. elmer_code: `Solver Input File = "../../other.sif"` (relative `..`) now refused -- the
+     Solver Input File value is held inside the case, alongside the existing shell-reaching
+     check. ("solver input file parent" in BAD_ELMER.)
+
+Both were validated false-positive-free against the real corpora (566 OpenFOAM tutorial cases;
+Elmer's ~1410 fem/tests decks, refused set unchanged at 67).
 
 Separately, the task's own policy question for the maintainer: should solve_deck_submit be
 gated behind its own opt-in env switch, DISTINCT from ANKUSDRIVE_ALLOW_RUN_SCRIPT, as
