@@ -109,6 +109,7 @@ def test_solids():
 def test_undecided():
     assert P.undecided({"valid_range_ok": True, "warnings": []}, None) == {"valid_range_ok": True, "warnings": []}
     assert P.undecided({"valid_range_ok": True, "warnings": ["a"]}, "b") == {"valid_range_ok": None, "warnings": ["a", "b"]}
+    assert P.disown({"valid_range_ok": None}, [])["valid_range_ok"] is None and P.disown({"valid_range_ok": None}, ["c"])["valid_range_ok"] is False
     assert P.undecided({"valid_range_ok": False}, "b") == {"valid_range_ok": False, "warnings": ["b"]}
 
 

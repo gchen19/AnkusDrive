@@ -161,13 +161,14 @@ def disown(out: dict, why) -> dict:
     skipped), and return it. No field an agent could read as a yes stays true: ``gated``,
     ``valid_range_ok``, ``pass`` and ``trust.trusted`` go false wherever they are. The reasons join
     ``trust.reasons`` if there is a trust block, else ``warnings``. A result with none of the
-    three trust fields gets ``valid_range_ok``, true when there is no reason."""
+    three trust fields gets ``valid_range_ok``, true when there is no reason; one ``undecided`` stays None."""
     why = [w for w in why if w]
     trust = out.get("trust")
     if not isinstance(trust, dict):
         out["warnings"] = [*(out.get("warnings") or []), *why]
         if "gated" not in out:
-            out["valid_range_ok"] = bool(out.get("valid_range_ok", True))
+            ok = out.get("valid_range_ok", True)
+            out["valid_range_ok"] = None if ok is None else bool(ok)
     if why:
         out.update({k: False for k in ("gated", "valid_range_ok", "pass") if k in out})
         if isinstance(trust, dict):
