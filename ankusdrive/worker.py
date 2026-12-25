@@ -15195,7 +15195,7 @@ def _fem_prepare(p):
         solver.ThermoMechType = thermo      # a later run may have supports
     if not fea.inp_file_name:
         raise RuntimeError("CalculiX input file was not written")
-    joints = _fem_edit_deck(fea, analysis, kind, loads_deck, supports)
+    joints, deck_warnings = _fem_edit_deck(fea, analysis, kind, loads_deck, supports)
     return {
         "fea": fea,
         "handle": p["analysis"],
@@ -15207,6 +15207,7 @@ def _fem_prepare(p):
         "prestressed": prestress,
         "supports": supports,
         "joints": joints,
+        "deck_warnings": deck_warnings,
         "springs": [o.Name for o in springs],
         # loads that turn or grow with the part as it moves
         "follower": solver.GeometricalNonlinearity in ("nonlinear", True) and any(
@@ -15254,12 +15255,12 @@ def _check_solid_materials(analysis):
 
 
 def _fem_edit_deck(fea, analysis, kind, loads_deck, supports):
-    """What FreeCAD's writer cannot write, put into the deck it wrote. Returns what
-    ccx_joint.read_back needs, or None."""
+    """What FreeCAD's writer cannot write, put into the deck it wrote. Returns
+    (what ccx_joint.read_back needs or None, a list of deck-edit warnings for the user)."""
     with open(fea.inp_file_name, encoding="utf-8") as f:
         text = f.read()
     # a modal run takes its joints and loads from the static deck that goes before it
-    base, info, deck = loads_deck or text, None, None
+    base, info, deck, deck_warnings = loads_deck or text, None, None, []
     contact, joints = "*CONTACT PAIR" in base, _fem_joints(analysis)
     apart = not getattr(fea.mesh, "CoherenceMesh", True) and bool(
         getattr(fea.mesh, "Shape", None)) and len(fea.mesh.Shape.Shape.Solids) > 1
@@ -15270,7 +15271,8 @@ def _fem_edit_deck(fea, analysis, kind, loads_deck, supports):
             base = _fem_keep_parts(base, analysis, part_nodes, deck["elems"])
     # after the other part's nodes are out of the loads, or their share goes with them
     base = _ccx_deck.whole_forces(base, [
-        o.Force.getValueAs("N").Value for o in analysis.Group if o.isDerivedFrom("Fem::ConstraintForce")])
+        o.Force.getValueAs("N").Value for o in analysis.Group if o.isDerivedFrom("Fem::ConstraintForce")],
+        warnings=deck_warnings)
     if deck:
         if not deck["solid"]:
             if joints:
@@ -15311,7 +15313,7 @@ def _fem_edit_deck(fea, analysis, kind, loads_deck, supports):
         text = _ccx_deck.print_forces(text, list(supports))
     with open(fea.inp_file_name, "w", encoding="utf-8") as f:
         f.write(text)
-    return info
+    return info, deck_warnings
 
 
 def _fem_solid_of(mesh_obj, femmesh, elems, ids):
@@ -15503,7 +15505,7 @@ def _fem_finish(state, run):
         out["prestressed"] = state["prestressed"]
     if run.get("applied") is not None:
         out["applied_force_n"] = [float(v) for v in run["applied"]]
-    said = list((state["joints"] or {}).get("warnings", ()))
+    said = list((state["joints"] or {}).get("warnings", ())) + list(state.get("deck_warnings", ()))
     joints = run.get("joints")
     shanks = [_fem_shank([(b, sub) for b, subs in o.References for sub in subs])
               for o in _fem_joints(analysis, "bolt_preload")]

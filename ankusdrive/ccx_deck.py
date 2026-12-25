@@ -78,13 +78,23 @@ def read(text):
             "density": density, "sections": sections, "loads": loads, "solid": solid and bool(elems)}
 
 
-def whole_forces(text, newtons):
+def whole_forces(text, newtons, warnings=None):
     """Make each force load add up to what was asked, `newtons` in the deck's order. FreeCAD shares
-    a force out by the area of flat facets, so on a face with round edges up to 1% went missing."""
+    a force out by the area of flat facets, so on a face with round edges up to 1% went missing.
+
+    When the deck's *CLOAD blocks do not line up with `newtons` the forces are left exactly as
+    FreeCAD wrote them (so nothing is mis-scaled), and, if a `warnings` list is given, a line
+    saying the totals were not corrected is appended to it so the caller can pass it on."""
     head, title, rest = text.partition("** constraints force node loads\n")
     block, end, tail = rest.partition("\n****")
     cards = re.split(r"(?m)^(?=\*CLOAD)", block)
     if len(cards) != len(newtons) + 1:
+        if warnings is not None:
+            warnings.append(
+                f"The {len(newtons)} applied force load(s) could not be lined up with the "
+                f"{len(cards) - 1} *CLOAD block(s) in the deck, so their totals were left as FreeCAD "
+                "wrote them rather than rescaled. FreeCAD shares a force out by flat-facet area, so on a "
+                "face with rounded edges the applied total can fall up to ~1% short of what was asked")
         return text
     for i, want in enumerate(newtons, 1):
         lines = [ln.split(",") for ln in cards[i].split("\n")]

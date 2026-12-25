@@ -204,7 +204,19 @@ def test_forces_add_up_to_what_was_asked():
             "** B\n*CLOAD\n3,3,-1\n\n\n\n" + "*" * 59 + "\n** outputs\n1,1,3\n")
     out = ccx_deck.whole_forces(text, [20.0, 5.0])
     assert out == text.replace("1,1,3\n2,1,3\n2,2,8", "1,1,6\n2,1,6\n2,2,16", 1).replace("3,3,-1", "3,3,-5")
-    assert ccx_deck.whole_forces(text, [20.0]) == text, "a deck it does not recognise is left alone"
+
+    # a deck it does not recognise is left alone, and matching it silently means no warning
+    warnings = []
+    assert ccx_deck.whole_forces(text, [20.0, 5.0], warnings=warnings) == out
+    assert warnings == [], "a deck it rescales raises no warning"
+
+    # a mismatch is left alone (not mis-scaled) but is now reported through the warnings list
+    warnings = []
+    assert ccx_deck.whole_forces(text, [20.0], warnings=warnings) == text, "a deck it does not recognise is left alone"
+    assert len(warnings) == 1 and "1%" in warnings[0], warnings
+    assert "2 *CLOAD" in warnings[0] and "1 applied force" in warnings[0], warnings
+    # the warnings argument is optional and the skip still returns the text unchanged without it
+    assert ccx_deck.whole_forces(text, [20.0]) == text
 
 
 # --- through FreeCAD and ccx --------------------------------------------------
