@@ -18826,10 +18826,14 @@ def _h_access_check(p):
     import numpy as np
 
     from ankusdrive import access
-    started, budget = time.monotonic(), access.positive(p.get("budget_s") or 75.0, "budget_s")
+    # perf_counter, not monotonic: on Windows monotonic() is coarse (~15 ms), so a
+    # sub-tick budget_s (e.g. 1e-9) can read elapsed == 0.0 and skip the "out of time"
+    # refusal, degrading to a partial result instead. perf_counter is high-resolution on
+    # every platform, so late() fires deterministically for a tiny budget.
+    started, budget = time.perf_counter(), access.positive(p.get("budget_s") or 75.0, "budget_s")
 
     def late():
-        return time.monotonic() - started >= budget
+        return time.perf_counter() - started >= budget
     parts, left, notes = _access_parts(p["target"])
     if parts or left:
         gone = {i for ref in p.get("ignore") or [] for i in _access_pick(parts + left, ref, "ignore")}
