@@ -99,6 +99,9 @@ def test_bundle_default_fits_the_budget():
     if chars > BUDGET_CHARS or "-v" in sys.argv:
         print(f"    largest tool definitions:\n{_largest(tools)}")
     assert names == want, f"served {sorted(names ^ want)[:8]} differ from the bundle default's families"
+    titled = [t["name"] for t in tools if "title" in t["inputSchema"]
+              or any("title" in p for p in t["inputSchema"].get("properties", {}).values())]
+    assert not titled, f"the size would depend on the mcp release: schema titles served for {titled[:5]}"
     assert chars <= BUDGET_CHARS, (
         f"bundle default tools/list is {chars} chars, over the {BUDGET_CHARS} budget — move tools out of "
         f"{toolsets.BUNDLE_DEFAULT} or trim the longest descriptions (#377); largest:\n{_largest(tools)}")

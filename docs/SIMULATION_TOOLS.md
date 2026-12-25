@@ -446,7 +446,8 @@ Each family lists: the agent question it answers · backend · new-dependency we
 ### 8. Multibody dynamics / kinematics
 
 - **Answers:** "Does the linkage reach? Does it collide *through its motion*, not just at rest?"
-- **Backend:** MuJoCo (Apache-2.0 wheel, the `mbd` extra). **Weight: medium.**
+- **Backend:** MuJoCo (Apache-2.0 wheel, the `mbd` extra) for rigid links; Exudyn (BSD-3 terms
+  under its own licence name, the `mbd_flex` extra) where links bend. **Weight: medium.**
 - **Signatures:**
   ```
   mechanism_kinematics(...)                     # closed-form planar, synchronous
@@ -470,7 +471,18 @@ Each family lists: the agent question it answers · backend · new-dependency we
   `analysis/kinematics.py`, `tests/test_kinematics.py`) and `mechanism_simulate_submit`
   (`analysis/mbd_mujoco.py`). `tests/test_mbd.py` holds the dynamics to exact mechanics:
   slider-crank crank torque within 0.1 % of the Lagrangian, pendulum pin reaction 2.5 mg.
-- **Not in it:** flexible links, lubricated or rolling-element bearing models, and stress
+- **Links that bend: `mechanism_flex_submit`.** The same links, joints, drives, closures, gears,
+  springs and loads; `flexible` on a link makes it a uniform, geometrically exact beam
+  (`analysis/mbd_exudyn.py`). It returns peak stress and deflection, how far the motion strays
+  from a rigid run of the same mechanism, what rings on after a stop, and natural frequencies in
+  the first pose (`duration_s` 0 gives those alone). Each answer is repeated with half the
+  elements and twice the step; energy, loop closure, reactions, strain and slenderness are gates too.
+  So is buckling: a straight beam in a simulation stands under any load, so the stiffness of each
+  state is asked for a direction in which it gives way.
+  `tests/test_mbd_flex.py` holds it to beam theory, to four independent solves
+  (`tests/flex_reference.py`) and, with stiff links, to MuJoCo.
+- **Not in it:** flexible CAD parts, a flexible rod moving through a guide, contact, stops, dry friction or a floating base with
+  flexible links; whirling; stress at holes, fillets and lugs; lubricated or rolling-element bearing models, and stress
   from an impact (contact there is a rigid-body penalty; use `impact_dynamics_submit`).
 
 ### 9. Design for X (DfX)
@@ -634,6 +646,19 @@ returns life / safety-factor, turning "I drew a gear" into "this gear survives."
     # thermal answer: joule_power_ratio vs exact R_s|H₀|²/2 (live 1.0003) and
     # energy_balance_ratio ΔT=P·t/(m·cₚ) (live 1.005). tests/test_em.py
   ```
+- **On CAD, with NGSolve** (`em` extra, LGPL-2.1, own process; `tests/test_em_ngsolve.py`):
+  ```
+  em_cavity_modes_submit(cavity|housing, bodies, wall, walls, n_modes)   # f, Q wall and dielectric
+  em_magnetostatic_submit(coils, iron, magnets, forces_on, probes_mm, flux_faces, applied_field_t)
+    -> forces + torques, B, flux, inductance matrix, energy; open space, no air box
+  ```
+  Elements of second or third order, curved to the CAD face. Every answer is solved on two or more
+  meshes, each with at least 1.7 times the elements of the one before, and reported with its
+  change. Where metal sticks into a cavity (a post, a vane, a step) the field has no limit at the
+  edge: layers of elements shrink towards it, eight times each. Outside the bodies B comes from the
+  mesh and from a sum over the magnetisation and currents; the steadier counts, and the gap
+  between them is part of `uncertainty_t`. Force is virtual work over all the air round a body,
+  taken two ways; the sum over all bodies must be zero. `ANKUSDRIVE_NGSOLVE_THREADS` fixes the thread count (default: the idle cores, up to 4).
 - Gates in `tests/test_em.py`; acceptance Example J + `em.png`. RF/wave (full-wave)
   EM shipped separately via openEMS (issue #93, `analysis/em_fullwave.py`).
 

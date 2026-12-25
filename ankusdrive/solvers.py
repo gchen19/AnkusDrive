@@ -59,6 +59,31 @@ _SOLVERS: dict = {
         "install_hint": "pip install 'ankusdrive[mbd]'  (pulls mujoco), "
                         "or: pip install mujoco",
     },
+    # Flexible links beside it (ankusdrive_analysis/mbd_exudyn.py). BSD-3-Clause terms under
+    # its own name, "EXUDYN General License". scipy does its linearised eigenproblem.
+    "exudyn": {
+        "kind": "wheel",
+        "family": "mbd_flex",
+        "extra": "mbd_flex",
+        "modules": ("exudyn",),
+        "install_hint": "pip install 'ankusdrive[mbd_flex]'  (pulls exudyn and scipy; Python 3.11 or newer), "
+                        "or: pip install exudyn scipy",
+    },
+    # --- EM on CAD: cavity resonances, nonlinear magnetostatics (analysis/em_resonance.py,
+    # em_magnetostatic.py). Always another process: the wheel brings its own OpenCASCADE,
+    # which must not meet FreeCAD's.
+    "ngsolve": {
+        "kind": "wheel",
+        "family": "em_fem",
+        "extra": "em",
+        "modules": ("ngsolve",),
+        "license": "LGPL-2.1",
+        "isolation": "subprocess",
+        "install_hint": "pip install 'ankusdrive[em]'  (pulls ngsolve, LGPL-2.1), "
+                        "or: pip install ngsolve",
+        "interpreter": {"env": "ANKUSDRIVE_NGSOLVE_PYTHON", "venv": ".venv",
+                        "requires": ("ngsolve",)},
+    },
     # --- M3 topology: pip wheels, returns geometry ---------------------------
     "topopt": {
         "kind": "wheel",
@@ -2207,21 +2232,25 @@ def host_python() -> str | None:
     return exe
 
 
-def run_wheel(target: str, kwargs: dict, timeout_s: float = 1800.0):
+def run_wheel(target: str, kwargs: dict, timeout_s: float = 1800.0, exe: str | None = None):
     """Call ``ankusdrive_analysis.<module>:<function>`` with JSON ``kwargs`` in the host's
-    interpreter and return its JSON result; in this process when there is no host.
+    interpreter and return its JSON result; in this process when there is no host. ``exe``
+    names another interpreter, for a wheel that must never load in this process.
     A ValueError there is raised as a ValueError here, anything else as RuntimeError."""
     import json
     import subprocess
 
     from ankusdrive import wheel_runner
-    exe = host_python()
+    exe = exe or host_python()
     if exe is None:
         return wheel_runner.call(target, kwargs)
     # the runner finds ankusdrive_analysis where this process did; PYTHONPATH/PYTHONHOME
     # belong to FreeCAD's Python and would break another version's standard library
     import ankusdrive_analysis
     env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME", "LD_LIBRARY_PATH")}
+    if target.startswith("mbd_exudyn"):                 # many small matrices: threads only wait for each other there
+        for k in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+            env.setdefault(k, "1")
     parent = os.path.dirname(os.path.dirname(os.path.abspath(ankusdrive_analysis.__file__)))
     try:
         proc = subprocess.run([exe, os.path.abspath(wheel_runner.__file__)],

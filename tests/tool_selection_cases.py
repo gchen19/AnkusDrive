@@ -110,8 +110,8 @@ CLUSTERS = {
         "why": "analytic slice vs real PrusaSlicer run; CNC time vs setups vs cost rollup",
     },
     "mechanism": {
-        "members": ["mechanism_kinematics", "mechanism_simulate_submit"],
-        "why": "closed-form four-bar/slider gates vs rigid-body dynamics",
+        "members": ["mechanism_kinematics", "mechanism_simulate_submit", "mechanism_flex_submit"],
+        "why": "closed-form four-bar/slider gates vs rigid-body dynamics vs links that bend",
     },
     "em": {
         "members": ["em_skin_depth", "em_induction_submit", "em_induction_heating_submit",
@@ -324,6 +324,9 @@ CASES = [
     {"id": "mech_dyn", "cluster": "mechanism", "accept": ["mechanism_simulate_submit"],
      "request": "Simulate the dynamics of this linkage over 2 s with gravity and a 1 N·m "
                 "motor torque on the crank."},
+    {"id": "mech_flex", "cluster": "mechanism", "accept": ["mechanism_flex_submit"],
+     "request": "How much does the tip of this robot arm vibrate after a quick 90 degree move, and "
+                "how long until it settles?"},
 
     # --- EM ----------------------------------------------------------------
     {"id": "em_delta", "cluster": "em", "accept": ["em_skin_depth"],

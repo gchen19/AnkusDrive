@@ -281,7 +281,7 @@ ENV VIRTUAL_ENV=/opt/venv PATH=/opt/venv/bin:$PATH PIP_NO_CACHE_DIR=1
 RUN python3 -m venv /opt/venv \
  && pip install -q --upgrade pip \
  && pip install -q /src/ankusdrive/packages/ankusdrive-analysis \
-      "/src/ankusdrive[mbd,topology,optics,fluids,optics_gpl]" "ruff==0.15.15" build \
+      "/src/ankusdrive[mbd,mbd_flex,em,topology,optics,fluids,optics_gpl]" "ruff==0.15.15" build \
       "setuptools>=84.1.0" \
  && pip check
 
@@ -290,6 +290,9 @@ RUN python3 -m venv /opt/venv \
 # that install lives in the bempp stage, so it must be repeated here for the arm64
 # RUNTIME (a venv copy carries no apt package).
 ARG TARGETARCH
+# NGSolve publishes no Linux wheel for ARM; the `em` extra's marker leaves it out there.
+RUN if [ "$TARGETARCH" != "amd64" ]; then \
+      printf 'ngsolve\tno %s build: NGSolve publishes Linux wheels for x86_64 only\n' "$TARGETARCH" >> /etc/ankusdrive-heavy/exclusions; fi
 COPY --from=bempp /opt/venv-bempp /opt/venv-bempp
 RUN if [ "$TARGETARCH" = "arm64" ]; then \
       apt-get update && apt-get install -y --no-install-recommends gmsh && gmsh --version; \

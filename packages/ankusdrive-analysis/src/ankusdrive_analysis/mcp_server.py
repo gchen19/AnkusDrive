@@ -231,6 +231,24 @@ def _messages_reach_the_client(server, tool_error) -> None:
     manager.call_tool = call_tool
 
 
+def _untitled(schema):
+    """A JSON schema with the ``title`` keys pydantic makes from parameter names removed, so
+    this server's ``tools/list`` matches ankusdrive mcp's (which drops them, #609)."""
+    if not isinstance(schema, dict):
+        return schema
+    out = {k: v for k, v in schema.items() if k != "title"}
+    for key in ("properties", "$defs"):            # names of parameters, one of which may be `title`
+        if isinstance(out.get(key), dict):
+            out[key] = {name: _untitled(s) for name, s in out[key].items()}
+    for key in ("anyOf", "oneOf", "allOf"):
+        if isinstance(out.get(key), list):
+            out[key] = [_untitled(s) for s in out[key]]
+    for key in ("items", "additionalProperties"):
+        if key in out:
+            out[key] = _untitled(out[key])
+    return out
+
+
 def build_server():
     """The MCP server, with every tool registered and annotated."""
     from mcp.types import ToolAnnotations
@@ -244,6 +262,8 @@ def build_server():
         tool.annotations = ToolAnnotations(title=title, readOnlyHint=True,
                                            openWorldHint=False)
     _messages_reach_the_client(server, ToolError)
+    for tool in server._tool_manager._tools.values():
+        tool.parameters = _untitled(tool.parameters)
     return server
 
 

@@ -79,6 +79,38 @@ jobs:
           if (-not $ccx) { Write-Warning 'no bundled ccx.exe - FEM solves will skip' }
           "ANKUSDRIVE_FREECADCMD=$($cmd.FullName)" | Add-Content $env:GITHUB_ENV
 
+      - name: Face-to-face-capable CalculiX (conda-forge 2.24) for contact solves
+        # FreeCAD 1.1's bundled ccx.exe is 2.22, which cannot balance face-to-face
+        # contact: it falls back to node-to-surface and then cannot print the contact
+        # forces, so the structural contact/tie tests have no result on it. conda-forge
+        # calculix 2.24 does balance it — it is the build the Linux lane uses. Install
+        # it and point ANKUSDRIVE_CALCULIX_PATH at it; worker.py prefers that over
+        # FreeCAD's bundle (and solvers.ccx_bin resolves it for the preflight too).
+        run: |
+          # micromamba prints a "executing package scripts" Security Warning to stderr;
+          # GitHub Actions runs powershell with $ErrorActionPreference='stop', which turns
+          # that stderr line into a terminating NativeCommandError. Drop to 'Continue' so a
+          # native command's stderr does not kill the step — real failures are caught by the
+          # explicit $LASTEXITCODE / path checks below.
+          $ErrorActionPreference = 'Continue'
+          $ProgressPreference = 'SilentlyContinue'
+          $mm = "$env:RUNNER_TEMP\micromamba.exe"
+          Invoke-WebRequest -Uri 'https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-win-64' -OutFile $mm
+          $root = "$env:RUNNER_TEMP\ccxenv"
+          # calculix is PINNED to 2.24 — the version the contact behaviour was validated on
+          # (the Linux lane's conda-forge build); an unpinned install could silently swap in
+          # a 2.23/2.25 build with different contact behaviour. micromamba is left at latest:
+          # it is only the launcher, the tested artifact (calculix) is pinned, and a bad
+          # launcher release would fail this step loudly rather than change results silently.
+          & $mm create -y -r $root -n ccx -c conda-forge "calculix=2.24"
+          if ($LASTEXITCODE -ne 0) { throw "micromamba create (conda-forge calculix=2.24) failed: $LASTEXITCODE" }
+          $ccx = Get-ChildItem "$root\envs\ccx" -Recurse -Filter ccx.exe | Select-Object -First 1
+          if (-not $ccx) { throw 'conda-forge calculix ccx.exe not found in the env' }
+          # ccx.exe's runtime DLLs live in the env's Library\bin — put it on PATH so ccx loads.
+          "$root\envs\ccx\Library\bin" | Add-Content $env:GITHUB_PATH
+          "ANKUSDRIVE_CALCULIX_PATH=$($ccx.FullName)" | Add-Content $env:GITHUB_ENV
+          Write-Host "wired ANKUSDRIVE_CALCULIX_PATH -> $($ccx.FullName)"
+
       - name: Install SU2 + Elmer via the project's own installer
         # Dogfoods scripts/install-solvers.ps1 - the exact commands
         # docs/SOLVERS_WINDOWS.md gives a user - into %LOCALAPPDATA%\AnkusDrive\

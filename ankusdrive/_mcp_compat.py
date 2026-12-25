@@ -22,6 +22,9 @@ that do matter are handled here, once:
     that message is what tells the agent what to fix, so
     :func:`as_tool_error` turns a 2.x crash back into a ``ToolError`` with the
     1.x text.
+  * **Schema titles.** mcp 2.4 stopped sending a title for every parameter ("Tight" for
+    ``tight``). :func:`drop_schema_titles` does the same on older releases, so
+    ``tools/list`` has one size and its budget test one answer.
   * **Threads.** mcp 2.x runs a sync tool in a worker thread. mcp 1.x runs it on the
     event loop, where a tool that waits stops every other call, so
     :func:`run_in_threads` gives the tools that wait a thread there too.
@@ -50,7 +53,30 @@ except ModuleNotFoundError:                  # mcp 1.10 .. 1.x
     UnexpectedToolError = None
     MAJOR = 1
 
-__all__ = ["MAJOR", "Server", "ToolError", "as_tool_error", "run_in_threads"]
+__all__ = ["MAJOR", "Server", "ToolError", "as_tool_error", "drop_schema_titles", "run_in_threads"]
+
+
+def _untitled(schema):
+    if not isinstance(schema, dict):
+        return schema
+    out = {k: v for k, v in schema.items() if k != "title"}
+    for key in ("properties", "$defs"):            # names of parameters, one of which may be `title`
+        if isinstance(out.get(key), dict):
+            out[key] = {name: _untitled(s) for name, s in out[key].items()}
+    for key in ("anyOf", "oneOf", "allOf"):
+        if isinstance(out.get(key), list):
+            out[key] = [_untitled(s) for s in out[key]]
+    for key in ("items", "additionalProperties"):
+        if key in out:
+            out[key] = _untitled(out[key])
+    return out
+
+
+def drop_schema_titles(manager) -> None:
+    """Send every tool's parameters without the titles pydantic makes from their names, as
+    mcp 2.4 does. Older SDKs send them: 15,000 characters of ``tools/list`` that say nothing."""
+    for tool in manager._tools.values():
+        tool.parameters = _untitled(tool.parameters)
 
 
 def run_in_threads(manager, names) -> None:
@@ -89,4 +115,3 @@ def as_tool_error(exc: BaseException) -> BaseException:
     rebuilt = ToolError(f"{exc}: {cause}")
     rebuilt.__cause__ = cause
     return rebuilt
-

@@ -43,7 +43,8 @@
   Where the venv goes. Default: .venv inside the repo checkout.
 
 .PARAMETER Extras
-  Optional pip-wheel solver extras to add (mbd, topology, optics, fluids). Each is
+  Optional pip-wheel solver extras to add (mbd, mbd_flex, em, topology, optics, fluids;
+  em's NGSolve is LGPL-2.1). Each is
   installed independently and best-effort - a family with no wheel for this Python
   degrades cleanly instead of aborting the core install.
 

@@ -52,6 +52,28 @@ refusals changed; read the "Changed" list before upgrading.
 - `body_conduction_submit`: heat, DC current and electrostatics on one or more CAD
   solids, each with its own material, steady or transient.
 - `acoustic_fem_submit kind='body'`: eigenfrequencies of a CAD air volume.
+- `mechanism_flex_submit`: mechanisms with links that bend, on Exudyn (the `mbd_flex` extra).
+  Takes the links and joints of `mechanism_simulate_submit`. Returns stress, tip deflection,
+  ringing after a move, how far the motion strays from the rigid one, natural frequencies, and
+  how near a link comes to buckling.
+- `em_cavity_modes_submit`: resonances of a CAD cavity with their Q from wall and dielectric
+  loss, symmetry planes, degenerate modes kept, layers of elements at sharp metal edges. NGSolve,
+  the new `em` extra.
+- `em_magnetostatic_submit`: coils, saturating iron and permanent magnets on CAD solids: B,
+  force, torque, flux, inductance and energy, in open space without an air box, each with its own
+  error. Named steels carry the source of their B-H curve.
+- FEM: `fem_add_constraint` kinds `bolt_preload` (tightened first, then locked, so the bolt force
+  follows the load as in a real joint), `bearing` (a pin's push on a hole), `spring` (elastic
+  support) and `tie` (joins parts that contact keeps apart). Results give each bolt's force before
+  and after the load and the force across each contact. `fem_solve` takes `contacts`, so a bolted
+  joint is one call. A run in which a contact slips, or parts end up inside each other, says so or
+  is refused.
+- `access_check`: whether a key, driver, socket or wrench reaches each screw and can turn it,
+  whether the screw goes in, which way a part comes out, and room for a hand. It names what blocks
+  and by how much.
+- Solver panel: twelve harder tasks (`--tasks H`), five graded by analysing the submitted design
+  again and two that cannot be met as asked. Several models in one run; the report gives a pass
+  rate with an interval, and the cost per correct answer, per task set, model and arm.
 - `fem_solve`: a static, modal or buckling study of a part in one call, solved on two
   meshes, with how much the answer moved between them.
 - FEM: several bodies and materials in one mesh, bonded or in contact; gravity,
@@ -103,6 +125,11 @@ refusals changed; read the "Changed" list before upgrading.
 
 ### Fixed
 
+- **Parts that touch in contact.** A support or load on one part also held or loaded the other
+  where their edges meet, so a contact could miss a third of its force. A force on a face with
+  round edges came out up to 1% short.
+- **Mechanisms.** The bending moment of a joint on a part that also carries a loop closure was
+  wrong: 5.9 N·m for 2.4 on a slider-crank's guide.
 - **Stale answers.** A solve was reused when only the position of a hole, the mesh order or
   the contents of a case file had changed. The key now covers everything a solve reads.
 - **Structural.** Buckling factors were wrong above about 1.4 times the critical load;

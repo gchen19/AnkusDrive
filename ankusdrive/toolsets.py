@@ -1,7 +1,7 @@
 """Tool families an install can switch on and off (#377).
 
-Every registered tool costs the client context before the first call: all 281 come to
-~456k characters of ``tools/list`` (~114k tokens). Anthropic's directory policy asks
+Every registered tool costs the client context before the first call: all 295 come to
+~457k characters of ``tools/list`` (~114k tokens). Anthropic's directory policy asks
 MCP servers to be "frugal with their use of tokens", and most sessions use a fraction
 of the surface — a CAD session never needs the external-solver submits, and a
 simulation session never needs the PLM layer. So tools are grouped into families,
@@ -83,6 +83,7 @@ FAMILIES: dict = {
         dfm_check dfa_check moldability_check optics_moldability_check pack_check
         cost_estimate slice_estimate cnc_machinability_check cnc_time_estimate
         tolerance_cost_check tolerance_stackup suggest_loosening fit_check fit_class gdt_check
+        access_check
     """,
     "hand_calcs": """
         fluid_props bolted_joint_check bearing_life spring_check gear_rating belt_drive
@@ -100,9 +101,11 @@ FAMILIES: dict = {
         thermal_transient_submit thermal_radiation_submit cht_channel_submit cht_graetz_submit
         acoustic_fem_submit acoustic_radiation_submit harmonic_response_submit
         body_conduction_submit em_induction_submit em_induction_heating_submit
+        em_cavity_modes_submit em_magnetostatic_submit
         em_fullwave_submit cfd_internal_flow_submit cfd_external_flow_submit
         cfd_mesh_independence_submit solve_deck_submit fsi_pressure_plate_submit molding_fill_submit
         molding_warpage_submit impact_dynamics_submit dem_pack_submit dem_flow_submit mechanism_simulate_submit
+        mechanism_flex_submit
         topology_optimize_submit topology_to_solid optics_solid_trace study_submit
         optimize_submit slice_gcode_submit async_demo_submit
         fem_cantilever_demo
@@ -155,10 +158,11 @@ faces, reads the results back, and reports what it could not check.
 _START = {
     "drawings": "Drawings: make_drawing_page, then drawing_gate.",
     "fem": "Stress, deflection, modes or buckling of a part: fem_solve, ONE call that meshes twice and says whether "
-           "the answer converged. Contact, plasticity, long solves: fem_new_analysis and the other fem_* tools.",
+           "the answer converged. Plasticity, long solves: fem_new_analysis and the other fem_* tools.",
     "manufacturing": "Manufacturability of a part: moldability_check (draft, undercuts, walls), cnc_machinability_check, "
-                     "dfm_check, dfa_check. Fits: tolerance_stackup.",
-    "simulation": "Mechanisms with real inertias, joints, springs, contact: mechanism_simulate_submit. Flow: "
+                     "dfm_check, dfa_check. Room for tools, screws, part removal and hands: access_check. Fits: "
+                     "tolerance_stackup.",
+    "simulation": "Mechanisms: mechanism_simulate_submit, mechanism_flex_submit (links bend). Flow: "
                   "cfd_internal_flow_submit, cfd_external_flow_submit. Transient heat: thermal_transient_submit. Drop: "
                   "impact_dynamics_submit. No tool for the problem: solve_deck_submit runs a CalculiX, Elmer, OpenFOAM or "
                   "SU2 deck you write.",

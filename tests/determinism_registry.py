@@ -82,7 +82,9 @@ BOUNDED_TOOLS = {
     "cfd_mesh_independence_submit", "cht_channel_submit",
     "cht_graetz_submit", "dem_flow_submit", "dem_pack_submit", "body_conduction_submit",
     "em_fullwave_submit", "em_induction_heating_submit", "em_induction_submit",
+    "em_cavity_modes_submit", "em_magnetostatic_submit",
     "fsi_pressure_plate_submit", "harmonic_response_submit", "impact_dynamics_submit", "mechanism_simulate_submit",
+    "mechanism_flex_submit",
     "molding_fill_submit", "molding_warpage_submit", "render_photoreal_submit",
     "slice_gcode_submit", "solve_deck_submit", "thermal_radiation_submit", "thermal_transient_submit",
     "topology_optimize_submit",
@@ -162,6 +164,8 @@ NOT_YET_CLASSIFIED = {
     # ray casts and a sphere/solid boolean — so they park here with the other
     # geometry-reading screens rather than claiming a kwargs-only sweep entry.
     'cnc_machinability_check', 'cnc_time_estimate',
+    # reads live solids; its core (ankusdrive/access.py) is tested in tests/test_access.py
+    'access_check',
     # release packages (issue #233): the bundle is DETERMINISTIC by contract — the
     # same item at the same revision produces byte-identical files, proven directly
     # by the checksum-diff gate in tests/test_release_package_worker.py (and the

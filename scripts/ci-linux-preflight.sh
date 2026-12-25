@@ -93,7 +93,7 @@ else:
 # blender is the studio render backend (#335), whose live photoreal tests the image
 # once silently SKIPped while the self-hosted box ran them (#342).
 REQUIRED = (
-    "bempp", "blender", "calculix", "elmer", "kraken", "mujoco", "openems", "openfoam",
+    "bempp", "blender", "calculix", "elmer", "exudyn", "kraken", "mujoco", "ngsolve", "openems", "openfoam",
     "optiland", "precice", "prusaslicer", "rayoptics", "topopt", "yade",
 )
 # Per-platform exclusions (#363): the image lists, one "<solver><TAB><reason>" per line,

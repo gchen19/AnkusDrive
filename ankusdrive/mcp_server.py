@@ -50,7 +50,7 @@ from pydantic import Field
 
 from .client import Worker, WorkerDied, WorkerError, WorkerLost
 from ._mcp_compat import Server as _Server, ToolError as _ToolError, as_tool_error as _as_tool_error
-from ._mcp_compat import run_in_threads as _run_in_threads
+from ._mcp_compat import drop_schema_titles as _drop_schema_titles, run_in_threads as _run_in_threads
 from . import tool_errors as _tool_errors
 from . import render as _render
 from . import fcstd_provenance as _fcstd_prov
@@ -335,18 +335,17 @@ def restart_worker() -> dict:
 @mcp.tool()
 def use_workspace(name: str) -> dict:
     """Claim (creating if needed) an isolated workspace and make it the target of
-    subsequent tool calls. Each workspace is its own freecadcmd process with its
-    own ActiveDocument and handle registry — handles do NOT cross workspaces.
+    subsequent tool calls. Each is its own freecadcmd process with its own ActiveDocument
+    and handles, which do NOT cross workspaces.
 
     The selection is SERVER-WIDE: it retargets every client sharing this server,
     including other subagents of the same session. Concurrent agents must instead
     pass `workspace=<unique name>` on every tool call, which pins just that call
     and leaves this selection alone.
 
-    The pool is capped (ANKUSDRIVE_MAX_WORKSPACES, default 4) and idle workspaces are
-    reaped (ANKUSDRIVE_WORKSPACE_IDLE_S, default 900s); claiming a workspace beyond a
-    full pool raises — close an idle one first. Pass "default" to return to the
-    baseline single-agent workspace.
+    The pool is capped (ANKUSDRIVE_MAX_WORKSPACES, default 4): claiming beyond it raises, so
+    close an idle one first. Idle ones are reaped (ANKUSDRIVE_WORKSPACE_IDLE_S, default 900s).
+    "default" returns to the baseline single-agent workspace.
     Returns {workspace: <name>, freecad: [...], workspaces: [names]}."""
     if not name or not isinstance(name, str):
         raise ValueError("workspace name must be a non-empty string")
@@ -383,17 +382,15 @@ def list_workspaces() -> dict:
 
 @mcp.tool()
 def close_workspace(name: str) -> dict:
-    """Shut down a workspace's worker and free its pool slot. All of that
-    workspace's documents, unsaved changes, and handles are lost. The default
-    workspace can be closed too (its worker respawns clean on next use).
+    """Shut down a workspace's worker and free its pool slot. All its documents, unsaved
+    changes and handles are lost. The default workspace can be closed too (its worker
+    respawns clean on next use).
 
-    If `name` is the use_workspace selection, the selection returns to "default",
-    whoever closes it. A call pinned with `workspace` never moves the selection
-    otherwise: closing your own pinned workspace leaves the pin as it is, so your
-    next call pinned to that name gets a fresh, empty worker (old handles fail).
-    `current` is the workspace this call ran in (as in list_workspaces), `selected`
-    the server-wide selection after the close.
-    Returns {closed: <bool>, workspace: <name>, current: <name>, selected: <name>}."""
+    If `name` is the use_workspace selection, the selection returns to "default", whoever
+    closes it; otherwise it does not move. Closing your own pinned workspace leaves the pin,
+    so your next call pinned to that name gets a fresh, empty worker (old handles fail).
+    Returns {closed: <bool>, workspace: <name>, current: <the workspace this call ran in, as in
+    list_workspaces>, selected: <the server-wide selection after the close>}."""
     global _current_workspace
     with _pool_lock:
         existed = _drop_locked(name)
@@ -1220,21 +1217,15 @@ def copy_shape(
     placement: list | None = None,
     name: str | None = None,
 ) -> dict:
-    """Duplicate a shaped object as an INDEPENDENT static solid.
+    """Duplicate a shaped object as an INDEPENDENT static solid: later edits to the original
+    do NOT reach the copy (add_part makes a link that does track it). Use it to seed a
+    mirror/pattern, or for a standalone instance in an assembly.
 
-    Unlike add_part (which creates an App::Link that tracks the source), this
-    deep-copies the geometry: later edits to the original do NOT propagate to
-    the copy. Use it to seed a mirror/pattern, or to drop a standalone duplicate
-    instance into an assembly.
+    handle: the source object (must have a Shape); it is unchanged and stays visible.
+    placement: absolute [x, y, z] mm for the copy's base (default: coincident with the source).
+    name: default '<SourceName>_copy'.
 
-    handle: handle of the source object (must have a Shape).
-    placement: optional absolute [x, y, z] translation in mm applied to the
-        copy's base. Omit to leave the copy coincident with the source. The
-        source object is unchanged and stays visible.
-    name: optional name for the new object (default '<SourceName>_copy').
-
-    Returns {handle, name, volume}: handle is a new 'copy_N' handle, name is the
-    FreeCAD object name, volume is the copied solid's volume in mm^3.
+    Returns {handle: a new 'copy_N' handle, name: the FreeCAD object name, volume (mm^3)}.
     """
     params = {"handle": handle}
     if placement is not None:
@@ -1272,23 +1263,18 @@ def measure_distance(
 
 @mcp.tool()
 def measure_angle(a: str, a_ref: str, b: str, b_ref: str) -> dict:
-    """Angle (degrees) between two planar faces or two straight edges.
+    """Angle (degrees) between two planar faces or two straight edges. Read-only.
 
-    a, b: object handles. a_ref, b_ref: REQUIRED sub-shape references, one per
-    handle. Both must be the SAME kind:
-      - face tags ('f_*' from list_faces/query_faces, or 'FaceN', or 1-based int)
-        -> angle is between the faces' outward normals. Faces must be planar.
-      - edge tags ('e_*' from list_edges, or 'EdgeN', or 1-based int)
-        -> angle is between the edges' tangent directions. Edges must be straight.
-    Mixing a face ref with an edge ref, a non-planar face, or a curved edge raises.
+    a, b: object handles. a_ref, b_ref: REQUIRED, one sub-shape of each, both of the SAME kind:
+      - faces ('f_*' from list_faces/query_faces, 'FaceN', or 1-based int): the angle between
+        their outward normals. Planar only.
+      - edges ('e_*' from list_edges, 'EdgeN', or 1-based int): between their tangent
+        directions. Straight only.
+    A face with an edge, a non-planar face or a curved edge raises.
 
-    Units: degrees. Returns:
-      - angle_deg:      raw angle between the two direction vectors, 0..180.
-      - supplement_deg: 180 - angle_deg (the complementary angle; use this for
-                        the acute reading when angle_deg is obtuse).
-      - kind:           "face" or "edge".
-    Two adjacent box faces -> angle_deg 90. Two opposite parallel box faces ->
-    angle_deg 180, supplement_deg 0. Read-only: measures, creates no geometry.
+    Returns {angle_deg: 0..180, supplement_deg: 180 - angle_deg (the acute reading when
+    angle_deg is obtuse), kind: "face"|"edge"}. Two adjacent box faces: 90; two opposite
+    ones: 180, supplement 0.
     """
     return _call("measure_angle", a=a, a_ref=a_ref, b=b, b_ref=b_ref)
 
@@ -1444,19 +1430,17 @@ def section_view(
     emit_profile: bool = False,
     name: str = "Section",
 ) -> dict:
-    """Cut a solid with a plane and measure the exposed cross-section — the way to
-    "see inside" a part blind. Does not modify the input. mm / mm^2.
+    """Cut a solid with a plane and measure the exposed cross-section: the way to "see
+    inside" a part blind. Does not modify the input. mm / mm^2.
 
-    plane: "XY", "XZ", "YZ" (normals +Z, -Y, +X, as FreeCAD) or a datum-plane
-        handle (its local +Z).
-    offset: plane shift along its normal, mm (plane="XY", offset=10 cuts z=10).
-    emit_profile: also add the section wires as a new registered object and return
-        its handle (raises if the plane misses). Default: measure only.
-    name: the emitted profile's name.
+    plane: "XY", "XZ", "YZ" (normals +Z, -Y, +X, as FreeCAD) or a datum-plane handle (its
+    local +Z). offset: plane shift along its normal, mm (plane="XY", offset=10 cuts z=10).
+    emit_profile: also add the section wires as a new registered object called `name` and
+    return its handle (raises if the plane misses). Default: measure only.
 
-    Returns {plane, offset_mm, normal, section_area_mm2 (closed wires),
-    wire_count (0 = plane misses), closed_wire_count, bbox ({min, max, size} or
-    None), handle?, name? (only with emit_profile)}.
+    Returns {plane, offset_mm, normal, section_area_mm2 (closed wires), wire_count (0 = plane
+    misses), closed_wire_count, bbox ({min, max, size} or None), handle?, name? (only with
+    emit_profile)}.
     """
     params = {
         "handle": handle,
@@ -1678,23 +1662,21 @@ def partdesign_fillet(
     feature: str, edges: list, radius: float = 1.0, name: str = "PdFillet",
     per_edge: bool = False, allow_partial: bool = False,
 ) -> dict:
-    """PartDesign Fillet on edges of a feature in a Body. `edges` accepts e_*
-    tags or 'EdgeN' index strings; `radius` in mm (> 0).
+    """PartDesign Fillet on edges of a feature in a Body. `edges`: e_* tags or 'EdgeN'
+    strings; `radius` mm (> 0).
 
-    Validated before a handle is issued, like fillet_edges (issue #283):
-    Shape.isValid(), unchanged solid count, and no growth of the tight bounding
-    box. PartDesign needs it as badly as the Part workbench — r=0.6 on a
-    40x40x1 pad returns an 'Up-to-date' single solid 15% LARGER than the pad.
+    Validated before a handle is issued, like fillet_edges (#283): Shape.isValid(),
+    unchanged solid count, no growth of the tight bounding box. PartDesign needs it too:
+    r=0.6 on a 40x40x1 pad returns an 'Up-to-date' single solid 15% LARGER than the pad.
 
     per_edge: add the edges one at a time, validating after each.
-    allow_partial: accept a partial result instead of aborting. Off by default.
+    allow_partial: accept a partial result instead of aborting (off by default).
 
-    Returns {handle, name, volume (mm^3), edges (the 'EdgeN' names actually
-    filleted), checks {valid, solids, envelope_ok, envelope_growth_mm,
-    envelope_tol_mm}, mode ('batch' | 'per_edge'), partial}; when partial is
-    True, also skipped_edges and a warnings entry. On a failed check the feature
-    is removed, the Body's Tip is restored, and BlendCheckFailed is raised
-    naming the offending edges and the subset that does fillet cleanly.
+    Returns {handle, name, volume (mm^3), edges (the 'EdgeN' names filleted), checks {valid,
+    solids, envelope_ok, envelope_growth_mm, envelope_tol_mm}, mode ('batch' | 'per_edge'),
+    partial}; when partial, also skipped_edges and a warnings entry. On a failed check the
+    feature is removed, the Body's Tip is restored, and BlendCheckFailed is raised naming the
+    offending edges and the subset that fillets cleanly.
     """
     return _call(
         "partdesign_fillet", feature=feature, edges=edges,
@@ -2074,22 +2056,19 @@ def verify_feature(
     tolerance: float = 0.05,
     abs_tolerance: float = 0.01,
 ) -> dict:
-    """Compare a feature's actual volume change against an expected signed
-    delta. Run after each subtractive/additive operation to catch silent
-    failures — Pocket on a curved surface that under-cut, Hole that drilled
-    outside the body, Cut whose Tool didn't intersect the Base.
+    """Compare a feature's actual volume change with the signed change you expected. Run after
+    each additive/subtractive operation to catch silent failures: a Pocket that under-cut on a
+    curved surface, a Hole outside the body, a Cut whose Tool missed the Base.
 
     handle: PartDesign feature (Pad/Pocket/Hole/Revolve/etc.) or Part::Cut.
-    expected_delta_mm3: SIGNED expected change. Subtractive → negative,
-                        additive → positive. Wrong sign is its own useful
-                        error.
-    tolerance: relative tolerance (default 0.05 = 5%).
-    abs_tolerance: absolute mm³ fallback for tiny expected magnitudes
-                   (default 0.01). Pass if EITHER tolerance is satisfied.
+    expected_delta_mm3: SIGNED: subtractive negative, additive positive. The wrong sign is its
+    own error.
+    tolerance: relative (0.05 = 5%). abs_tolerance: mm³, for tiny expected changes. Passes
+    if EITHER is met.
 
     Returns {passed, message, actual_delta_mm3, expected_delta_mm3, ratio,
-    previous_volume_mm3, current_volume_mm3, handle, name}. Does NOT raise
-    on mismatch — inspect `passed` to decide whether to abort."""
+    previous_volume_mm3, current_volume_mm3, handle, name}. Does NOT raise on mismatch:
+    check `passed`."""
     return _call(
         "verify_feature",
         handle=handle,
@@ -3200,14 +3179,12 @@ def render_fem_results(
     """Picture of a completed FEM result: the surface colored by a field, with the deformed
     shape and a colorbar.
 
-    field: 'vonmises' (default) | 'displacement' | 'temperature'.
-    view: a preset ('iso'|'top'|'front'|…) or a custom '(azimuth,elevation)'
-        camera passed as e.g. "45,35".
-    deformation_scale: 'auto' scales the peak displacement to ~8% of the model
-        diagonal; a number is used verbatim; '0' disables the deformed overlay.
+    field: 'vonmises' | 'displacement' | 'temperature'. view: a preset ('iso'|'top'|'front'|…)
+    or a camera "azimuth,elevation", e.g. "45,35". deformation_scale: 'auto' draws the peak
+    displacement as ~8% of the model diagonal; a number is used verbatim; '0' hides the
+    deformed shape.
 
-    Returns {image, width, height, field, units, min, max, view,
-    node_count, triangle_count}.
+    Returns {image, width, height, field, units, min, max, view, node_count, triangle_count}.
     """
     surf = _call("fem_field_surface", analysis=analysis, field=field)
 
@@ -3487,17 +3464,20 @@ def fem_solve(
     n_modes: int = 3,
     probes: list | None = None,
     large_deflection: bool = False,
+    contacts: list | None = None,
 ) -> dict:
     """Stress and deflection, natural frequencies or buckling load of a part in ONE call: it
     builds the analysis, solves on two meshes and says whether the answer has converged. Use the
-    other fem_* tools for contact, plasticity or a long solve.
+    other fem_* tools for plasticity or a long solve: friction contact takes minutes.
 
-    bodies: a handle, or several touching ones, joined. materials: a material_list name or a
+    bodies: a handle, or several touching ones, joined unless there are contacts. contacts
+    (static): [{"a": {handle, face}, "b": {handle, face}, "friction": 0.15}], faces that only
+    press on each other; other joints then each need a 'tie'. materials: a material_list name or a
     fem_set_material card; one for all or one per body. conditions: supports and loads, dicts
     as fem_add_constraint takes them, with `faces` ([1, "Face3", a tag] or {handle, face}) or
     `refs`: [{"kind": "fixed", "faces": [1]}, {"kind": "force", "faces": [2], "force": 100,
     "direction": [0, 0, -1]}]. study: 'static', 'modal' (loads prestress it) or 'buckling'.
-    n_modes: on a free part, on top of its 6 rigid ones. char_length: mm, a list coarse to fine.
+    n_modes: not counting rigid ones. char_length: mm, a list coarse to fine.
     probes: list of [x, y, z] or {handle, face}, each with an optional field.
 
     Returns {analysis, meshes, result (as fem_results, fem_modal_results or
@@ -3505,7 +3485,7 @@ def fem_solve(
     if every value is; warnings name those that are not), warnings?}."""
     params = {"bodies": bodies, "materials": materials, "conditions": conditions, "study": study,
               "n_modes": n_modes, "large_deflection": large_deflection}
-    for key, v in (("char_length", char_length), ("probes", probes)):
+    for key, v in (("char_length", char_length), ("probes", probes), ("contacts", contacts)):
         if v is not None:
             params[key] = v
     return _call("fem_solve", _timeout=1200.0, **params)
@@ -3550,8 +3530,8 @@ def fem_set_material(
 
     material: at least {"Name": "Steel-Generic", "YoungsModulus": "210000 MPa",
     "PoissonRatio": "0.30", "Density": "7900 kg/m^3"}, or a whole material_get card. Values
-    carry their unit. Calling again for the same solids replaces it. A thermal run also needs "ThermalConductivity" ('167 W/m/K'),
-    "SpecificHeat" ('896 J/kg/K') and "ThermalExpansionCoefficient" ('23.6e-6 1/K')."""
+    carry their unit. Calling again for the same solids replaces it. A thermal run also needs
+    "ThermalConductivity" ('167 W/m/K'), "SpecificHeat" ('896 J/kg/K') and "ThermalExpansionCoefficient" ('23.6e-6 1/K')."""
     params = {"analysis": analysis, "body": body, "material": material, "name": name}
     if solids is not None:
         params["solids"] = solids
@@ -3583,6 +3563,7 @@ def fem_add_constraint(
     point: list | None = None,
     moment: list | None = None,
     rpm: float | None = None,
+    stiffness: float | None = None,
 ) -> dict:
     """Add a support or load. refs: [{handle, tag}], a face (f_...) or edge (e_...) tag;
     after step_open: {"region": name}. Temperatures are °C, or a string such as '298 K'.
@@ -3595,6 +3576,14 @@ def fem_add_constraint(
       pressure: pressure (MPa), into the face
       remote: force (N) + direction [x, y, z] and/or moment [Mx, My, Mz] (N·mm) at
         point [x, y, z], carried rigidly to the refs (torque, offset load)
+      bolt_preload: force (N) in a modelled bolt; refs: its shank face. Put on first, then
+        locked, so other loads change the bolt force. Head and nut (or thread) each need
+        a contact or tie to what they press; only a joint face in contact can open or slip
+      bearing: a pin's push on a hole: force (N), direction across the axis; refs: all the
+        hole's faces
+      spring: elastic support to ground, stiffness (N/mm) of all refs together, along
+        direction (default: the face normal); it pulls as well as pushes
+      tie: refs [face, face] of two parts move together, where the mesh does not join them
       gravity: refs=[], direction [x, y, z] in g (default [0, 0, -1])
       centrifugal: refs=[], rpm about the axis through point along direction
       temperature; initial_temperature (stress-free, required in a thermal run)
@@ -3631,7 +3620,7 @@ def fem_add_constraint(
         params["film_coef"] = film_coef
     if emissivity is not None:
         params["emissivity"] = emissivity
-    for k, v in (("point", point), ("moment", moment), ("rpm", rpm)):
+    for k, v in (("point", point), ("moment", moment), ("rpm", rpm), ("stiffness", stiffness)):
         if v is not None:
             params[k] = v
     return _call("fem_add_constraint", **params)
@@ -3660,8 +3649,8 @@ def fem_modal(
 
 @mcp.tool()
 def fem_modal_results(analysis: str | None = None, job_id: str | None = None) -> dict:
-    """Extract natural frequencies from a completed modal run.
-    Pass `analysis`, or the `job_id` of a finished fem_run_submit solve.
+    """Natural frequencies of a completed modal run.
+    Pass `analysis`, or the `job_id` of a finished fem_run_submit.
     Returns {frequencies_hz, modes: [{mode, frequency_hz, max_displacement_mm}, ...],
     prestressed, rigid_body_modes?}; max_displacement_mm is the mode shape's arbitrary scale."""
     return _call("fem_modal_results", **_fem_source(analysis, job_id))
@@ -3678,10 +3667,11 @@ def contact_setup(
 ) -> dict:
     """Set up surface-to-surface contact between parts for a CalculiX solve and make the
     solver nonlinear. Call it after fem_set_solver and before fem_mesh, and mesh the parts
-    together: fem_mesh(body=[handle_a, handle_b]). `face_pairs` is a list of
-    {a:{handle, tag|face}, b:{handle, tag|face}} (slave, master) pairs; `friction` is
-    the Coulomb coefficient (0 = frictionless); `slope` the penalty contact stiffness
-    in MPa/mm (default: CalculiX's own, stiff; try 1e5 if the solve does not converge).
+    together: fem_mesh(body=[handle_a, handle_b]). `face_pairs`: (slave, master) pairs
+    {a:{handle, tag|face}, b:{handle, tag|face}, friction?}; `friction`: the Coulomb coefficient
+    of the pairs without their own (0 = frictionless: only other supports stop the parts from
+    sliding); `slope`: the penalty contact stiffness in MPa/mm (default: CalculiX's own, stiff;
+    try 1e5 if the solve does not converge).
 
     Static runs only: then fem_run + fem_results.
     Returns {contacts:[handles], n_pairs, friction, nonlinear}."""
@@ -3737,10 +3727,10 @@ def fem_buckling(analysis: str, n_factors: int = 1) -> dict:
 
 @mcp.tool()
 def fem_buckling_results(analysis: str | None = None, job_id: str | None = None) -> dict:
-    """Extract buckling load multipliers from a completed buckling run.
-    Pass `analysis`, or the `job_id` of a finished fem_run_submit solve.
-    Returns {buckling_factors: lowest first, modes: [{mode, factor}, ...], note?};
-    negative: buckles only if the load is reversed."""
+    """Buckling load multipliers of a completed buckling run.
+    Pass `analysis`, or the `job_id` of a finished fem_run_submit.
+    Returns {buckling_factors: lowest first, modes: [{mode, factor}, ...],
+    applied_force_n, note?}; negative: buckles only if the load is reversed."""
     return _call("fem_buckling_results", **_fem_source(analysis, job_id))
 
 
@@ -3749,7 +3739,7 @@ def fem_thermal_results(
     analysis: str | None = None, top_n: int = 5, job_id: str | None = None,
 ) -> dict:
     """Temperatures at the end of a completed thermal run.
-    Pass `analysis`, or the `job_id` of a finished fem_run_submit solve.
+    Pass `analysis`, or the `job_id` of a finished fem_run_submit.
     Returns {temperatures_c: {min, max, mean}, top_n_hot_nodes: [...]}, plus {time_s,
     history: [{t_s, min, max, mean}]} for a transient."""
     return _call("fem_thermal_results", top_n=top_n, **_fem_source(analysis, job_id))
@@ -3790,7 +3780,7 @@ def fem_mesh(
 
     body: a handle, or a list of handles to solve several parts together, each with its
     own fem_set_material. bonded: parts that touch are joined (default), or with false
-    kept apart for contact (the default once contact_setup was called), where an overlap
+    kept apart (the default once there is a contact or tie), where an overlap in contact
     is a press fit.
     char_length: max element size in mm; 0 = let Gmsh pick. min_length: default
     char_length/10, so that sliver edges do not explode the mesh; 0 removes the floor.
@@ -3854,15 +3844,15 @@ def fem_run_submit(analysis: str, workdir: str | None = None) -> dict:
 
 @mcp.tool()
 def fem_results(analysis: str | None = None, top_n: int = 5, job_id: str | None = None) -> dict:
-    """Extract summary results from an analysis.
-
-    Pass `analysis`, or the `job_id` of a finished fem_run_submit solve.
+    """Extract summary results from an analysis: pass `analysis`, or the `job_id` of a
+    finished fem_run_submit.
 
     Returns {max_vonmises_mpa, max_principal_mpa, min_principal_mpa, max_plastic_strain?,
     max_displacement_mm, max_displacement_vector, top_stress_nodes: [{node, vonmises_mpa,
     displacement_mm}, ...], applied_force_n, reaction_force_n, reactions_n: {support:
-    [x, y, z]}}, and `warnings` when the mesh is too coarse at the peak to trust the
-    stress. Refused after a modal or buckling run, whose stress is a mode shape's.
+    [x, y, z]}, bolts?: [{name, preload_n, force_n (with the loads), shear_n}], contacts_n?:
+    {contact: pressing force}}, and `warnings` when the mesh is too coarse at the peak to
+    trust the stress. Refused after a modal or buckling run (a mode shape's stress).
     """
     return _call("fem_results", top_n=top_n, **_fem_source(analysis, job_id))
 
@@ -3886,7 +3876,7 @@ def fem_result_probe(
     field: 'auto' (default: all but the components) | 'vonmises' | 'principal' (signed:
     tension positive) | 'stress' (components sxx..syz) | 'displacement' |
     'plastic_strain' | 'temperature'.
-    Pass `analysis`, or the `job_id` of a finished fem_run_submit solve.
+    Pass `analysis`, or the `job_id` of a finished fem_run_submit.
 
     Returns {mode:'point', method, distance_mm, vonmises_mpa?, principal_max_mpa?,
     displacement_mm?, displacement_vector?, temperature_c?, ...} or {mode:'face', node_count,
@@ -4683,6 +4673,99 @@ def em_field(
         if v is not None:
             params[k] = v
     return _call("em_field", **params)
+
+
+@mcp.tool()
+def em_cavity_modes_submit(
+    cavity: str | None = None,
+    housing: str | None = None,
+    bodies: list | None = None,
+    fill: dict | None = None,
+    wall: str | dict = "copper",
+    walls: list | None = None,
+    n_modes: int = 5,
+    tolerance_pct: float = 0.1,
+    mesh_mm: float | None = None,
+) -> dict:
+    """Resonant frequencies and unloaded Q of a closed microwave cavity from CAD (NGSolve FEM),
+    asynchronous. Needs the `em` extra. For a box or guide cutoff alone, waveguide_cutoff is instant.
+
+    Give `cavity`, a solid that IS the empty space inside, or `housing`, a metal part (or pot and
+    lid in one handle) with a sealed void; loose solids in that void count as metal. Cut metal posts
+    out of the cavity. `bodies`: dielectrics inside [{handle, eps_r,
+    loss_tangent?, mu_r?}]; do not cut them out. `fill` {eps_r, loss_tangent, mu_r}: what fills the
+    rest (default vacuum). `wall`: the metal, a name ('copper', 'aluminum', 'silver'), {sigma (S/m,
+    copper 5.8e7), mu_r?} or 'perfect'. `walls` changes some faces: [{faces: [index, tag or
+    {handle, face}],
+    conductor | sigma, or symmetry: 'electric' | 'magnetic'}]; use symmetry on a cut plane.
+    Openings and ports are not modelled: the cavity is closed.
+
+    Returns {job_id, status, cache_hit}, or {ok:false, reason, install} without NGSolve. job_result:
+    {modes [{mode, f_ghz, f_change_pct, q_unloaded, q_change_pct, q_wall, q_dielectric,
+    degenerate_with, e_energy_xyz and h_energy_xyz (share of field energy along x, y, z: tells
+    TM010 from TE111), e_energy_in (share per body)}] lowest first, whole degenerate sets,
+    gates, gated, meshes, warnings}. f_change_pct is the move between the last two meshes, taken as
+    a third of the error; q_change_pct estimates the error of Q. `gated` true: frequency is good to
+    tolerance_pct and Q to 20 times that. `ok` only means the job ran: read `gated`, not `ok`, to
+    know the result holds — a failed gate leaves `gated` false (with a warning) while `ok` stays
+    true. Edges are taken as perfectly sharp. Seconds to minutes."""
+    params = {"wall": wall, "n_modes": n_modes, "tolerance_pct": tolerance_pct}
+    for k, v in (("cavity", cavity), ("housing", housing), ("bodies", bodies), ("fill", fill),
+                 ("walls", walls), ("mesh_mm", mesh_mm)):
+        if v is not None:
+            params[k] = v
+    return _call("em_cavity_modes_submit", **params)
+
+
+@mcp.tool()
+def em_magnetostatic_submit(
+    coils: list | None = None,
+    iron: list | None = None,
+    magnets: list | None = None,
+    forces_on: list | None = None,
+    probes_mm: list | None = None,
+    flux_faces: list | None = None,
+    applied_field_t: list | None = None,
+    torque_about_mm: list | None = None,
+    tolerance_pct: float = 1.0,
+    mesh_mm: float | None = None,
+) -> dict:
+    """Static magnetic field of CAD coils, saturating iron and permanent magnets (NGSolve FEM):
+    solenoid and magnet pull, torque, B, flux, inductance, energy. Asynchronous. Needs the `em`
+    extra. The air is made for you and reaches to infinity: pass no air box. No eddy currents.
+
+    - coils [{handle, current_a, turns (1; the handle's total if it holds several rings), axis,
+      center_mm?, toroidal?}]: a ring-like solid of any outline. axis 'z', '-x' or [x, y, z] is the
+      field direction inside it (right-hand rule). The
+      axis passes through the hole at the solid's centre, or at center_mm. toroidal true: a hollow
+      ring wound round a ring core; current runs along the axis through the hole.
+    - iron [{handle, steel | bh | mu_r}]: steel 'ss400' (structural), 'm400-50a', 'm19'
+      (electrical sheet); bh [[H A/m, B T], ...] rising; mu_r never saturates.
+    - magnets [{handle, br_t, direction (S to N), mu_r (1.05)}].
+    - forces_on: handles, or lists of handles moving as one; name those that matter, or [] for none.
+      Default: each group of touching bodies. A touching pair cannot be split: leave the real gap.
+    - probes_mm [[x, y, z], ...]; flux_faces [{handle, face}] or a one-face sheet, along its normal.
+    - applied_field_t [x, y, z]: a uniform outside field.
+
+    Returns {job_id, ...}, or {ok:false, reason, install} without NGSolve. job_result: {forces
+    [{bodies, force_n, torque_nm, about_mm, uncertainty_n, uncertainty_nm}], coils {handle:
+    {ampere_turns, flux_linkage_wb, inductance_h (to each coil, at this saturation),
+    current_density_a_mm2, jxb_force_n}}, bodies {handle: {b_mean_t, b_peak_t, h_demag_a_m
+    (magnets)}}, energy_j, coenergy_j, probes [{b_t, b_abs_t, uncertainty_t}], fluxes
+    [{flux_wb, b_mean_t}], change_pct (each answer's own move between the last two meshes), gates,
+    gated, warnings, meshes}. `gated` true: the B-H iteration converged, B, flux and energy are good
+    to tolerance_pct and forces to twice that, force came out the same two ways, and all forces add
+    to zero. What does not count in it (a torque or an unnamed force small beside the rest, a value
+    lost near zero) is in warnings. `ok` only means the job ran: read `gated`, not `ok`, to know the
+    result holds — a failed gate leaves `gated` false while `ok` stays true. One to ten minutes;
+    thin gaps and saturated iron are slowest."""
+    params = {"tolerance_pct": tolerance_pct}
+    for k, v in (("coils", coils), ("iron", iron), ("magnets", magnets), ("forces_on", forces_on),
+                 ("probes_mm", probes_mm), ("flux_faces", flux_faces), ("applied_field_t", applied_field_t),
+                 ("torque_about_mm", torque_about_mm), ("mesh_mm", mesh_mm)):
+        if v is not None:
+            params[k] = v
+    return _call("em_magnetostatic_submit", **params)
 
 
 @mcp.tool()
@@ -5865,6 +5948,63 @@ def cnc_machinability_check(
 
 
 @mcp.tool()
+def access_check(
+    target: str | list[str],
+    fasteners: str | list[str] | None = None,
+    holes: list | None = None,
+    screw: dict | None = None,
+    remove: list[str] | None = None,
+    directions: list | None = None,
+    hand_faces: list | None = None,
+    tools: list[dict] | None = None,
+    hand: dict | None = None,
+    ignore: list[str] | None = None,
+    budget_s: float = 75.0,
+) -> dict:
+    """Can it be assembled and serviced? Tool, screw, part and hand access on an assembly, a part
+    or several handles (`target`). Give one or more of:
+
+    - fasteners: "all" (the default if nothing else is asked) or part names. Finds screws, bolts
+      and nuts by add_fastener's stamp or by shape (imported STEP). Only hexagon drives are read;
+      slotted, cross and Torx screws are listed in unknown and make ok null. For each: can it
+      travel in and out along its axis, and which hex keys, screwdriver, sockets on a ratchet or
+      open wrench reach it and have the swing for one step.
+    - holes: bare cylindrical faces, "Face7" or {part, face}, with `screw` {kind:
+      socket_head_cap_screw | hex_bolt, size: "M6", length}. Both ends are tried; other_end says how
+      the one not chosen did.
+    - remove: parts to take out, one at a time, in a straight line, screws in place. Tries the
+      axes, the part's own normals and the bores and faces next to it, or your `directions` ('+z' or
+      [x,y,z]). A press fit gives ok null.
+    - hand_faces: a flat face to press, or an outer cylinder to grasp. `hand` overrides
+      {finger_mm, palm_mm, depth_mm}.
+
+    `tools` replaces the catalogue with yours: [{diameter_mm, length_mm, lever_reach_mm?,
+    lever_width_mm?, lever_height_mm?, swing_deg?, name?}], lengths from the screw head.
+    `ignore` lists parts not fitted yet, such as a lid. Closed meshes count as parts; open meshes
+    and loose surfaces go to left_out, and while there are any ok is never true. After budget_s it
+    stops and names what is not_checked.
+
+    Whole motions are checked, not positions along them, so thin obstacles count. Straight moves
+    only. ok is null when it cannot tell.
+
+    Returns {ok, parts, fasteners: [{part, kind, size, drive, axis, insert: {ok, travel_mm (null:
+    unlimited), needs_travel_mm, blocked_by}, smallest_tool, tools_that_fit: [{tool, clearance_mm,
+    swing_deg}], tools_that_do_not: [{tool, why, blocked_by: [{part, overlap_mm, at_mm}],
+    largest_dia_mm}], seat_gap_mm (only if the head rests on nothing), ok}], holes: [the same],
+    remove: [{part, ok, directions: [the best 3: {direction, ok, travel_mm, blocked_by,
+    ok_after_removing, clearance_mm or overlap_mm (left out above 10)}]}], hand: [{ok,
+    gap_around_mm, room_above_mm, blocked_by}], unknown, left_out, not_checked, warnings, basis}.
+    With more than 8 screws, those that are fine are cut to one line each."""
+    params: dict = {"target": target, "budget_s": budget_s}
+    for k, v in (("fasteners", fasteners), ("holes", holes), ("screw", screw), ("remove", remove),
+                 ("directions", directions), ("hand_faces", hand_faces), ("tools", tools), ("hand", hand),
+                 ("ignore", ignore)):
+        if v is not None:
+            params[k] = v
+    return _call("access_check", **params, _timeout=2.0 * budget_s + 1800.0)
+
+
+@mcp.tool()
 def cnc_time_estimate(
     model: str,
     material: str,
@@ -6026,7 +6166,8 @@ def mechanism_simulate_submit(
     """Simulate how a mechanism MOVES and what loads that puts on it: motor torque or force,
     bearing and pin reactions, speeds, range, and what touches what when. Rigid bodies in
     MuJoCo, from boxes or CAD parts. Asynchronous. Needs the `mbd` extra. For geometry alone
-    (Grashof, stroke, DOF) mechanism_kinematics is exact and instant.
+    (Grashof, stroke, DOF) mechanism_kinematics is exact and instant. For links that bend,
+    mechanism_flex_submit takes the same input.
 
     `links` is a tree; close loops with `loop_closures`. Each link:
     {name, handle OR box_mm + com_mm (default the joint), mass_g | density_g_cm3 | material,
@@ -6080,6 +6221,70 @@ def mechanism_simulate_submit(
         if v is not None:
             params[k] = v
     return _call("mechanism_simulate_submit", **params)
+
+
+@mcp.tool()
+def mechanism_flex_submit(
+    links: list,
+    drivers: list | None = None,
+    duration_s: float = 1.0,
+    settle_s: float = 0.0,
+    damping_ratio: float = 0.01,
+    gravity: list | None = None,
+    loop_closures: list | None = None,
+    gears: list | None = None,
+    springs: list | None = None,
+    loads: list | None = None,
+    coordinates: str | None = None,
+    dt_s: float | None = None,
+    samples: int = 60,
+) -> dict:
+    """Simulate a mechanism whose links BEND: how far a robot arm's tip lags and rings after a
+    move, stress in a coupler or conrod at speed, how far the motion strays from the rigid one,
+    natural frequencies in a pose. Geometrically exact elastic beams in Exudyn, flat or
+    spatial. Asynchronous. Needs the `mbd_flex` extra. If nothing bends enough to matter,
+    mechanism_simulate_submit is faster and also does contact, stops, dry friction and CAD parts.
+
+    Takes the links, drivers, loop_closures, gears, springs, loads, gravity and coordinates of
+    mechanism_simulate_submit, unchanged. Give a link `flexible` to make it a uniform beam:
+    true: a solid bar filling its box_mm, the long side along the bar; stiffness, weight and yield
+    from `material`. Or an object with any of {shape 'rect'|'round', wall_mm (hollow), youngs_mpa,
+    poisson, yield_mpa}, or area_mm2 + i_mm4 [two, about the short sides' directions in x, y, z order]
+    + j_mm4 for any other profile that fits box_mm. com_mm, which it needs, is the bar's middle: half its
+    length from the joint for a bar hinged at its end. mass_g is spread evenly; give a payload or motor as its own link, joint_type
+    'fixed'. Other links stay rigid, and may be CAD handles.
+
+    `duration_s` 0 returns only natural_frequencies and `static` [{link, deflection_mm, stress_mpa,
+    safety_factor}] in the first pose, drives held, with their checks and gates. For a move from rest to rest, angle_deg [[-1, 0], [0, 0], [0.3, 90], [1, 90]]: the first and last rows
+    twice, and running on past the stop gives after_stop.
+    For steady running, `settle_s` leaves the first swings out of the peaks. `damping_ratio` is that
+    of the lowest frequency at which the links bend (default 1 %; bolted machines 1 to 3 %) and decides how
+    long it rings; springs and joints have their own `damping`.
+    Links start already bent by gravity, by loads and torques on at t = 0 and by the motion's own inertia:
+    give a load t_start_s, or a torque a table that starts at 0, to have it strike.
+
+    Refuses what it does not simulate: contact, limits, dry_friction, max_force, a floating base,
+    flexible CAD parts, a flexible rod moving through a guide (duration_s 0 with initial_mm takes it one
+    position at a time), and a link that buckles under the loads it starts with.
+
+    Returns {job_id, status, cache_hit}, or {ok:false, reason, install} without Exudyn.
+    job_result: {natural_frequencies [{hz, link}], links [{link, peak_stress_mpa, stress_at {t_s,
+    along_mm}, safety_factor, peak_deflection_mm (from `measured_from`), peak_departure_mm and
+    end_departure_mm (from the rigid motion), after_stop {amplitude_mm, hz, settles_to_5pct_s}}],
+    drives [{peak, rms, unit, peak_if_rigid}], joints [{peak_reaction_n, peak_bending_moment_nm}],
+    closures, mobility_dof, checks, gates {elements, time_step, energy_balance, loops_closed,
+    reactions, small_strain, slender, no_buckling}, gated, series {columns, rows}, warnings}. `gated` true
+    means twice the elements and half the step each moved the peaks, reactions too, under 2 %, energy balanced
+    within 1 %, strain stayed under 1 %, no link was held past its buckling load and all are slender enough for
+    beam theory. checks.buckling_load_fraction is how near one came. Stress is that of the plain
+    section: no holes, fillets or lugs."""
+    params = {"links": links, "duration_s": duration_s, "settle_s": settle_s, "damping_ratio": damping_ratio,
+              "samples": samples}
+    for k, v in (("drivers", drivers), ("gravity", gravity), ("dt_s", dt_s), ("loop_closures", loop_closures),
+                 ("gears", gears), ("springs", springs), ("loads", loads), ("coordinates", coordinates)):
+        if v is not None:
+            params[k] = v
+    return _call("mechanism_flex_submit", **params)
 
 
 @mcp.tool()
@@ -7175,6 +7380,7 @@ JOURNAL = _journal.apply(mcp, workspace_of=_active_workspace,
 from ankusdrive import image_results as _image_results  # noqa: E402
 
 IMAGE_RESULTS = _image_results.apply(mcp)
+_drop_schema_titles(mcp._tool_manager)
 _run_in_threads(mcp._tool_manager, ("job_status", "job_result"))
 _pin_call_workspace(mcp._tool_manager)
 

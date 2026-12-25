@@ -234,7 +234,7 @@ and #343 (Linux, macOS). The heavy solver lanes, including the macOS ones, are d
 or WSL, and prints guidance for the rest.
 
 ```powershell
-pwsh scripts\install-solvers.ps1                    # pip-wheel extras (mbd, topology, optics, fluids)
+pwsh scripts\install-solvers.ps1                    # pip-wheel extras (mbd, mbd_flex, topology, optics, fluids)
 pwsh scripts\install-solvers.ps1 su2 prusaslicer    # download portable binaries + wire env for this shell
 pwsh scripts\install-solvers.ps1 su2 prusaslicer -Persist   # ...and setx so they survive new shells / MCP hosts
 pwsh scripts\install-solvers.ps1 list               # == ankusdrive doctor
@@ -395,6 +395,8 @@ the `wsl -d Ubuntu -e docker exec` relay:
 |---|---|---|
 | Core FEM / warpage | CalculiX `ccx` | ✅ **bundled** in FreeCAD's `bin\ccx.exe` (v2.22 in FreeCAD 1.1) — **nothing to install**. `ankusdrive/solvers.py` auto-discovers it in FreeCAD's bin, so the `warpage` family and the live-ccx tests resolve it with no PATH entry or env var |
 | MBD | MuJoCo | ✅ `pip install 'ankusdrive[mbd]'` |
+| MBD, flexible links | Exudyn | `pip install 'ankusdrive[mbd_flex]'` (wheels exist; not run on Windows yet) |
+| EM on CAD | NGSolve | `pip install 'ankusdrive[em]'` (x64 wheel, not yet tested) |
 | Topology | topopt / solidspy | ✅ `pip install 'ankusdrive[topology]'` |
 | Optics (sequential) | optiland / rayoptics | ✅ `pip install 'ankusdrive[optics]'` |
 | Optics (non-seq) | KrakenOS (GPL) | ✅ `pip install 'ankusdrive[optics_gpl]'`, run out-of-process |

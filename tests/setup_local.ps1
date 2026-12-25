@@ -147,12 +147,14 @@ $ErrorActionPreference = 'Continue'
 # rayoptics' Qt half is broken in this venv.
 $extraProbes = @{
     mbd      = @(@{ module = 'mujoco';                package = 'mujoco' })
+    mbd_flex = @(@{ module = 'exudyn';                package = 'exudyn' })
+    em       = @(@{ module = 'ngsolve';               package = 'ngsolve' })
     topology = @(@{ module = 'solidspy';              package = 'solidspy' })
     optics   = @(@{ module = 'rayoptics.environment'; package = 'rayoptics' },
                  @{ module = 'optiland';              package = 'optiland' })
     fluids   = @(@{ module = 'CoolProp';              package = 'CoolProp' })
 }
-foreach ($extra in 'mbd', 'topology', 'optics', 'fluids') {
+foreach ($extra in 'mbd', 'mbd_flex', 'em', 'topology', 'optics', 'fluids') {
     & $venvPy -m pip install --quiet -e ".[$extra]" *> $null
     if ($LASTEXITCODE -ne 0) {
         Write-Warning "  extra [$extra]: no Windows wheel for this Python - skipped (its tests degrade cleanly)"

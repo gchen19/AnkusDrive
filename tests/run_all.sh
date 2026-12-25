@@ -337,6 +337,10 @@ echo "== CNC machinability + machining time (issue #231 — pure core) =="
 python3 tests/test_machining.py
 
 echo
+echo "== Tool, screw, part and hand access (pure core; needs numpy) =="
+python3 tests/test_access.py
+
+echo
 echo "== FDM slice-estimate toys (pure-Python; no FreeCAD) =="
 python3 tests/test_slicing.py
 
@@ -491,10 +495,17 @@ echo "== Mechanism dynamics (MuJoCo; skip if the mbd extra is absent) =="
 $VENV_PY tests/test_mbd.py
 
 echo
+echo "== Mechanisms with flexible links (Exudyn; skip if the mbd_flex extra is absent) =="
+$VENV_PY tests/test_mbd_flex.py
+
+echo
+echo "== Cavities and magnetostatics on CAD (NGSolve; solves skip if the em extra is absent) =="
+$VENV_PY tests/test_em_ngsolve.py
+
 echo "== Wheel solvers through the worker (host interpreter; a missing wheel skips its leg) =="
 $VENV_PY tests/test_worker_wheels.py
 
-echo
+
 echo "== Topology-optimization toys (SIMP 2-D + 3-D; needs numpy) =="
 $VENV_PY tests/test_topology.py
 
@@ -564,7 +575,11 @@ echo
 echo "== Design-for-X screens on planted defects and clean twins (worker) =="
 python3 tests/test_dfx_worker.py
 
-echo
+echo "== Tool, screw, part and hand access on assemblies (worker) =="
+python3 tests/test_access_worker.py
+
+
+
 echo "== Release packages (issue #233 — vendor/RFQ bundle, lifecycle/ECO/title-block gates, byte-identical re-release) =="
 python3 tests/test_release_package.py
 python3 tests/test_release_package_worker.py
@@ -581,6 +596,10 @@ echo "== FEM answers against hand calculations (thermal, prestress, buckling, co
 python3 tests/test_fem_answers.py
 
 echo
+echo "== Bolt preload, bearing loads, springs and ties (deck edits always; joints against hand calculations with ccx) =="
+python3 tests/test_fem_joints.py
+
+
 echo "== Injection-molding warpage (#113: free-plate bow / deck / .frd parser / gate always; live ccx thermo-elastic solve under RUN_HEAVY_SOLVES=1) =="
 # The live half builds its own hex mesh in pure Python (no FreeCAD) and runs ccx; it
 # is gated like the other live solves, so heavy-solves.yml (whose paths filter already

@@ -17,6 +17,7 @@ emitted before entering the dispatch loop so the host can confirm the worker boo
 """
 import contextlib
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -24,6 +25,7 @@ import re
 import sys
 import time
 import traceback
+import types
 import uuid
 
 # This file is launched as a bare script (`freecadcmd worker.py`), so the repo
@@ -70,6 +72,7 @@ from ankusdrive.analysis import fluids as _fluids  # noqa: E402
 # without accumulating forever (issue #437).
 from ankusdrive import cases as _cases  # noqa: E402
 from ankusdrive import ccx_deck as _ccx_deck  # noqa: E402
+from ankusdrive import ccx_joint as _ccx_joint  # noqa: E402
 
 
 def _host_fluid_props(name, T_K, P_Pa):
@@ -80,6 +83,8 @@ def _host_fluid_props(name, T_K, P_Pa):
     if host is None or not solvers._interpreter_imports(host, ("CoolProp",)):
         return None
     return solvers.run_wheel("fluids:fluid_props", {"name": name, "T_K": T_K, "P_Pa": P_Pa}, timeout_s=60)
+
+
 
 
 def _respond(obj):
@@ -14325,7 +14330,13 @@ _FEM_CONSTRAINT_ARGS = {
     "gravity": ("", "direction"),
     "centrifugal": ("rpm", "point direction"),
     "remote": ("point", "force direction moment"),
+    "bolt_preload": ("force", ""),
+    "bearing": ("force direction", ""),
+    "spring": ("stiffness", "direction"),
+    "tie": ("", ""),
 }
+# the kinds FreeCAD's writer has no right deck for: ccx_joint.py writes them
+_FEM_JOINT_KINDS = ("bolt_preload", "bearing", "spring", "tie")
 
 
 def _check_fem_constraint(c):
@@ -14349,6 +14360,97 @@ def _check_fem_constraint(c):
             + f"; it takes {', '.join(sorted(needs | takes)) or 'only refs (in fem_solve, or faces)'}")
     if kind == "displacement" and not {"x", "y", "z"} & set(c):
         raise ValueError("this displacement holds nothing: give x, y or z (0 to hold it still)")
+
+
+def _fem_vector(v, what):
+    d = App.Vector(*map(float, v)) if isinstance(v, (list, tuple)) and len(v) == 3 else App.Vector()
+    if d.Length == 0:
+        raise ValueError(f"{what} is a vector [x, y, z] with a length above zero, not {v!r}")
+    return d.normalize()
+
+
+def _fem_cylinder(refs, what):
+    """(axis, a point on it, radius, whether it is a hole) of the round faces in refs."""
+    faces = [obj.Shape.getElement(sub) for obj, sub in refs]
+    if not faces or not all(isinstance(getattr(f, "Surface", None), Part.Cylinder) for f in faces):
+        raise ValueError(f"a {what} needs cylindrical faces in refs")
+    first = faces[0].Surface
+    axis = App.Vector(first.Axis).normalize()
+    for f in faces:
+        s = f.Surface
+        if abs(s.Radius - first.Radius) > 1e-3 * first.Radius or \
+                s.Axis.cross(axis).Length > 1e-3 or (s.Center - first.Center).cross(axis).Length > 1e-3 * first.Radius:
+            raise ValueError(f"the faces of one {what} are on one cylinder: these have different axes or radii")
+    u0, u1, v0, v1 = faces[0].ParameterRange
+    at = faces[0].valueAt((u0 + u1) / 2, (v0 + v1) / 2) - first.Center
+    out = at - axis * at.dot(axis)
+    return axis, first.Center, first.Radius, faces[0].normalAt((u0 + u1) / 2, (v0 + v1) / 2).dot(out) < 0
+
+
+def _fem_joint_check(p, refs):
+    """What a bolt_preload, bearing, spring or tie is made of, checked: {property: value}, and what
+    fem_add_constraint adds to its reply."""
+    from ankusdrive import units
+    kind = p["kind"]
+    if not refs or any(not sub.startswith("Face") for _obj, sub in refs):
+        raise ValueError(f"a {kind} needs faces in refs")
+    if kind == "tie":
+        if len(refs) != 2 or refs[0] == refs[1]:
+            raise ValueError("a tie takes two faces, one of each part")
+        a, b = (obj.Shape.getElement(sub) for obj, sub in refs)
+        gap, size = a.distToShape(b)[0], min(a.Area, b.Area) ** 0.5
+        if gap > min(0.1 * size, 1.0):
+            raise ValueError(f"these faces are {gap:.4g} mm apart: a tie joins faces that touch")
+        extra = {} if gap < 1e-3 else {"gap_mm": round(gap, 4), "warnings": [
+            f"The faces are {gap:.3g} mm apart and are joined across that gap as if it were rigid"]}
+        return {"Reach": 1.05 * gap + 0.02 * size}, extra
+    if kind == "spring":
+        k = float(p["stiffness"])
+        if not (k > 0 and math.isfinite(k)):
+            raise ValueError("stiffness is the whole support's, in N/mm, above zero")
+        return {"Stiffness": k, "Way": _fem_vector(p["direction"], "direction") if p.get("direction") is not None
+                else App.Vector()}, {}
+    force = units.quantity(p["force"], "force").magnitude("N")
+    if not (force > 0 and math.isfinite(force)):
+        raise ValueError(f"the force of a {kind} is in N and above zero")
+    axis, _at, radius, hole = _fem_cylinder(refs, kind)
+    if kind == "bolt_preload":
+        if hole:
+            raise ValueError("this face is a hole: give the bolt's own shank face")
+        area = math.pi * radius ** 2
+        extra = {"force_n": force, "shank_stress_mpa": round(force / area, 2)}
+        if force / area > 2000:
+            extra["warnings"] = [f"{force:g} N puts {force / area:.4g} MPa on this shank, more than any bolt steel holds"]
+        return {"ForceN": force}, extra
+    way = _fem_vector(p["direction"], "direction")
+    if abs(way.dot(axis)) > 1e-3:
+        raise ValueError("a pin pushes across its axis, and this direction has a part along it. Put that "
+                         "part on as a 'force' on the face it presses")
+    # the pressed half: where the wall is on the side the pin moves to
+    seen, length = set(), 0.0
+    for obj, sub in refs:
+        f = obj.Shape.getElement(sub)
+        u0, u1, v0, v1 = f.ParameterRange
+        # the faces are co-axial segments of one hole; sum their axial spans so a bore split along
+        # its axis (either side of a groove) reports its whole bearing length, not the longest piece
+        length += v1 - v0
+        for i in range(90):
+            n = f.normalAt(u0 + (i + 0.5) * (u1 - u0) / 90, (v0 + v1) / 2) * -1.0
+            seen.add(round(math.degrees(math.atan2(n.dot(axis.cross(way)), n.dot(way))) / 10.0))
+    share = {a * 10: math.cos(math.radians(a * 10)) ** 2 for a in range(-8, 9)}
+    missing = [a for a in share if round(a / 10) not in seen]
+    # what is missing far from the direction would carry next to nothing: a keyway beside the load
+    if sum(share[a] for a in missing) > 0.1 * sum(share.values()):
+        raise ValueError("these faces cover only a part of the half that the pin presses (nothing at "
+                         f"{missing[0]} to {missing[-1]} degrees from the direction): give every face of the hole. If "
+                         "the hole has a keyway or a slot there, put 'pressure' or 'force' on the faces it does press")
+    return {"ForceN": force, "Way": way}, {"force_n": list(way * force), "peak_pressure_mpa": round(
+        2.0 * force / (math.pi * radius * length), 3)}
+
+
+def _fem_joints(analysis, kind=None):
+    """The analysis's constraints of the kinds ccx_joint.py writes, or of one of them."""
+    return [o for o in analysis.Group if _prop_has(o, "AnkusKind") and kind in (None, o.AnkusKind)]
 
 
 @handler("fem_add_constraint")
@@ -14471,6 +14573,19 @@ def _h_fem_add_constraint(p):
             setattr(c, f"Force{axis}", f"{f} N")
             setattr(c, f"Moment{axis}", f"{m} N*mm")
         extra = {"force_n": list(push), "moment_nmm": turn}
+    elif kind in _FEM_JOINT_KINDS:
+        props, extra = _fem_joint_check(p, refs)
+        for o in _fem_joints(analysis, kind) if kind == "bolt_preload" else ():
+            if {(b, sub) for b, subs in o.References for sub in subs} & set(refs):
+                raise ValueError(f"this shank already has a preload, {o.Name} of {o.ForceN:g} N: a bolt has one")
+        c = doc.addObject("Fem::ConstraintPython", p.get("name") or {
+            "bolt_preload": "Bolt", "bearing": "Bearing", "spring": "Spring", "tie": "Tie"}[kind])
+        c.References = refs
+        c.addProperty("App::PropertyString", "AnkusKind", "Ankus", "The kind fem_add_constraint made")
+        c.AnkusKind = kind
+        for k, v in props.items():
+            c.addProperty("App::PropertyVector" if k == "Way" else "App::PropertyFloat", k, "Ankus")
+            setattr(c, k, v)
     else:
         raise ValueError(f"unknown constraint kind: {kind!r}")
 
@@ -14589,7 +14704,8 @@ def _h_fem_mesh(p):
     old = [o for o in analysis.Group if o.isDerivedFrom("Fem::FemMeshObject")]
     bonded = p.get("bonded")
     if bonded is None:
-        bonded = not any("ConstraintContact" in o.TypeId for o in analysis.Group)
+        bonded = not _fem_joints(analysis, "tie") and not any(
+            "ConstraintContact" in o.TypeId for o in analysis.Group)
     parts = p["body"] if isinstance(p["body"], list) else [p["body"]]
     body_obj = _shape_handle_to_obj(parts[0])
     if len(parts) > 1:
@@ -14827,6 +14943,8 @@ def _fem_conditions(analysis):
             loads.append(o.Name)
         elif kind in ("Temperature", "Heatflux"):
             thermal.append(o.Name)
+        elif o in _fem_joints(analysis) and o.AnkusKind in ("bolt_preload", "bearing"):
+            loads.append(o.Name)
     return supports, loads, thermal
 
 
@@ -14841,17 +14959,24 @@ def _fem_free_motions(analysis):
                 e = body.Shape.getElement(sub) if sub else body.Shape
                 at = [v.Point for v in e.Vertexes] + [q for w in e.Edges for q in w.discretize(5)]
                 points += at
-                rows += [(q, i) for q in at for i in held[o.Name]]
+                axes = [App.Vector(*(float(i == k) for k in range(3))) for i in held[o.Name]]
+                rows += [(q, axis) for q in at for axis in axes]
+    for o in _fem_joints(analysis, "spring"):
+        for body, subs in o.References:
+            for f in map(body.Shape.getElement, subs):
+                u0, u1, v0, v1 = f.ParameterRange
+                for u, v in itertools.product((0.1, 0.4, 0.7), (0.1, 0.5, 0.9)):
+                    uv = u0 + u * (u1 - u0), v0 + v * (v1 - v0)
+                    points.append(f.valueAt(*uv))
+                    rows.append((points[-1], o.Way if o.Way.Length else f.normalAt(*uv)))
     if not rows:
         return 6
     mid = sum(points, App.Vector()) * (1.0 / len(points))
     size = max((o.Shape.Shape.BoundBox.DiagonalLength for o in analysis.Group
                 if o.isDerivedFrom("Fem::FemMeshObject") and getattr(o, "Shape", None)), default=1.0)
     m = []
-    for q, i in rows:
-        r = (q - mid) * (1.0 / size)
-        axis = [float(i == k) for k in range(3)]
-        m.append(axis + list(App.Vector(*axis).cross(r) * -1.0))
+    for q, axis in rows:
+        m.append([*axis, *(axis.cross((q - mid) * (1.0 / size)) * -1.0)])
     return 6 - int(np.linalg.matrix_rank(np.array(m), tol=1e-6 * len(m) ** 0.5))
 
 
@@ -14865,32 +14990,129 @@ def _fem_ccx_path():
     return pref
 
 
-def _contact_faces_by_part(text, analysis, femmesh, elems):
+def _fem_part_nodes(analysis, femmesh, elems):
+    """A function (body, face or edge name) -> the mesh nodes of the solid it belongs to, None when
+    it cannot tell. Where two parts touch, a face finds the elements of both."""
+    mesh = next(o for o in analysis.Group if o.isDerivedFrom("Fem::FemMeshObject"))
+    parts = mesh.Shape.Shape.Solids if getattr(mesh, "Shape", None) else []
+    tets = []
+
+    def nodes(obj, sub):
+        kind = {"F": "Faces", "E": "Edges", "V": "Vertexes"}.get(sub[:1])
+        shape = obj.Shape.getElement(sub) if kind else None
+        solid = next((s for s in obj.Shape.Solids if kind and any(
+            f.isSame(shape) for f in getattr(s, kind))), None)
+        if solid is None:
+            return None
+        if not tets:
+            tets.append(_fem_elements_by_solid(mesh.Shape.Shape, elems, femmesh, parts) if parts else [])
+        same = [k for k, s in enumerate(parts) if tets[0] and s.CenterOfMass.distanceToPoint(
+            solid.CenterOfMass) < 1e-6 * s.BoundBox.DiagonalLength]
+        return {n for i in tets[0][same[0]] for n in elems[i]} if len(same) == 1 else set(
+            femmesh.getNodesBySolid(solid))
+    return nodes
+
+
+def _contact_faces_by_part(text, analysis, part_nodes, elems):
     """Where two parts touch, FreeCAD lists both parts' elements in both contact surfaces.
     Keep in each the elements of the part its face was picked on."""
     from femtools.femutils import type_of_obj
-    mesh = next(o for o in analysis.Group if o.isDerivedFrom("Fem::FemMeshObject"))
-    parts, tets = mesh.Shape.Shape.Solids if getattr(mesh, "Shape", None) else [], None
     for c in analysis.Group:
         if type_of_obj(c) != "Fem::ConstraintContact":
             continue
-        if tets is None:
-            tets = _fem_elements_by_solid(mesh.Shape.Shape, elems, femmesh, parts) if parts else []
         picked = [(o, f) for o, subs in c.References for f in subs]
         for side, (obj, face) in zip(("DEP", "IND"), picked):
-            shape = obj.Shape.getElement(face)
-            solid = next((s for s in obj.Shape.Solids if any(f.isSame(shape) for f in s.Faces)), None)
-            if solid is None:
+            on = part_nodes(obj, face)
+            if on is None:
                 continue
-            same = [k for k, s in enumerate(parts) if tets and s.CenterOfMass.distanceToPoint(
-                solid.CenterOfMass) < 1e-6 * s.BoundBox.DiagonalLength]
-            on = {n for i in tets[same[0]] for n in elems[i]} if len(same) == 1 else set(
-                femmesh.getNodesBySolid(solid))
             head, mark, rest = text.partition(f"*SURFACE, NAME={side}{c.Name}\n")
             block = re.match(r"(?:\d+,S\d\n)*", rest)[0]
             keep = [ln for ln in block.splitlines(True) if on.issuperset(elems[int(ln.split(",")[0])])]
             text = head + mark + "".join(keep) + rest[len(block):]
     return text
+
+
+def _fem_keep_parts(text, analysis, part_nodes, elems):
+    """Hold and load only the parts the supports and loads were put on (see ccx_deck.keep_parts)."""
+    sets, refs = {}, {}
+    for o in analysis.Group:
+        if not o.TypeId.startswith("Fem::Constraint") or not getattr(o, "References", None):
+            continue
+        found = {(b.Name, sub): part_nodes(b, sub) for b, subs in o.References for sub in subs}
+        if None not in found.values():
+            refs.update(found)
+            sets[o.Name] = set().union(*found.values())
+    return _ccx_deck.keep_parts(text, elems, sets, refs)
+
+
+def _fem_shank(refs):
+    """The cylinder of a bolt's shank: {axis, point on it, radius, span: from and to along the axis}."""
+    axis, at, radius, _hole = _fem_cylinder(refs, "bolt_preload")
+    ends = [(f.valueAt(f.ParameterRange[0], v) - at).dot(axis)
+            for f in (obj.Shape.getElement(sub) for obj, sub in refs) for v in f.ParameterRange[2:]]
+    return {"axis": list(axis), "point": list(at), "radius": radius, "span": (min(ends), max(ends))}
+
+
+def _fem_joint_items(analysis, femmesh, elems, part_nodes, kinds):
+    """The analysis's bolts, bearings, springs and ties as ccx_joint.edit takes them."""
+    def on_mesh(obj, sub):
+        found, part = femmesh.getccxVolumesByFace(obj.Shape.getElement(sub)), part_nodes(obj, sub)
+        found = [(int(e), int(f)) for e, f in found if part is None or part.issuperset(elems[e])]
+        if not found:
+            raise ValueError(f"{sub} of {obj.Label!r} is not on the mesh: mesh every body together, "
+                             "fem_mesh(body=[...])")
+        return found
+    items = []
+    for o in _fem_joints(analysis):
+        if o.AnkusKind not in kinds:
+            continue
+        refs = [(obj, sub) for obj, subs in o.References for sub in subs]
+        faces = [on_mesh(*ref) for ref in refs]
+        item = {"kind": o.AnkusKind, "name": o.Name}
+        if o.AnkusKind == "bolt_preload":
+            item.update(force=o.ForceN, **_fem_shank(refs))
+        elif o.AnkusKind == "bearing":
+            item.update(force=list(o.Way * o.ForceN), faces=sum(faces, []))
+        elif o.AnkusKind == "spring":
+            item.update(stiffness=o.Stiffness, direction=list(o.Way) if o.Way.Length else None, faces=faces)
+        else:
+            # the nodes of the smaller face go onto the larger one
+            small, large = sorted((0, 1), key=lambda i: refs[i][0].Shape.getElement(refs[i][1]).Area)
+            item.update(slave=faces[small], master=faces[large], reach=o.Reach)
+        items.append(item)
+    return items
+
+
+def _fem_untold_touching(analysis):
+    """Faces of separately meshed parts that touch, with no contact or tie to say what happens there:
+    the solve lets such parts pass through each other."""
+    from femtools.femutils import type_of_obj
+    told = []
+    for o in analysis.Group:
+        if type_of_obj(o) == "Fem::ConstraintContact" or _prop_has(o, "AnkusKind") and o.AnkusKind == "tie":
+            told.append([(b, sub) for b, subs in o.References for sub in subs])
+    mesh = next(o for o in analysis.Group if o.isDerivedFrom("Fem::FemMeshObject"))
+    names = getattr(mesh.Shape, "MeshedParts", None)
+    parts = [mesh.Shape.Document.getObject(n) for n in names] if names else [mesh.Shape]
+    faces = [(b, f"Face{i}", f, (k, j)) for k, b in enumerate(parts) for i, f in enumerate(b.Shape.Faces, 1)
+             for j in [next((j for j, s in enumerate(b.Shape.Solids) if any(f.isSame(g) for g in s.Faces)), 0)]]
+    out = []
+    for (b1, n1, f1, s1), (b2, n2, f2, s2) in itertools.combinations(faces, 2):
+        p, q = f1.Surface, f2.Surface
+        if s1 == s2 or type(p) is not type(q) or not f1.BoundBox.intersect(f2.BoundBox):
+            continue
+        if isinstance(p, Part.Plane):
+            flush = p.Axis.cross(q.Axis).Length < 1e-6 and abs((p.Position - q.Position).dot(p.Axis)) < 1e-5
+        elif isinstance(p, Part.Cylinder):
+            flush = abs(p.Radius - q.Radius) < 1e-5 and p.Axis.cross(q.Axis).Length < 1e-6 and (
+                p.Center - q.Center).cross(p.Axis).Length < 1e-5
+        else:
+            continue
+        if flush and not any((b1, n1) in t and (b2, n2) in t for t in told) and f1.common(f2).Area > 1e-3 * min(
+                f1.Area, f2.Area):
+            out.append(f"{n1} of {b1.Label!r} and {n2} of {b2.Label!r}")
+    return [f"These faces touch, with neither contact nor tie between them, so the parts can pass through each "
+            f"other there: {'; '.join(out[:6])}{' and more' * (len(out) > 6)}"] if out else []
 
 
 def _fem_prepare(p):
@@ -14917,17 +15139,22 @@ def _fem_prepare(p):
             f"{analysis.Name!r} or in workdir {workdir!r}; poll job_status until it "
             "finishes, or pass a different workdir for a different analysis")
     supports, loads, thermal = _fem_conditions(analysis)
+    springs, bolts = (_fem_joints(analysis, k) for k in ("spring", "bolt_preload"))
+    contact = any(type_of_obj(o) == "Fem::ConstraintContact" for o in analysis.Group)
     kind = solver.AnalysisType
     if thermal and kind == "static":
         kind = solver.AnalysisType = "thermomech"
-    elif kind in ("frequency", "buckling") and any(
-            type_of_obj(o) == "Fem::ConstraintContact" for o in analysis.Group):
+    elif kind in ("frequency", "buckling") and contact:
         # ccx's eigen steps drop the friction: pressed blocks slid apart at 0 Hz
         raise RuntimeError(f"a {kind} analysis cannot carry contact: use a separate analysis with "
                            "the parts bonded, fem_mesh(body=[...], bonded=true)")
     elif thermal and kind in ("frequency", "buckling"):
         raise RuntimeError(f"a {kind} analysis cannot carry the thermal constraints {thermal}: "
                            "use a separate analysis without them")
+    elif kind == "buckling" and bolts:
+        # the factor multiplies every load, and a preload does not grow with the others
+        raise RuntimeError(f"a buckling analysis cannot carry bolt_preload ({', '.join(o.Name for o in bolts)}): "
+                           "use a separate analysis without it, with the parts bonded")
     thermo = solver.ThermoMechType
     if solver.MaterialNonlinearity in ("linear", False) and any(
             type_of_obj(o) == "Fem::MaterialMechanicalNonlinear" for o in analysis.Group):
@@ -14941,11 +15168,13 @@ def _fem_prepare(p):
     try:
         if prestress:
             solver.AnalysisType = "static"
-        if kind == "thermomech" and not supports and not loads:
+        if kind == "thermomech" and not supports and not springs and not loads:
             solver.ThermoMechType = "pure heat transfer"   # nothing holds the part: heat only
         fea.update_objects()
         fea.setup_working_dir(workdir)
         prereq = fea.check_prerequisites()
+        if springs:                       # FreeCAD does not know them for supports
+            prereq = "\n".join(ln for ln in prereq.splitlines() if "No mechanical boundary conditions" not in ln)
         if prereq:
             raise RuntimeError(f"FEM prereq check failed: {prereq}")
         fea.setup_ccx(_fem_ccx_path())
@@ -14966,7 +15195,7 @@ def _fem_prepare(p):
         solver.ThermoMechType = thermo      # a later run may have supports
     if not fea.inp_file_name:
         raise RuntimeError("CalculiX input file was not written")
-    _fem_edit_deck(fea, analysis, kind, loads_deck, supports)
+    joints = _fem_edit_deck(fea, analysis, kind, loads_deck, supports)
     return {
         "fea": fea,
         "handle": p["analysis"],
@@ -14977,11 +15206,13 @@ def _fem_prepare(p):
         "analysis_type": kind,
         "prestressed": prestress,
         "supports": supports,
-        "follower": solver.GeometricalNonlinearity in ("nonlinear", True),
-        "contact": any(type_of_obj(o) == "Fem::ConstraintContact" for o in analysis.Group),
-        "loose": 0 if kind == "frequency" or not supports or any(
-            type_of_obj(o) == "Fem::ConstraintContact" for o in analysis.Group)
-        else _fem_free_motions(analysis),
+        "joints": joints,
+        "springs": [o.Name for o in springs],
+        # loads that turn or grow with the part as it moves
+        "follower": solver.GeometricalNonlinearity in ("nonlinear", True) and any(
+            type_of_obj(o) in ("Fem::ConstraintPressure", "Fem::ConstraintCentrif") for o in analysis.Group),
+        "contact": contact,
+        "loose": 0 if contact or not (supports or springs) else _fem_free_motions(analysis),
         "omp_threads": _fem_omp_threads(),
     }
 
@@ -15023,22 +15254,76 @@ def _check_solid_materials(analysis):
 
 
 def _fem_edit_deck(fea, analysis, kind, loads_deck, supports):
-    """What FreeCAD's writer cannot write, put into the deck it wrote."""
+    """What FreeCAD's writer cannot write, put into the deck it wrote. Returns what
+    ccx_joint.read_back needs, or None."""
     with open(fea.inp_file_name, encoding="utf-8") as f:
         text = f.read()
-    if loads_deck:
-        text = _ccx_deck.prestressed_modal(text, loads_deck)
-    if "*CONTACT PAIR" in text:
-        text = _contact_faces_by_part(text, analysis, fea.mesh.FemMesh, _ccx_deck.read(text)["elems"])
-        shared = _ccx_deck.shared_contact_nodes(_ccx_deck.read(text))
-        if shared:
-            raise RuntimeError(
-                f"the faces of {sorted(shared)} share mesh nodes, so they are bonded and contact "
-                "cannot act. Mesh again with fem_mesh(bonded=false)")
+    # a modal run takes its joints and loads from the static deck that goes before it
+    base, info, deck = loads_deck or text, None, None
+    contact, joints = "*CONTACT PAIR" in base, _fem_joints(analysis)
+    apart = not getattr(fea.mesh, "CoherenceMesh", True) and bool(
+        getattr(fea.mesh, "Shape", None)) and len(fea.mesh.Shape.Shape.Solids) > 1
+    if contact or joints or apart:
+        femmesh, deck = fea.mesh.FemMesh, _ccx_deck.read(base)
+        part_nodes = _fem_part_nodes(analysis, femmesh, deck["elems"])
+        if apart and deck["solid"]:
+            base = _fem_keep_parts(base, analysis, part_nodes, deck["elems"])
+    # after the other part's nodes are out of the loads, or their share goes with them
+    base = _ccx_deck.whole_forces(base, [
+        o.Force.getValueAs("N").Value for o in analysis.Group if o.isDerivedFrom("Fem::ConstraintForce")])
+    if deck:
+        if not deck["solid"]:
+            if joints:
+                raise RuntimeError(f"{joints[0].AnkusKind} needs a mesh of solid tets")
+        else:
+            if contact:
+                base = _contact_faces_by_part(base, analysis, part_nodes, deck["elems"])
+            deck = _ccx_deck.read(base)
+            if contact:
+                shared = _ccx_deck.shared_contact_nodes(deck)
+                if shared:
+                    raise RuntimeError(
+                        f"the faces of {sorted(shared)} share mesh nodes, so they are bonded and contact "
+                        "cannot act. Mesh again with fem_mesh(bonded=false)")
+            loaded = loads_deck or kind != "frequency"
+            items = _fem_joint_items(analysis, femmesh, deck["elems"], part_nodes,
+                                     _FEM_JOINT_KINDS if loaded else ("spring", "tie"))
+            _sup, loads, thermal = _fem_conditions(analysis)
+            bolts = {i["name"] for i in items if i["kind"] == "bolt_preload"}
+            base, info = _ccx_joint.edit(
+                base, deck, items, supports, thermal=kind == "thermomech",
+                # a bolt has to be locked before a modal step, whatever else there is
+                loads=bool(set(loads) - bolts or thermal or loads_deck),
+                grounded=kind != "frequency" and bool(supports or _fem_joints(analysis, "spring")))
+            if "adrift" in info:
+                raise RuntimeError(f"{_fem_solid_of(fea.mesh, femmesh, deck['elems'], info['adrift'])} is held by "
+                                   "nothing: no support, tie or contact joins it to the rest. fem_add_constraint has "
+                                   "'tie' for faces that move together, contact_setup is for faces that press")
+            if apart:
+                info["warnings"] += _fem_untold_touching(analysis)
+            if bolts and not contact and len(fea.mesh.Shape.Shape.Solids) > 1:
+                info["warnings"].append(
+                    f"No contact in this model, so what {', '.join(sorted(bolts))} clamps is bonded: the joint cannot "
+                    "open or slip, and past the load where it would the bolt force is far too low. Give the "
+                    "clamped faces as contacts (contact_setup, or `contacts` in fem_solve)")
+    text = _ccx_deck.prestressed_modal(text, base) if loads_deck else base
     if kind in ("static", "thermomech"):
         text = _ccx_deck.print_forces(text, list(supports))
     with open(fea.inp_file_name, "w", encoding="utf-8") as f:
         f.write(text)
+    return info
+
+
+def _fem_solid_of(mesh_obj, femmesh, elems, ids):
+    """The name of the part that holds the elements `ids`."""
+    names = getattr(mesh_obj.Shape, "MeshedParts", None)
+    parts = [mesh_obj.Document.getObject(n) for n in names] if names else [mesh_obj.Shape]
+    q = sum((femmesh.Nodes[n] for n in elems[ids[0]][:4]), App.Vector()) * 0.25
+    for b in parts:
+        for i, s in enumerate(b.Shape.Solids, 1):
+            if s.isInside(q, 1e-6, False):
+                return f"{b.Label!r}" + (f" (solid {i})" if len(b.Shape.Solids) > 1 else "")
+    return "a part of the mesh"
 
 
 _FEM_RECORD_PROP = "AD_FemRun"
@@ -15099,7 +15384,11 @@ def _fem_ccx_exec(state, inp):
     _cases.snapshot(os.path.dirname(inp), only=[os.path.basename(inp)])
     buckling = state["analysis_type"] == "buckling"
     if buckling:
+        with open(inp, encoding="utf-8") as f:
+            deck = _ccx_deck.read(f.read())
         run = _ccx_deck.run_buckling(state["ccx"], inp, state["omp_threads"])
+        if deck["solid"]:
+            run["applied"] = [sum(f[i] for f in _ccx_deck.applied_loads(deck).values()) for i in range(3)]
     else:
         run = _ccx_deck.run(state["ccx"], inp, state["omp_threads"])
     if run["returncode"] == 0:
@@ -15111,8 +15400,15 @@ def _fem_ccx_exec(state, inp):
         elif not buckling:
             with open(inp, encoding="utf-8") as f:
                 deck = _ccx_deck.read(f.read())
+            info, seen = state["joints"], None
+            if info:
+                seen = run["joints"] = _ccx_joint.read_back(info, dat)
             if deck["solid"]:
-                run["balance"] = _ccx_deck.balance(deck, dat, state["supports"])
+                b = run["balance"] = _ccx_deck.balance(
+                    deck, dat, state["supports"], springs=seen and seen["springs"],
+                    others=seen and (lambda own, load: _ccx_joint.other_forces(info, seen, own, load)))
+                if b and seen:             # ccx stops within a share of the largest forces in the model
+                    b["noise_n"] += 1e-3 * sum(x["preload_n"] for x in seen["bolts"])
     return run
 
 
@@ -15133,6 +15429,44 @@ def _fem_check_balance(state, b):
             f"applied, so part of the load was lost.{advice}")
 
 
+def _fem_check_bolts(state, joints):
+    """Refuse a run whose bolts did not get the force they were tightened with; say where a
+    bolted joint has opened."""
+    asked = [b["force"] for b in state["joints"]["bolts"]]
+    if len(joints["bolts"]) != len(asked):
+        raise RuntimeError("the bolt force is missing from CalculiX's output, so nothing says that the preload "
+                           "is in the model. No results were kept")
+    for b, want in zip(joints["bolts"], asked):
+        if abs(b["preload_n"] - want) > 0.01 * want:
+            raise RuntimeError(f"{b['name']} was tightened to {want:.5g} N and carries {b['preload_n']:.5g} N. "
+                               "No results were kept")
+    total = sum(asked)
+    return [f"{name} carries no force any more: the joint has opened there"
+            for name, n in joints["contacts_n"].items() if total and n < 1e-3 * total]
+
+
+def _fem_check_passing(state, joints):
+    """Say where a contact has used up its friction and where parts went through each other, and
+    refuse a result in which they went deeper than the gap between them: a plate that slid through its bolt
+    was still in equilibrium."""
+    said = [f"{name} slips: {n:.5g} N along it is all the friction it has" for name, n in joints["slides"].items()]
+    result, analysis = _select_final_mech_result(state["analysis"]), state["analysis"]
+    met = _ccx_joint.passed_through(state["joints"], {
+        n: tuple(v) for n, v in zip(result.NodeNumbers, result.DisplacementVectors)})
+    if not met:
+        return said
+    mesh = next(o for o in analysis.Group if o.isDerivedFrom("Fem::FemMeshObject") and getattr(o, "Shape", None))
+    a, b = (_fem_solid_of(mesh, mesh.FemMesh, state["joints"]["mesh"].deck["elems"], [e]) for e in met["elements"])
+    at = ", ".join(f"{x:.4g}" for x in met["at"])
+    why = (f"{a} went {met['depth']:.3g} mm into {b}, from ({at}), across a gap of {met['gap']:.3g} mm: they would "
+           "press on each other there, and nothing in the model does it. Add a contact pair on those faces, "
+           "or hold the parts so that they stay clear")
+    if met["depth"] > max(met["gap"], 1e-3 * met["size"]):
+        state["fea"].purge_results()
+        raise RuntimeError(". ".join([*said, why, "No results were kept"]))
+    return [*said, why]
+
+
 def _fem_finish(state, run):
     """Main-thread tail of a ccx solve: fail loudly on a ccx error, otherwise import
     the results into the analysis. Returns the fem_run result dict."""
@@ -15140,11 +15474,15 @@ def _fem_finish(state, run):
     if rc == 201 and state["analysis_type"] == "check":
         rc = 0                          # ccx's *NOANALYSIS exit code (as ccxtools treats it)
     if rc != 0:
-        errors = [ln.strip() for ln in run["stdout"].splitlines() if "*ERROR" in ln]
-        detail = "; ".join(errors[:5]) or (run["stderr"] or run["stdout"])[-800:].strip()
+        # a message goes on until an empty line, and the same one comes for every node it meets
+        errors = [" ".join(e.split()) for e in re.findall(r"\*ERROR.*?(?=\n\s*\n|\n\s*\*|\Z)", run["stdout"], re.S)]
+        detail = "; ".join(e[:300] for e in list(dict.fromkeys(errors))[:3]) or (run["stderr"] or run["stdout"])[-800:].strip()
         if "nonpositive jacobian" in detail:
             detail += (". The mesh has elements turned inside out: fem_mesh again with a char_length a little "
                        "smaller, below the wall thickness or the fillet radius")
+        if "dependent side of a MPC and a SPC" in detail:
+            detail += (". A support holds mesh nodes that a remote load or a tie moves, as on an edge between "
+                       "their faces: put the support or the load on a face that does not touch the other")
         raise RuntimeError(
             f"CalculiX exited with code {rc} ({state['analysis_type']} analysis, "
             f"workdir {state['workdir']!r}): {detail}")
@@ -15163,18 +15501,42 @@ def _fem_finish(state, run):
         out.update({k: balance[k] for k in ("applied_force_n", "reaction_force_n", "reactions_n")})
     if state["analysis_type"] == "frequency":
         out["prestressed"] = state["prestressed"]
-    if state["loose"]:
-        out["warnings"] = [
+    if run.get("applied") is not None:
+        out["applied_force_n"] = [float(v) for v in run["applied"]]
+    said = list((state["joints"] or {}).get("warnings", ()))
+    joints = run.get("joints")
+    shanks = [_fem_shank([(b, sub) for b, subs in o.References for sub in subs])
+              for o in _fem_joints(analysis, "bolt_preload")]
+    if joints:
+        said += _fem_check_bolts(state, joints)
+        if joints["bolts"]:
+            out["bolts"] = [{**{k: b[k] for k in ("name", "preload_n", "force_n", "shear_n")},
+                             "stress_mpa": b["force_n"] / (math.pi * s["radius"] ** 2)}
+                            for b, s in zip(joints["bolts"], shanks)]
+        if joints["contacts_n"]:
+            out["contacts_n"] = joints["contacts_n"]
+    if state["loose"] and state["analysis_type"] != "frequency":
+        said.append(
             f"The supports leave {state['loose']} of the part's 6 rigid motions free. The stress holds if the "
-            "loads balance, but the displacements include a drift that means nothing: hold the part fully"]
+            "loads balance, but the displacements include a drift that means nothing: hold the part fully")
     if run.get("node_contact"):
-        out.setdefault("warnings", []).append(
+        said.append(
             "Face-to-face contact did not balance in this CalculiX build, so the contact was solved node to "
             "surface. Forces balance; stress within an element of the contact is rough")
-    record = dict(out, supports=sorted(state["supports"]),
-                  **{k: run[k] for k in ("modes", "factors", "mass_t") if k in run})
+    if (state["joints"] or {}).get("loose"):
+        said.append(
+            f"Contact without friction leaves {state['joints']['loose']} sliding or turning motions of the parts "
+            "free. The forces hold, but the displacements can include a drift that means nothing: give "
+            "contact_setup a friction, or join parts that do not slide with a 'tie'")
     with _unique_result_steps():
         state["fea"].load_results()
+    if joints:
+        said += _fem_check_passing(state, joints)
+    if said:
+        out["warnings"] = said
+    record = dict(out, supports=sorted([*state["supports"], *state["springs"]]),
+                  **{k: run[k] for k in ("modes", "factors", "mass_t") if k in run},
+                  free_motions=state["loose"], shanks=shanks)
     _fem_record(analysis, run=record)
     n_results = sum(1 for o in analysis.Group if o.isDerivedFrom("Fem::FemResultObject"))
     return {
@@ -15427,16 +15789,20 @@ def _h_fem_results(p):
         for i, s in indexed
     ]
 
-    max_disp_idx = disp_lengths.index(max(disp_lengths)) if disp_lengths else None
-    if max_disp_idx is not None:
-        v = disp_vectors[max_disp_idx]
-        max_disp_vec = [v.x, v.y, v.z] if hasattr(v, "x") else list(v)
-    else:
-        max_disp_vec = None
+    run = _fem_record(analysis).get("run") or {}
+    max_disp, max_disp_vec, shank_note = 0.0, None, None
+    if disp_lengths:
+        # the shank is cut to tighten it, and the edges of the cut move by its whole stretch
+        shank = _fem_in_shanks(_result_femmesh(analysis, result), nodes, run.get("shanks") or [])
+        top = max(range(len(nodes)), key=lambda i: (not shank[i], disp_lengths[i]))
+        max_disp, max_disp_vec = disp_lengths[top], list(disp_vectors[top])
+        if max(disp_lengths) > max_disp:
+            shank_note = (f"max_displacement_mm is of all but the bolts' shanks: those move up to {max(disp_lengths):.4g} "
+                          "mm, where the model cuts them to tighten them")
 
     out = {
         "max_vonmises_mpa": max(stress) if stress else 0.0,
-        "max_displacement_mm": max(disp_lengths) if disp_lengths else 0.0,
+        "max_displacement_mm": max_disp,
         "max_displacement_vector": max_disp_vec,
         "top_stress_nodes": top_stress,
     }
@@ -15445,16 +15811,33 @@ def _h_fem_results(p):
                             ("max_plastic_strain", "Peeq", max)):
         if list(getattr(result, prop, None) or []):
             out[key] = pick(getattr(result, prop))
-    run = _fem_record(analysis).get("run") or {}
-    out.update({k: run[k] for k in ("applied_force_n", "reaction_force_n", "reactions_n") if k in run})
+    out.update({k: run[k] for k in ("applied_force_n", "reaction_force_n", "reactions_n", "bolts", "contacts_n")
+                if k in run})
     if stress and len(nodes) == len(stress):
         vm = dict(zip(nodes, stress))
         warning = _peak_stress_warning(_result_femmesh(analysis, result), vm, max(vm, key=vm.get))
         if warning:
             out["warnings"] = [warning]
-    if run.get("warnings"):
-        out["warnings"] = out.get("warnings", []) + run["warnings"]
+    if run.get("warnings") or shank_note:
+        out["warnings"] = out.get("warnings", []) + run.get("warnings", []) + [shank_note] * bool(shank_note)
     return out
+
+
+def _fem_in_shanks(femmesh, nodes, shanks):
+    """Whether each of the nodes lies in a preloaded shank."""
+    import numpy as np
+    out = np.zeros(len(nodes), bool)
+    if shanks:
+        table = femmesh.Nodes                     # built anew at every access
+        at = np.array([table[n] for n in nodes])
+        for s in shanks:
+            axis, d = np.array(s["axis"]), at - s["point"]
+            along = d @ axis
+            lo, hi = s["span"]
+            slack = 1e-3 * s["radius"]
+            out |= (np.linalg.norm(d - along[:, None] * axis, axis=1) < s["radius"] + slack) & (
+                along > lo - slack) & (along < hi + slack)
+    return out.tolist()
 
 
 def _refuse_mode_shape(analysis, results):
@@ -15522,9 +15905,16 @@ def _h_fem_modal_results(p):
         # round-off puts a free part's rigid motions near 0 Hz, not at it, and they come first
         out["rigid_body_modes"] = (len(freqs) if len(freqs) <= 6 else
                                    sum(1 for f in freqs if f < 1e-3 * max(freqs)))
-    elif 0.0 in freqs:
-        out["warnings"] = ["A mode at 0 Hz on a supported part has a negative eigenvalue: "
-                           "the load is past buckling."]
+        return out
+    free = run.get("free_motions", 0)
+    if free:
+        still = len(freqs) if len(freqs) <= free else min(free, sum(1 for f in freqs if f < 1e-3 * max(freqs)))
+        out["rigid_body_modes"] = still
+        out["warnings"] = [f"The supports leave {free} of the part's 6 rigid motions free: the first {still} modes "
+                           "are those, at about 0 Hz, and not vibrations."]
+    if 0.0 in freqs[free:]:
+        out["warnings"] = out.get("warnings", []) + [
+            "A mode at 0 Hz on a supported part has a negative eigenvalue: the load is past buckling."]
     return out
 
 
@@ -15557,6 +15947,8 @@ def _h_random_vibration(p):
     if not run.get("mass_t"):
         raise RuntimeError("the modal run weighed no solid elements, and the share of the mass each mode "
                            "moves needs that mass: mesh the part as a solid, then fem_modal + fem_run")
+    if run.get("free_motions") and any(m["frequency_hz"] == 0.0 for m in run["modes"]):
+        raise RuntimeError(f"the supports leave {run['free_motions']} rigid motions of the part free: hold it fully")
     if any(m["frequency_hz"] == 0.0 for m in run["modes"]):
         raise RuntimeError("a mode has a negative eigenvalue: the loads on the part buckle it")
     import numpy as np
@@ -15621,6 +16013,11 @@ def _h_beam_modal(p):
     return vibration.beam_natural_frequencies(**p)
 
 
+def _check_friction(mu, what):
+    if not 0.0 <= float(mu) < math.inf:
+        raise ValueError(f"{what}: friction is a coefficient of zero or more, not {mu!r}")
+
+
 @handler("contact_setup")
 def _h_contact_setup(p):
     """Set up surface-to-surface contact between face pairs for a CalculiX solve and
@@ -15639,12 +16036,14 @@ def _h_contact_setup(p):
     pairs = p.get("face_pairs") or []
     if not pairs:
         raise ValueError("face_pairs must be a non-empty list of {a, b} face refs")
-    friction = float(p.get("friction", 0.0))
     solver = _solver_of(analysis)
     handles = []
     for i, pair in enumerate(pairs):
+        _check_friction(pair.get("friction", p.get("friction", 0.0)), f"face_pair {i}")
+    for i, pair in enumerate(pairs):
         if "a" not in pair or "b" not in pair:
             raise ValueError(f"face_pair {i} needs both 'a' and 'b' face refs: {pair!r}")
+        friction = float(pair.get("friction", p.get("friction", 0.0)))
         refs = _build_references([pair["a"]]) + _build_references([pair["b"]])
         c = ObjectsFem.makeConstraintContact(doc, p.get("name", "Contact") + f"_{i + 1}")
         c.References = refs
@@ -15674,7 +16073,7 @@ def _h_contact_setup(p):
         if "OutputFrequency" in solver.PropertiesList:
             solver.OutputFrequency = 1000000
     doc.recompute()
-    return {"contacts": handles, "n_pairs": len(pairs), "friction": friction,
+    return {"contacts": handles, "n_pairs": len(pairs), "friction": float(p.get("friction", 0.0)),
             "nonlinear": nonlinear}
 
 
@@ -15828,6 +16227,8 @@ def _h_fem_buckling_results(p):
         out["note"] = "Negative: buckles only if the load is reversed."
     elif factors[0] < 1:
         out["note"] = f"Below 1: the part buckles at {factors[0]:.3g} of the applied load."
+    if "applied_force_n" in run:
+        out["applied_force_n"] = run["applied_force_n"]
     if run.get("warnings"):
         out["warnings"] = run["warnings"]
     return out
@@ -15839,10 +16240,10 @@ _FEM_CONVERGED_PCT = 5.0
 _FEM_FINER = 1.4        # a mesh with fewer than this many times the nodes shows nothing new
 
 
-def _fem_solve_sizes(shape, study):
+def _fem_solve_sizes(shape, study, contact=False):
     """Two element sizes, coarse to fine: about one and then two elements through the mean
-    wall (2 V/A), within what solves in a minute or so."""
-    n = 40000 if study == "static" else 20000
+    wall (2 V/A), within what solves in a minute or so; contact solves twenty times over."""
+    n = 5000 if contact else 40000 if study == "static" else 20000
     wall = 2.0 * shape.Volume / shape.Area
     # tets of size h: 12 V/h^3 in a block, and 4 A/h^2 where the wall is thinner than h
     fine = max(0.62 * wall, (12.0 * shape.Volume / n) ** (1 / 3), (4.0 * shape.Area / n) ** 0.5)
@@ -15918,6 +16319,14 @@ def _h_fem_solve(p):
         except ValueError as e:
             raise ValueError(f"condition {i}: {e}") from None
         todo.append(c)
+    pairs = []
+    for i, c in enumerate(p.get("contacts") or [], 1):
+        if not isinstance(c, dict) or not {"a", "b"} <= set(c) or set(c) - {"a", "b", "friction"}:
+            raise ValueError(f"contact {i} is {{a: {{handle, face}}, b: {{handle, face}}, friction?}}, not {c!r}")
+        _check_friction(c.get("friction", 0.0), f"contact {i}")
+        pairs.append({**c, **{k: _fem_ref(bodies, c[k], f"contact {i}") for k in "ab"}})
+    if pairs and study != "static":
+        raise ValueError(f"a {study} study cannot carry contact: join the parts, without contacts")
     probes = [_fem_solve_probe(bodies, q, i) for i, q in enumerate(p.get("probes") or [], 1)]
     if probes and study != "static":
         raise ValueError(f"probes read stress and displacement, which a {study} study does not have")
@@ -15929,7 +16338,7 @@ def _h_fem_solve(p):
     shape = Part.makeCompound([_shape_handle_to_obj(b).Shape for b in bodies])
     own = p.get("char_length")
     if own is None:
-        sizes = _fem_solve_sizes(shape, study)
+        sizes = _fem_solve_sizes(shape, study, bool(pairs))
     else:
         sizes = sorted((float(h) for h in (own if isinstance(own, (list, tuple)) else [own])), reverse=True)
         if not sizes or sizes[-1] <= 0:
@@ -15943,8 +16352,12 @@ def _h_fem_solve(p):
         "GeometricalNonlinearity": "nonlinear"} if p.get("large_deflection") else None})
     for body, card in zip(bodies, cards):
         _h_fem_set_material({"analysis": a, "body": body, "material": card})
-    for c in todo:
-        _h_fem_add_constraint({"analysis": a, **c})
+    noted = [f"condition {i}: {w}" for i, c in enumerate(todo, 1)
+             for w in _h_fem_add_constraint({"analysis": a, **c}).get("warnings", ())]
+    if pairs:
+        _h_contact_setup({"analysis": a, "face_pairs": pairs})
+    if study == "modal":
+        n_modes += _fem_free_motions(_resolve_analysis(a))        # these come first, at 0 Hz
     meshes, tracked, result, probed, said = [], [], {}, [], []
     for step, h in enumerate(sizes):
         for _ in range(5):
@@ -15959,6 +16372,8 @@ def _h_fem_solve(p):
             run = _h_fem_run({"analysis": a})
             result = _h_fem_results({"analysis": a, "top_n": 1})
             values = {k: result[k] for k in ("max_displacement_mm", "max_vonmises_mpa")}
+            values.update({f"{b['name']} force_n": b["force_n"] for b in result.get("bolts", ())})
+            values.update({f"{k} contact_n": v for k, v in result.get("contacts_n", {}).items()})
             if run["analysis_type"] == "thermomech":
                 result.update(_h_fem_thermal_results({"analysis": a, "top_n": 1}))
                 values["max_temperature_c"] = result["temperatures_c"]["max"]
@@ -15998,6 +16413,8 @@ def _h_fem_solve(p):
             if name.endswith("_c"):
                 t = result["temperatures_c"]
                 return max(t["max"] - t["min"], 1.0)
+            if name.endswith("_n"):
+                return max(0.05 * max(abs(v) for k, v in last.items() if k.endswith("_n")), 1e-6)
             if name.endswith("_mpa"):
                 return max(0.05 * last["max_vonmises_mpa"], 1e-6)
             return max(0.05 * last["max_displacement_mm"], 1e-9 * shape.BoundBox.DiagonalLength)
@@ -16014,6 +16431,7 @@ def _h_fem_solve(p):
                         + ". Pass a smaller char_length"
                         + (", but a peak at a sharp inside corner or a support's edge never settles: read the "
                            "stress with probes a wall thickness away." if peak in moving else "."))
+    said += noted
     if said:
         out["warnings"] = said
     return out
@@ -18068,6 +18486,683 @@ def _h_optics_moldability_check(p):
     return _dfm_on_part(handle, p, "optics_moldability_check")
 
 
+# --- tool, fastener, part and hand access ---------------------------------------
+# Geometry in, verdicts out: ankusdrive/access.py does the reasoning on triangles.
+
+_SCREW_NAME = re.compile(r"screw|bolt|(^|[^a-z])nut([^a-z]|$)|(iso|din)[ _-]?\d{3,5}|(pan|cap|button|cheese|flat|csk|truss)[ _-]?head"
+                         r"|[sbf]hcs|torx|phillips|pozi|countersunk|(^|[^a-z0-9])m\d{1,2}([.]\d)?[ _]?[x*-][ _]?\d", re.I)
+_ACCESS_SHOWN = 40
+
+
+def _access_mesh(shape):
+    """access.Body of a solid, or of (points, triangles) already in the world."""
+    import Mesh  # noqa: F401  (registers the module MeshPart needs)
+    import MeshPart
+    import numpy as np
+
+    from ankusdrive import access
+    pts, idx = shape if isinstance(shape, tuple) else MeshPart.meshFromShape(
+        Shape=shape.copy(), LinearDeflection=access.CHORD, AngularDeflection=0.25, Relative=False).Topology
+    pts, idx = np.array([tuple(q) for q in pts]).reshape(-1, 3), np.array(idx, int).reshape(-1, 3)
+    if not len(idx):
+        raise ValueError("a part has no surface to check")
+    t = pts[idx]
+    if np.einsum("ij,ij->", t[:, 0], np.cross(t[:, 1], t[:, 2])) < 0:
+        idx = idx[:, ::-1]              # an inside-out import
+    return access.Body(pts, idx)
+
+
+def _access_leaves(objs, m, prefix, out):
+    """[(name, object, what it shows, matrix)] of everything with a shape or mesh under
+    ``objs``, placed as _leaf_world_shapes places it. Leaves out what a sibling was cut or
+    fused from, and folders, whose content the assembly lists itself."""
+    eaten = _collect_consumed(types.SimpleNamespace(Objects=objs))
+    for o in objs:
+        is_link = o.isDerivedFrom("App::Link") and o.LinkedObject is not None
+        base = o.LinkedObject if is_link else o
+        if not is_link and o.Name in eaten:
+            continue
+        at = m.multiply(o.Placement.Matrix) if is_link else m
+        if base.isDerivedFrom("App::Part"):
+            inner = at.multiply(base.Placement.Matrix)
+            _access_leaves(base.Group, inner, f"{prefix}{o.Name}/", out)
+        elif base.isDerivedFrom("App::DocumentObjectGroup"):
+            _access_leaves(base.Group, at, prefix, out)
+        else:
+            out.append((prefix + o.Name, o, base, at))
+
+
+def _access_parts(target):
+    """(parts, left out): [{name, leaf, label, shape, source, object}] for every solid under one or
+    more handles, each where its assembly puts it. A leaf holding several solids gives one part
+    each, named leaf#1, leaf#2, ... A closed mesh is a part with ``mesh`` in place of ``shape``.
+    What has a surface but no inside is left out: the same keys and ``why``."""
+    parts, left, seen, names = [], [], set(), set()
+    handles = [target] if isinstance(target, str) else list(target)
+    linked = []
+    for handle in handles:
+        obj = _resolve(handle)
+        m, up, chain = App.Matrix(), obj.getParentGeoFeatureGroup(), [obj]
+        while up is not None:
+            m, up, chain = up.Placement.Matrix.multiply(m), up.getParentGeoFeatureGroup(), chain + [up]
+        if len(handles) > 1 and any(u.isDerivedFrom("App::Link") and u.LinkedObject is q for q in chain for u in q.InList):
+            linked.append(obj.Name)
+        found = []
+        base = obj.LinkedObject if obj.isDerivedFrom("App::Link") and obj.LinkedObject is not None else obj
+        if base.isDerivedFrom("App::Part"):
+            at = m.multiply(obj.Placement.Matrix)
+            _access_leaves(base.Group, at.multiply(base.Placement.Matrix) if base is not obj else at, "", found)
+        elif base.isDerivedFrom("App::DocumentObjectGroup"):
+            _access_leaves(base.Group, m, "", found)
+        else:
+            if not _has_part_shape(base) and not base.isDerivedFrom("Mesh::Feature"):
+                raise RuntimeError(f"{handle!r} has no usable Shape")
+            found = [(obj.Name, obj, base, m.multiply(obj.Placement.Matrix) if base is not obj else m)]
+        for name, leaf, source, at in found:
+            key = (leaf.Document.Name, leaf.Name, tuple(round(c, 6) for c in at.A))
+            if key in seen:
+                continue                # the same part, named twice
+            seen.add(key)
+            if name in names:
+                name = f"{obj.Name}/{name}"
+            if name in names:
+                name = f"{leaf.Document.Name}:{name}"
+            while name in names:
+                name += "'"
+            names.add(name)
+            card = {"name": name, "leaf": name, "source": source, "object": leaf, "label": leaf.Label, "shape": None,
+                    "mesh": None, "whole": None}
+            if getattr(leaf, "ElementCount", 0) and leaf.isDerivedFrom("App::Link"):
+                left.append({**card, "why": "a link array: its copies are not placed one by one here"})
+            elif source.isDerivedFrom("Mesh::Feature"):
+                mesh = source.Mesh.copy()
+                mesh.removeDuplicatedPoints()
+                if mesh.CountFacets and mesh.isSolid():
+                    pts, idx = mesh.Topology
+                    parts.append({**card, "mesh": ([at.multiply(q) for q in pts], idx)})
+                elif mesh.CountFacets:
+                    left.append({**card, "why": "a mesh with holes in it: which side is material is not known"})
+            elif _has_part_shape(source) and not source.isDerivedFrom("Part::Datum") and not source.isDerivedFrom("App::DatumElement"):
+                shape = source.Shape.transformed(at)
+                solids = shape.Solids
+                parts += [{**card, "name": name if len(solids) == 1 else f"{name}#{i + 1}", "shape": solid, "whole": shape}
+                          for i, solid in enumerate(solids)]
+                if len(shape.Faces) > sum(len(q.Faces) for q in solids):
+                    left.append({**card, "why": ("loose surfaces beside its solid" if solids else "a surface, not a solid")
+                                 + ": which side is material is not known"})
+    notes = []
+    if linked:
+        notes.append("a link places " + ", ".join(linked[:8]) + " somewhere else too; checked here where the original stands. Give the "
+                     "assembly instead if you mean its place there")
+    # FreeCAD draws a plain link without its original's own placement; the tools here add the two (#498).
+    own = {q["name"]: tuple(round(c, 6) for c in q["source"].Placement.Matrix.A) for q in parts + left
+           if q["source"] is not q["object"] and not getattr(q["object"], "LinkTransform", True)}
+    rest = len({q["leaf"] for q in parts + left}) > len({q["leaf"] for q in parts if q["name"] in own})
+    moved = [n for n, m in own.items() if m != tuple(App.Matrix().A)]
+    if moved and (rest or len(set(own.values())) > 1):
+        notes.append(", ".join(moved[:8]) + (" and more" if len(moved) > 8 else "") + ": the original has a placement of its own, added "
+                     "here to its link's, as interference_check does. FreeCAD's view and STEP export leave it out: check head_at_mm")
+    return parts, left, notes
+
+
+def _access_pick(parts, ref, what, one=False):
+    """Indexes of the parts ``ref`` names: a part name, a label, a handle or a subassembly."""
+    if not isinstance(ref, str):
+        raise ValueError(f"{what} takes part names or handles; got {ref!r}")
+    obj = _handles.get(ref)
+    got = [i for i, q in enumerate(parts) if ref in (q["name"], q["leaf"])
+           or (obj is not None and obj in (q["object"], q["source"]))]
+    got = got or [i for i, q in enumerate(parts) if q["leaf"].startswith(ref + "/")]
+    if not got:
+        got = [i for i, q in enumerate(parts) if q["label"] == ref]
+        if one and len({parts[i]["leaf"] for i in got}) > 1:
+            raise ValueError(f"{what}: {len(got)} parts are labelled {ref!r}; use a name: "
+                             + ", ".join(parts[i]["name"] for i in got[:12]))
+    if one and obj is not None and len({parts[i]["leaf"] for i in got}) > 1:
+        raise ValueError(f"{what}: {ref!r} is placed {len(got)} times; use a name: "
+                         + ", ".join(parts[i]["name"] for i in got[:12]))
+    if not got:
+        names = [q["name"] for q in parts]
+        raise ValueError(f"{what}: no part {ref!r}. Parts: " + ", ".join(names[:20])
+                         + (f", ... (+{len(names) - 20} more)" if len(names) > 20 else ""))
+    return got
+
+
+def _access_face(parts, ref, what):
+    """(part index, Part.Face in the world) for 'Face7', a face tag, or {part, face}."""
+    if isinstance(ref, dict):
+        if set(ref) != {"part", "face"}:
+            raise ValueError(f"{what}: a face is {{part, face}}; got {sorted(ref)}")
+        got, face = _access_pick(parts, ref["part"], what, one=True), ref["face"]
+    else:
+        if len({q["leaf"] for q in parts}) > 1:
+            raise ValueError(f"{what}: say which part, as {{\"part\": name, \"face\": {ref!r}}}")
+        got, face = range(len(parts)), ref
+    part = parts[got[0]]
+    whole = part["whole"]
+    if whole is None:
+        raise ValueError(f"{what}: {part['leaf']!r} is a mesh, so it has no faces to name")
+    if isinstance(face, str) and face.startswith("f_"):
+        local = part["source"].Shape
+        index = next((i for i, f in enumerate(local.Faces) if f"f_{_hash_sig(_face_signature(f))}" == face), None)
+        if index is None:
+            raise ValueError(f"{what}: {part['leaf']!r} has no face {face}")
+    elif isinstance(face, str) and re.fullmatch(r"Face\d+", face) and 1 <= int(face[4:]) <= len(whole.Faces):
+        index = int(face[4:]) - 1
+    else:
+        raise ValueError(f"{what}: {part['leaf']!r} has no face {face!r}; it has Face1 to Face{len(whole.Faces)}")
+    world = whole.Faces[index]
+    owner = next((i for i in got if any(f.isSame(world) for f in parts[i]["shape"].Faces)), got[0])
+    return owner, world
+
+
+def _access_flats(solid):
+    """The flat faces of a solid that could hold a hexagon, for access.read_screw."""
+    from ankusdrive import access
+    flat = [(tuple(_outward_normal(f)), tuple(f.CenterOfMass), [tuple(v.Point) for v in f.Vertexes])
+            for f in solid.Faces if _surface_kind(f) == "planar"]
+    if len(flat) > 150:                 # a knurled or faceted head: keep what is wide enough
+        flat = max((access.flats_along(flat, a, c) for a, c in _access_spin(solid)), key=len, default=[])
+    return flat if 6 <= len(flat) <= 150 else []
+
+
+def _access_spin(solid):
+    """[(axis, a point on it)] that a turned part would have: its largest cylinder's, and the axis
+    its mass is even about."""
+    import numpy as np
+    area = {}
+    for f in solid.Faces:
+        if _surface_kind(f) == "cylindrical":
+            a = np.array(tuple(f.Surface.Axis))
+            a *= np.sign(a[np.abs(a).argmax()])
+            c = np.array(tuple(f.Surface.Center))
+            c = c - (c @ a) * a
+            area.setdefault(tuple(np.round((*a, *c), 2)), [0.0, a, c])[0] += f.Area
+    out = [(a, c) for _, a, c in sorted(area.values(), key=lambda v: -v[0])[:1]]
+    p = solid.PrincipalProperties
+    i = p["Moments"]
+    k = min(range(3), key=lambda k: abs(i[(k + 1) % 3] - i[(k + 2) % 3]))
+    a = np.array(tuple(p[("FirstAxisOfInertia", "SecondAxisOfInertia", "ThirdAxisOfInertia")[k]]))
+    if not out or abs(a @ out[0][0]) < 0.9999:
+        out.append((a, np.array(tuple(solid.CenterOfMass))))
+    return out
+
+
+def _access_looks_like(q):
+    """access.looks_like about the axes a turned part would have."""
+    from ankusdrive import access
+    solid = q["shape"]
+    if solid is None or solid.BoundBox.DiagonalLength > 420.0 or len(q["tris"]) > 200_000 or solid.Volume <= 0.0:
+        return None
+    got = [access.looks_like(q["tris"], a, c, solid.Volume) for a, c in _access_spin(solid)]
+    return next((g for g in ("screw", "headed", "ring") if g in got), None)
+
+
+def _access_axis(face, what):
+    """(axis, centre, radius, lo, hi) of a cylindrical face, lo and hi along the axis."""
+    import numpy as np
+    if _surface_kind(face) != "cylindrical":
+        raise ValueError(f"{what}: a {_surface_kind(face)} face; it must be cylindrical")
+    axis = np.array(tuple(face.Surface.Axis))
+    axis /= np.linalg.norm(axis)
+    c = np.array(tuple(face.Surface.Center))
+    along = [np.array(tuple(v)) @ axis for v in face.tessellate(0.1)[0]]
+    return axis, c - (c @ axis) * axis, float(face.Surface.Radius), float(min(along)), float(max(along))
+
+
+def _access_directions(parts, picked, given):
+    """Unit vectors worth trying: the caller's, or the axes and the part's own normals."""
+    import numpy as np
+    if given:
+        return [np.array(tuple(_pull_vector(d))) for d in given]
+    out = [np.array(v, float) for v in ((0, 0, 1), (0, 0, -1), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0))]
+    faces = [f for i in picked if parts[i]["shape"] is not None for f in parts[i]["shape"].Faces]
+    return out + _access_lines([(f.Area, _access_lean(f)) for f in faces], out, 8)
+
+
+def _access_lean(face):
+    """The direction a face gives: a flat one's normal, a turned or extruded one's axis, or None."""
+    import numpy as np
+    v = _outward_normal(face) if _surface_kind(face) == "planar" else getattr(face.Surface, "Axis", None)
+    return None if v is None or v.Length < 1e-9 else np.array(tuple(v)) / v.Length
+
+
+def _access_lines(weighed, have, most):
+    """Both ways along the ``most`` heaviest of [(weight, unit vector or None)] not among ``have``."""
+    import numpy as np
+    own, out = {}, []
+    for weight, v in weighed:
+        if v is not None:
+            v = v * np.sign(v[np.abs(v).argmax()])
+            own.setdefault(tuple(np.round(v, 3) + 0.0), [0.0, v])[0] += weight
+    for _, v in sorted(own.values(), key=lambda x: -x[0]):
+        if len(out) < 2 * most and all(abs(v @ e) < 0.9999 for e in [*have, *out]):
+            out += [v, -v]
+    return out
+
+
+def _access_around_it(parts, picked, have):
+    """Directions the parts round ``picked`` suggest: along their bores and faces next to it. A ball
+    in a tilted hole has no axis of its own."""
+    import numpy as np
+    axes, flats = [], []
+    for i in picked:
+        if parts[i]["shape"] is None:
+            continue
+        box = parts[i]["shape"].BoundBox
+        box.enlarge(0.5)
+        for k, q in enumerate(parts):
+            if k in picked or q["shape"] is None or not box.intersect(q["shape"].BoundBox):
+                continue
+            for f in q["shape"].Faces:
+                if box.intersect(f.BoundBox):
+                    (flats if _surface_kind(f) == "planar" else axes).append((f.Area, _access_lean(f)))
+    out = _access_lines(axes, have, 5)
+    normal = _access_lines(flats, [], 5)[::2]
+    along = [np.cross(a, b) for k, a in enumerate(normal) for b in normal[:k]]
+    along = [v / np.linalg.norm(v) for v in along if np.linalg.norm(v) > 0.05]
+    return out + _access_lines([(1.0, v) for v in [*normal, *along]], [*have, *out], 7)
+
+
+def _access_fit_faces(q):
+    """The round and flat faces of a part, as arrays: what a fit is made of."""
+    import numpy as np
+    if "fits" not in q:
+        rounds, flats = [], []
+        for f in q["shape"].Faces if q["shape"] is not None else ():
+            kind = _surface_kind(f)
+            if kind == "cylindrical":
+                axis, c, r, lo, hi = _access_axis(f, "fit")
+                rounds.append((*axis, *c, r, lo, hi, _cyl_is_hole(f, f.Surface)))
+            elif kind == "planar":
+                n, b = _outward_normal(f), f.BoundBox
+                flats.append((*n, n.dot(f.CenterOfMass), b.XMin, b.YMin, b.ZMin, b.XMax, b.YMax, b.ZMax))
+        q["fits"] = np.array(rounds, float).reshape(-1, 10), np.array(flats, float).reshape(-1, 10)
+    return q["fits"]
+
+
+def _access_press(parts, picked, d):
+    """{part: interference in mm} of the fits that hold ``picked`` against sliding along ``d``: a shaft
+    larger than its bore by more than 0.002 mm, or a block wider than its slot. Read from the
+    exact faces, since such an overlap is far below what the triangles tell from contact."""
+    import numpy as np
+    out, least = {}, 0.002
+    mine = [_access_fit_faces(parts[i]) for i in picked]
+    rounds, flats = np.concatenate([m[0] for m in mine]), np.concatenate([m[1] for m in mine])
+    rounds, flats = rounds[np.abs(rounds[:, :3] @ d) > 1 - 1e-6], flats[np.abs(flats[:, :3] @ d) < 1e-3]
+    gaps = []
+    for k, q in enumerate(parts):
+        if k in picked:
+            continue
+        theirs, walls = _access_fit_faces(q)
+        for a in rounds:
+            b = theirs[(np.abs(theirs[:, :3] @ d) > 1 - 1e-6) & (theirs[:, 9] != a[9])]
+            if not len(b):
+                continue
+            across = np.linalg.norm(b[:, 3:6] - a[3:6], axis=1)
+            tight = 2.0 * (b[:, 6] - a[6]) * (1.0 if a[9] else -1.0)
+            ends = np.sort(b[:, 7:9] * np.sign(b[:, :3] @ d)[:, None], axis=1)
+            start = min(a[7:9] * np.sign(a[:3] @ d))
+            hit = tight[(across < 0.1) & (tight > least) & (tight < 0.3) & (ends[:, 1] > start + 0.01)]
+            if len(hit):
+                out[k] = max(out.get(k, 0.0), float(hit.max()))
+        for i, a in enumerate(flats):
+            b = walls[(walls[:, :3] @ a[:3] < -1 + 1e-6)
+                      & (walls[:, 4:7] <= a[7:10] + 0.1).all(1) & (walls[:, 7:10] >= a[4:7] - 0.1).all(1)]
+            gap = -b[:, 3] - a[3]
+            gaps += [(i, k, float(g)) for g in gap[np.abs(gap) < 0.1]]
+    for i, k, g in gaps:
+        for j, m, h in gaps:
+            if g <= h and g + h < -least and flats[i, :3] @ flats[j, :3] < -1 + 1e-6:
+                out[k] = max(out.get(k, 0.0), -(g + h))
+    return out
+
+
+@handler("access_check")
+def _h_access_check(p):
+    """Assembly and service access on an assembly or a part: see the MCP wrapper."""
+    import numpy as np
+
+    from ankusdrive import access
+    # perf_counter, not monotonic: on Windows monotonic() is coarse (~15 ms), so a
+    # sub-tick budget_s (e.g. 1e-9) can read elapsed == 0.0 and skip the "out of time"
+    # refusal, degrading to a partial result instead. perf_counter is high-resolution on
+    # every platform, so late() fires deterministically for a tiny budget.
+    started, budget = time.perf_counter(), access.positive(p.get("budget_s") or 75.0, "budget_s")
+
+    def late():
+        return time.perf_counter() - started >= budget
+    parts, left, notes = _access_parts(p["target"])
+    if parts or left:
+        gone = {i for ref in p.get("ignore") or [] for i in _access_pick(parts + left, ref, "ignore")}
+        some = len(parts)
+        left = [q for i, q in enumerate(left) if i + some not in gone]
+        parts = [q for i, q in enumerate(parts) if i not in gone]
+        if not parts and gone:
+            raise ValueError("ignore leaves no part to check")
+    if not parts:
+        raise ValueError("the target holds no solid part" + "".join(f"; {q['name']!r} is {q['why']}" for q in left[:6]))
+    names = [q["name"] for q in parts]
+    asked = {k: p.get(k) for k in ("fasteners", "holes", "remove", "hand_faces")}
+    if asked["fasteners"] is None and not any(asked.values()):
+        asked["fasteners"] = "all"
+    if asked["holes"] and not p.get("screw"):
+        raise ValueError("holes needs `screw`: {kind: " + " | ".join(access.KINDS) + ", size: 'M6', length: 20}. "
+                         "A hole does not say which screw goes in it")
+    if p.get("directions") and not asked["remove"]:
+        raise ValueError("directions is for `remove`; name the part to take out")
+    if p.get("screw") and not asked["holes"]:
+        raise ValueError("screw is for `holes`; name the bare hole it goes in. A modelled screw needs none")
+    if p.get("hand") and not asked["hand_faces"]:
+        raise ValueError("hand is for `hand_faces`; name the face to hold or press")
+    given = p.get("tools")
+    if given is not None:
+        if not isinstance(given, list) or not all(isinstance(t, dict) for t in given) or not given:
+            raise ValueError("tools is a list of {name?, diameter_mm, length_mm, lever_reach_mm?, lever_width_mm?, "
+                             "lever_height_mm?, swing_deg?}")
+        for t in given:
+            access.custom_tool(t)
+        if not asked["fasteners"] and not asked["holes"]:
+            raise ValueError("tools is for `fasteners` or `holes`; neither is asked for")
+    for i, q in enumerate(parts):
+        if late():
+            raise ValueError(f"reading the shapes of {len(parts)} parts takes longer than budget_s = {budget:g}: {i} "
+                             "done. Give the handles of the parts around the place in question, or ignore the rest")
+        q["body"] = _access_mesh(q["mesh"] or q["shape"])
+        q["tris"] = q["body"].pts[q["body"].idx]
+    tris = np.concatenate([q["tris"] for q in parts])
+    owner = np.repeat(np.arange(len(parts)), [len(q["tris"]) for q in parts])
+    span = float(np.linalg.norm(tris.max((0, 1)) - tris.min((0, 1)))) + 1.0
+
+    def around(origin, axis, without=()):
+        keep = ~np.isin(owner, list(without))
+        return access.Around(tris[keep], owner[keep], origin, axis)
+
+    for i, q in enumerate(parts):
+        card = _orderable_of(q["source"]) if q["source"] is not None else {}
+        q["card"] = card if card.get("kind") in ("socket_head_cap_screw", "hex_bolt", "hex_nut") else {}
+        q["hint"] = bool(_SCREW_NAME.search(f"{q['name'].rsplit('/', 1)[-1]} {q['label']}"))
+        q["screw"] = None
+        if card.get("kind") != "washer" and q["shape"] is not None:
+            flats = _access_flats(q["shape"])
+            q["screw"] = access.read_screw(flats, q["tris"]) if flats else None
+    screws = {i for i, q in enumerate(parts) if q["screw"]}
+    out, warnings, verdicts, skipped = {"parts": len(parts)}, notes, [], []
+    if left:
+        out["left_out"] = [{"part": q["name"], "why": q["why"]} for q in left[:_ACCESS_SHOWN]]
+        warnings.append("not checked against " + ", ".join(q["name"] for q in left[:8]) + (" and more" if len(left) > 8 else "")
+                        + ": see left_out. Without them nothing is called ok; make them solids, or `ignore` them if they do not matter")
+
+    if asked["fasteners"]:
+        if asked["fasteners"] == "all":
+            chosen, unknown, plain = sorted(screws), [], []
+            for i, q in enumerate(parts):
+                if q["screw"] or q["card"].get("kind") == "washer" or "washer" in q["label"].lower():
+                    continue
+                like = _access_looks_like(q)
+                if like == "screw" or q["hint"] and like != "ring":
+                    unknown.append(i)
+                elif like == "headed":
+                    plain.append(names[i])
+            if plain:
+                warnings.append(", ".join(plain[:8]) + (" and more" if len(plain) > 8 else "") + ": a head on a shank with no drive "
+                                "modelled. If it is a screw and not a pin, no tool was checked for it")
+        else:
+            if not isinstance(asked["fasteners"], list):
+                raise ValueError("fasteners is \"all\" or a list of part names or handles")
+            chosen = sorted({i for ref in asked["fasteners"] for i in _access_pick(parts, ref, "fasteners")})
+            unknown = [i for i in chosen if not parts[i]["screw"]]
+            chosen = [i for i in chosen if parts[i]["screw"]]
+        rows = []
+        for i in chosen:
+            if late():
+                skipped.append(names[i])
+            else:
+                rows.append(_access_fastener(parts, i, around, names, span, given))
+        verdicts += [r["ok"] for r in rows] + [None] * len(unknown)
+        loose = [r for r in rows if "seat_gap_mm" in r]
+        if loose:
+            warnings.append("; ".join(f"{r['part']}: " + (f"its head stands {r['seat_gap_mm']:g} mm above anything it could rest on"
+                                                          if r["seat_gap_mm"] is not None else "nothing under its head")
+                                      for r in loose[:8]) + ("; and more" if len(loose) > 8 else ""))
+        rows.sort(key=lambda r: (r["ok"] is True, r["ok"] is None))
+        if len(rows) > 8:               # what is wrong in full, what is fine in a line
+            rows = [r if r["ok"] is not True else {
+                "part": r["part"], "size": r["size"], "ok": True, "smallest_tool": r["smallest_tool"],
+                "clearance_mm": r["tools_that_fit"][0]["clearance_mm"]} for r in rows]
+        out["fasteners"] = rows[:_ACCESS_SHOWN]
+        if len(rows) > _ACCESS_SHOWN:
+            out["fasteners_not_shown"] = {"count": len(rows) - _ACCESS_SHOWN,
+                                          "ok": sum(r["ok"] is True for r in rows[_ACCESS_SHOWN:])}
+        if unknown:
+            out["unknown"] = [{"part": names[i], "why": "no hexagon found on it, so neither its drive nor its tool is "
+                                                        "known (slotted, cross and Torx drives are not read)"}
+                              for i in unknown[:_ACCESS_SHOWN]]
+        if not chosen and not unknown:
+            warnings.append("no screw, bolt or nut found: none of the parts has a hexagon on its own axis. Name them in "
+                            "`fasteners`, or give `holes` and `screw`")
+
+    if asked["holes"]:
+        out["holes"] = []
+        for ref in asked["holes"]:
+            if late():
+                skipped.append(ref)
+                continue
+            i, face = _access_face(parts, ref, "holes")
+            row = _access_hole(parts, i, face, p["screw"], around, names, span, given)
+            back = row.pop("back", False)
+            out["holes"].append({"hole": ref, **row})
+            if back:
+                warnings.append(f"{ref}: the screw was put in along {row['axis']}. The other end, where the hole is recessed for a head, "
+                                "does not work: see other_end")
+            verdicts.append(row["ok"])
+
+    if asked["remove"]:
+        out["remove"] = []
+        for ref in ([asked["remove"]] if isinstance(asked["remove"], str) else asked["remove"]):
+            picked = _access_pick(parts, ref, "remove", one=True)
+            if late():
+                skipped.append(ref)
+                continue
+            body = parts[picked[0]]["body"] if len(picked) == 1 else access.Body(
+                np.concatenate([parts[i]["body"].pts for i in picked]),
+                np.concatenate([parts[i]["body"].idx + sum(len(parts[k]["body"].pts) for k in picked[:n])
+                                for n, i in enumerate(picked)]))
+            scene = access.Scene({i: q["body"] for i, q in enumerate(parts) if i not in picked})
+            ways = _access_directions(parts, picked, p.get("directions"))
+            got = access.removal(body, scene, ways, names, screws, late=late, press=lambda d, own=picked: _access_press(parts, own, d),
+                                 more=None if p.get("directions") else lambda own=picked, had=ways: _access_around_it(parts, own, had))
+            if got["tried"] < got["of"]:
+                warnings.append(f"{ref}: only {got['tried']} of {got['of']} directions tried before budget_s ran out")
+            if got["ok"] is False and not p.get("directions") and not any("ok_after_removing" in q for q in got["directions"]):
+                warnings.append(f"{ref}: no way out in the {got['tried']} straight directions tried (the axes, its own faces, and the "
+                                "faces and bores next to it). If you know another, give it in `directions`")
+            out["remove"].append({"part": ref, **got})
+            verdicts.append(got["ok"])
+
+    if asked["hand_faces"]:
+        hand = dict(access.HAND)
+        sizes = p.get("hand") or {}
+        if set(sizes) - set(hand):
+            raise ValueError(f"hand takes positive {sorted(hand)}; got {sizes}")
+        hand.update({k: access.positive(v, f"hand {k}") for k, v in sizes.items()})
+        out["hand"] = [{"face": ref, **_access_hand(parts, ref, around, names, span, hand)} for ref in asked["hand_faces"]]
+        verdicts += [r["ok"] for r in out["hand"]]
+
+    if skipped:
+        out["not_checked"] = skipped
+        warnings.append(f"stopped at budget_s = {budget:g}; not_checked lists what is left. Ask for it alone, or raise "
+                        "budget_s")
+    ok = False if False in verdicts else None if None in verdicts or skipped or left or not verdicts else True
+    basis = ["straight moves only; every part stands where it is modelled and nothing flexes",
+             f"overlaps up to {access.SLACK} mm count as contact"
+             + ("; press fits of round and flat faces are read from the exact sizes" if asked["remove"] else "")]
+    if asked["fasteners"] or asked["holes"]:
+        basis.append("only hexagon drives are read; hex keys ISO 2936; heads ISO 4762, 4014, 4032 where the part names its standard, else as modelled; "
+                     "sockets, ratchets, screwdrivers and wrench heads are typical sizes; no room is kept for the hand on "
+                     "a key, wrench or ratchet")
+    if asked["hand_faces"]:
+        basis.append("hand sizes are typical of a bare adult hand, not a standard")
+    return {"ok": ok, **out, "warnings": warnings, "basis": basis}
+
+
+def _access_fastener(parts, i, around, names, span, given):
+    """One screw, bolt or nut that is modelled: insertion and tools."""
+    from ankusdrive import access
+    q, s = parts[i], dict(parts[i]["screw"])
+    row = {"part": q["name"], "kind": s["kind"], "size": s["size"]}
+    if q["label"] != q["name"].rsplit("/", 1)[-1]:
+        row["label"] = q["label"]
+    drive, depth, basis, inch = s["drive_mm"], s["depth"], "measured", s["inch"]
+    if q["card"]:
+        d = int(re.sub(r"\D.*", "", str(q["card"]["size"]).lstrip("Mm")) or 0)
+        kind = q["card"]["kind"]
+        table = {"socket_head_cap_screw": access.ISO_4762, "hex_bolt": access.ISO_4014, "hex_nut": access.ISO_4032}[kind]
+        if d in table:
+            drive, inch = table[d][2] if kind == "socket_head_cap_screw" else table[d][1], None
+            depth = table[d][3] if kind == "socket_head_cap_screw" else 0.0
+            row.update(kind=kind, size=f"M{d}")
+            basis = {"socket_head_cap_screw": "ISO 4762", "hex_bolt": "ISO 4014", "hex_nut": "ISO 4032"}[kind]
+    row["drive"] = {"type": s["drive"], "mm": round(drive, 3), "basis": basis, **({"inch": inch} if inch else {})}
+    nut = s["kind"] == "hex_nut"
+
+    def on(axis, z):
+        return s["centre"] + z * axis
+
+    ends = [(s["axis"], s["top"], s["bearing"], s["hex"])]
+    if nut and not s["blind"]:
+        ends.append((-s["axis"], -s["bearing"], -s["top"], (-s["hex"][1], -s["hex"][0])))
+    best = None
+    for axis, top, bearing, flats in ends:
+        tall, r = top - bearing, dict(row, axis=access._at(axis), head_at_mm=access._at(on(axis, top)))
+        around_seat = around(on(axis, bearing), axis, (i,))
+        screw = {"head_r": s["head_r"], "head_h": tall, "length": bearing - s["tip"], "shank_r": s["shank_r"],
+                 "cone": s["cone"], "shoulder": s["shoulder"], "headless": s["kind"] == "set_screw"}
+        if nut:
+            bore = max(s["shank_r"], 0.3 * drive) + 2 * access.SLACK
+            stud = max(0.0, around_seat.top_of(bore) - (0.0 if s["blind"] else tall))
+            screw.update(bore=bore, length=stud if s["blind"] else tall + stud)
+        r["insert"] = access.check_insert(around_seat, screw, names, span)
+        # Tools are described from the hexagon's outer face; a cap nut's dome or a collar stands proud of it.
+        proud = top - flats[1] if s["drive"] == "external hex" and top - flats[1] > 0.12 * drive else 0.0
+        head = around(on(axis, top - proud), axis, (i,))
+        if s["drive"] == "hex socket":
+            tools = access.hex_key_tools(drive, depth, inch)
+        else:
+            tools = access.hex_head_tools(drive, tall - proud if nut else flats[1] - flats[0], inch, proud)
+        _access_tools(r, head, tools, given, depth, names, span)
+        if not nut and not screw["headless"]:
+            _access_seat(r, around_seat, screw, around, on, axis, bearing, i)
+        if best is None or (r["ok"] is True and best["ok"] is not True) or (
+                not best["insert"]["ok"] and r["insert"]["ok"]):
+            best = r
+    return best
+
+
+def _access_seat(row, there, screw, around, on, axis, bearing, i):
+    """Say so when a screw's head has nothing to rest on: a 10 mm head does not hold in a 20 mm hole."""
+    from ankusdrive import access
+    long, head = screw["length"], screw["head_r"]
+    if long <= access.SLACK:
+        return
+    gap = access.seat(there, head, long)
+    if screw["shoulder"]:
+        r, step = screw["shoulder"]
+        low = access.seat(around(on(axis, bearing - step), axis, (i,)), r, long)
+        gap = min((g for g in (gap, low) if g is not None), default=None)
+    if gap is not None and gap <= 1.0:
+        return
+    row["seat_gap_mm"] = None if gap is None else round(gap, 2)
+    if gap is None and row["ok"] and there.swing(-long + access.SLACK, -access.SLACK, 3.0 * head, 1e-9)[0] < 180.0:
+        row.update(ok=None, why="it stands in a hole wider than its head, so nothing holds it there")
+
+
+def _access_tools(row, head, tools, given, depth, names, span):
+    from ankusdrive import access
+    if given:
+        tools = [access.custom_tool(t, depth) for t in given]
+    if not tools:
+        row.update(ok=False if not row["insert"]["ok"] else None, tools=None,
+                   why=f"no catalogue tool for a {row['drive']['mm']:g} mm {row['drive']['type']}; describe yours in `tools`")
+        return
+    got = [access.check_tool(head, t, names, span) for t in tools]
+    fits = sorted((g for g in got if g["ok"]), key=lambda g: g["needs_height_mm"])
+    row["smallest_tool"] = fits[0]["tool"] if fits else None
+    row["tools_that_fit"] = [{k: v for k, v in g.items() if k != "ok"} for g in fits]
+    row["tools_that_do_not"] = [{k: v for k, v in g.items() if k != "ok"} for g in got if not g["ok"]]
+    row["ok"] = bool(fits) and row["insert"]["ok"]
+
+
+def _access_hole(parts, i, face, spec, around, names, span, given):
+    """A bare hole and the screw it is meant for, tried from both ends."""
+    from ankusdrive import access
+    if not isinstance(spec, dict) or not {"kind", "size", "length"} <= set(spec) or len(spec) > 3:
+        raise ValueError("screw is {kind, size, length}, e.g. {\"kind\": \"hex_bolt\", \"size\": \"M6\", \"length\": 20}")
+    size = re.fullmatch(r"[Mm](\d+)", str(spec["size"]).strip())
+    if spec["kind"] not in access.KINDS or not size:
+        raise ValueError(f"screw kind must be one of {list(access.KINDS)} and size like 'M6'; got {spec}")
+    d, length, cap = int(size[1]), access.positive(spec["length"], "screw length"), spec["kind"] == "socket_head_cap_screw"
+    table = access.ISO_4762 if cap else access.ISO_4014
+    if d not in table:
+        raise ValueError(f"no {spec['size']} in the table for {spec['kind']}: have " + ", ".join(f"M{k}" for k in table))
+    axis, centre, radius, lo, hi = _access_axis(face, "holes")
+    if not _cyl_is_hole(face, face.Surface):
+        raise ValueError("holes: that face is the outside of a shaft or boss, not a hole")
+    if cap:
+        dk, tall, drive, depth = table[d]
+        head_r, tools = dk / 2.0, access.hex_key_tools(drive, depth)
+    else:
+        (tall, drive), depth = table[d], 0.0
+        head_r, tools = drive / 3 ** 0.5, access.hex_head_tools(drive, tall)
+    ends = [(a, z, around(centre + z * a, a)) for a, z in ((axis, hi), (-axis, -lo))]
+    # The end the hole narrows or stops at is not one to put a screw in from.
+    ends = [e for e in ends if not any(z < 0.3 * radius for z, _ in e[2].only(i).lowest(
+        0.9 * radius, -access.SLACK).values())] or ends
+    rows = []
+    for a, z, there in ends:
+        z += access.mouth(there, i, head_r, tall, d / 2.0, hi - lo)
+        there = around(centre + z * a, a)
+        row = {"hole_dia_mm": round(2 * radius, 3), "axis": access._at(a), "seat_at_mm": access._at(centre + z * a),
+               "drive": {"type": "hex socket" if cap else "external hex", "mm": drive,
+                         "basis": "ISO 4762" if cap else "ISO 4014"}}
+        row["insert"] = access.check_insert(there, {
+            "head_r": head_r, "head_h": tall, "length": length, "shank_r": d / 2.0}, names, span)
+        gap = access.seat(there, head_r, length)
+        if row["insert"]["ok"] and (gap is None or gap > 1.0):
+            row["insert"].update(ok=False, why=f"the {2 * head_r:.3g} mm head has nothing to rest on: it falls through the "
+                                               f"{2 * radius:.3g} mm hole")
+        _access_tools(row, around(centre + (z + tall) * a, a), tools, given, depth, names, span)
+        recess = there.only(i).swing(access.SLACK, tall, 2.0 * head_r, 1e-9)[0] < 180.0
+        rows.append((bool(row["ok"]), recess, bool(row["insert"]["ok"]), -len(rows), row))
+    rows.sort(key=lambda r: r[:4], reverse=True)
+    best = rows[0][4]
+    for _, recess, _, _, other in rows[1:]:
+        best["other_end"] = {k: other[k] for k in ("axis", "ok")}
+        why = other["insert"].get("blocked_by") or [b for t in other.get("tools_that_do_not") or [] for b in t["blocked_by"]]
+        if not other["ok"]:
+            best["other_end"].update({"blocked_by": sorted({b["part"] for b in why})[:6]} if why else {"why": other["insert"].get("why")})
+            best["back"] = bool(best["ok"]) and recess
+    return best
+
+
+def _access_hand(parts, ref, around, names, span, hand):
+    """Room for a hand at a flat face (to press or pull) or round a cylindrical one (to grasp)."""
+    import numpy as np
+
+    from ankusdrive import access
+    i, face = _access_face(parts, ref, "hand_faces")
+    if _surface_kind(face) == "planar":
+        axis, c = np.array(tuple(_outward_normal(face))), np.array(tuple(face.CenterOfMass))
+        r = max(float(np.linalg.norm(np.array(tuple(v)) - c)) for v in face.tessellate(0.1)[0])
+        return access.check_hand(around(c, axis), r, 0.0, names, hand, span)
+    axis, c, r, lo, hi = _access_axis(face, "hand_faces")
+    if _cyl_is_hole(face, face.Surface):
+        raise ValueError("hand_faces: that face is a hole; name the outside of the thing to be held, or a flat face")
+    tries = [access.check_hand(around(c + z * a, a), r, hi - lo, names, hand, span, r + access.SLACK)
+             for a, z in ((axis, hi), (-axis, -lo))]
+    return max(tries, key=lambda t: (t["ok"], -len(t.get("blocked_by", ()))))
+
+
 @handler("moldability_check")
 def _h_moldability_check(p):
     """Geometry-aware moldability DFx screen — resolves the `model` handle's
@@ -19014,7 +20109,7 @@ _MBD_KEYS = {
     "links": {"name", "box_mm", "handle", "mass_g", "density_g_cm3", "material", "parent", "joint_type",
               "joint_axis", "joint_at_mm", "com_mm", "initial_deg", "initial_mm", "initial_rate_dps",
               "initial_rate_mm_s", "limits_deg", "limits_mm", "damping", "dry_friction", "stiffness",
-              "spring_rest_deg", "spring_rest_mm"},
+              "spring_rest_deg", "spring_rest_mm", "flexible"},
     "drivers": {"link", "rate_dps", "rate_mm_s", "angle_deg", "position_mm", "torque_nm", "force_n", "max_force"},
     "obstacles": {"name", "box_mm", "at_mm", "handle"},
     "loop_closures": {"link_a", "link_b", "at_a_mm", "at_b_mm", "at_mm", "axis", "type"},
@@ -19100,6 +20195,51 @@ def _mbd_density(item, vol_mm3, what):
     if item.get("material"):
         return materials.numeric(materials.get(item["material"]), "density_g_cc") / 1000.0
     raise ValueError(f"{what}: give mass_g, density_g_cm3 or material")
+
+
+def _mbd_beam(lk, what):
+    """A flexible link's (beam for mbd_exudyn, mass in kg, warnings)."""
+    from ankusdrive.analysis import materials, mbd_exudyn
+    given = {} if lk["flexible"] is True else lk["flexible"]                 # {} too is a solid bar of the material
+    known = {"shape", "wall_mm", "youngs_mpa", "poisson", "yield_mpa", "area_mm2", "i_mm4", "j_mm4"}
+    if not isinstance(given, dict) or set(given) - known:
+        raise ValueError(f"{what}: flexible is true, or an object with any of {', '.join(sorted(known))}")
+    if lk.get("handle"):
+        raise ValueError(f"{what}: a CAD part cannot be flexible yet. Give its box_mm and com_mm in place of the handle, and "
+                         "its section in flexible (area_mm2, i_mm4, j_mm4); or keep it rigid")
+    if not lk.get("box_mm"):
+        raise ValueError(f"{what}: give box_mm, the bar's outer size, its long side along the bar")
+    if lk.get("com_mm") is None and lk.get("joint_type") != "free":
+        raise ValueError(f"{what}: a flexible link needs com_mm, the bar's middle: [L/2, 0, 0] for a bar along x hinged at its end "
+                         "([0, 0, 0] if it is held by its middle)")
+    card = materials.get(lk["material"]) if lk.get("material") else None
+
+    def value(key, default=None):
+        v = given.get(key)
+        return float(v) if v is not None else materials.numeric(card, key) if card and materials.numeric(card, key) else default
+    e, own = value("youngs_mpa"), given.get("i_mm4")
+    if not e:
+        raise ValueError(f"{what}: a flexible link needs a material, or flexible={{'youngs_mpa': ...}}")
+    if own is not None and (not isinstance(own, (list, tuple)) or len(own) != 2):
+        raise ValueError(f"{what}: i_mm4 is two numbers, about each short side's direction in x, y, z order")
+    yields, scaled = value("yield_mpa"), {k: None if given.get(k) is None else float(given[k]) for k in ("wall_mm", "area_mm2", "j_mm4")}
+    try:
+        flex = mbd_exudyn.beam(
+            [v / 1000 for v in _mbd_vec(lk["box_mm"], f"{what}: box_mm")], 1.0, e * 1e6, value("poisson", 0.3),
+            given.get("shape", "rect"), None if scaled["wall_mm"] is None else scaled["wall_mm"] / 1000,
+            None if scaled["area_mm2"] is None else scaled["area_mm2"] * 1e-6,
+            None if own is None else [float(v) * 1e-12 for v in own],
+            None if scaled["j_mm4"] is None else scaled["j_mm4"] * 1e-12, yields and yields * 1e6)
+    except ValueError as err:
+        raise ValueError(f"{what}: {err}") from None
+    vol = flex["A"] * flex["length"] * 1e9
+    mass = _mbd_density(lk, vol, what) * vol / 1000
+    flex["rho_a"] = mass / flex["length"]
+    notes, rho = [], card and materials.numeric(card, "density_g_cc")
+    if lk.get("mass_g") is not None and rho and not 0.7 < mass * 1e6 / vol / rho < 1.4:
+        notes.append(f"{lk.get('name') or what}: mass_g is {mass * 1e6 / vol / rho:.2g} times what its section weighs in {lk['material']}, "
+                     "and is spread evenly along it. Give what it carries as a link of its own with joint_type 'fixed'")
+    return flex, mass, notes
 
 
 def _mbd_cad_part(handle, item):
@@ -19194,7 +20334,12 @@ def _mbd_spec(p):
             si["initial_rate"] = f * float(lk.get("initial_rate_dps" if ang else "initial_rate_mm_s") or 0.0)
         if lk.get(f"limits_{unit}") is not None:
             si["limits"] = [f * float(x) for x in lk[f"limits_{unit}"]]
-        if lk.get("handle"):
+        if lk.get("flexible") is not None and lk["flexible"] is not False:
+            si["flex"], si["mass_kg"], notes = _mbd_beam(lk, f"links[{i}]")
+            warnings += notes
+            si.update(com_m=local(i, lk["com_mm"]) if lk.get("com_mm") is not None else [0.0, 0.0, 0.0],
+                      half_extents_m=[x / 2 for x in mm(lk["box_mm"])])
+        elif lk.get("handle"):
             part = _mbd_cad_part(lk["handle"], lk)
             si.update(mass_kg=part["mass_kg"], inertia_kg_m2=part["inertia_kg_m2"], com_m=local(i, part["com_mm"]),
                       hulls_m=[[local(i, q) for q in h] for h in part["hulls_mm"]])
@@ -19300,6 +20445,8 @@ def _h_mechanism_simulate_submit(p):
     from ankusdrive import jobs, solvers
     from ankusdrive.analysis import mbd_mujoco
 
+    if any(lk.get("flexible") is not None and lk["flexible"] is not False for lk in p["links"]):
+        raise ValueError("links are rigid here: mechanism_flex_submit takes the same links with flexible ones among them")
     spec, warnings = _mbd_spec(p)
     mbd_mujoco.validate(spec)
     info = _require_solver("mujoco")
@@ -19319,6 +20466,35 @@ def _h_mechanism_simulate_submit(p):
         return out
 
     return jobs.submit("mechanism_simulate", _work, key=_solve_key(p, "mechanism_simulate", kwargs),
+                       meta={"n_links": len(spec["links"]) + 1, "duration_s": kwargs["duration_s"]})
+
+
+@handler("mechanism_flex_submit")
+def _h_mechanism_flex_submit(p):
+    """Simulate a mechanism with flexible links on Exudyn, off the MCP channel. Same links and
+    joints as mechanism_simulate_submit; the physics and its checks are in
+    ankusdrive_analysis/mbd_exudyn.py. When Exudyn is absent: {ok:false, reason, install, n_links}."""
+    from ankusdrive import jobs, solvers
+    from ankusdrive.analysis import mbd_exudyn, mbd_mujoco
+
+    spec, warnings = _mbd_spec(p)
+    kwargs = {"spec": spec, "duration_s": float(p.get("duration_s", 1.0)),
+              "dt_s": None if p.get("dt_s") is None else float(p["dt_s"]),
+              "gravity": _mbd_vec(p.get("gravity", [0.0, 0.0, -9.81]), "gravity"),
+              "samples": int(p.get("samples", 60)), "damping_ratio": float(p.get("damping_ratio", 0.01)),
+              "settle_s": float(p.get("settle_s", 0.0))}
+    mbd_mujoco.validate(spec)
+    mbd_exudyn.refuse(spec, kwargs["duration_s"] > 0)
+    info = _require_solver("exudyn")
+    if not info["ok"]:                                # graceful degradation
+        return {**info, "n_links": len(spec["links"]) + 1}
+
+    def _work():
+        out = solvers.run_wheel("mbd_exudyn:run", kwargs)
+        out["warnings"] = warnings + out["warnings"]
+        return out
+
+    return jobs.submit("mechanism_flex", _work, key=_solve_key(p, "mechanism_flex", kwargs),
                        meta={"n_links": len(spec["links"]) + 1, "duration_s": kwargs["duration_s"]})
 
 
@@ -21660,6 +22836,555 @@ def _h_em_induction_submit(p):
 
     return jobs.submit("em_induction", _work, key=key,
                        meta={"mode": "skin", "frequency_hz": params.get("frequency_hz", 50.0)})
+
+
+# --- EM on CAD with NGSolve: cavity resonances and nonlinear magnetostatics ----
+# The solve runs in the interpreter that has the ngsolve wheel, never in this process: NGSolve
+# brings its own OpenCASCADE. Geometry goes over as BREP (analysis/ngs_geometry.py).
+
+def _ngs_axis(v, what):
+    """'x', '-z' or [x, y, z] as a unit vector."""
+    named = {"x": (1, 0, 0), "y": (0, 1, 0), "z": (0, 0, 1)}
+    if isinstance(v, str):
+        a = named.get(v.strip().lower().lstrip("+-"))
+        if a is None:
+            raise ValueError(f"{what} is 'x', 'y', 'z', '-x', ... or [x, y, z], not {v!r}")
+        return [float(-c if v.strip().startswith("-") else c) for c in a]
+    v = _mbd_vec(v, what)
+    size = sum(c * c for c in v) ** 0.5
+    if not size > 0:
+        raise ValueError(f"{what} has no length")
+    return [c / size for c in v]
+
+
+def _ngs_number(v, what, low=None, above=None):
+    try:
+        out = float(v)
+    except (TypeError, ValueError):
+        raise ValueError(f"{what} is a number, not {v!r}") from None
+    if not math.isfinite(out) or (low is not None and out < low) or (above is not None and out <= above):
+        raise ValueError(f"{what} must be {'at least ' + format(low, 'g') if low is not None else 'above ' + format(above, 'g') if above is not None else 'finite'}, not {out:g}")
+    return out
+
+
+def _ngs_items(items, what, allowed):
+    """A list of dicts, each with a handle and known keys only."""
+    items = [items] if isinstance(items, dict) else list(items or [])
+    for i, it in enumerate(items):
+        if not isinstance(it, dict) or not it.get("handle"):
+            raise ValueError(f"{what}[{i}] is a dict with a handle and {', '.join(allowed)}")
+        unknown = set(it) - {"handle", *allowed}
+        if unknown:
+            raise ValueError(f"{what}[{i}]: unknown {sorted(unknown)}; use {', '.join(['handle', *allowed])}")
+    return items
+
+
+def _ngs_one(shape):
+    """The solids of a shape as one body: those that touch or overlap are joined, faces kept."""
+    return shape.Solids[0] if len(shape.Solids) == 1 else shape.Solids[0].multiFuse(shape.Solids[1:])
+
+
+def _ngs_bodies(handles):
+    """_bridge_shape for bodies of one material each: (one shape per body, all of them as one shape
+    with shared faces, the solids of each body, how many separate pieces each body has)."""
+    shapes = []
+    for h in handles:
+        obj = _shape_handle_to_obj(h)
+        if not getattr(obj, "Shape", None) or not obj.Shape.Solids:
+            raise ValueError(f"{h!r} has no solid to mesh")
+        shapes.append(_ngs_one(obj.Shape))           # solids of one body that touch or overlap
+    pieces = [len(_shared_faces(s)[1]) for s in shapes]
+    if len(shapes) == 1:
+        return shapes, shapes[0], [list(range(1, len(shapes[0].Solids) + 1))], pieces
+    whole = shapes[0].generalFuse(shapes[1:])[0]
+    total = sum(s.Volume for s in shapes)
+    if abs(whole.Volume - total) > 1e-6 * total:
+        raise ValueError(f"the bodies overlap by about {total - whole.Volume:.4g} mm3, so the "
+                         "material there is ambiguous; cut one from the other with boolean_op")
+    groups = [[i for i, s in enumerate(whole.Solids, 1) if s.common(o).Volume > 0.5 * s.Volume] for o in shapes]
+    return shapes, whole, groups, pieces
+
+
+def _ngs_sharp_edges(faces, solids):
+    """Edges where two walls meet at more than 180 degrees of cavity: [{size, center, near}], and
+    the slowest rate at which wall loss converges there. ``faces``: [(face, wall kind)].
+
+    The field at such an edge goes as distance to the power pi/angle - 1; between a magnetic wall
+    and a metal one, as if the angle were twice as wide."""
+    owners, out, rate = {}, [], 1.0
+    for i, (f, _k) in enumerate(faces):
+        for e in f.Edges:
+            owners.setdefault(e.hashCode(), []).append((e, i))
+    seen = []
+    for entries in owners.values():
+        e = entries[0][0]
+        mine = sorted({i for g, i in entries if g.isSame(e)})
+        if len(mine) != 2 or e.Length < 1e-6 or any(e.isSame(g) for g in seen):
+            continue
+        seen.append(e)
+        a, b = e.ParameterRange
+        p, t = e.valueAt(0.5 * (a + b)), e.tangentAt(0.5 * (a + b))
+        step, into = 1e-3 * e.Length, []
+        for i in mine:                  # the direction that runs from the edge into each face
+            f = faces[i][0]
+            d = t.cross(f.normalAt(*f.Surface.parameter(p)))
+            d.normalize()
+            into.append(min((d, d * -1.0), key=lambda v: f.distToShape(Part.Vertex(p + v * step))[0]))
+        angle, middle = math.degrees(into[0].getAngle(into[1])), into[0] + into[1]
+        if angle < 170.0:
+            middle.normalize()
+            if not any(s.isInside(p + middle * step, 1e-7, False) for s in solids):
+                angle = 360.0 - angle
+        kinds = {faces[i][1] for i in mine}
+        wide = angle * (2 if "magnetic" in kinds and len(kinds) > 1 else 1)
+        if wide < 190.0:
+            continue
+        near = min((f.distToShape(Part.Vertex(e.valueAt(a + (b - a) * at)))[0] for at in (0.25, 0.5, 0.75)
+                    for i, (f, _k) in enumerate(faces) if i not in mine), default=e.Length)
+        out.append({"size": e.Length, "center": list(e.CenterOfMass), "near": max(near, 1e-3 * e.Length)})
+        if "conductor" in kinds:
+            rate = min(rate, max(360.0 / wide - 1.0, 0.02))
+    return out, rate
+
+
+def _ngs_export(solids, names, case_dir, faces=None):
+    """Write the solids (and what to call them) for ngs_geometry.load."""
+    comp = Part.makeCompound(solids)
+    path = os.path.join(case_dir, "model.brep")
+    comp.exportBrep(path)
+    out = {"brep": path, "solids": [{"name": n, "size": s.Volume, "center": list(s.CenterOfMass),
+                                     "skin": sum(f.Area for f in s.Faces)} for s, n in zip(solids, names)]}
+    if faces is not None:
+        out["faces"] = [{"name": n, "size": f.Area, "center": list(f.CenterOfMass),
+                         "skin": sum(e.Length for e in f.Edges)} for f, n in faces]
+    return out
+
+
+def _ngs_submit(p, kind, target, spec, finish, named, meta):
+    """Run ``target`` in the ngsolve interpreter as a job. ``finish`` dresses the result, ``named``
+    puts the caller's handles back into an error's text."""
+    from ankusdrive import jobs, solvers
+    exe = solvers.solver_python("ngsolve")
+    warnings = spec.pop("warnings")
+
+    def _work():
+        try:
+            out = solvers.run_wheel(target, {"spec": spec}, timeout_s=7200.0, exe=exe)
+        except (ValueError, RuntimeError) as e:
+            raise type(e)(named(str(e))) from None
+        out["warnings"] = warnings + out.pop("notes", [])
+        finish(out)
+        failed = [k for k, g in out["gates"].items() if not g["pass"]]
+        out["gated"] = not failed
+        if failed:
+            out["warnings"].insert(0, f"not to be relied on yet: {', '.join(failed)} failed; see gates")
+        return {"ok": True, "solver": "ngsolve", **out}
+
+    key = _solve_key(p, kind, {k: v for k, v in spec.items() if k != "brep"})
+    return jobs.submit(kind, _work, key=key, meta=meta)
+
+
+@handler("em_cavity_modes_submit")
+def _h_em_cavity_modes_submit(p):
+    """Resonances and Q of a closed cavity (NGSolve), as a job. The arguments and the result are
+    documented on the MCP tool, the method in ankusdrive_analysis/em_resonance.py."""
+    from ankusdrive.analysis import em as _em
+    if bool(p.get("cavity")) == bool(p.get("housing")):
+        raise ValueError("give cavity (a solid that IS the empty space inside) or housing (the metal part "
+                         "around a sealed void)")
+    name = p.get("cavity") or p["housing"]
+    bodies = _ngs_items(p.get("bodies"), "bodies", ("eps_r", "mu_r", "loss_tangent"))
+    n_modes = int(p.get("n_modes", 5))
+    if not 1 <= n_modes <= 40:
+        raise ValueError("n_modes is 1 to 40")
+    tol = _ngs_number(p.get("tolerance_pct", 0.1), "tolerance_pct", above=0) / 100
+    mesh_mm = None if p.get("mesh_mm") is None else _ngs_number(p["mesh_mm"], "mesh_mm", above=0)
+    warnings = []
+
+    def medium(d, what):
+        out = {"eps_r": _ngs_number(d.get("eps_r", 1.0), f"{what}: eps_r", low=1),
+               "mu_r": _ngs_number(d.get("mu_r", 1.0), f"{what}: mu_r", above=0),
+               "loss_tangent": _ngs_number(d.get("loss_tangent", 0.0), f"{what}: loss_tangent", low=0)}
+        if out["loss_tangent"] > 0.1:
+            raise ValueError(f"{what}: loss_tangent {out['loss_tangent']:g} is too lossy for this method, which takes "
+                             "the field of the lossless cavity; it needs 0.1 or less")
+        return out
+
+    def metal(d, what):
+        if isinstance(d, str):
+            if d.strip().lower() in ("perfect", "pec"):
+                return {"kind": "electric"}
+            d = {"conductor": d}
+        unknown = set(d) - {"conductor", "sigma", "mu_r", "faces"}
+        if unknown or bool(d.get("conductor")) == (d.get("sigma") is not None):
+            raise ValueError(f"{what}: give conductor (a metal's name) or sigma (S/m), and mu_r for iron"
+                             + (f"; unknown {sorted(unknown)}" if unknown else ""))
+        sigma = _em.conductor_conductivity(d["conductor"]) if d.get("conductor") else d["sigma"]
+        sigma = _ngs_number(sigma, f"{what}: sigma", above=0)
+        if not 1e4 <= sigma <= 1e9:
+            raise ValueError(f"{what}: {sigma:g} S/m is not a metal's conductivity. sigma is in S/m: copper is 5.8e7 "
+                             "(58 MS/m), stainless steel 1.4e6; use 'perfect' for a superconductor")
+        if sigma > 7e7:
+            warnings.append(f"{what}: {sigma:g} S/m is more than any metal has at room temperature (silver 6.1e7)")
+        if d.get("mu_r") is None and "steel" in str(d.get("conductor", "")).lower() and "stainless" not in d["conductor"].lower():
+            warnings.append(f"{what}: {d['conductor']} is magnetic, but mu_r was taken as 1, so Q is an upper bound. It falls "
+                            "as the root of mu_r at the working frequency; give {sigma, mu_r}")
+        return {"kind": "conductor", "sigma": sigma, "mu_r": _ngs_number(d.get("mu_r", 1.0), f"{what}: mu_r", low=1)}
+
+    fill = p.get("fill") or {}
+    if set(fill) - {"eps_r", "mu_r", "loss_tangent"}:
+        raise ValueError(f"fill: unknown {sorted(set(fill) - {'eps_r', 'mu_r', 'loss_tangent'})}; use eps_r, mu_r, loss_tangent")
+    obj = _shape_handle_to_obj(name)
+    if not getattr(obj, "Shape", None) or not obj.Shape.Solids:
+        raise ValueError(f"{name!r} has no solid")
+    loose = []
+    if p.get("housing"):
+        voids, metal_parts = [], _ngs_one(obj.Shape).Solids      # a pot and its lid enclose a void only together
+        for s in metal_parts:
+            for sh in s.Shells:
+                if not sh.isSame(s.OuterShell):
+                    v = Part.makeSolid(sh)
+                    if v.Volume < 0:
+                        v.reverse()
+                    voids.append(v)
+        if not voids:
+            raise ValueError(f"{name!r} encloses no sealed void. A cavity with an opening has no edge there for the "
+                             "field: model the empty space itself as a solid and pass it as cavity")
+        space = _ngs_one(Part.makeCompound(voids))
+        loose = [s for s in metal_parts if s.common(space).Volume > 1e-6 * s.Volume]
+        if loose:                                    # a rod or a screw modelled as its own solid
+            space = space.cut(loose)
+            warnings.append(f"{name} holds {len(loose)} separate solid{'s' * (len(loose) > 1)} inside its void, taken as "
+                            "the wall metal too. If one is a dielectric, leave it out of the housing and give it in bodies")
+        if not space.Solids:
+            raise ValueError(f"the void in {name!r} is full of metal")
+    else:
+        space = obj.Shape
+        if len(space.Solids) > 1:
+            for i, s in enumerate(space.Solids):
+                for t in space.Solids[:i]:
+                    if s.common(t).Volume > 0.999 * min(s.Volume, t.Volume):
+                        raise ValueError(f"{name!r} has a solid inside another, and cavity is all empty space. Cut metal "
+                                         "out of the cavity; give a dielectric as its own handle in bodies")
+            warnings.append(f"cavity {name} has {len(space.Solids)} solids, taken together as empty space")
+            space = _ngs_one(space)
+    parts = [(space, medium(fill, "fill"), "cavity")]
+    for i, b in enumerate(bodies):
+        shape = _shape_handle_to_obj(b["handle"]).Shape
+        if not shape.Solids:
+            raise ValueError(f"{b['handle']!r} has no solid")
+        out = shape.Volume - shape.common(space).Volume
+        if out > 1e-6 * shape.Volume:
+            raise ValueError(f"bodies[{i}] ({b['handle']}) sticks {out:.4g} mm3 out of the cavity"
+                             + (", or into a solid that is part of the housing" if loose else ""))
+        for other, _m, label in parts[1:]:
+            if shape.common(other).Volume > 1e-6 * shape.Volume:
+                raise ValueError(f"bodies {label} and {b['handle']} overlap, so the material there is ambiguous")
+        parts.append((shape, medium(b, f"bodies[{i}]"), b["handle"]))
+    whole = parts[0][0].generalFuse([s for s, _m, _n in parts[1:]])[0] if len(parts) > 1 else space
+    solids, owner = list(whole.Solids), []
+    for s in solids:
+        mine = [i for i, (shape, _m, _n) in enumerate(parts) if s.common(shape).Volume > 0.5 * s.Volume]
+        owner.append(mine[-1])                       # a body inside the cavity displaces its fill
+    inner, joined = _shared_faces(whole)
+    if len(joined) > 1:
+        warnings.append(f"the space is in {len(joined)} separate pieces; their modes are listed together")
+    base = metal(p["wall"], "wall") if p.get("wall") is not None else metal("copper", "wall")
+    walls, placed = [{"name": "wall", **base}], {}
+    for i, w in enumerate(p.get("walls") or []):
+        if not isinstance(w, dict) or not w.get("faces"):
+            raise ValueError(f"walls[{i}] is {{faces, conductor | sigma | symmetry}}")
+        if w.get("symmetry") is not None:
+            if set(w) - {"faces", "symmetry"} or w["symmetry"] not in ("electric", "magnetic"):
+                raise ValueError(f"walls[{i}]: symmetry is 'electric' (the field meets the plane at right angles) or "
+                                 "'magnetic' (the field runs along it), and stands alone with faces")
+            made = {"kind": w["symmetry"]}
+        else:
+            made = metal(w, f"walls[{i}]")
+        for r in w["faces"] if isinstance(w["faces"], (list, tuple)) else [w["faces"]]:
+            handle, face = (r.get("handle"), r.get("face") or r.get("tag")) if isinstance(r, dict) else (name, r)
+            own, sub = _resolve_face_ref(handle, int(face) if str(face).isdigit() else face)
+            want = own.Shape.getElement(sub)
+            box = App.BoundBox(want.BoundBox)
+            box.enlarge(1e-3)
+            hits = [n for n, f in enumerate(whole.Faces, 1) if n not in inner and box.isInside(f.BoundBox)
+                    and f.common(want).Area > 0.5 * f.Area]
+            if not hits:
+                raise ValueError(f"walls[{i}]: {sub} of {handle!r} is not a wall of the cavity")
+            for n in hits:
+                if placed.setdefault(n, i + 1) != i + 1:
+                    raise ValueError(f"walls[{placed[n] - 1}] and walls[{i}] share a face")
+        walls.append({"name": f"wall{i + 1}", **made})
+    info = _require_solver("ngsolve")
+    if not info["ok"]:                               # graceful degradation
+        return info
+    names = [f"r{i}" for i in owner]
+    case_dir = _cases.new("ngsolve_cavity")
+    faces = [(f, "inside" if n in inner else walls[placed.get(n, 0)]["name"]) for n, f in enumerate(whole.Faces, 1)]
+    used = {n for _f, n in faces}
+    kinds = {w["name"]: w["kind"] for w in walls}
+    sharp, rate = _ngs_sharp_edges([(f, kinds[n]) for f, n in faces if n != "inside"], solids)
+    spec = {**_ngs_export(solids, names, case_dir, faces), "sharp": sharp, "edge_rate": rate,
+            "walls": [w for w in walls if w["name"] in used],
+            "bodies": [{"name": f"r{i}", **m, "volume": sum(s.Volume for s, o in zip(solids, owner) if o == i)}
+                       for i, (_s, m, _n) in enumerate(parts) if i in owner],
+            "n_modes": n_modes, "tolerance": tol, "mesh_mm": mesh_mm, "warnings": warnings}
+    if any(w["kind"] == "magnetic" or (w["kind"] == "electric" and w["name"] != "wall") for w in spec["walls"]):
+        warnings.append("only the modes that fit the symmetry walls are listed; run the other symmetry for the rest")
+    label = {f"r{i}": n for i, (_s, _m, n) in enumerate(parts)}
+
+    def finish(out):
+        for m in out["modes"]:
+            inside = m.pop("e_energy_in")
+            if inside:
+                m["e_energy_in"] = {label[k]: v for k, v in inside.items()}
+        out["case_dir"] = case_dir
+    return _ngs_submit(p, "em_cavity_modes", "em_resonance:run", spec, finish, str, {"n_modes": n_modes, "solids": len(solids)})
+
+
+def _coil_path(shape, item, what):
+    """{axis, center} of a wound ring, or with toroidal the polygon its turns go round."""
+    axis = _ngs_axis(item.get("axis"), f"{what}: axis") if item.get("axis") is not None else None
+    if axis is None:
+        raise ValueError(f"{what}: give axis, the direction of the field inside the coil (right-hand rule: the "
+                         "current circles it counter-clockwise seen from its tip); 'z' or [x, y, z]")
+    com = App.Vector()
+    for s in shape.Solids:
+        com += s.CenterOfMass * (s.Volume / shape.Volume)
+    at = App.Vector(*_mbd_vec(item["center_mm"], f"{what}: center_mm")) if item.get("center_mm") is not None else com
+    a, reach = App.Vector(*axis), 2.0 * shape.BoundBox.DiagonalLength + (at - shape.BoundBox.Center).Length
+    if Part.makeLine(at - a * reach, at + a * reach).common(shape).Length > 1e-6 * reach:
+        raise ValueError(f"{what}: the axis through {[round(c, 3) for c in at]} runs into the coil's own copper. A coil "
+                         "is a ring with a hole for its axis; give center_mm if the hole is elsewhere, and cut "
+                         "the hole if the solid has none")
+    out = {"axis": axis, "center": list(at)}
+    if not item.get("toroidal"):
+        return out
+    side = a.cross(App.Vector(1, 0, 0) if abs(a.x) < 0.9 else App.Vector(0, 1, 0))
+    side.normalize()
+    ray = Part.makeLine(at, at + side * reach).common(shape)
+    spans = sorted(sorted((v.Point - at).dot(side) for v in e.Vertexes) for e in ray.Edges)
+    if len(spans) != 2:
+        raise ValueError(f"{what}: a toroidal winding is a hollow ring: a line from its axis outward must cross an "
+                         f"inner and an outer wall, and this one crosses {len(spans)}")
+    r, other = 0.5 * (spans[0][1] + spans[1][0]), a.cross(side)
+    for n in (8, 12, 16, 24, 48, 96):
+        pts = [at + (side * math.cos(2 * math.pi * i / n) + other * math.sin(2 * math.pi * i / n)) * r for i in range(n)]
+        if Part.makePolygon([*pts, pts[0]]).distToShape(shape)[0] > 0.3 * (spans[1][0] - spans[0][1]) / 2:
+            return {**out, "polygon": [list(q) for q in pts]}
+    raise ValueError(f"{what}: no circle about the axis fits inside the hollow of this winding")
+
+
+def _face_loops(face, what):
+    """The edge of ``face`` as quadrature points and their dl, turned to its normal, so that the
+    integral of A.dl is the flux through it."""
+    gauss = ((-0.8611363115940526, 0.3478548451374538), (-0.3399810435848563, 0.6521451548625461),
+             (0.3399810435848563, 0.6521451548625461), (0.8611363115940526, 0.3478548451374538))
+    pts, dls, area = [], [], App.Vector()
+    size = face.BoundBox.DiagonalLength
+    for wire in face.Wires:
+        for e in wire.Edges:
+            if e.Length < 1e-9:
+                continue
+            a, b = e.ParameterRange
+            sign = -1.0 if e.Orientation == "Reversed" else 1.0
+            n = max(4, int(math.ceil(60 * e.Length / max(size, 1e-9))))
+            for i in range(n):
+                for g, w in gauss:
+                    t = a + (b - a) * (i + 0.5 + 0.5 * g) / n
+                    at, d = e.valueAt(t), e.derivative1At(t) * (sign * 0.5 * w * (b - a) / n)
+                    pts.append(list(at))
+                    dls.append(list(d))
+                    area += at.cross(d) * 0.5
+    # the oriented area two ways: a wrong edge direction would give a wrong flux quietly
+    verts, tris = face.tessellate(max(size / 2000.0, 1e-4))
+    flat = App.Vector()
+    for i, j, k in tris:
+        flat += (verts[j] - verts[i]).cross(verts[k] - verts[i]) * 0.5
+    u0, u1, v0, v1 = face.ParameterRange
+    if len(tris) and flat.Length > 1e-6 * face.Area:
+        i, j, k = tris[0]
+        n = (verts[j] - verts[i]).cross(verts[k] - verts[i])
+        mid = (verts[i] + verts[j] + verts[k]) * (1.0 / 3.0)
+        if n.dot(face.normalAt(*face.Surface.parameter(mid))) < 0:
+            flat = flat * -1.0
+    if (area + flat).Length < (area - flat).Length:
+        dls, area = [[-c for c in d] for d in dls], area * -1.0
+    if (area - flat).Length > 0.01 * face.Area:
+        raise ValueError(f"{what}: the edges of this face do not close round it, so its flux cannot be taken")
+    return {"points": pts, "dl": dls, "area_vector_mm2": list(flat), "area_mm2": face.Area}
+
+
+@handler("em_magnetostatic_submit")
+def _h_em_magnetostatic_submit(p):
+    """Magnetic field, force, flux and inductance of coils, iron and magnets (NGSolve), as a job.
+    The arguments and the result are documented on the MCP tool, the method in
+    ankusdrive_analysis/em_magnetostatic.py."""
+    from ankusdrive.analysis import bh_curves as _bh
+    coils = _ngs_items(p.get("coils"), "coils", ("current_a", "turns", "axis", "center_mm", "toroidal"))
+    iron = _ngs_items(p.get("iron"), "iron", ("steel", "bh", "mu_r"))
+    magnets = _ngs_items(p.get("magnets"), "magnets", ("br_t", "direction", "mu_r"))
+    items = [*coils, *iron, *magnets]
+    if not items:
+        raise ValueError("give at least one of coils, iron, magnets")
+    handles = [it["handle"] for it in items]
+    if len(set(handles)) != len(handles):
+        raise ValueError("a body is listed twice; each is one of a coil, iron or a magnet")
+    applied = _mbd_vec(p["applied_field_t"], "applied_field_t") if p.get("applied_field_t") is not None else None
+    tol = _ngs_number(p.get("tolerance_pct", 1.0), "tolerance_pct", above=0) / 100
+    mesh_mm = None if p.get("mesh_mm") is None else _ngs_number(p["mesh_mm"], "mesh_mm", above=0)
+    warnings, sources = [], {}
+    objs, whole, groups, separate = _ngs_bodies(handles)
+    bodies = []
+    for i, it in enumerate(items):
+        name, h = f"b{i}", it["handle"]
+        if i < len(coils):
+            what = f"coils[{i}]"
+            if it.get("current_a") is None:
+                raise ValueError(f"{what}: give current_a (in one turn) and turns; ampere-turns are their product")
+            bodies.append({"name": name, "kind": "coil", "current_a": _ngs_number(it["current_a"], f"{what}: current_a"),
+                           "turns": _ngs_number(it.get("turns", 1), f"{what}: turns", above=0),
+                           **_coil_path(objs[i], it, what)})
+            if separate[i] > 1:
+                warnings.append(f"{h} is {separate[i]} separate solids, and turns {bodies[-1]['turns']:g} is their total, shared "
+                                "by cross-section. For that many turns in each, multiply it or give each its own handle")
+        elif i < len(coils) + len(iron):
+            what = f"iron[{i - len(coils)}]"
+            given = [k for k in ("steel", "bh", "mu_r") if it.get(k) is not None]
+            if len(given) != 1:
+                raise ValueError(f"{what}: give one of steel ({', '.join(sorted(_bh.STEELS))}), bh [[H A/m, B T], ...] "
+                                 "or mu_r (linear, never saturates)")
+            body = {"name": name, "kind": "iron"}
+            if given[0] == "mu_r":
+                body["mu_r"] = _ngs_number(it["mu_r"], f"{what}: mu_r", low=1)
+            else:
+                body["bh"], sources[h] = _bh.curve(it[given[0]])
+                if _bh.doubts(body["bh"]):
+                    warnings.append(f"{h}: {_bh.doubts(body['bh'])}")
+            bodies.append(body)
+        else:
+            what = f"magnets[{i - len(coils) - len(iron)}]"
+            if it.get("br_t") is None or it.get("direction") is None:
+                raise ValueError(f"{what}: give br_t (remanence in T) and direction (S to N, 'z' or [x, y, z])")
+            br = _ngs_number(it["br_t"], f"{what}: br_t", above=0)
+            if br > 3:
+                raise ValueError(f"{what}: br_t {br:g} T is more than twice what any magnet has (NdFeB reaches about 1.5 T); "
+                                 "it is in tesla, 1 T = 1000 mT = 10000 G")
+            if br > 1.6:
+                warnings.append(f"{h}: Br = {br:g} T is more than any magnet material has (NdFeB reaches about 1.5 T)")
+            bodies.append({"name": name, "kind": "magnet", "mu_r": _ngs_number(it.get("mu_r", 1.05), f"{what}: mu_r", low=1),
+                           "br_t": [br * c for c in _ngs_axis(it["direction"], f"{what}: direction")]})
+    if not magnets and not any(applied or ()) and not any(b["kind"] == "coil" and b["current_a"] for b in bodies):
+        raise ValueError("nothing makes a field: give a coil a current, a magnet, or applied_field_t")
+
+    # touching bodies pull on each other through no air, so their split is not a magnetic question
+    _inner, joined = _shared_faces(whole)
+    of_solid = {n: i for i, g in enumerate(groups) for n in g}
+    touching = [set(i) for i in {frozenset(of_solid[n] for n in g) for g in joined}]
+    merged = []
+    for t in touching:
+        for m in [m for m in merged if m & t]:
+            merged.remove(m)
+            t = t | m
+        merged.append(t)
+    if p.get("forces_on") is None:
+        wanted = sorted(sorted(m) for m in merged)
+    else:
+        wanted = []
+        for g in p["forces_on"]:
+            g = [g] if isinstance(g, str) else list(g)
+            if any(h not in handles for h in g):
+                raise ValueError(f"forces_on: {[h for h in g if h not in handles]} is not one of the bodies")
+            mine = {handles.index(h) for h in g}
+            for m in merged:
+                if m & mine and not m <= mine:
+                    raise ValueError(f"forces_on: {g} touches {[handles[i] for i in sorted(m - mine)]}. The magnetic force "
+                                     "between touching bodies is not defined without a gap: ask for them together, "
+                                     "or leave the real glue or coating gap between them")
+            wanted.append(sorted(mine))
+
+    def com_of(g):
+        vol = sum(objs[i].Volume for i in g)
+        c = App.Vector()
+        for i in g:
+            for s in objs[i].Solids:
+                c += s.CenterOfMass * (s.Volume / vol)
+        return list(c)
+    about = _mbd_vec(p["torque_about_mm"], "torque_about_mm") if p.get("torque_about_mm") is not None else None
+    probes = [_mbd_vec(q, f"probes_mm[{i}]") for i, q in enumerate(p.get("probes_mm") or [])]
+    for i, q in enumerate(probes):
+        for n, o in enumerate(objs[len(coils):], len(coils)):
+            if any(f.distToShape(Part.Vertex(App.Vector(*q)))[0] < 1e-6 for f in o.Faces):
+                warnings.append(f"probe {i + 1} lies on the surface of {handles[n]}, where the field along the face jumps. "
+                                "The value is the one on either side of it; move the probe off the face to choose")
+                break
+    loops, flux_refs = [], []
+    for i, r in enumerate(p.get("flux_faces") or []):
+        what = f"flux_faces[{i}]"
+        if isinstance(r, str):
+            r = {"handle": r}
+        shape = _shape_handle_to_obj(r["handle"]).Shape
+        ref = r.get("face") or r.get("tag")
+        if ref is None:
+            if len(shape.Faces) != 1:
+                raise ValueError(f"{what}: {r['handle']!r} has {len(shape.Faces)} faces; name one, {{handle, face}}")
+            face = shape.Faces[0]
+        else:
+            own, sub = _resolve_face_ref(r["handle"], int(ref) if str(ref).isdigit() else ref)
+            face = own.Shape.getElement(sub)
+        loops.append(_face_loops(face, what))
+        flux_refs.append({**r, "area_mm2": face.Area})
+        if App.Vector(*loops[-1]["area_vector_mm2"]).Length < 1e-6 * face.Area:
+            warnings.append(f"{what} is a closed or ring-shaped surface: its net flux says nothing about the field through it")
+
+    box = App.BoundBox(whole.BoundBox)
+    for q in [*probes, *(x for lp in loops for x in lp["points"])]:
+        box.add(App.Vector(*q))
+    center = box.Center
+    corner = [v for s in whole.Solids for v in s.tessellate(max(box.DiagonalLength / 200.0, 0.01))[0]]
+    radius = max((v - center).Length for v in [*corner, *(App.Vector(*q) for q in probes),
+                                               *(App.Vector(*q) for lp in loops for q in lp["points"])])
+    info = _require_solver("ngsolve")
+    if not info["ok"]:                               # graceful degradation
+        return info
+    names = [f"b{of_solid[n]}" for n in range(1, len(whole.Solids) + 1)]
+    case_dir = _cases.new("ngsolve_magnetic")
+    spec = {**_ngs_export(whole.Solids, names, case_dir), "forces_asked": p.get("forces_on") is not None, "bodies": bodies,
+            "center": list(center), "radius": radius,
+            "groups": [{"bodies": [f"b{i}" for i in g], "about": about or com_of(g)} for g in wanted],
+            "probes": probes, "loops": loops, "applied_field_t": applied, "tolerance": tol, "mesh_mm": mesh_mm,
+            "warnings": warnings}
+
+    def named(text):
+        return re.sub(r"\bb(\d+)\b", lambda m: handles[int(m.group(1))], text)
+
+    def finish(out):
+        for f in out["forces"]:
+            f["bodies"] = [handles[int(b[1:])] for b in f["bodies"]]
+        for k in ("coils", "bodies"):
+            out[k] = {handles[int(b[1:])]: v for b, v in out[k].items()}
+        for c in out["coils"].values():
+            c["inductance_h"] = {handles[int(b[1:])]: v for b, v in c["inductance_h"].items()}
+        force_names = {f"{k} {i + 1}": f"{k} on " + ", ".join(f["bodies"]) for i, f in enumerate(out["forces"])
+                       for k in ("force", "torque")}
+
+        def label(k):
+            return force_names.get(k) or named(k)
+        out["change_pct"] = {label(k): v for k, v in out["change_pct"].items()}
+        for g in out["gates"].values():
+            if g.get("worst") and isinstance(g["worst"], str):
+                g["worst"] = label(g["worst"])
+            if g.get("failed"):
+                g["failed"] = [named(x) for x in g["failed"]]
+        out["warnings"] = [named(w) for w in out["warnings"]]
+        if out.get("fluxes_wb"):
+            out["fluxes"] = [{**r, "flux_wb": v, "b_mean_t": v / (r["area_mm2"] * 1e-6)}
+                             for r, v in zip(flux_refs, out.pop("fluxes_wb"))]
+        if sources:
+            out["bh_sources"] = sources
+        out["case_dir"] = case_dir
+    return _ngs_submit(p, "em_magnetostatic", "em_magnetostatic:run", spec, finish, named,
+                       {"bodies": len(bodies), "solids": len(whole.Solids)})
 
 
 # --- CFD (family 6 P2; OpenFOAM/SU2-backed) -----------------------------------

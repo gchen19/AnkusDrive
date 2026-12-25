@@ -53,6 +53,7 @@ on:
       - "tests/test_harmonic_fem.py"
       - "tests/test_elmer.py"
       - "tests/test_em.py"
+      - "tests/test_em_ngsolve.py"
       - "tests/test_meshbridge.py"
       - "tests/test_granular.py"
       - "tests/test_warpage.py"

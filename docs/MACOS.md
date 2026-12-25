@@ -133,7 +133,7 @@ FreeCAD. There is no GNU-coreutils dependency (`timeout` is not used).
 Linux (Windows has [`install-solvers.ps1`](../scripts/install-solvers.ps1)):
 
 ```bash
-scripts/install-solvers.sh                    # pip-wheel extras (mbd, topology, optics, fluids)
+scripts/install-solvers.sh                    # pip-wheel extras (mbd, mbd_flex, topology, optics, fluids)
 scripts/install-solvers.sh su2 prusaslicer    # native binaries, auto-discovered — no env vars
 scripts/install-solvers.sh --list             # what resolves right now (≈ ankusdrive doctor)
 ```
@@ -158,6 +158,7 @@ scripts/install-solvers.sh --list             # what resolves right now (≈ ank
 |---|---|---|
 | Core FEM / warpage / impact dynamics | CalculiX `ccx` | ✅ **bundled** in FreeCAD.app's `Contents/Resources/bin` — nothing to install. A **conda** FreeCAD does not pull it: `conda install -c conda-forge calculix` (native osx-arm64) |
 | MBD | MuJoCo | ✅ `pip install 'ankusdrive[mbd]'` (arm64 wheels) |
+| EM on CAD | NGSolve | `pip install 'ankusdrive[em]'` (universal wheel, not yet tested) |
 | Topology | topopt / solidspy | ✅ `pip install 'ankusdrive[topology]'` |
 | Optics (sequential) | optiland / rayoptics | ✅ `pip install 'ankusdrive[optics]'` |
 | Optics (non-seq) | KrakenOS (GPL) | ✅ `pip install 'ankusdrive[optics_gpl]'`, run out-of-process |
