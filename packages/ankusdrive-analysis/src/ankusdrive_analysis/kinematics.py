@@ -120,6 +120,17 @@ def grashof_classify(crank: float, coupler: float, rocker: float, ground: float)
     }
 
 
+def mixed_units(**lengths) -> str | None:
+    """Why these links cannot be in one unit, or None: the longest over 1000 times the shortest. Metres for mm
+    always shows so in a slider-crank, whose rod is longer than its crank."""
+    short, long = min(lengths, key=lengths.get), max(lengths, key=lengths.get)
+    ratio = float(lengths[long]) / float(lengths[short])
+    if not ratio > 1000.0:
+        return None
+    return (f"{long} = {float(lengths[long]):g} is {ratio:.2g} times {short} = {float(lengths[short]):g}: no linkage is made so. "
+            "Give every length in the same unit, mm")
+
+
 def slider_crank(crank_mm: float, conrod_mm: float,
                  wrist_offset_mm: float = 0.0) -> dict:
     """In-line (or offset) slider-crank piston kinematics over a full crank turn.

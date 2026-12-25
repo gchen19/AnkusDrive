@@ -90,6 +90,31 @@ def test_pulse_duration_and_soft_landing_flag():
     assert soft["valid_range_ok"] is False, soft
 
 
+def test_a_fall_through_air_and_a_strike_past_small_strain():
+    r = im.drop_impact(99e3, crush_distance_mm=500)
+    assert r["valid_range_ok"] and not r["warnings"], r["warnings"]
+    r = im.drop_impact(101e3, crush_distance_mm=500)
+    assert r["valid_range_ok"] is False and "air drag" in r["warnings"][0], r["warnings"]
+    steel, rubber = (210e3, 7850), (10, 1100)               # 5172 and 95 m/s
+    past = im.past_small_strain
+    assert past(50, *steel) is None and "1 %" in past(53, *steel) and past(100, *steel, plastic=True) is None
+    assert past(9, *rubber) is None and "10 %" in past(10, *rubber) and past(600, *steel, plastic=True)
+
+
+def test_the_bar_takes_real_solids_only():
+    good = dict(velocity_m_s=5, length_mm=100, youngs_gpa=210, density_kg_m3=7850)
+    assert im.bar_impact(**good)["valid_range_ok"] and im.bar_impact(**good, yield_mpa=350)["valid_range_ok"]
+    r = im.bar_impact(**dict(good, velocity_m_s=2000))
+    assert r["valid_range_ok"] is False and "39 %" in r["warnings"][0], r["warnings"]
+    for bad in (dict(youngs_gpa=210e3), dict(density_kg_m3=7.85), dict(yield_mpa=3.5e8)):
+        try:
+            im.bar_impact(**{**good, **bad})
+        except ValueError as e:
+            assert "is not physical" in str(e), e
+        else:
+            raise AssertionError(f"accepted {bad}")
+
+
 def test_input_validation():
     for bad in (
         lambda: im.drop_impact(0, crush_distance_mm=10),

@@ -4223,7 +4223,7 @@ def impact_dynamics_submit(
     contact_duration_s (main strike), strikes, separated,
     arrested, restitution, spin_rad_s, second_hit_expected, energy_end_ratio,
     peak_von_mises_mpa, peak_stress_location_mm, bar_stress_mpa, force_history,
-    gate: {pass, score, band_pct, checks, utilisation, warnings}}."""
+    gate: {pass, score, band_pct, checks, utilisation, warnings}, valid_range_ok, warnings}."""
     params: dict = {"body": body, "direction": direction, "method": method,
                     "plastic": plastic, "gravity": gravity}
     for k, v in (("contact", contact),
@@ -6125,7 +6125,7 @@ def mechanism_kinematics(
       coupler_path [[x,y]...], reachable_bbox_mm}. `config` 'open'|'crossed'. `coupler_point`
       [along, across] in coupler lengths picks the traced point, default [0.5, 0].
     - 'slider_crank': crank_mm/conrod_mm (+ wrist_offset_mm) -> {stroke_mm (exactly 2·R
-      in-line), x_tdc_mm, x_bdc_mm, inline_stroke_exact}.
+      in-line), x_tdc_mm, x_bdc_mm, inline_stroke_exact}. Both add valid_range_ok, false for mixed units.
     - 'gruebler': n_links (incl. ground) + joints ([{type}...], planar=False for
       spatial ones) -> {mobility_dof}.
 
@@ -6210,8 +6210,9 @@ def mechanism_simulate_submit(
     max_depth_m, peak_force_n}], reachable_envelope (of link centres), mobility_dof,
     series {columns, rows} (`samples` rows; angles, speeds, drive loads), max_torques,
     gates {loops_closed, energy_balance, time_step, not_locked}, gated, warnings}. `gated` true
-    means the loops stayed shut, energy balanced within 1 % and halving the step moved the
-    answer under 2 %. `poses` adds trajectories and quaternions."""
+    means the loops stayed shut, energy balanced within 1 %, halving the step moved the
+    answer under 2 % (`check_dt` false: links turn under 3 degrees a step, no contact) and no
+    input is one no real mechanism has, as a wrong unit gives. `poses` adds trajectories and quaternions."""
     params = {"links": links, "duration_s": duration_s, "self_collision": self_collision,
               "friction": friction, "contact_time_s": contact_time_s, "samples": samples,
               "poses": poses, "check_dt": check_dt}
@@ -6273,9 +6274,9 @@ def mechanism_flex_submit(
     end_departure_mm (from the rigid motion), after_stop {amplitude_mm, hz, settles_to_5pct_s}}],
     drives [{peak, rms, unit, peak_if_rigid}], joints [{peak_reaction_n, peak_bending_moment_nm}],
     closures, mobility_dof, checks, gates {elements, time_step, energy_balance, loops_closed,
-    reactions, small_strain, slender, no_buckling}, gated, series {columns, rows}, warnings}. `gated` true
+    reactions, small_strain, slender, no_buckling, within_yield}, gated, series {columns, rows}, warnings}. `gated` true
     means twice the elements and half the step each moved the peaks, reactions too, under 2 %, energy balanced
-    within 1 %, strain stayed under 1 %, no link was held past its buckling load and all are slender enough for
+    within 1 %, strain stayed under 1 % and stress under a given yield, no link was held past its buckling load and all are slender enough for
     beam theory. checks.buckling_load_fraction is how near one came. Stress is that of the plain
     section: no holes, fillets or lugs."""
     params = {"links": links, "duration_s": duration_s, "settle_s": settle_s, "damping_ratio": damping_ratio,

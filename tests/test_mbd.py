@@ -1,6 +1,7 @@
 """Mechanism dynamics (ankusdrive_analysis/mbd_mujoco.py) against exact mechanics.
 
-Needs the ``mujoco`` wheel (the ``mbd`` extra); without it the suite SKIPS (exit 0) and
+Needs the ``mujoco`` wheel (the ``mbd`` extra); without it only the checks of
+the question (BY_HAND) run, or nothing without numpy, and
 the degradation contract is covered by tests/test_solve_degradation.py. Only the test of the tool's arguments needs FreeCAD.
 
 Every reference is computed here from the equations of motion, never from the engine:
@@ -9,6 +10,7 @@ period from the elliptic integral, a gear pair's from its reflected inertia.
 
 Run:  .venv/bin/python3 tests/test_mbd.py
 """
+import importlib.util
 import math
 import sys
 import time
@@ -21,7 +23,6 @@ G = 9.81
 
 
 def _has_mujoco():
-    import importlib.util
     return importlib.util.find_spec("mujoco") is not None
 
 
@@ -380,10 +381,124 @@ def test_the_tool_refuses_what_it_would_have_ignored():
         r = solve(links=[box, dict(box, joint_type="prismatic", joint_axis=[1, 0, 0])],
                   gears=[dict(link_a=0, link_b=1, ratio=-1 / 20)], drivers=[dict(link=0, rate_dps=360)])
         assert abs(r["joints"][1]["peak_rate_mm_s"] - 40 * math.pi) < .01, r["joints"][1]
+        assert r["gated"] and not r["warnings"], r["warnings"]
+        for link, word in ((dict(box, mass_g=None, density_g_cm3=7850), "g/cm3 is not physical"), (dict(box, mass_g=None, density_g_cm3=0.0078), "not physical")):
+            try:
+                w.call("mechanism_simulate_submit", links=[link])
+            except Exception as e:
+                assert word in str(e), e
+            else:
+                raise AssertionError(f"accepted {link}")
+        # a named material is a second opinion on the mass; one nobody knows is none
+        for grams, stuff, word in ((0.188, "Steel-A36", "mass_g = 0.188 g is 0.001 times"), (20, "Steel-A36", None), (0.188, "unobtainium", None)):
+            r = solve(links=[dict(box, mass_g=grams, material=stuff)])
+            assert r["gated"] is (word is None) and (not word or word in r["warnings"][0]), (grams, stuff, r["warnings"])
+        r = solve(links=[dict(box, mass_g=None, density_g_cm3=0.27, material="AL6061-T6")])
+        assert r["gated"] is False and "AL6061-T6" in r["warnings"][0], r["warnings"]
+        w.call("new_document", name="Part")
+        part = w.call("add_primitive", kind="box", w=60, d=40, h=10)["handle"]
+        for grams, good in ((188, True), (0.188, False)):
+            r = solve(links=[dict(handle=part, mass_g=grams)])
+            assert r["gated"] is good and (good or "the density its mass_g gives it" in r["warnings"][0]), r["warnings"]
         r = solve(coordinates="world", links=[dict(box_mm=[100, 10, 10], density_g_cm3=2.7, joint_at_mm=[500, 0, 0])],
                   base=dict(at_mm=[0, 0, 300]), loads=[dict(link=0, force_n=[0, 2.7, 0])], poses=True)
         assert r["trajectories"]["link_0"][0] == [.5, 0, 0], r["trajectories"]["link_0"][0]
         assert abs(r["joints"][0]["peak_reaction_n"] - 2.7) < 1e-3, r["joints"]
+
+
+# --- questions no real mechanism asks (no engine needed) ------------------------
+
+def _arm(size=(0.2, 0.01, 0.01), mass=0.157, **k):
+    return dict(dict(name="arm", mass_kg=mass, half_extents_m=[s / 2 for s in size], joint_axis=[0, -1, 0], com_m=[size[0] / 2, 0, 0]), **k)
+
+
+def _doubts(*links, gravity=(0, 0, -G), **k):
+    return _mm().doubts(dict(links=list(links), **k), gravity)
+
+
+def test_ordinary_mechanisms_raise_no_doubt():
+    """Small, large, light, heavy, shocked: each is somebody's machine."""
+    steel = 7850.0
+    fair = [
+        _doubts(*slider_crank(10.0)["links"], loop_closures=slider_crank(10.0)["loop_closures"]),
+        _doubts(_arm()), _doubts(_arm(), gravity=(0, 0, 0)), _doubts(_arm(), gravity=(0, 0, -50 * G)),
+        _doubts(_arm((0.002, 2e-4, 2e-4), steel * 8e-11)),                          # a 2 mm watch lever
+        _doubts(_arm((30, 1, 1), 3000)),                                            # a crane's boom
+        _doubts(_arm((2, 0.3, 0.3), 2.0)),                                          # a frame of foam, 11 kg/m3
+        _doubts(_arm((0.002,) * 3, 1.0, com_m=[0.3, 0, 0])),                        # a point mass on a long lever
+        _doubts(_arm((0.02,) * 3, 5.0, com_m=[0, 0, 0], joint_type="prismatic")),   # a load on a token box
+        _doubts(_arm(), _arm((0.001,) * 3, 0.5, name="tip", parent=0, joint_type="fixed", joint_pos_m=[0.2, 0, 0], com_m=[0, 0, 0])),
+        _doubts(_arm(), _arm((0.01,) * 3, 1e-6, name="dummy", parent=0, com_m=[0, 0, 0])),   # a massless joiner
+        _doubts(_arm(), obstacles=[{}], friction=1.5, contact_time_s=0.02),         # rubber
+        _doubts(_arm((0.001,) * 3, steel * 1e-9, com_m=[1, 0, 0], joint_type="free")),      # a crumb far from the origin
+        _doubts(_arm((0.0005,) * 3, 0.5, com_m=[0, 0, 0], joint_type="prismatic"), springs=[      # a mass and a spring
+            dict(link_a=0, link_b=-1, at_a_m=[0, 0, 0], at_b_m=[0, 0, 0.1])]),
+        _doubts(_arm(), friction=30.0)]                                             # nothing touches: it is not used
+    for k, why in enumerate(fair):
+        assert not why, (k, why)
+
+
+def test_what_no_mechanism_has_is_named():
+    steel = 7850.0
+    crank = [_arm((4e-5, 1e-5, 1e-5), 0.3), _arm((1.4e-4, 1e-5, 1e-5), 0.2, name="rod", parent=0, joint_pos_m=[4e-5, 0, 0])]
+    for why, word in ((_doubts(_arm(), gravity=(0, 0, -9810)), "mm/s2"), (_doubts(_arm(), gravity=(0, 6937, -6937)), "mm/s2"),
+                      (_doubts(*crank), "denser than any solid"), (_doubts(_arm((0.0008, 3e-5, 3e-5), 2e-9)), "metres"),
+                      (_doubts(_arm((2e-4, 1e-5, 1e-5), 1.6e-10, com_m=[0.1, 0, 0])), "100 mm from its joint"),
+                      (_doubts(_arm((2e-4, 2e-4, 2e-4), steel * 8e-12, com_m=[0.1, 0, 0])), "100 mm from its joint"),
+                      (_doubts(_arm((0.8, 0.03, 0.03), 2e-4)), "lighter than the air"),
+                      (_doubts(_arm(), obstacles=[{}], friction=30.0), "coefficient"),
+                      (_doubts(_arm(), self_collision=True, contact_time_s=2.0), "in seconds"),
+                      (_doubts(_arm(), doubts=["mass_g is odd"]), "mass_g is odd")):
+        assert sum(word in w for w in why) == 1, (word, why)
+
+
+def test_a_spring_and_a_speed_have_limits():
+    mm = _mm()
+    assert mm.overstretched("s", (0.05, 0.9), 0.1) is None and mm.overstretched("s", (0.0, 5.0), 0.0) is None      # a zero-length spring
+    assert mm.overstretched("s", (1e-4, 0.1), 0.1, tension_only=True) is None                                      # a slack cable
+    assert "drawn out" in mm.overstretched("s", (0.1, 0.1), 1e-4) and "squashed" in mm.overstretched("s", (0.005, 0.1), 0.1)
+    assert mm.too_fast("rotor", 700.0) is None and "N.m" in mm.too_fast("rotor", 6000.0)
+
+
+def test_the_step_is_judged_by_the_turn_it_takes():
+    judge = _mm()._judge_step
+    spin = dict(links=[_arm()], drivers=[dict(link=0, mode="velocity", law=60.0)])
+    run = dict(dt=1e-3, turn=2.9, contact=False)
+    assert judge(spin, run, False) is None and "3.1 degrees" in judge(spin, dict(run, turn=3.1), False)
+    assert judge(spin, dict(run, turn=19.0), True) is None and "360 degrees" in judge(spin, dict(run, turn=360.0), True)
+    assert "check_dt on" in judge(spin, dict(run, contact=True), False) and judge(spin, dict(run, contact=True), True) is None
+    # a 0.5 kg weight on 500 N/m swings in 0.2 s: 4 ms is 50 steps of it
+    hung = dict(links=[_arm(mass=0.5)], springs=[dict(link_a=0, link_b=-1, stiffness_n_m=500.0)])
+    assert judge(hung, dict(run, dt=3.9e-3, turn=0), False) is None
+    assert "spring" in judge(hung, dict(run, dt=4.1e-3, turn=0), False)
+    blow = dict(links=[_arm()], loads=[dict(link=0, t_start_s=0.01, t_end_s=0.012)])
+    assert judge(blow, dict(run, dt=2e-4, turn=0), False) is None and "short load" in judge(blow, run, False)
+
+
+def test_an_unchecked_step_is_no_pass():
+    """100 g, 50 mm off a level shaft: seen only at top and bottom it needs no torque, and halving a whole turn agrees."""
+    w = 20 * math.pi
+    spec = dict(links=[dict(name="r", mass_kg=.1, half_extents_m=[.005] * 3, joint_axis=[0, -1, 0], com_m=[.05, 0, 0], initial=math.pi / 2)],
+                drivers=[dict(link=0, mode="velocity", law=w)])
+    for dt, check in ((0.05, False), (0.1, True), (0.01, True), (0.01, False)):
+        r = _mm().run(spec, 1.0, dt_s=dt, check_dt=check)
+        assert r["gates"]["time_step"] is False and r["gated"] is False and any("degrees in one step" in x for x in r["warnings"]), (dt, check, r["gates"])
+    for dt in (None, 5e-4):
+        r = _mm().run(spec, 1.0, dt_s=dt, check_dt=False)
+        assert r["gated"] and not r["warnings"] and r["dt_check"] is None, (r["gates"], r["warnings"])
+        assert abs(r["drives"][0]["peak"] / (.1 * G * .05) - 1) < 2e-3, r["drives"]
+    r = _mm().run(spec, 0.2, gravity=(0, 0, -9810))
+    assert r["gated"] is False and all(v is not False for v in r["gates"].values()) and "mm/s2" in r["warnings"][-1], r["warnings"]
+    try:
+        _mm().run(spec, 300.0, dt_s=1e-5, gravity=(0, 0, -9810))
+    except ValueError as e:
+        assert "mm/s2" in str(e) and "steps" in str(e), e
+    else:
+        raise AssertionError("30 million steps were taken")
+
+
+BY_HAND = (test_ordinary_mechanisms_raise_no_doubt, test_what_no_mechanism_has_is_named, test_a_spring_and_a_speed_have_limits,
+           test_the_step_is_judged_by_the_turn_it_takes)
 
 
 # --- runner -------------------------------------------------------------------
@@ -396,11 +511,10 @@ def _discover():
 
 
 def main():
-    if not _has_mujoco():
-        print("  SKIP test_mbd — mujoco not installed (pip install 'ankusdrive[mbd]')")
-        print("== 0 run, suite skipped ==")
-        return
     tests = _discover()
+    if not _has_mujoco():
+        tests = [(fn.__name__, fn) for fn in BY_HAND if importlib.util.find_spec("numpy")]
+        print("  SKIP all but {} of test_mbd: mujoco not installed (pip install 'ankusdrive[mbd]')".format(len(tests)))
     failures = []
     t_suite = time.time()
     for name, fn in tests:

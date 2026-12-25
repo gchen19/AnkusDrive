@@ -168,6 +168,14 @@ def test_crank_range_agrees_with_the_position_solver():
     assert kin.crank_range(crank=25, coupler=60, rocker=70, ground=100) == [0.0, 180.0]
 
 
+def test_lengths_in_two_units():
+    mixed = kin.mixed_units
+    assert mixed(crank_mm=50, conrod_mm=150) is None and mixed(crank_mm=0.5, conrod_mm=400) is None     # an eccentric
+    assert "same unit" in mixed(crank_mm=0.05, conrod_mm=150)
+    assert mixed(ground=100, crank=40, coupler=120, rocker=80) is None
+    assert "crank = 0.04" in mixed(ground=100, crank=0.04, coupler=101, rocker=80)
+
+
 def test_missing_lengths_are_named():
     from ankusdrive import Worker
     with Worker() as w:

@@ -18,6 +18,8 @@ What makes the numbers usable:
   the running load. One that starts at rest hangs under gravity.
 * **Every run is repeated** rigid (the reference for how far it strays), with half the elements, and
   with twice the step. ``gates`` says what held.
+* **A question no real bar answers is disowned**: past its yield, a modulus in GPa, lengths in metres. The numbers
+  come back, ``gated`` false.
 """
 from __future__ import annotations
 
@@ -26,11 +28,14 @@ import math
 
 import numpy as np
 
-from .mbd_mujoco import _box_inertia, _drive_stops, _pinv, make_law, validate
+from . import plausibility
+from .mbd_mujoco import _box_inertia, _drive_stops, _pinv, doubts, explain, make_law, overstretched, too_fast, validate
 
 _MAX_STEPS = 100_000
 _TOL = 2.0                              # % that the peaks may move between the two finest runs
 _SMALL_STRAIN = 0.01
+_METAL_YIELD = 0.005                    # strain at which a metal's yield is read (ISO 6892-1, Rt0.5); few stand more
+_METAL_PA = 40e9                        # the least stiff structural metal, magnesium, is 45 GPa
 _RHO = 0.8                              # spectral radius at infinity of the generalised-alpha step
 _NVT = [0, 5, 4]                         # Exudyn's xx, xy, xz among xx, yy, zz, yz, xz, xy
 
@@ -1240,6 +1245,32 @@ def refuse(spec, moving=True):
                              f"as torque_nm or force_n, or {rigid}")
 
 
+def _bar_doubts(spec) -> list:
+    """What no real bar has among the flexible links: a density, stiffness and strength that no one solid has together."""
+    out = []
+    for i, lk in enumerate(spec["links"]):
+        fx, who = lk.get("flex"), lk.get("name") or f"link_{i}"
+        if not fx:
+            continue
+        rho, e, sy = fx["rho_a"] / fx["A"], fx["E"] / 1e6, (fx.get("yield") or 0.0) / 1e6
+        out += [plausibility.outside("youngs_mpa", e, f"{who}: youngs_mpa"), plausibility.outside("strength_mpa", sy or None, f"{who}: yield_mpa")]
+        out.append(plausibility.outside("density_kg_m3", rho, f"{who}: the density its mass_g gives its section"))
+        # Ashby's modulus-density chart: under 1 GPa there are only polymers, foams and rubbers, PTFE the densest at 2200
+        if rho > 2500 and e < 1000:
+            out.append(f"{who} is as soft as {e:.4g} MPa, which nothing as dense as {rho:.4g} kg/m3 is: youngs_mpa is in MPa, not GPa (steel is 210000), "
+                       "and a payload is a link of its own, not part of mass_g")
+        # a crystal shears apart at a tenth of its modulus (Frenkel); only rubber, never past 100 MPa, holds more
+        if sy > 100 and sy > 0.1 * e:
+            out.append(f"{who} has a yield of {sy:.4g} MPa and a modulus of {e:.4g} MPa: no solid holds a tenth of its modulus. "
+                       "Both are in MPa; steel is 210000 and 250")
+    return [w for w in out if w]
+
+
+def _spring_doubts(spec, lengths) -> list:
+    return [overstretched(f"springs[{k}]", n, s["free_length_m"], s.get("tension_only"))
+            for k, (s, n) in enumerate(zip(spec.get("springs") or [], lengths))]
+
+
 def _first_steps(spec, duration, hz):
     """A step for the fastest prescribed motion and the lowest vibration, to be checked by the run."""
     dt = min(duration / 200, 1 / (40 * hz) if hz else duration)
@@ -1331,6 +1362,16 @@ def run(spec: dict, duration_s: float = 1.0, dt_s: float | None = None, gravity=
         raise ValueError("damping_ratio is 0 to 0.5")
     if not 0 <= settle_s < max(duration_s, 1e-30):
         raise ValueError("settle_s must be less than duration_s")
+    why = doubts(spec, gravity) + _bar_doubts(spec)
+    try:
+        return _study(spec, duration_s, dt_s, gravity, samples, check, damping_ratio, settle_s, why)
+    except (ValueError, RuntimeError) as e:
+        if not why:
+            raise
+        raise explain(e, why) from None
+
+
+def _study(spec, duration_s, dt_s, gravity, samples, check, damping_ratio, settle_s, why):
     at = _ready(spec)
     tree, names = at["tree"], at["names"]
     free = max(at["mobility"] - len(at["held"]), 0)
@@ -1374,7 +1415,9 @@ def run(spec: dict, duration_s: float = 1.0, dt_s: float | None = None, gravity=
     out = {"engine": f"Exudyn {_exudyn().__version__}", "natural_frequencies": [
         {"hz": float(f"{m['hz']:.6g}"), "link": names[m["link"]]} for m in modes[:6]], "mobility_dof": at["mobility"]}
     if duration_s == 0:
-        return {**out, **_at_rest(first, at_first, *pose(8)[:2], names, warnings)}
+        lengths = [(float(np.linalg.norm(tree.point(int(s["link_a"]), s["at_a_m"]) - tree.point(int(s["link_b"]), s["at_b_m"]))),) * 2
+                   for s in spec.get("springs") or []]
+        return plausibility.disown({**out, **_at_rest(first, at_first, *pose(8)[:2], names, warnings)}, why + _spring_doubts(spec, lengths))
     # the links' damping is set where they do the bending: on a mode that only stretches a spring it would be enormous
     bending = [m for m in modes if m["bends"] > 0.5 * (2 * math.pi * m["hz"]) ** 2] or sorted(modes, key=lambda m: -m["bends"] / m["hz"] ** 2)[:1]
     hz = bending[0]["hz"] if bending else None
@@ -1450,8 +1493,10 @@ def run(spec: dict, duration_s: float = 1.0, dt_s: float | None = None, gravity=
         runs = {k: v for k, v in runs.items() if k[1] in (dt, 2 * dt)}      # the series are large
     look, k = (runs[n // 2, dt], n // 2) if n > 8 and (n // 2, dt) in runs else (r, n)     # 8 elements are plenty for it
     worst = buckling(spec, at, gravity, look["model"], k, free, (look["t"], look["d"]))
-    return {**out, **_report(spec, at, r, twins[dt], changes, energy, warnings, damping_ratio, duration_s,
-                             settle_s, since, samples, worst)}
+    lengths = [(float(r["d"][("stretch", k)].min()), float(r["d"][("stretch", k)].max())) for k in range(len(r["model"].springs))]
+    speed, name = max((float(np.linalg.norm(np.diff(r["d"][("x", int(n))], axis=0), axis=1).max()) / r["dt"], names[i]) for n, i in r["model"].nodes)
+    return plausibility.disown({**out, **_report(spec, at, r, twins[dt], changes, energy, warnings, damping_ratio, duration_s,
+                                                 settle_s, since, samples, worst)}, [*why, too_fast(name, speed), *_spring_doubts(spec, lengths)])
 
 
 def _losses(spec, at, gravity, first, state, bending, ratio):
@@ -1539,14 +1584,14 @@ def _bent_by_loads(model):
 
 def _at_rest(model, modes, coarse, coarse_modes, names, warnings):
     """The static bend in the first pose, and what the same with half the elements says of it."""
-    out, small, slender, moved = [], True, True, []
+    out, small, slender, whole, moved = [], True, True, [], []
     half = _bent_by_loads(coarse)
     for (i, bend, where, stress, strain, deep), (_, bend2, _, stress2, *_) in zip(_bent_by_loads(model), half):
         entry = {"link": names[i], "deflection_mm": round(1000 * float(bend.max()), 6), "measured_from": where,
                  "stress_mpa": round(float(stress.max()) / 1e6, 6)}
         ok = _judge(model.links[i]["flex"], names[i], entry, float(stress.max()), float(strain.max()),
                     float(deep[stress.max(axis=2) >= stress.max() / 2].max()), warnings)
-        small, slender = small and ok[0], slender and ok[1]
+        small, slender, whole = small and ok[0], slender and ok[1], whole + [ok[2]]
         moved += [(float(bend2.max()), float(bend.max()), "bend"), (float(stress2.max()), float(stress.max()), "stress")]
         out.append(entry)
     worst = [abs(a["hz"] - b["hz"]) / b["hz"] for a, b in list(zip(coarse_modes["modes"], modes["modes"]))[:1]]
@@ -1557,9 +1602,9 @@ def _at_rest(model, modes, coarse, coarse_modes, names, warnings):
     if change > _TOL:
         warnings.append(f"Doubling the elements to {len(model.mesh[out and min(model.mesh)]['els'])} per link still moves the answer by {change:.3g} %")
     _press(modes["pressed"], names[modes["link"]], warnings)
-    gates = {"elements": change <= _TOL, "small_strain": small, "slender": slender, "no_buckling": True}
+    gates = {"elements": change <= _TOL, "small_strain": small, "slender": slender, "no_buckling": True, "within_yield": _all(whole)}
     return {"static": out, "checks": {"change_on_doubling_elements_pct": change, "buckling_load_fraction": round(max(modes["pressed"], 0.0), 4)},
-            "gates": gates, "gated": all(gates.values()), "warnings": warnings}
+            "gates": gates, "gated": all(v is not False for v in gates.values()), "warnings": warnings}
 
 
 def _press(part, name, warnings, when=""):
@@ -1568,20 +1613,35 @@ def _press(part, name, warnings, when=""):
                         "middle, and bends far more than this one: offset the load by what the parts allow and run again")
 
 
-def _judge(fx, name, entry, stress, strain, deep, warnings):
+def _all(held):
+    """False if any is, else None (not known) if any is, else True."""
+    return False if False in held else None if None in held else True
+
+
+def _judge(fx, name, entry, stress, strain, deep, warnings, before=0.0):
     """Puts the safety factor on a link's ``entry`` and warns where the beam stops being one. ``deep`` is its depth in the
-    plane it bends in. Returns (strain is small, it is slender)."""
+    plane it bends in, ``before`` its peak stress in a settle_s that the rest leave out. Returns (strain is small, it is
+    slender, it stays within its yield: None where none is given)."""
+    within = None
     if fx.get("yield"):
         entry.update(yield_mpa=round(fx["yield"] / 1e6, 3), safety_factor=round(fx["yield"] / max(stress, 1e-9), 3))
+        within = max(stress, before) <= fx["yield"]
         if stress > fx["yield"]:
             warnings.append(f"{name} is stressed past its yield ({stress / 1e6:.4g} of {fx['yield'] / 1e6:.4g} MPa): the beam "
-                            "stays elastic, so its bend after that is too small")
+                            "stays elastic, so its bend after that is too small. Make it thicker or stronger, or lower the load")
+        elif not within:
+            warnings.append(f"{name} is stressed past its yield ({before / 1e6:.4g} of {fx['yield'] / 1e6:.4g} MPa) within settle_s, which the peaks "
+                            "leave out: a real one would be bent for good by then. Ease the start with a table")
+    elif max(strain, before / fx["E"]) > _METAL_YIELD and fx["E"] > _METAL_PA:
+        within = False
+        warnings.append(f"{name} reaches {max(stress, before) / 1e6:.4g} MPa and no yield_mpa was given: at {100 * max(strain, before / fx['E']):.2g} % strain "
+                        "nearly every metal has yielded, and the beam stays elastic. Give yield_mpa in flexible, or a material")
     if strain > _SMALL_STRAIN:
         warnings.append(f"{name} is strained by {100 * strain:.2g} %: past 1 % linear elasticity does not hold")
     if fx["length"] < 8 * deep:
         warnings.append(f"{name} is only {fx['length'] / deep:.1f} times as long as it is deep: beam theory leaves out how the load "
                         "spreads near its pins. Check it with fem_solve")
-    return strain <= _SMALL_STRAIN, fx["length"] >= 8 * deep
+    return strain <= _SMALL_STRAIN, fx["length"] >= 8 * deep, within
 
 
 def _far_end(model, i):
@@ -1635,7 +1695,7 @@ def _report(spec, at, r, twin, changes, energy, warnings, zeta, duration, settle
     for k, dr in enumerate(m.drives):
         cols.append(f"{names[dr['link']]}.drive_{'nm' if rev[dr['link']] else 'n'}")
         data.append(r["drives"][k])
-    small = slender = True
+    small, slender, whole = True, True, []
     for i, lk in r["links"].items():
         fx, nm, s = links[i]["flex"], names[i], lk["s"]
         st = np.where(keep[:, None, None], lk["stress"], -1.0)
@@ -1649,8 +1709,8 @@ def _report(spec, at, r, twin, changes, energy, warnings, zeta, duration, settle
                      "t_s": round(float(t[b_at[0]]), 6), "along_mm": round(1000 * float(s[b_at[1]]), 3)},
                  "measured_from": lk["from"], "elements": len(s) - 1}
         deep = float(lk["deep"][keep][lk["stress"][keep].max(axis=2) > peak / 2].max())       # where and when it is worked
-        ok = _judge(fx, nm, entry, peak, float(lk["strain"][keep].max()), deep, warnings)
-        small, slender = small and ok[0], slender and ok[1]
+        ok = _judge(fx, nm, entry, peak, float(lk["strain"][keep].max()), deep, warnings, float(lk["stress"].max()))
+        small, slender, whole = small and ok[0], slender and ok[1], whole + [ok[2]]
         if slides_along(spec, i)[1] == "end":
             # the point of the rod now at the place where the joint is hung: inside the rod if a guide there is meant
             c, half = float(links[i].get("com_m", [0, 0, 0])[fx["axis"]]), fx["length"] / 2
@@ -1704,7 +1764,8 @@ def _report(spec, at, r, twin, changes, energy, warnings, zeta, duration, settle
              "time_step": None if not changes else changes["time_step"] <= _TOL,
              "reactions": None if not changes else changes["reactions"] <= _TOL,
              "energy_balance": bool(energy <= 1.0), "loops_closed": bool(gap <= 1e-3 * m.tree.size()) if m.closures else None,
-             "small_strain": small, "slender": slender, "no_buckling": not worst or worst["growth"] < 1.0}
+             "small_strain": small, "slender": slender, "no_buckling": not worst or worst["growth"] < 1.0,
+             "within_yield": _all(whole)}
     if worst and worst["pressed"] >= 1:
         warnings.append(f"{names[worst['link']]} is pressed past its buckling load, up to {worst['pressed']:.3g} times it at t = {worst['t']:.4g} s, from t = "
                         f"{worst['from']:.4g} s on. " + ("A real bar gives way there; this one, perfectly straight, need not show it, so its "

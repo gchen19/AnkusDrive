@@ -28,15 +28,36 @@ from __future__ import annotations
 
 import math
 
-from . import materials
+from . import materials, plausibility
 
 _G = 9.80665  # m/s^2
+
+_MAX_DROP_MM = 1e5         # 100 m: 44 m/s, and a 1 kg box 100 mm wide, held back by the air, lands at 34
 
 _PULSE_FACTORS = {
     "constant": 1.0,        # ideal crush / crumple: flat force over the stroke
     "linear_spring": 2.0,   # elastic cushion: force ramps, peak = 2x average
     "half_sine": math.pi / 2.0,
 }
+
+
+def air_borne(drop_height_mm) -> str | None:
+    """Why free fall does not give the strike speed from this height, or None."""
+    if drop_height_mm is None or not drop_height_mm > _MAX_DROP_MM:
+        return None
+    return (f"drop_height_mm = {float(drop_height_mm):.4g} is a fall of {drop_height_mm / 1e3:.4g} m: air drag, which is left out, holds a part back "
+            "past 100 m. Check the unit (mm), or give the strike speed to impact_dynamics_submit or bar_impact")
+
+
+def past_small_strain(velocity_m_s, youngs_mpa, density_kg_m3, plastic=False) -> str | None:
+    """Why a small-strain model does not describe this strike, or None. The front strains the face by v / c0, whatever the
+    shape: past 1 % no metal, ceramic or fibre stays elastic, and past 10 % nothing is at small strain."""
+    c0 = math.sqrt(youngs_mpa * 1e6 / density_kg_m3)
+    strain, most = velocity_m_s / c0, 0.01 if youngs_mpa >= 40e3 and not plastic else 0.1
+    if not strain > most:
+        return None
+    return (f"a strike at {velocity_m_s:.4g} m/s strains the face by {100 * strain:.2g} % ({velocity_m_s:.4g} over the wave speed {c0:.4g} m/s), past the "
+            f"{100 * most:g} % this {'small-strain' if plastic else 'elastic'} model holds for. velocity_m_s is in m/s; a 1 m drop lands at 4.4")
 
 
 def drop_impact(
@@ -101,6 +122,8 @@ def drop_impact(
         g_avg = deceleration_limit_g / factor
         g_peak = deceleration_limit_g
 
+    if too_high := air_borne(h):
+        warnings.append(too_high)
     mass_kg = mass_g / 1e3 if mass_g is not None else None
     if mass_kg is not None and mass_kg <= 0:
         raise ValueError("mass_g must be > 0")
@@ -192,6 +215,9 @@ def bar_impact(
             yield_mpa = None
     if yield_mpa is not None and yield_mpa <= 0:
         raise ValueError("yield_mpa must be > 0")
+    plausibility.require("youngs_mpa", e_mpa, "youngs_gpa (in MPa)")
+    plausibility.require("density_kg_m3", rho)
+    plausibility.require("strength_mpa", yield_mpa, "yield_mpa")
     et = 0.0 if tangent_mpa is None else float(tangent_mpa)
     if not (0.0 <= et < e_mpa):
         raise ValueError("tangent_mpa must satisfy 0 <= tangent_mpa < E")
@@ -210,6 +236,8 @@ def bar_impact(
             "yields; stress is the bilinear plastic-wave value, not ρ·c₀·v₀")
     else:
         stress = elastic
+        if too_hard := past_small_strain(velocity_m_s, e_mpa, rho):
+            warnings.append(too_hard)
     return {
         "wave_speed_m_s": round(c0, 3),
         "stress_mpa": round(stress, 4),
@@ -223,7 +251,7 @@ def bar_impact(
         "plastic_wave_speed_m_s": round(cp, 3) if cp is not None else None,
         "fidelity": "exact",
         "band_pct": None,
-        "valid_range_ok": not plastic,
+        "valid_range_ok": not warnings,
         "warnings": warnings,
         "escalate_to": "impact_dynamics_submit",
     }
