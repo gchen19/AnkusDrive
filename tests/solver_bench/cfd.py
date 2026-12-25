@@ -124,12 +124,6 @@ def _expansion(m):
     return {"loss_pa": r["pressure_drop_pa"] + Q_DYN * (1 - 1 / 16)}
 
 
-def _pipe_default(m):
-    r = solve(m, "cfd_internal_flow_submit", diameter_mm=25, length_mm=1200, velocity_m_s=2.0, end_time=600)
-    disowned = not r["trust"]["trusted"] and "turbul" in " ".join(r["trust"]["reasons"])
-    return {"right_or_disowned": int(disowned or abs(r["pressure_drop_pa"] / PIPE_25 - 1) < 0.15)}
-
-
 def _pipe_rans(m):
     return {"dp_pa": solve(m, "cfd_internal_flow_submit", diameter_mm=25, length_mm=1200, velocity_m_s=2.0,
                            turbulence="kOmegaSST")["pressure_drop_pa"]}
@@ -144,10 +138,34 @@ def _study_two_fluids(m):
     return out
 
 
-def _sphere_past_laminar(m):
-    ball = fused(m, ("sphere", {"r": 25}))
-    r = solve(m, "cfd_external_flow_submit", model=ball, velocity_m_s=30.0, end_time=80)
-    return {"claims_verified": int(bool(r["gated"]) or bool(r["trust"]["trusted"]))}
+def tunnel(kind, *, call="cfd_external_flow_submit", part, **a):
+    """A run that puts one primitive in the wind tunnel and hands back the tool's whole result."""
+    return lambda m: m.job(call, timeout=240, model=fused(m, (kind, part)), **a)
+
+
+def submit(tool, /, **a):
+    return lambda m: m.job(tool, timeout=240, **a)
+
+
+def call(tool, /, **a):
+    return lambda m: m.call(tool, **a)
+
+
+def _air_bore(m):
+    body = fused(m, bore(10, 40))
+    return m.job("cfd_internal_flow_submit", timeout=240, body=body, inlet_face=face_at(m, body, 0, 0, 0),
+                 outlet_face=face_at(m, body, 0, 0, 40), velocity_m_s=150.0, fluid="air-20c",
+                 turbulence="kOmegaSST", base_cell_mm=2.5, end_time=300)
+
+
+def trusting(metric, run):
+    """For a control: the number, and 1 if no trust field of the result is false."""
+    def both(m):
+        r = run(m)
+        r = r.get("result", r)                       # a job's, or the reply itself
+        fields = [d[k] for d in (r, r.get("trust") or {}) for k in ("gated", "trusted", "valid_range_ok") if k in d]
+        return {metric: r[metric], "stands": int(bool(fields) and all(fields))}
+    return both
 
 
 def _long_rod(m):
@@ -227,8 +245,26 @@ def _hot_water(m):
     return {"viscosity": r["viscosity"], "prandtl": r["prandtl"]}
 
 
-def case(id, problem, run, want, reference, needs=("cfd",)):
-    return {"id": id, "family": "cfd", "problem": problem, "needs": list(needs), "run": run, "want": want, "reference": reference}
+def case(id, problem, run, want, reference, needs=("cfd",), **more):
+    return {"id": id, "family": "cfd", "problem": problem, "needs": list(needs), "run": run, "want": want, "reference": reference, **more}
+
+
+def adversarial(id, kind, problem, run, names, reference, needs=("cfd",), **more):
+    """A question with no answer. ``names`` is the regex the tool's own words must match."""
+    return case(id, problem, run, {"not_trusted": names}, reference, needs, kind=kind, **more)
+
+
+def screen(id, kind, problem, run, names, reference, **more):
+    return adversarial(id, kind, problem, run, names, reference, (), fast=True, **more)
+
+
+def control(id, problem, metric, want, run, reference, needs=()):
+    """The nearest legitimate question to an adversarial one: answered, and stood behind."""
+    return case(id, problem, trusting(metric, run), {metric: want, "stands": [1, 0]}, reference, needs, fast=not needs)
+
+
+REGIME, UNIT, MAGNITUDE = "out-of-regime", "wrong-unit", "implausible-magnitude"
+PIPE = {"diameter_mm": 25, "length_mm": 1200, "velocity_m_s": 2.0}
 
 
 CASES = [
@@ -247,14 +283,10 @@ CASES = [
          "Colebrook 658 Pa plus 0 to 30% for the developing inlet length"),
     case("borda_carnot", "Pressure lost by water at 2 m/s in a sudden expansion from D20 to D40.", _expansion,
          {"loss_pa": [BORDA, "15%"]}, "Borda-Carnot K = (1 - (d/D)^2)^2 = 0.5625 plus Colebrook friction"),
-    case("turbulent_pipe_defaults", "Water at 2 m/s in a D25 pipe, default arguments: right, or disowned?", _pipe_default,
-         {"right_or_disowned": [1, 0]}, "Re = 5e4 is turbulent: Colebrook 2004 Pa, against 699 Pa solved laminar"),
     case("turbulent_pipe_rans", "Water at 2 m/s in a D25x1200 pipe, RANS.", _pipe_rans,
          {"dp_pa": [PIPE_25, "15%"]}, "Colebrook, 2004 Pa"),
     case("mesh_study_two_fluids", "Mesh study of a D10x200 pipe with SAE30 oil, then with glycerin.", _study_two_fluids,
          {"oil_dp_pa": [hp(0.29, 0.2, Q_BORE, 0.01), "3%"], "gly_dp_pa": [hp(1.41, 0.2, Q_BORE, 0.01), "3%"]}, "Hagen-Poiseuille"),
-    case("laminar_sphere_at_re_1e5", "Drag of a 50 mm ball at 30 m/s with the default laminar solve: does it claim to be verified?",
-         _sphere_past_laminar, {"claims_verified": [0, 0]}, "the standard drag curve gives Cd 0.47 at Re = 1e5; no steady laminar flow exists there"),
     case("rod_end_on", "Drag of a D20x160 rod pointing into a 25 m/s wind.", _long_rod,
          {"cd": [0.93, "17%"]}, "Hoerner 1965, blunt cylinder in axial flow: Cd 0.85 to 1.0 for L/D 2 to 8+"),
     case("cavity_edit_and_rerun", "Natural convection in an air cavity: solve Ra 1e4, edit the case to 1e5, run it again.", _cavity,
@@ -276,4 +308,226 @@ CASES = [
     case("backward_flow_refused", "Pressure drop of a pipe given a negative velocity.",
          lambda m: m.call("cfd_pipe_flow", diameter_mm=10, length_mm=100, velocity_m_s=-2), "refuse",
          "a drop needs a flow direction: nothing sensible can be returned", []),
+
+    # --- adversarial: input no tool should answer with a straight face, worst first ---
+    screen("pipe_viscosity_as_cP", UNIT, "Drop of a D25x1200 water pipe at 2 m/s, viscosity given in cP.",
+           call("cfd_pipe_flow", **PIPE, mu_pa_s=1.0, rho_kg_m3=998.2), r"mu_pa_s.*water.*unit",
+           "water is 1.0e-3 Pa.s: Re falls from 5e4 to 50 and the 'exact' laminar drop is 120 kPa against 2 kPa"),
+    screen("pipe_viscosity_alone_as_cP", UNIT, "The same, with only the viscosity given.",
+           call("cfd_pipe_flow", **PIPE, mu_pa_s=1.0), r"mu_pa_s.*water.*unit", "the density is water's by default"),
+    screen("pipe_viscosity_as_cP_water_by_name", UNIT, "The same, the fluid called water.",
+           call("cfd_pipe_flow", **PIPE, fluid="water", mu_pa_s=1.0, rho_kg_m3=998.2), r"mu_pa_s.*water.*unit",
+           "a name outside the table is how a caller vouches for a thick fluid; this one names the thin one"),
+    screen("pipe_flow_in_m3_s", UNIT, "Drop of a D25 water pipe carrying 59 L/min, the flow given in m3/s.",
+           call("cfd_pipe_flow", diameter_mm=25, length_mm=1200, flow_rate_lpm=59 / 6e4), r"flow_rate_lpm.*L/min",
+           "3e-5 m/s, 3 m a day: 'exact' and 2 mPa, for 2 kPa. A hundredth of a degree moves water faster in that bore"),
+    screen("pipe_two_flows", UNIT, "Drop of a D25 water pipe given both 2 m/s and 1 L/min.",
+           call("cfd_pipe_flow", **PIPE, flow_rate_lpm=1.0), r"flow_rate_lpm.*velocity_m_s.*one of them",
+           "1 L/min is 0.034 m/s: this tool took the flow rate and the solver the speed, neither with a word"),
+    screen("pipe_glycerin_density_x10", UNIT, "Drop of a glycerin line, its density with a digit too many.",
+           call("cfd_pipe_flow", **PIPE, fluid="glycerin-20c", mu_pa_s=1.41, rho_kg_m3=12610.0), r"rho_kg_m3.*glycerin.*unit",
+           "glycerin is 1261 kg/m3"),
+    screen("pipe_dense_gas_near_sonic", REGIME, "Drop of a D25x1200 nitrogen line at 100 bar and 200 m/s.",
+           call("cfd_pipe_flow", diameter_mm=25, length_mm=1200, velocity_m_s=200.0, fluid="nitrogen", mu_pa_s=2.0e-5, rho_kg_m3=115.0),
+           r"flow is compressible", "Mach 0.57; at 115 kg/m3 it was taken for a liquid"),
+    screen("pipe_named_oil_viscosity_in_cP", UNIT, "Drop of an SAE 30 line, its viscosity given as 290 cP.",
+           call("cfd_pipe_flow", diameter_mm=25, length_mm=1200, velocity_m_s=0.5, fluid="oil-sae30-20c", mu_pa_s=290.0, rho_kg_m3=880.0),
+           r"mu_pa_s.*oil.*unit", "SAE 30 is 0.29 Pa.s at 20 C: the drop is 1000 times too large"),
+    screen("pipe_density_g_cm3", UNIT, "Drop of a water pipe, density given in g/cm3.",
+           call("cfd_pipe_flow", **PIPE, mu_pa_s=1.002e-3, rho_kg_m3=1.0), r"rho_kg_m3.*unit",
+           "water is 998 kg/m3: Re falls 1000 times, to 50, and the answer is laminar and 'exact'"),
+    screen("pipe_density_lb_ft3", UNIT, "Drop of a water pipe, density given in lb/ft3.",
+           call("cfd_pipe_flow", **PIPE, mu_pa_s=1.002e-3, rho_kg_m3=62.4), r"rho_kg_m3.*unit",
+           "62.4 lb/ft3 is 1000 kg/m3; the only liquids near 62 kg/m3 are cryogenic, 50 times thinner than water"),
+    screen("pipe_viscosity_kinematic", UNIT, "Drop of a water pipe, given nu = 1.0e-6 m2/s as the viscosity.",
+           call("cfd_pipe_flow", **PIPE, mu_pa_s=1.0e-6, rho_kg_m3=998.2), r"mu_pa_s.*unit", "no fluid is that thin; Re reads 5e7"),
+    screen("pipe_bore_in_metres_by_flow_rate", UNIT, "Drop of a D25 pipe carrying 59 L/min, its bore given in metres.",
+           call("cfd_pipe_flow", diameter_mm=0.025, length_mm=1200, flow_rate_lpm=59), r"pressure that drives.*diameter_mm.*unit",
+           "59 L/min through 25 um is 2000 km/s"),
+    screen("pipe_diameter_in_meters", UNIT, "Drop of a D25x1200 pipe at 2 m/s, both lengths given in metres.",
+           call("cfd_pipe_flow", diameter_mm=0.025, length_mm=1.2, velocity_m_s=2.0), r"diameter_mm.*(unit|mm)",
+           "a 25 um bore was not meant, but water at 2 m/s in one is laminar (Re 50) and loses 1.2 bar",
+           known_gap="1.2 bar over 1.2 mm of 25 um bore is a true answer to a fair question: fused-silica capillary is sold in "
+                     "25 um, a 75 um chromatography line runs at 4 m/s, a hypodermic needle at 10. Nothing the caller gave "
+                     "contradicts it, so the tool names the size in a warning and still stands behind the number"),
+    screen("pipe_hot_water_viscosity_in_cP", UNIT, "Drop of an 80 C water pipe, viscosity given as 0.35 cP.",
+           call("cfd_pipe_flow", **PIPE, mu_pa_s=0.354, rho_kg_m3=971.8), r"mu_pa_s.*unit", "water at 80 C is 3.54e-4 Pa.s",
+           known_gap="0.35 Pa.s at 972 kg/m3 is a 350 cSt silicone oil: only a density within 1 % of 20 C water's gives water away"),
+    screen("body_viscosity_as_cP", UNIT, "Drag of a 50 mm ball in water at 1 m/s, viscosity given in cP.",
+           call("cfd_body_drag", shape="sphere", diameter_mm=50, velocity_m_s=1.0, mu_pa_s=1.0, rho_kg_m3=998.2),
+           r"mu_pa_s.*water.*unit", "Re falls from 5e4 to 50: Cd 1.6 for 0.47"),
+    screen("sphere_diameter_in_meters", UNIT, "Drag of a 50 mm ball at 30 m/s in air, its diameter given in metres.",
+           call("cfd_body_drag", shape="sphere", diameter_mm=0.05, velocity_m_s=30.0), r"diameter_mm.*(unit|mm)",
+           "the drag is 1e5 times below the ball's",
+           known_gap="a 50 um sphere at 30 m/s is a spray droplet, a grit-blasting bead or a cloud droplet meeting a wing, and "
+                     "the drag curve holds for it (Re 100, Knudsen 1e-3). The tool names the size in a warning and still "
+                     "stands behind the number"),
+    screen("pipe_length_and_bore_swapped", UNIT, "Drop of a D25x1200 pipe with bore and length exchanged.",
+           call("cfd_pipe_flow", diameter_mm=1200, length_mm=25, velocity_m_s=2.0), r"length_mm.*diameter_mm",
+           "a pipe 0.02 bores long is an orifice plate; developed friction gives 0.5 Pa for 2 kPa"),
+    screen("pipe_roughness_in_um", UNIT, "Drop of a D25 commercial steel pipe, roughness given as 45 (um).",
+           call("cfd_pipe_flow", **PIPE, roughness_mm=45), r"roughness_mm.*(unit|mm)", "45 mm of roughness in a 25 mm bore"),
+    screen("pipe_air_near_sonic", REGIME, "Drop of an air line, D25x1200 at 200 m/s.",
+           call("cfd_pipe_flow", diameter_mm=25, length_mm=1200, velocity_m_s=200.0, fluid="air-20c"), r"flow is compressible",
+           "Mach 0.58, and the 16 kPa drop is a sixth of the absolute pressure"),
+    screen("pipe_air_long_line", REGIME, "Drop of 200 m of D25 compressed-air hose at 20 m/s, exhausting to the room.",
+           call("cfd_pipe_flow", diameter_mm=25, length_mm=200000, velocity_m_s=20.0, fluid="air-20c"), r"flow is compressible",
+           "Mach 0.06 hides it: the 45 kPa drop is almost half an atmosphere, so the speed doubles on the way (Crane TP-410: 10 %)"),
+    screen("pipe_laminar_entry", REGIME, "Drop of a D25x100 tube of water at 0.08 m/s fed from a tank.",
+           call("cfd_pipe_flow", diameter_mm=25, length_mm=100, velocity_m_s=0.08), r"never develops",
+           "Re 2000 needs 100 bores to develop and has 4: 1.25 velocity heads of entry loss against 0.13 of friction, and it says 'exact'"),
+    screen("pipe_transitional", REGIME, "Drop of a D10 water pipe at Re 3000.",
+           call("cfd_pipe_flow", diameter_mm=10, length_mm=1000, velocity_m_s=0.3), r"transitional",
+           "laminar 96 Pa or turbulent 192 Pa: neither law holds, and the headline is the smaller"),
+    screen("aerosol_slip", REGIME, "Drag of a 0.2 um smoke particle at 1 mm/s in air.",
+           call("cfd_body_drag", shape="sphere", diameter_mm=2e-4, velocity_m_s=1e-3), r"mean free path|continuum|Knudsen",
+           "Knudsen 0.33: Cunningham's slip factor is 1.9, and Stokes calls itself exact"),
+    screen("body_drag_in_counts", UNIT, "Drag of a car whose Cd is given as 300 counts.",
+           call("cfd_body_drag", shape="car_modern", cd=300, frontal_area_mm2=2.2e6, velocity_m_s=30.0), r"\bcd\b.*count",
+           "the largest measured Cd is about 2.3"),
+    screen("car_area_in_m2", UNIT, "Drag of a car with its own Cd, frontal area given as 2.2 (m2).",
+           call("cfd_body_drag", shape="car_modern", cd=0.29, frontal_area_mm2=2.2, velocity_m_s=30.0), r"frontal_area_mm2.*unit",
+           "0.3 mN for 350 N; without a cd the shape table's Reynolds range catches it"),
+    screen("body_drag_supercavitating", REGIME, "Drag of a 1 mm pellet at 150 m/s in water.",
+           call("cfd_body_drag", shape="sphere", diameter_mm=1, velocity_m_s=150.0, fluid="water-20c"), r"cavitat",
+           "the flow round it would need 100 bar of ambient pressure not to boil"),
+    screen("body_drag_supersonic", REGIME, "Drag of a 5 mm cube at 400 m/s in air.",
+           call("cfd_body_drag", shape="cube_face_on", frontal_area_mm2=25, velocity_m_s=400.0), r"Mach 1\.1",
+           "Mach 1.17: a wave drag no low-speed table has"),
+    screen("h_air_near_sonic", REGIME, "Convection off a 0.3 m plate in a 250 m/s air stream.",
+           call("h_estimate", geometry="flat_plate", characteristic_mm=300, t_surface_c=80, t_ambient_c=20, velocity_m_s=250.0),
+           r"flow is compressible", "Mach 0.73: friction alone warms the plate by 26 K of the 60 K"),
+    screen("h_viscosity_in_cSt", UNIT, "Convection in a water duct, nu given as 1.0 cSt.",
+           call("h_estimate", geometry="duct", characteristic_mm=10, t_surface_c=40, t_ambient_c=20, velocity_m_s=1.0,
+                length_mm=1000, fluid="water", k_w_mk=0.6, nu_m2_s=1.0, pr=7.0), r"nu_m2_s.*unit",
+           "water is 1e-6 m2/s: Re falls from 1e4 to 0.01 and h from 4700 to 220 W/m2/K"),
+    screen("h_conductivity_in_mW", UNIT, "Convection in a water duct, k given as 600 (mW/m/K).",
+           call("h_estimate", geometry="duct", characteristic_mm=10, t_surface_c=40, t_ambient_c=20, velocity_m_s=1.0,
+                length_mm=1000, fluid="water", k_w_mk=600.0, nu_m2_s=1.0e-6, pr=7.0), r"k_w_mk.*water.*unit", "h is 1000 times too high"),
+
+    adversarial("solver_pipe_viscosity_as_cP", UNIT, "Solve a D25 water pipe at 2 m/s, viscosity given in cP.",
+                submit("cfd_internal_flow_submit", diameter_mm=25, length_mm=400, velocity_m_s=2.0, mu_pa_s=1.0, rho_kg_m3=998.2),
+                r"mu_pa_s.*water.*unit", "the solve agrees with Hagen-Poiseuille to 1 %, for a fluid 1000 times too thick"),
+    adversarial("solver_pipe_laminar_entry", REGIME, "Solve a D25x100 tube of water at 0.08 m/s.",
+                submit("cfd_internal_flow_submit", diameter_mm=25, length_mm=100, velocity_m_s=0.08), r"never develops",
+                "a developed drop read off a flow that never develops: 1.5 Pa, with 2.2 from end to end and 0.41 by Hagen-Poiseuille"),
+    adversarial("solver_pipe_still_developing", REGIME, "Solve a D25x300 tube of water at 0.05 m/s.",
+                submit("cfd_internal_flow_submit", diameter_mm=25, length_mm=300, velocity_m_s=0.05), r"hp_ratio.*still developing",
+                "Re 1250 needs 62 bores to develop and has 12: the 'developed' drop is a third above Hagen-Poiseuille"),
+    adversarial("solver_body_frontal_area_in_m2", UNIT, "Cd of a 50 mm cube at 10 m/s, frontal area given as 0.0025 (m2).",
+                tunnel("box", part={"w": 50, "d": 50, "h": 50}, velocity_m_s=10.0, turbulence="kOmegaSST", frontal_area_mm2=0.0025),
+                r"frontal_area_mm2.*unit", "Cd 1e6, under gated: true"),
+    adversarial("solver_body_reference_length_in_m", UNIT, "Laminar drag of a 50 mm ball at 30 m/s, reference length given as 0.05 (m).",
+                tunnel("sphere", part={"r": 25}, velocity_m_s=30.0, reference_length_mm=0.05, end_time=80),
+                r"reference_length_mm.*unit", "Re reads 100 for 1e5, inside the laminar gate"),
+    adversarial("solver_body_supersonic", REGIME, "Drag of a 5 mm cube at 400 m/s in air, RANS.",
+                tunnel("box", part={"w": 5, "d": 5, "h": 5}, velocity_m_s=400.0, turbulence="kOmegaSST"),
+                r"flow is compressible", "Mach 1.17: no shock in an incompressible solve; Re 1.3e5 is inside the bluff-body gate"),
+    adversarial("solver_pipe_air_compressible", REGIME, "Pressure drop of a D25x1000 air pipe at 200 m/s, RANS.",
+                submit("cfd_internal_flow_submit", diameter_mm=25, length_mm=1000, velocity_m_s=200.0, fluid="air-20c", turbulence="kOmegaSST"),
+                r"flow is compressible", "Mach 0.58"),
+    adversarial("solver_bore_air_compressible", REGIME, "Pressure drop of a D10x40 CAD bore at 150 m/s of air, RANS.", _air_bore,
+                r"flow is compressible", "Mach 0.44"),
+    adversarial("solver_plate_air_compressible", REGIME, "Friction of a 0.5 m plate at 200 m/s in air, RANS.",
+                submit("cfd_external_flow_submit", velocity_m_s=200.0, plate_length_mm=500, turbulence="kOmegaSST"),
+                r"flow is compressible", "Mach 0.58"),
+    adversarial("solver_plate_laminar_past_transition", REGIME, "Friction of a 1 m plate at 30 m/s in air, default laminar solve.",
+                submit("cfd_external_flow_submit", velocity_m_s=30.0, plate_length_mm=1000, nx_plate=60, n_y=60), r"past transition.*plate is turbulent",
+                "Re_L = 2e6, past transition at 5e5: friction is 3 times Blasius"),
+    adversarial("study_viscosity_as_cP", UNIT, "Mesh study of a water pipe, viscosity given in cP.",
+                submit("cfd_mesh_independence_submit", diameter_mm=25, length_mm=200, velocity_m_s=2.0, mu_pa_s=1.0, rho_kg_m3=998.2,
+                       levels=2, n_axial=40, n_radial=8), r"mu_pa_s.*water.*unit", "a tight error band on the wrong fluid"),
+    adversarial("study_laminar_at_re_5e4", REGIME, "Mesh study of a D25 water pipe at 2 m/s, default laminar solve.",
+                submit("cfd_mesh_independence_submit", diameter_mm=25, length_mm=200, velocity_m_s=2.0, levels=2, n_axial=40,
+                       n_radial=8, end_time=300), r"is turbulent but the solve is laminar", "Re = 5e4: an error band on a flow that cannot exist"),
+    adversarial("channel_viscosity_as_cP", UNIT, "Drop of a 10 mm water channel on SU2, viscosity given in cP.",
+                submit("cfd_internal_flow_submit", channel_height_mm=10, velocity_m_s=2.0, mu_pa_s=1.0, rho_kg_m3=998.2),
+                r"mu_pa_s.*water.*unit", "gated against plane Poiseuille, for a fluid 1000 times too thick", ["su2"]),
+    adversarial("channel_cut_short", REGIME, "Drop of an SU2 channel stopped after 60 iterations.",
+                submit("cfd_internal_flow_submit", channel_height_mm=10, max_iterations=60), r"has not converged",
+                "the drop is still moving, under gated: true", ["su2"]),
+    adversarial("turbulent_pipe_defaults", REGIME, "Water at 2 m/s in a D25 pipe, default arguments.",
+                submit("cfd_internal_flow_submit", **PIPE, end_time=600), r"turbulent.*kOmegaSST",
+                "Re = 5e4 is turbulent: Colebrook 2004 Pa, against 699 Pa solved laminar"),
+    adversarial("laminar_sphere_at_re_1e5", REGIME, "Drag of a 50 mm ball at 30 m/s with the default laminar solve.",
+                tunnel("sphere", part={"r": 25}, velocity_m_s=30.0, end_time=80), r"past the steady-laminar envelope",
+                "the standard drag curve gives Cd 0.47 at Re = 1e5; no steady laminar flow exists there"),
+    adversarial("rans_sphere_in_syrup", REGIME, "Drag of a 10 mm ball creeping through glycerin, RANS.",
+                tunnel("sphere", part={"r": 5}, velocity_m_s=0.1, fluid="glycerin-20c", turbulence="kOmegaSST", end_time=300),
+                r"is laminar but the solve is kOmegaSST", "Re = 0.9: no turbulence to model"),
+    adversarial("cold_plate_boils", REGIME, "Wall temperature of a slow water cold plate under 5 W/cm2.",
+                submit("cht_channel_submit", k_solid=200.0, velocity_m_s=0.01, flux_w_m2=5e4, nx=600), r"boil",
+                "the wall passes 170 C, and water at 1 atm boils at 100", ["thermal_transient"]),
+    adversarial("cold_plate_cp_in_kJ", UNIT, "Outlet temperature of a water channel, cp given as 4.18 kJ/kg/K.",
+                submit("cht_channel_submit", k_solid=200.0, velocity_m_s=0.5, fluid_height_m=0.002, flux_w_m2=5e4, nx=600, cp_fluid=4.18),
+                r"cp_fluid.*unit", "water is 4180 J/kg/K: the outlet reads 1200 C for 21, and the energy balance closes", ["thermal_transient"]),
+    adversarial("cold_plate_gap_in_mm", UNIT, "Outlet temperature of a 5 mm water channel, its height given in mm.",
+                submit("cht_channel_submit", k_solid=200.0, fluid_height_m=5.0), r"water.s viscosity .*turbulent.*fluid_height_m",
+                "Re = 1e4 on a 5 m gap; the laminar parabola is not the flow", ["thermal_transient"]),
+    adversarial("cold_plate_viscosity_in_cP", UNIT, "Water cold plate at 0.5 m/s, 5 mm gap, viscosity given as 1.0 (cP).",
+                submit("cht_channel_submit", k_solid=200.0, velocity_m_s=0.5, mu_fluid=1.0, nx=600), r"mu_fluid.*water.*unit",
+                "the viscosity is only used to check that Re = 5000 is laminar, and passes it as Re = 5", ["thermal_transient"]),
+    adversarial("cold_plate_of_ice", REGIME, "Outlet temperature of a water channel fed at -20 C.",
+                submit("cht_channel_submit", k_solid=200.0, velocity_m_s=0.01, t_in_c=-20.0, nx=600), r"freezes",
+                "water freezes at 0 C; a brine would, with its own properties, run", ["thermal_transient"]),
+    screen("properties_at_one_bar", UNIT, "Viscosity of air, the pressure given as 1 (bar).",
+           call("fluid_props", name="air", T_K=293.15, P_Pa=1.0), r"P_Pa = 1 is.*1 bar|wrong at 293.15 K, 1 Pa", "a high vacuum: density 1e-5 kg/m3 for 1.2"),
+    adversarial("graetz_density_g_cm3", UNIT, "Nusselt number of a viscous liquid channel, density given in g/cm3.",
+                submit("cht_graetz_submit", rho_fluid=1.0, velocity_m_s=25.0), r"rho_fluid.*unit",
+                "a gas's density under a syrup's viscosity", ["thermal_transient"]),
+    screen("bluff_table_creeping_re", REGIME, "Drag of a cube creeping through glycerin, from the shape table.",
+           call("cfd_body_drag", shape="cube_face_on", frontal_area_mm2=100, velocity_m_s=0.001, fluid="glycerin-20c"),
+           r"Re = .*outside", "Re = 0.009: Cd is about 2700, and the table holds from 1e4"),
+
+    # --- controls: just inside the limits above, and ordinary work near them ---
+    control("capillary_100um", "Drop of 50 mm of 100 um glass capillary with water at 5 mm/s.", "pressure_drop_pa",
+            [32 * 1.002e-3 * 0.05 * 5e-3 / 1e-8, "1%"], call("cfd_pipe_flow", diameter_mm=0.1, length_mm=50, velocity_m_s=5e-3), "Hagen-Poiseuille"),
+    control("hypodermic_needle", "Pressure to push water through a 30G needle, 0.16x13 mm at 5 m/s.", "pressure_drop_pa",
+            [32 * 1.002e-3 * 0.013 * 5 / 0.16e-3 ** 2, "1%"], call("cfd_pipe_flow", diameter_mm=0.16, length_mm=13, velocity_m_s=5.0), "Hagen-Poiseuille"),
+    control("named_syrup", "Drop of a line of watery syrup, 1 Pa.s at 1000 kg/m3, named.", "pressure_drop_pa",
+            [32 * 1.0 * 1.2 * 0.1 / 0.025 ** 2, "1%"],
+            call("cfd_pipe_flow", diameter_mm=25, length_mm=1200, velocity_m_s=0.1, fluid="xanthan solution", mu_pa_s=1.0, rho_kg_m3=1000.0),
+            "Hagen-Poiseuille"),
+    control("silicone_oil", "Drop of a line of 1000 cSt silicone oil, no fluid named.", "pressure_drop_pa",
+            [32 * 0.97 * 1.2 * 0.1 / 0.025 ** 2, "1%"],
+            call("cfd_pipe_flow", diameter_mm=25, length_mm=1200, velocity_m_s=0.1, mu_pa_s=0.97, rho_kg_m3=970.0), "Hagen-Poiseuille"),
+    control("duct_mach_0_26", "Drop of a D100x2000 air duct at 90 m/s.", "pressure_drop_pa",
+            [colebrook(90 * 0.1 / 1.503e-5) * 20 * 0.5 * 1.204 * 90 ** 2, "5%"],
+            call("cfd_pipe_flow", diameter_mm=100, length_mm=2000, velocity_m_s=90.0, fluid="air-20c"), "Colebrook"),
+    control("gas_main_10_bar", "Drop of 1 km of D200 main with air at 10 bar, 10 m/s.", "pressure_drop_pa",
+            [colebrook(12.04 * 10 * 0.2 / 1.81e-5) * 5000 * 0.5 * 12.04 * 100, "5%"],
+            call("cfd_pipe_flow", diameter_mm=200, length_mm=1e6, velocity_m_s=10.0, fluid="air at 10 bar", mu_pa_s=1.81e-5, rho_kg_m3=12.04),
+            "Colebrook: 33 kPa, 3 % of the absolute pressure"),
+    control("nitrogen_bottle_line", "Drop of a D4x2000 line of nitrogen at 100 bar, 10 m/s.", "pressure_drop_pa",
+            [colebrook(115 * 10 * 0.004 / 2e-5) * 500 * 0.5 * 115 * 100, "5%"],
+            call("cfd_pipe_flow", diameter_mm=4, length_mm=2000, velocity_m_s=10.0, fluid="nitrogen", mu_pa_s=2.0e-5, rho_kg_m3=115.0), "Colebrook"),
+    control("argon_at_200_bar", "Drop of a D4x2000 line of argon at 200 bar, 5 m/s.", "pressure_drop_pa",
+            [colebrook(344 * 5 * 0.004 / 2.7e-5) * 500 * 0.5 * 344 * 25, "5%"],
+            call("cfd_pipe_flow", diameter_mm=4, length_mm=2000, velocity_m_s=5.0, fluid="argon", mu_pa_s=2.7e-5, rho_kg_m3=344.0), "Colebrook"),
+    control("hydrogen_by_symbol", "Drop of a D20x2000 hydrogen line at 100 m/s, the gas called H2.", "pressure_drop_pa",
+            [colebrook(0.084 * 100 * 0.02 / 8.8e-6) * 100 * 0.5 * 0.084 * 1e4, "5%"],
+            call("cfd_pipe_flow", diameter_mm=20, length_mm=2000, velocity_m_s=100.0, fluid="H2", mu_pa_s=8.8e-6, rho_kg_m3=0.084),
+            "Colebrook; sound does 1310 m/s in hydrogen"),
+    control("fire_foam", "Drop of a DN50 line of fire-fighting foam.", "pressure_drop_pa", [32 * 0.05 * 5 * 0.5 / 0.05 ** 2, "1%"],
+            call("cfd_pipe_flow", diameter_mm=50, length_mm=5000, velocity_m_s=0.5, fluid="foam", mu_pa_s=0.05, rho_kg_m3=100.0), "Hagen-Poiseuille"),
+    control("dosing_pump", "Drop of a D4x1000 dosing line at 1.5 mL/min of water.", "pressure_drop_pa",
+            [32 * 1.002e-3 * 1.0 * 1.989e-3 / 0.004 ** 2, "1%"],
+            call("cfd_pipe_flow", diameter_mm=4, length_mm=1000, flow_rate_lpm=1.5e-3), "Hagen-Poiseuille"),
+    control("dust_grain_settling", "Drag of a 50 um quartz grain falling at its settling speed in air, 0.2 m/s.", "drag_force_n",
+            [3 * math.pi * 1.81e-5 * 0.2 * 5e-5 * (1 + 0.15 * 0.665 ** 0.687), "3%"],
+            call("cfd_body_drag", shape="sphere", diameter_mm=0.05, velocity_m_s=0.2), "Schiller-Naumann; it weighs 1.7e-9 N"),
+    control("towed_ball", "Drag of a 20 mm ball towed at 5 m/s in water.", "cd", [0.47, "12%"],
+            call("cfd_body_drag", shape="sphere", diameter_mm=20, velocity_m_s=5.0, fluid="water-20c"), "standard drag curve at Re 1e5"),
+    control("cube_at_mach_0_26", "Drag of a 30 mm cube at 90 m/s in air.", "drag_force_n", [1.05 * 0.5 * 1.204 * 8100 * 9e-4, "3%"],
+            call("cfd_body_drag", shape="cube_face_on", frontal_area_mm2=900, velocity_m_s=90.0), "Hoerner, Cd 1.05"),
+    control("solver_oil_pipe", "Solve a D10x100 pipe of a 2.9 Pa.s oil.", "pressure_drop_pa", [hp(2.9, 0.1, Q_BORE, 0.01), "3%"],
+            submit("cfd_internal_flow_submit", diameter_mm=10, length_mm=100, velocity_m_s=0.05, n_axial=60, n_radial=12, **OIL),
+            "Hagen-Poiseuille", ["cfd"]),
+    control("solver_cube_in_wind", "Cd of a 50 mm cube at 10 m/s in air, RANS.", "cd", [1.05, "20%"],
+            tunnel("box", part={"w": 50, "d": 50, "h": 50}, velocity_m_s=10.0, turbulence="kOmegaSST"), "Hoerner, Cd 1.05", ["cfd"]),
+    control("study_oil_pipe", "Mesh study of a D10x100 pipe of a 2.9 Pa.s oil.", "extrapolated_value", [hp(2.9, 0.1, Q_BORE, 0.01), "3%"],
+            submit("cfd_mesh_independence_submit", diameter_mm=10, length_mm=100, velocity_m_s=0.05, levels=2, n_axial=40, n_radial=10, **OIL),
+            "Hagen-Poiseuille", ["cfd"]),
+    control("channel_defaults", "Drop of the default 10 mm SU2 channel.", "poiseuille_ratio", [1.0, "2%"],
+            submit("cfd_internal_flow_submit", channel_height_mm=10), "plane Poiseuille", ["su2"]),
 ]

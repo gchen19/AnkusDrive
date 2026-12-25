@@ -91,11 +91,21 @@ def test_fallback_disowns_other_temperatures_and_eos_names_the_phase():
     assert abs(fluids.fluid_props("air", 300.0)["expansion_per_k"] * 300.0 - 1) < 0.01
 
 
+def test_near_vacuum_is_flagged():
+    if not _HAVE:
+        return _skip("CoolProp absent")
+    for pressure, holds in ((1.0, False), (10.0, False), (100.0, True), (610.0, True), (1e7, True)):   # Pa; 610 is Mars
+        r = fluids.fluid_props("air", 293.15, pressure)
+        assert r["valid_range_ok"] is holds and ("near vacuum" in " ".join(r["warnings"])) is not holds, r
+
+
 def test_validation():
     """Non-physical inputs raise (independent of CoolProp)."""
     for bad in (lambda: fluids.fluid_props("water", 0.0),
                 lambda: fluids.fluid_props("water", -5.0),
                 lambda: fluids.fluid_props("water", 300.0, 0.0),
+                lambda: fluids.fluid_props("water", float("nan")),
+                lambda: fluids.fluid_props("water", 300.0, float("nan")),
                 lambda: fluids.fluid_props("water", 300.0, -1.0)):
         try:
             bad()

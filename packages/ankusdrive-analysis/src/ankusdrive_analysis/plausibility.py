@@ -28,7 +28,10 @@ BANDS = {
     "density_kg_m3": (10.0, 23000.0, "kg/m3", "foam to osmium", "steel is 7850 kg/m3"),
     "bulk_density_kg_m3": (10.0, 15000.0, "kg/m3", "foam beads to tungsten powder", "dry sand is 1600 kg/m3"),
     "fluid_density_kg_m3": (0.01, 14000.0, "kg/m3", "a thin gas to mercury", "water is 998 kg/m3, air 1.2"),
-    "viscosity_pa_s": (5e-6, 1e5, "Pa.s", "hydrogen to pitch-like melts", "water is 1.0e-3 Pa.s, air 1.8e-5"),
+    "viscosity_pa_s": (2e-6, 1e5, "Pa.s", "liquid helium to pitch-like melts", "water is 1.0e-3 Pa.s, air 1.8e-5"),
+    "bore_mm": (0.001, 2e4, "mm", "a chromatography capillary to the largest tunnel", "a garden hose is 13 mm"),
+    # water freezes at 0.96 GPa and 20 C; the strongest waterjet pumps reach 0.65
+    "flow_pressure_pa": (0.0, 1e9, "Pa", "still fluid to past the strongest waterjet pump", "a water main runs at 5e5 Pa"),
     "conductivity_w_mk": (0.004, 2500.0, "W/m/K", "a vacuum panel to diamond", "steel is 50 W/m/K, copper 398"),
     "specific_heat_j_kgk": (100.0, 15000.0, "J/kg/K", "uranium to hydrogen", "steel is 480 J/kg/K, water 4180"),
     "metal_conductivity_s_m": (1e4, 1e9, "S/m", "graphite to cold pure metal", "copper is 5.8e7 S/m"),
@@ -46,8 +49,6 @@ BANDS = {
                                "a plain resin is 0.1 mm2/s, which is 1e-7 m2/s"),
     "mold_temp_c": (-60.0, 300.0, "C", "chilled brine to a mould for PEEK film", "moulds run at 20 to 120 C"),
     "injection_pressure_mpa": (0.01, 500.0, "MPa", "a pour to the strongest machine", "machines give 50 to 200 MPa"),
-    # water freezes at 0.96 GPa and 20 C; the strongest waterjet pumps reach 0.65
-    "flow_pressure_pa": (0.0, 1e9, "Pa", "still fluid to past the strongest waterjet pump", "a water main runs at 5e5 Pa"),
 }
 
 
@@ -91,18 +92,20 @@ def far_from(name: str, value, reference, source: str, unit: str = "", factor: f
     return (f"{name} = {float(value):.3g}{unit} is {ratio:.2g} times the {float(reference):.3g}{unit} of {source}: {fix}")
 
 
-def fluid(mu_pa_s, rho_kg_m3, mu_name: str = "mu_pa_s", rho_name: str = "rho_kg_m3") -> list:
+def fluid(mu_pa_s, rho_kg_m3, mu_name: str = "mu_pa_s", rho_name: str = "rho_kg_m3",
+          mixture: bool = False) -> list:
     """Why this viscosity and density cannot belong to one fluid: each out of its band, or a
-    gas's density with a liquid's viscosity, or the reverse. An empty list if they can."""
+    gas's density with a liquid's viscosity, or the reverse. An empty list if they can. A foam or a
+    bubbly ``mixture`` has 50 to 300 kg/m3 and any viscosity."""
     why = [w for w in (outside("viscosity_pa_s", mu_pa_s, mu_name),
                        outside("fluid_density_kg_m3", rho_kg_m3, rho_name)) if w]
     if why:
         return why
     mu, rho = float(mu_pa_s), float(rho_kg_m3)
-    if rho < 50.0 and mu > 2e-4:                     # hot gases stay under 1e-4 Pa.s
+    if rho < (50.0 if mixture else 300.0) and mu > 2e-4:   # hot gases, liquid hydrogen (71 kg/m3) and dense CO2 stay under 1e-4
         return [f"{rho_name} = {rho:.3g} kg/m3 is a gas's density and {mu_name} = {mu:.3g} Pa.s a liquid's viscosity: "
-                "no fluid has both. Check the unit: water is 998 kg/m3 (0.998 g/cm3) and 1.0e-3 Pa.s"]
-    if rho > 300.0 and mu < 3e-5:                    # dense supercritical CO2 is 4e-5 Pa.s
+                "only a foam has both. Check the unit: water is 998 kg/m3 (0.998 g/cm3) and 1.0e-3 Pa.s"]
+    if rho > 600.0 and mu < 3e-5:                    # argon and CO2 pressed to 350 kg/m3 have 2.7e-5 Pa.s, CO2 at 600 has 4.5e-5
         return [f"{rho_name} = {rho:.3g} kg/m3 is a liquid's density and {mu_name} = {mu:.3g} Pa.s a gas's viscosity: "
                 "no fluid has both. Check the unit: water is 998 kg/m3 and 1.0e-3 Pa.s, air 1.2 and 1.8e-5"]
     return []
@@ -110,9 +113,9 @@ def fluid(mu_pa_s, rho_kg_m3, mu_name: str = "mu_pa_s", rho_name: str = "rho_kg_
 
 def compressible(velocity_m_s, rho_kg_m3, sound_speed_m_s: float = 343.2) -> str | None:
     """Why an incompressible answer does not hold: a gas past Mach 0.3, where its density changes
-    by 5 %. None for a liquid. The default speed of sound is air's at 20 C."""
+    by 5 %. None for a liquid. Gases reach 300 kg/m3 at 200 to 300 bar. The default speed of sound is air's at 20 C."""
     mach = abs(float(velocity_m_s)) / sound_speed_m_s
-    if float(rho_kg_m3) >= 50.0 or not mach > 0.3:
+    if float(rho_kg_m3) >= 300.0 or not mach > 0.3:
         return None
     return (f"Mach {mach:.2f}: the flow is compressible above Mach 0.3 and this model is incompressible, "
             "so pressure and drag are not to be relied on")
