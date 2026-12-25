@@ -393,11 +393,11 @@ def test_the_tool_refuses_what_it_would_have_ignored():
         for grams, stuff, word in ((0.188, "Steel-A36", "mass_g = 0.188 g is 0.001 times"), (20, "Steel-A36", None), (0.188, "unobtainium", None)):
             r = solve(links=[dict(box, mass_g=grams, material=stuff)])
             assert r["gated"] is (word is None) and (not word or word in r["warnings"][0]), (grams, stuff, r["warnings"])
-        r = solve(links=[dict(box, mass_g=None, density_g_cm3=0.27, material="AL6061-T6")])
+        r = solve(links=[dict(box, mass_g=None, density_g_cm3=0.2, material="AL6061-T6")])
         assert r["gated"] is False and "AL6061-T6" in r["warnings"][0], r["warnings"]
         w.call("new_document", name="Part")
         part = w.call("add_primitive", kind="box", w=60, d=40, h=10)["handle"]
-        for grams, good in ((188, True), (0.188, False)):
+        for grams, good in ((188, True), (5000, True), (188e3, False), (0.188, False)):
             r = solve(links=[dict(handle=part, mass_g=grams)])
             assert r["gated"] is good and (good or "the density its mass_g gives it" in r["warnings"][0]), r["warnings"]
         r = solve(coordinates="world", links=[dict(box_mm=[100, 10, 10], density_g_cm3=2.7, joint_at_mm=[500, 0, 0])],

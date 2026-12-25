@@ -20273,7 +20273,7 @@ def _mbd_cad_part(handle, item, doubts=None):
         raise ValueError(f"{handle} has no solid body")
     vol = sum(s.Volume for s in solids)
     rho = _mbd_density(item, vol, handle, doubts)
-    if item.get("mass_g") is not None:
+    if item.get("mass_g") is not None and not 23000 < 1e6 * rho < 1e6:      # a thin stand-in may carry the real part's mass
         doubts.append(plausibility.outside("density_kg_m3", 1e6 * rho, f"{handle}: the density its mass_g gives it"))
     com = App.Vector(0, 0, 0)
     for s in solids:
