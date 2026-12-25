@@ -652,7 +652,7 @@ def beam_modal(
     theory — accurate while length ≫ height (thick beams need a Timoshenko correction).
 
     Returns {boundary, n_modes, frequencies_hz, beta_l, first_mode_hz, youngs_gpa,
-    density_kg_m3, area_mm2, I_mm4, slenderness}."""
+    density_kg_m3, area_mm2, I_mm4, slenderness, warnings, valid_range_ok}."""
     params = {"length_mm": length_mm, "width_mm": width_mm, "height_mm": height_mm,
               "boundary": boundary, "n_modes": n_modes}
     for k, v in (("youngs_gpa", youngs_gpa), ("density_kg_m3", density_kg_m3),

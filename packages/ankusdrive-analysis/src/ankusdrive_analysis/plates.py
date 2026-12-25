@@ -23,7 +23,7 @@ trips or the margin is thin. Lengths mm, pressure kPa, stresses MPa.
 """
 from __future__ import annotations
 
-from . import materials
+from . import fem_trust, materials
 
 # (a/b, beta, alpha) for a uniformly loaded rectangular plate, nu = 0.3,
 # b = short side: sigma_max = beta*q*b^2/t^2, delta_max = alpha*q*b^4/(E*t^3).
@@ -118,7 +118,7 @@ def plate_check(
     e_mpa = _youngs_mpa(youngs_gpa, material)
     q_mpa = pressure_kpa * 1e-3
     t = thickness_mm
-    warnings: list[str] = []
+    warnings: list[str] = fem_trust.given_doubts(material, youngs_gpa=youngs_gpa)
 
     if shape == "rectangular":
         if not (a_mm and b_mm) or min(a_mm, b_mm) <= 0:
@@ -165,6 +165,10 @@ def plate_check(
 
     y = _yield_mpa(material)
     sf = (y / sigma) if (y and sigma > 0) else None
+    if sf is not None and sf < 1.0:
+        warnings.append(
+            f"stress {sigma:.4g} MPa is past the {y:.4g} MPa yield of {material}: the plate deforms plastically, so neither "
+            "this stress nor the deflection holds")
 
     return {
         "shape": shape,

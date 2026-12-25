@@ -129,8 +129,8 @@ def beam_natural_frequencies(
 
     E from ``youngs_gpa`` or a Materials-DB ``material``; ρ from ``density_kg_m3`` or the
     material. Lengths mm. Returns {boundary, n_modes, frequencies_hz, beta_l,
-    first_mode_hz, youngs_gpa, density_kg_m3, area_mm2, I_mm4, slenderness}. Raises
-    ValueError on bad geometry, unknown boundary, n_modes>5, or unresolved E/ρ."""
+    first_mode_hz, youngs_gpa, density_kg_m3, area_mm2, I_mm4, slenderness, warnings,
+    valid_range_ok}. Raises ValueError on bad geometry, unknown boundary, n_modes>5, or unresolved E/ρ."""
     if boundary not in _BEAM_BETA_L:
         raise ValueError(f"boundary must be one of {sorted(_BEAM_BETA_L)}")
     if length_mm <= 0 or width_mm <= 0 or height_mm <= 0:
@@ -147,7 +147,14 @@ def beam_natural_frequencies(
     I = b * h ** 3 / 12.0                                # m⁴ (bending in height)
     coeff = math.sqrt(E * I / (rho * A * L ** 4)) / (2.0 * math.pi)
     freqs = [round((bl * bl) * coeff, 4) for bl in betas[:n_modes]]
-    return {
+    from . import fem_trust, plausibility
+    doubts = fem_trust.given_doubts(material, youngs_gpa=youngs_gpa, density_kg_m3=density_kg_m3)
+    # shear and rotary inertia, first order: (beta h)^2 (1 + E / (k G)) / 24
+    lost = 0.17 * (betas[0] * height_mm / length_mm) ** 2
+    if lost > 0.05:
+        doubts.append(f"length / height = {length_mm / height_mm:.3g}: a beam this stocky also shears, which lowers the first "
+                      f"mode by about {min(lost, 0.99):.0%}, and the higher ones by more. Use fem_modal")
+    return plausibility.disown({
         "boundary": boundary,
         "n_modes": n_modes,
         "frequencies_hz": freqs,
@@ -158,7 +165,7 @@ def beam_natural_frequencies(
         "area_mm2": round(A * 1e6, 4),
         "I_mm4": round(I * 1e12, 4),
         "slenderness": round(length_mm / height_mm, 3),
-    }
+    }, doubts)
 
 
 def _resolve_beam_material(youngs_gpa, density_kg_m3, material):
@@ -367,6 +374,14 @@ def harmonic_response(
     return out
 
 
+def check_harmonic_beam(youngs_pa: float = 200e9, density_kg_m3: float = 7850.0) -> None:
+    """Raise before the sweep on a modulus or density no solid has: Elmer and beam theory would
+    agree on the wrong resonance, and every gate pass."""
+    from . import fem_trust
+    if doubts := fem_trust.given_doubts(youngs_pa=youngs_pa, density_kg_m3=density_kg_m3):
+        raise ValueError("; ".join(doubts))
+
+
 def harmonic_beam_mesh_files(length_m: float, height_m: float, nx: int, ny: int) -> dict:
     """Native Elmer 2-D mesh of the cantilever strip, 8-node quads (4-node ones lock in
     bending: 37 % stiff on a 300 x 3 mm strip): boundary tag 1 is the clamped root (x=0),
@@ -417,6 +432,7 @@ def write_harmonic_beam_case(
     per step into the mesh directory. Returns {case_dir, sif, mesh_db, output,
     freqs, f1_eb_hz, static_exact_m, q_factor, damping_ratio, tip_node,
     n_steps, slenderness, span_pct}."""
+    check_harmonic_beam(youngs_pa, density_kg_m3)
     if min(length_m, height_m) <= 0 or nx < 16 or ny < 2:
         raise ValueError("need positive dimensions and nx >= 16, ny >= 2")
     if not 0.0 < damping_ratio < 0.2:

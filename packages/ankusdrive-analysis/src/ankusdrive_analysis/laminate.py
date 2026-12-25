@@ -39,7 +39,7 @@ layers, no edge effects) are stated in each return's ``warnings`` /
 """
 from __future__ import annotations
 
-from . import materials
+from . import fem_trust, materials, plausibility
 
 
 def _pick(d: dict, *keys):
@@ -207,7 +207,11 @@ def laminate_properties(
         raise ValueError("width_mm must be > 0")
     b = float(width_mm)
     res = [_resolve_layer(layer, i) for i, layer in enumerate(layers)]
-    warnings: list[str] = []
+    warnings: list[str] = [f"layer {lyr['index']}: {why}" for lyr in res for why in (
+        *fem_trust.given_doubts(lyr["material"], {"youngs_mpa": "E", "density_kg_m3": "density"}, youngs_mpa=lyr["E_mpa"],
+                                yield_mpa=lyr["yield_mpa"], density_kg_m3=lyr["density_kg_m3"]),
+        plausibility.outside("cte_per_k", lyr["cte_per_k"], "cte"),
+        plausibility.outside("conductivity_w_mk", lyr["thermal_conductivity_w_mk"], "thermal conductivity")) if why]
 
     h = sum(lyr["thickness_mm"] for lyr in res)            # total thickness
 

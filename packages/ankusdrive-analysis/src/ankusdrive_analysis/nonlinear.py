@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import math
 
-from . import materials
+from . import fem_trust, materials
 
 
 def _resolve(explicit, material, accessor, what):
@@ -103,7 +103,7 @@ def plastic_collapse(
     p_yield = m_yield / lever
     p_collapse = m_plastic / lever
 
-    warnings: list[str] = []
+    warnings: list[str] = fem_trust.given_doubts(material, yield_mpa=yield_mpa)
     if h > L / 4.0:
         warnings.append(
             f"height {h:g} > L/4 — stocky beam, transverse shear is not "
@@ -238,7 +238,7 @@ def elastica_deflection(
     L = float(length_mm)
     alpha = load_n * L ** 2 / (e_mpa * inertia)
 
-    warnings: list[str] = []
+    warnings: list[str] = fem_trust.given_doubts(material, youngs_gpa=youngs_gpa)
     theta0 = _theta0_from_alpha(alpha)
     if theta0 >= math.radians(80.0):
         warnings.append(
@@ -253,6 +253,11 @@ def elastica_deflection(
     tip_x = x_over_l * L                          # projection on undeformed axis
     axial_drawin = L - tip_x                       # how much the tip pulls back
     linear_tip = alpha / 3.0 * L                   # PL³/3EI
+    sy = _card_yield(material)
+    if sy and height_mm and i_mm4 is None and load_n * tip_x * height_mm / 2.0 / inertia > sy:
+        warnings.append(
+            f"the root carries {load_n * tip_x * height_mm / 2.0 / inertia:.4g} MPa and {material} yields at {sy:.4g} MPa: "
+            "the elastica is elastic, and this beam stays bent. Lower the load, or solve with fem_set_nonlinear_material")
 
     return {
         "alpha": round(alpha, 6),
@@ -277,7 +282,6 @@ def elastica_deflection(
 def _card_yield(material):
     if not material:
         return None
-    from . import materials
     try:
         return materials.numeric(materials.get(material), "yield_mpa")
     except KeyError:
@@ -357,7 +361,9 @@ def hertz_contact(
         mean, approach = p0 * math.pi / 4.0, None
     a_over_r = a / r_eff
 
-    warnings: list[str] = []
+    warnings: list[str] = [
+        *fem_trust.given_doubts(material1, {"youngs_gpa": "youngs1_gpa"}, youngs_gpa=youngs1_gpa),
+        *fem_trust.given_doubts(material2, {"youngs_gpa": "youngs2_gpa"}, youngs_gpa=youngs2_gpa)]
     if a_over_r > 0.1:
         warnings.append(
             f"a/R = {a_over_r:.2f} > 0.1 — contact patch is not small vs the "
@@ -368,6 +374,13 @@ def hertz_contact(
         warnings.append(
             f"peak pressure {p0:.0f} MPa is over 1.6 x yield ({sy:.0f} MPa): the softer body "
             "yields under the surface, so the real pressure is lower and a dent stays")
+    # with no yield known: ISO 76 rates bearing steel at 4200 to 4600 MPa, where a dent begins to show;
+    # stiffer bodies are ceramic or carbide, up to 1.6 x the strongest there is
+    hardest = 4600.0 if min(e1, e2) <= 250000.0 else 1.6 * 7000.0
+    if not sy and p0 > hardest:
+        warnings.append(
+            f"peak pressure {p0:.0f} MPa is over the {hardest:.0f} MPa that the hardest material of this stiffness has the "
+            "strength for: it yields, so the real pressure is lower. Name material1 to check its yield")
 
     return {
         "e_star_mpa": round(e_star, 4),

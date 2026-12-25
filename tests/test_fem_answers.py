@@ -1,23 +1,29 @@
 """
 FEM answers an engineer would use, against hand calculations written here.
 
-Pure (always run): the deck edits and .dat reading of ankusdrive/ccx_deck.py.
+Pure (always run): the deck edits and .dat reading of ankusdrive/ccx_deck.py, and what
+ankusdrive.analysis.fem_trust makes of a result.
 Live (skip when freecadcmd or ccx is absent): each of these once returned a wrong number,
 or dropped an input, with status ok.
 
 Run:  python3 tests/test_fem_answers.py
 """
-import os
+import itertools
 import math
+import os
 import sys
+import tempfile
 import time
 import traceback
 from pathlib import Path
+
+import numpy as np
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
 from ankusdrive import Worker, ccx_deck, solvers  # noqa: E402
+from ankusdrive.analysis import buckling, fem_trust, laminate, materials, nonlinear, plates, vibration  # noqa: E402
 from ankusdrive.client import FREECADCMD  # noqa: E402
 
 E, NU = 210000.0, 0.3
@@ -151,6 +157,243 @@ def test_dat_tables_keep_sign_and_missing_modes():
            "      2   0.4E+00   0.5E+00   0.6E+00   0.0E+00   0.0E+00   0.0E+00\n")
     assert [(m["mode"], m["frequency_hz"], m["participation"]) for m in ccx_deck.modes(dat)] == [
         (1, 0.0, [0.1, 0.2, 0.3]), (2, 15.91549, [0.4, 0.5, 0.6])]
+
+
+# --- is it within linear theory? ankusdrive.analysis.fem_trust, on fields written down here ------------------
+
+STEEL_250 = {"limit_mpa": 250.0, "kind": "yield", "source": "S250"}
+
+
+def _block(size, cells, keep=lambda x, y, z: True):
+    """(nodes, tets) of a box, six tets to a cell."""
+    grid = [np.linspace(0, s, n + 1) for s, n in zip(size, cells)]
+    xyz = np.stack(np.meshgrid(*grid, indexing="ij"), -1).reshape(-1, 3)
+    n = [c + 1 for c in cells]
+    tets = []
+    for c in np.ndindex(*cells):
+        if keep(*((i + 0.5) * s / k for i, s, k in zip(c, size, cells))):
+            for order in itertools.permutations(range(3)):
+                at = [list(c)]
+                for axis in order:
+                    at.append([v + (i == axis) for i, v in enumerate(at[-1])])
+                tets.append([(i * n[1] + j) * n[2] + k for i, j, k in at])
+    return xyz, np.array(tets)
+
+
+def _stress(xyz, xx):
+    s = np.zeros((len(xyz), 6))
+    s[:, 0] = xx
+    return s
+
+
+def test_yield_is_held_against_the_section_and_not_the_peak():
+    xyz, tets = _block((100, 10, 10), (30, 6, 6))
+    bend = (1 - xyz[:, 0] / 100) * (xyz[:, 2] - 5) / 5
+    for root, past in ((0.9, False), (0.99, False), (1.06, True), (1.5, True), (4.6, True)):
+        why, local = fem_trust.past_strength(xyz, tets, _stress(xyz, 250 * root * bend), STEEL_250)
+        assert bool(why) == past and not local, (root, why, local)
+    assert "S250 yields at 250 MPa" in why and "fem_set_nonlinear_material" in why, why
+    # the fixed corner's singular peak on top: twice the yield at one line of nodes
+    s = _stress(xyz, 250 * 0.7 * bend)
+    s[(xyz[:, 0] == 0) & (xyz[:, 2] == 10)] *= 3
+    why, local = fem_trust.past_strength(xyz, tets, s, STEEL_250)
+    assert not why and "Local yielding" in local, (why, local)
+    # even tension and torsion are the section's own; no strength known asks only for what no solid takes
+    assert fem_trust.past_strength(xyz, tets, _stress(xyz, 251.0 + 0 * bend), STEEL_250)[0]
+    turn = np.zeros((len(xyz), 6))
+    turn[:, 3], turn[:, 4] = -160 * (xyz[:, 2] - 5) / 5, 160 * (xyz[:, 1] - 5) / 5
+    assert fem_trust.past_strength(xyz, tets, turn, STEEL_250)[0]
+    none = fem_trust.strength({"youngs_mpa": 210000.0}, "S")
+    assert none["kind"] == "strain" and none["limit_mpa"] == 4200
+    assert fem_trust.past_strength(xyz, tets, _stress(xyz, 3000 * bend), none) == (None, None)
+    assert "no solid of this stiffness" in fem_trust.past_strength(xyz, tets, _stress(xyz, 5000 * bend), none)[0]
+    # brittle: tension breaks it and the same compression does not
+    iron = fem_trust.strength({"youngs_mpa": 110000.0, "uts_mpa": 250.0}, "Grey iron")
+    assert "breaks" in fem_trust.past_strength(xyz, tets, _stress(xyz, 300.0 + 0 * bend), iron)[0]
+    assert fem_trust.past_strength(xyz, tets, _stress(xyz, -300.0 + 0 * bend), iron) == (None, None)
+
+
+def test_the_edge_of_a_hole_may_yield():
+    """Kirsch's plate: 3 x the pull at the hole."""
+    xyz, tets = _block((100, 100, 4), (50, 50, 2), lambda x, y, z: math.hypot(x - 50, y - 50) > 10)
+    x, y = xyz[:, 0] - 50, xyz[:, 1] - 50
+    r, t = np.maximum(np.hypot(x, y), 10.0), np.arctan2(y, x)
+    a, c, d = (10 / r) ** 2, np.cos(t), np.sin(t)
+    rr = 0.5 * (1 - a) + 0.5 * (1 + 3 * a * a - 4 * a) * np.cos(2 * t)
+    tt = 0.5 * (1 + a) - 0.5 * (1 + 3 * a * a) * np.cos(2 * t)
+    rt = -0.5 * (1 - 3 * a * a + 2 * a) * np.sin(2 * t)
+    unit = np.zeros((len(xyz), 6))
+    unit[:, 0], unit[:, 1] = rr * c * c + tt * d * d - 2 * rt * c * d, rr * d * d + tt * c * c + 2 * rt * c * d
+    unit[:, 3] = (rr - tt) * c * d + rt * (c * c - d * d)
+    for pull, past in ((70, False), (110, False), (190, True)):
+        why, local = fem_trust.past_strength(xyz, tets, pull * unit, STEEL_250)
+        assert bool(why) == past, (pull, why)
+        assert bool(local) == (pull == 110), (pull, local)
+
+
+def test_buckling_past_half_of_yield_is_johnsons():
+    assert fem_trust.inelastic_buckling(12.0, 10.0, STEEL_250) is None          # 120 of 250 MPa
+    assert "Johnson" in fem_trust.inelastic_buckling(13.0, 10.0, STEEL_250)
+    why = fem_trust.inelastic_buckling(100.0, 100.0, STEEL_250)
+    assert "yields at 2.5 x" in why and "about 2.484 x" in why, why
+    # as beam_buckling has it: a 20 mm rod of slenderness 80
+    r = buckling.beam_buckling(400, diameter_mm=20, youngs_gpa=210, yield_mpa=250)
+    euler = math.pi ** 2 * 210000 / 80 ** 2
+    assert f"about {r['sigma_cr_mpa'] / 10:.4g} x" in fem_trust.inelastic_buckling(euler / 10, 10.0, STEEL_250), r
+    none = fem_trust.strength({"youngs_mpa": 210000.0})
+    assert fem_trust.inelastic_buckling(4.0, 1000.0, none) is None and fem_trust.inelastic_buckling(5.0, 1000.0, none)
+
+
+def test_large_deflection_is_a_turn_or_a_stretch():
+    xyz, tets = _block((300, 10, 1), (60, 2, 1))
+    x = xyz[:, 0] / 300
+    root = [(np.flatnonzero(xyz[:, 0] == 0), [0, 1, 2])]
+    far = root + [(np.flatnonzero(xyz[:, 0] == 300), [0, 1, 2])]
+
+    def bent(w, slope):
+        return np.stack([-(xyz[:, 2] - 0.5) * slope, 0 * x, w], axis=1)
+    for tip, large in ((25, False), (29, False), (32, True), (50, True)):       # a tenth of the length is 30
+        why = fem_trust.large_deflection(xyz, tets, bent(tip * (3 * x ** 2 - x ** 3) / 2, tip * (6 * x - 3 * x ** 2) / 600), root)
+        assert bool(why) == large, (tip, why)
+    # clamped at both ends: half of the thickness
+    for mid, large in ((0.45, False), (0.55, True)):
+        move = bent(mid * 16 * (x * (1 - x)) ** 2, mid * 32 * x * (1 - x) * (1 - 2 * x) / 300)
+        assert bool(fem_trust.large_deflection(xyz, tets, move, far)) == large, mid
+    # free to draw in at the far end, it does not stretch
+    roller = root + [(far[1][0], [2])]
+    assert fem_trust.large_deflection(xyz, tets, move, roller) is None
+    # a part carried along by its supports has not deflected
+    assert fem_trust.large_deflection(xyz, tets, move * 0 + [0, 0, 50.0], far) is None
+
+    # a square plate on edges that only hold it up: once its thickness, since nothing holds it out
+    xyz, tets = _block((100, 100, 2), (16, 16, 1))
+    x, y = np.pi * xyz[:, 0] / 100, np.pi * xyz[:, 1] / 100
+    edge = [(np.flatnonzero((np.abs(xyz[:, :2] - 50) == 50).any(axis=1)), [2])]
+    for mid, large in ((1.8, False), (2.2, True)):
+        move = np.stack([0 * x, 0 * x, mid * np.sin(x) * np.sin(y)], axis=1)
+        assert bool(fem_trust.large_deflection(xyz, tets, move, edge)) == large, mid
+
+
+def test_linear_tets_lock_in_bending_only():
+    xyz, tets = _block((300, 10, 1), (60, 2, 1))
+    x, z = xyz[:, 0], xyz[:, 2] - 0.5
+    curl = np.stack([-1e-3 * x * z, 0 * x, 0.5e-3 * x ** 2], axis=1)
+    pull = np.stack([1e-3 * x, -3e-4 * xyz[:, 1], -3e-4 * z], axis=1)
+    assert "shear-lock" in fem_trust.locking_doubt(fem_trust.locking(xyz, tets, curl))
+    assert fem_trust.locking(xyz, tets, pull) < 1e-12
+    assert fem_trust.locking_doubt(fem_trust.locking(xyz, np.hstack([tets, tets[:, :1].repeat(6, 1)]), curl)) is None
+
+
+def test_a_card_has_to_be_of_a_material():
+    steel = {"youngs_mpa": 210000.0, "density_kg_m3": 7850.0, "poisson": 0.3, "yield_mpa": 250.0}
+    for bad in ({"youngs_mpa": 0.001}, {"youngs_mpa": 2.1e11}, {"poisson": 30.0}, {"poisson": 0.5}, {"yield_mpa": 2.5e8},
+                {"uts_mpa": 4e-4}):
+        try:
+            fem_trust.check_card({**steel, **bad})
+        except ValueError as e:
+            assert "not physical" in str(e), e
+        else:
+            raise AssertionError(bad)
+    for good in ({}, {"youngs_mpa": 0.05}, {"youngs_mpa": 1.2e6}, {"youngs_mpa": 2.1e8}, {"poisson": 0.499}, {"poisson": 0.0}):
+        fem_trust.check_card({**steel, **good})
+    doubts = fem_trust.card_doubts
+    assert not doubts(steel, "Steel") and not doubts(steel, "Generic")
+    for card, name, say in (({"youngs_mpa": 210.0}, "Steel", "for Steel-A36"), ({"youngs_mpa": 210.0}, "Tool steel X", "for steel"), ({"youngs_mpa": 210.0}, "Generic", "dense as a metal"),
+                            ({"youngs_mpa": 70000.0, "density_kg_m3": 2.7}, "Alu", "Density"),
+                            ({"youngs_mpa": 205.0}, "Steel-4140-QT", "for Steel-4140-QT"),
+                            ({"yield_mpa": 0.655}, "Steel-4140-QT", "yield strength"), ({"yield_mpa": 25000.0}, "X", "modulus"),
+                            ({"youngs_mpa": 2.1e8}, "Steel", "not physical"), ({"cte_per_k": 12.0}, "Steel", "Expansion")):
+        assert any(say in w for w in doubts({**steel, **card}, name)), (card, name, doubts({**steel, **card}, name))
+    # foam, rubber, filled rubber, and a thousand times stiffer stand-in beside a real part
+    for card, name in (({"youngs_mpa": 1000.0, "density_kg_m3": 300.0}, "Aluminium foam"),
+                       ({"youngs_mpa": 5.0, "density_kg_m3": 1100.0}, "NBR"), ({"youngs_mpa": 5.0, "density_kg_m3": 3000.0}, "Pad")):
+        assert not doubts({**card, "yield_mpa": None}, name), name
+    for name in ("Rigid", "Steel"):
+        assert not doubts({"youngs_mpa": 2.1e8, "density_kg_m3": 7850.0}, name, others=[210000.0]), name
+    # a density nothing uses is no reason to doubt a stress
+    assert not doubts({**steel, "density_kg_m3": 7.85}, "Generic", used=())
+    # every material of the library is one
+    for card in materials._load_corpus().values():
+        props = {k: materials.numeric(card, a) for k, a in (("youngs_mpa",) * 2, ("density_kg_m3",) * 2, ("yield_mpa",) * 2,
+                                                            ("uts_mpa",) * 2, ("poisson",) * 2, ("cte_per_k",) * 2)}
+        fem_trust.check_card(props)
+        assert not doubts(props, card["name"]), (card["name"], doubts(props, card["name"]))
+
+
+def test_strength_comes_from_the_card_then_from_its_name():
+    get = fem_trust.strength
+    assert get({"youngs_mpa": 205000.0}, "Steel-4140-QT")["limit_mpa"] == 655
+    assert get({"youngs_mpa": 205000.0, "yield_mpa": 900.0}, "Steel-4140-QT")["limit_mpa"] == 900
+    assert get({"youngs_mpa": 3000.0}, "Steel-4140-QT")["kind"] == "strain"      # that is not 4140
+    assert get({"youngs_mpa": 210000.0}, "My steel")["kind"] == "strain"
+    # a metal is no grade: bolts are steel too
+    for name, e in (("Steel", 210000.0), ("copper", 117000.0)):
+        assert get({"youngs_mpa": e}, name)["kind"] == "strain" and "would yield at" in get({"youngs_mpa": e}, name)["source"], name
+    assert get({"youngs_mpa": 200000.0}, "Mild-Steel")["limit_mpa"] == 250 and get({"youngs_mpa": 8000.0, "yield_mpa": 60.0})["limit_mpa"] == 60
+    assert get({"youngs_mpa": 5.0}, "NBR")["limit_mpa"] == 0.5
+
+
+def test_loads_no_part_carries():
+    assert fem_trust.pressure_doubt(100000.0, "pressure") and fem_trust.pressure_doubt(-8000.0, "pressure")
+    assert not fem_trust.pressure_doubt(1000.0, "pressure") and not fem_trust.pressure_doubt(-5.0, "pressure")
+    for g, slip in ((1, False), (9.81, True), (9.80665, True), (9810, True), (10, False), (50, False), (20000, False), (2e5, True)):
+        assert bool(fem_trust.gravity_doubt(g)) == slip, g
+
+
+def test_closed_forms_doubt_what_they_are_given():
+    given = fem_trust.given_doubts
+    assert not given(youngs_gpa=210, yield_mpa=250, density_kg_m3=7850) and not given("Steel-4140-QT", youngs_gpa=190)
+    assert "youngs_gpa" in given(youngs_gpa=210000)[0] and "Steel-4140-QT" in given("Steel-4140-QT", youngs_gpa=0.2)[0]
+    for call, say in (
+            (lambda: buckling.beam_buckling(1000, diameter_mm=20, youngs_gpa=2.1e-7, yield_mpa=250), "youngs_gpa"),
+            (lambda: nonlinear.plastic_collapse(100, 10, 10, yield_mpa=2.5e8), "yield_mpa"),
+            (lambda: nonlinear.elastica_deflection(200, 300, width_mm=10, height_mm=5, material="AL6061-T6"), "stays bent"),
+            (lambda: nonlinear.hertz_contact(2000, 5, youngs1_gpa=210, poisson1=0.3), "hardest material"),
+            (lambda: plates.plate_check("circular", 20, 10000, diameter_mm=400, support="clamped", material="AL6061-T6"), "past the 276"),
+            (lambda: vibration.beam_natural_frequencies(300, 20, 5, youngs_gpa=210, density_kg_m3=7.85), "density"),
+            (lambda: vibration.beam_natural_frequencies(30, 10, 10, youngs_gpa=210, density_kg_m3=7850), "stocky"),
+            (lambda: laminate.laminate_properties([{"E": 210e9, "nu": 0.3, "thickness": 1}]), "layer 0: E")):
+        r = call()
+        assert r["valid_range_ok"] is False and say in " ".join(r["warnings"]), (say, r["warnings"])
+    for r in (nonlinear.elastica_deflection(5, 300, width_mm=10, height_mm=2, material="AL6061-T6"),
+              nonlinear.hertz_contact(500, 5, youngs1_gpa=210, poisson1=0.3), nonlinear.hertz_contact(500, 5, youngs1_gpa=310, poisson1=0.27),
+              plates.plate_check("circular", 8, 50, diameter_mm=400, material="AL6061-T6"),
+              vibration.beam_natural_frequencies(100, 10, 10, youngs_gpa=210, density_kg_m3=7850)):
+        assert r["valid_range_ok"] and not r["warnings"], r
+    _raises("youngs_pa", vibration.check_harmonic_beam, 70)
+    vibration.check_harmonic_beam(70e9, 2700)
+
+
+def test_a_run_is_judged_from_its_own_files():
+    """Two parts in one deck, the .frd as ccx writes it: only the part whose own yield is passed is named."""
+    xyz, tets = _block((40, 10, 10), (8, 2, 2))
+    left = {i + 1 for i, t in enumerate(tets) if xyz[t, 0].mean() < 20}
+    deck = {"nodes": {i + 1: q for i, q in enumerate(xyz.tolist())}, "elems": {i + 1: [n + 1 for n in t] for i, t in enumerate(tets.tolist())},
+            "elsets": {"A": left, "B": set(range(1, len(tets) + 1)) - left}, "sections": {"A": "M1", "B": "M2"},
+            "nsets": {"FIXED": {i + 1 for i in np.flatnonzero(xyz[:, 0] == 0).tolist()}}, "solid": True}
+    cards = {"M1": {"props": {"youngs_mpa": 205000.0}, "name": "Steel-4140-QT", "plastic": False},
+             "M2": {"props": {"youngs_mpa": 68900.0}, "name": "AL6061-T6", "plastic": False}}
+
+    def frd(folder, stress):
+        rows = "".join(f" -1{i + 1:10d}" + "".join(f"{v:12.5E}" for v in (1e-3 * q[0], 0, 0)) + "\n" for i, q in enumerate(xyz))
+        pull = "".join(f" -1{i + 1:10d}" + "".join(f"{v:12.5E}" for v in (stress, 0, 0, 1, 2, 3)) + "\n" for i in range(len(xyz)))
+        with open(os.path.join(folder, "run.frd"), "w", encoding="utf-8") as f:
+            f.write(f"  100CL  101 1.0\n -4  DISP        4    1\n -5  D1\n{rows} -3\n -4  STRESS      6    1\n{pull} -3\n")
+        return ccx_deck.read_frd(os.path.join(folder, "run.inp"))
+    with tempfile.TemporaryDirectory() as d:
+        fields = frd(d, 400.0)
+        assert len(fields) == 1 and fields[0]["STRESS"][1][0].tolist() == [400, 0, 0, 1, 3, 2], fields    # ccx's zx, yz
+        trust, warned = fem_trust.judge("static", deck, fields, cards, {"Fixed": [0, 1, 2]})
+        assert not trust["trusted"] and len(trust["reasons"]) == 1 and "AL6061-T6 yields" in trust["reasons"][0], trust
+        cards["M2"]["plastic"] = True
+        assert fem_trust.judge("static", deck, fields, cards)[0] == {"trusted": True, "reasons": []}
+        cards["M2"] = {"props": {"youngs_mpa": 70000.0}, "name": "Mine", "plastic": False}
+        trust, _ = fem_trust.judge("static", deck, fields, cards)
+        assert trust["trusted"] and "Mine" in trust["not_checked"][0], trust
+        assert not fem_trust.judge("static", deck, fields, cards, doubts=["no"])[0]["trusted"]
+        assert "Johnson" in fem_trust.judge("buckling", deck, fields, cards, factors=[3.0])[0]["reasons"][0]
+    assert ccx_deck.static_twin("*NODE\n*STEP\n*BUCKLE\n1\n*CLOAD\n1,1,1\n*END STEP\n") == (
+        "*NODE\n*STEP\n*STATIC\n*CLOAD\n1,1,1\n*END STEP\n")
 
 
 # --- live ---------------------------------------------------------------------
@@ -466,6 +709,26 @@ def test_fem_solve_says_what_it_cannot_vouch_for():
         fine = w.call("fem_mesh_refinement", mesh=mesh["handle"], refs=[{"handle": bar, "face": 1}], char_length=1)
         again = w.call("fem_mesh", analysis=a, body=bar, char_length=6)
         assert again["refinements_kept"] == 1 and again["nodes"] > 0.8 * fine["nodes"] > mesh["nodes"], (fine, again)
+
+
+def test_every_reader_carries_the_verdict_of_the_run():
+    if not _live():
+        return
+    with Worker() as w:
+        p = Part(w, 100, 10, 10)
+        body = {"analysis": p.a, "body": p.body}
+        card = {"Name": "S250", "YoungsModulus": "210000 MPa", "PoissonRatio": "0.3", "Density": "7850 kg/m^3"}
+        assert "'250 MPa'" in w.call("fem_set_material", **body, material={**card, "yield_strength": "250 N"})["warnings"][0]
+        _raises("not a value in MPa", w.call, "fem_set_material", **body, material={**card, "YoungsModulus": "210000 N"})
+        assert "warnings" not in w.call("fem_set_material", **body, material={**card, "yield_strength": "36 ksi"})
+        p.on("fixed", "Face1")
+        p.on("force", "Face2", force=1500, direction=[0, 0, -1])      # 900 MPa at the root
+        p.mesh(6)
+        trust = p.do("fem_run")["trust"]
+        assert not trust["trusted"] and "S250 yields at 248.2 MPa" in trust["reasons"][0], trust
+        assert p.do("fem_results")["trust"] == p.do("fem_result_probe", point=[50, 5, 5])["trust"] == trust
+        p.do("fem_buckling")
+        assert p.do("fem_run")["trust"] == p.do("fem_buckling_results")["trust"]
 
 
 def test_two_materials_write_their_deck_quickly():

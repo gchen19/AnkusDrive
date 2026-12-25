@@ -436,7 +436,41 @@ def run_buckling(ccx, inp, omp_threads):
     return out
 
 
-# --- the .dat -----------------------------------------------------------------
+def static_twin(text):
+    """A buckling deck with its step solved as a static one: the stress under the loads as applied."""
+    head, mark, step = text.partition("*STEP")
+    step = re.sub(r"(?im)^\*BUCKLE.*\n(?:[^*\n].*\n)*", "*STATIC\n", step)
+    return head + mark + step
+
+
+# --- the .frd and the .dat ----------------------------------------------------
+
+def read_frd(inp):
+    """[{"DISP": (node ids, values), "STRESS": (ids, xx yy zz xy xz yz)}, ...] of the .frd beside a
+    deck, one entry per step or mode, in the order written."""
+    path = os.path.splitext(inp)[0] + ".frd"
+    out, name, at, ids, rows = [], None, None, [], []
+    if not os.path.isfile(path):
+        return out
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            key = line[:3]
+            if key == " -1" and name:
+                ids.append(int(line[3:13]))
+                rows.append([float(line[i:i + 12]) for i in range(13, 13 + 12 * (6 if name == "STRESS" else 3), 12)])
+            elif key == " -4":
+                name = line.split()[1] if line.split()[1] in ("DISP", "STRESS") else None
+                ids, rows = [], []
+            elif key == " -3" and name:
+                values = np.array(rows)
+                if name == "STRESS":                    # ccx writes xy yz zx
+                    values = values[:, [0, 1, 2, 3, 5, 4]]
+                if at is None or name in at:
+                    out.append(at := {})
+                at[name], name = (np.array(ids), values), None
+    return out
+
+
 
 def read_dat(inp):
     path = os.path.splitext(inp)[0] + ".dat"

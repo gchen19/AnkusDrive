@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import math
 
-from . import materials
+from . import fem_trust, materials
 
 # theoretical effective-length factors
 _K_FACTORS = {
@@ -115,7 +115,7 @@ def beam_buckling(
     lam = k * length_mm / r_gyr
     lam_t = math.sqrt(2.0 * math.pi ** 2 * e_mpa / sy)
 
-    warnings: list[str] = []
+    warnings: list[str] = fem_trust.given_doubts(material, youngs_gpa=youngs_gpa, yield_mpa=yield_mpa)
     if lam >= lam_t:
         governing = "euler"
         sigma_cr = math.pi ** 2 * e_mpa / lam ** 2
