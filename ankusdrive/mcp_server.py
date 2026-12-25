@@ -4705,7 +4705,9 @@ def em_cavity_modes_submit(
     TM010 from TE111), e_energy_in (share per body)}] lowest first, whole degenerate sets,
     gates, gated, meshes, warnings}. f_change_pct is the move between the last two meshes, taken as
     a third of the error; q_change_pct estimates the error of Q. `gated` true: frequency is good to
-    tolerance_pct and Q to 20 times that. Edges are taken as perfectly sharp. Seconds to minutes."""
+    tolerance_pct and Q to 20 times that. `ok` only means the job ran: read `gated`, not `ok`, to
+    know the result holds — a failed gate leaves `gated` false (with a warning) while `ok` stays
+    true. Edges are taken as perfectly sharp. Seconds to minutes."""
     params = {"wall": wall, "n_modes": n_modes, "tolerance_pct": tolerance_pct}
     for k, v in (("cavity", cavity), ("housing", housing), ("bodies", bodies), ("fill", fill),
                  ("walls", walls), ("mesh_mm", mesh_mm)):
@@ -4753,7 +4755,9 @@ def em_magnetostatic_submit(
     gated, warnings, meshes}. `gated` true: the B-H iteration converged, B, flux and energy are good
     to tolerance_pct and forces to twice that, force came out the same two ways, and all forces add
     to zero. What does not count in it (a torque or an unnamed force small beside the rest, a value
-    lost near zero) is in warnings. One to ten minutes; thin gaps and saturated iron are slowest."""
+    lost near zero) is in warnings. `ok` only means the job ran: read `gated`, not `ok`, to know the
+    result holds — a failed gate leaves `gated` false while `ok` stays true. One to ten minutes;
+    thin gaps and saturated iron are slowest."""
     params = {"tolerance_pct": tolerance_pct}
     for k, v in (("coils", coils), ("iron", iron), ("magnets", magnets), ("forces_on", forces_on),
                  ("probes_mm", probes_mm), ("flux_faces", flux_faces), ("applied_field_t", applied_field_t),
