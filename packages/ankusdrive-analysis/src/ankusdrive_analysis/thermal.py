@@ -350,6 +350,21 @@ def strip_exchange(t1_c: float, t2_c: float, emissivity_1: float, emissivity_2: 
             "flux_w_m2": f * j1 + (1.0 - f) * es - j2}
 
 
+def gap_doubts(t1_c: float, t2_c: float, t_surround_c: float, gap_m: float, flux_w_m2: float | None = None) -> list:
+    """Why the radiation solved across a gap is not what crosses it: a gap narrower than the waves, or a
+    flux past what black bodies at these temperatures exchange."""
+    hot, cold = (f(t1_c, t2_c, t_surround_c) + 273.15 for f in (max, min))
+    why, wave = [], 2.898e-3 / hot                   # Wien
+    if gap_m < wave:
+        why.append(f"gap_m = {gap_m:.3g} is narrower than the heat's own waves, {1e6 * wave:.2g} um at {hot - 273.15:.0f} C: heat then tunnels "
+                   "across, many times what view factors give. gap_m is in metres")
+    limit = _STEFAN_BOLTZMANN * (hot ** 4 - cold ** 4)
+    if flux_w_m2 is not None and abs(flux_w_m2) > 1.02 * limit:
+        why.append(f"flux_w_m2 = {flux_w_m2:.3g} is more than black bodies exchange between these temperatures, {limit:.3g}: the solve failed. "
+                   "Raise n_x or check the sizes, which are in metres")
+    return why
+
+
 def _thermal_property(explicit, card, *keys):
     """Resolve a thermal property (SI) from an explicit value/quantity-string, else
     the named Materials-DB card keys. Returns the number or None."""

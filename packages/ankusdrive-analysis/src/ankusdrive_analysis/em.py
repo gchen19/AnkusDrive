@@ -283,7 +283,7 @@ def heating_doubts(rise_k, mu_r: float, card: dict) -> list:
     from . import thermal as _thermal
     if rise_k is None:
         return []
-    why = _thermal.temperature_doubts({"t_surface_final_k (a rise)": rise_k}, [card])
+    why = _thermal.temperature_doubts({"20 C and t_surface_final_k together": 20.0 + rise_k}, [card])
     if not why and mu_r >= 2.0 and rise_k > 750.0:
         why.append(f"t_surface_final_k is a rise of {rise_k:.4g} K: iron stops being magnetic at 770 C, and mu_r was {mu_r:g} throughout. "
                    "Beyond it the skin is far deeper and the heating slower: solve that part with mu_r = 1")

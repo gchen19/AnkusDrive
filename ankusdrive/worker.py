@@ -20817,40 +20817,6 @@ def _h_topology_to_solid(p):
 
 # --- transient/radiation thermal (family 4 P2; Elmer-backed) ------------------
 
-def _deck_digest(case_dir, sif):
-    """What a case solves: its deck and its mesh nodes, by content."""
-    import glob
-    digest = hashlib.blake2b(digest_size=12)
-    for path in [os.path.join(case_dir, sif), *sorted(glob.glob(os.path.join(case_dir, "*", "mesh.nodes")))]:
-        with open(path, "rb") as f:
-            digest.update(f.read())
-    return digest.hexdigest()
-
-
-def _seal(case_dir, sif, out):
-    """Leave the verdict on a built case beside its deck, so the same deck run again as a prepared
-    case carries it; returns ``out``."""
-    if out.get("ok"):
-        with open(os.path.join(case_dir, "trust.json"), "w", encoding="utf-8") as f:
-            json.dump({"deck": _deck_digest(case_dir, sif), "valid_range_ok": out["valid_range_ok"], "warnings": out["warnings"]}, f)
-    return out
-
-
-def _prepared_trust(case_dir, sif, out):
-    """The trust fields of a prepared case: those of the build, while its deck is as built; else unsettled."""
-    from ankusdrive.analysis import plausibility as _pl
-    if not out["ok"]:
-        return out
-    try:
-        with open(os.path.join(case_dir, "trust.json"), encoding="utf-8") as f:
-            kept = json.load(f)
-        if kept["deck"] == _deck_digest(case_dir, sif):
-            return {**out, "valid_range_ok": kept["valid_range_ok"], "warnings": kept["warnings"]}
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    return _pl.undecided(_pl.disown(out, []), "a prepared case is run as it stands: nothing here checked its numbers, units or regime")
-
-
 def _parse_elmer_scalars(case_dir):
     """Best-effort parse of an Elmer SaveScalars .dat (whitespace columns; the last
     row is the final timestep). Returns that row as floats, or None when absent."""
@@ -21164,6 +21130,7 @@ def _body_field_submit(p, info, *, kind, physics, bodies, materials, conditions,
     """Solve heat, current or an electrostatic field on real CAD: Gmsh on the main thread, then
     ElmerGrid and ElmerSolver in the background (jobs.py: no FreeCAD off the main thread)."""
     from ankusdrive import jobs
+    from ankusdrive.analysis import elmer as _elmer
     from ankusdrive.analysis import meshbridge as _mb
     from ankusdrive.analysis import plausibility as _pl
 
@@ -21335,7 +21302,7 @@ def _body_field_submit(p, info, *, kind, physics, bodies, materials, conditions,
         if notes:
             out["warnings"] = notes
         if out["ok"]:
-            _seal(case_dir, "case.sif", _pl.disown(out, doubts + _mb.result_doubts(physics, out, built, names, polarisable)))
+            _elmer.seal(case_dir, "case.sif", _pl.disown(out, doubts + _mb.result_doubts(physics, out, built, names, polarisable)))
         out.update({"nodes": nodes, "tets": tets, "char_length_mm": round(char_length, 4),
                     "case_dir": case_dir, "stdout_tail": (proc.stdout or "")[-2000:]})
         if dt:
@@ -21988,6 +21955,7 @@ def _h_thermal_transient_submit(p):
     if p.get("body"):                                # --- geometry bridge (M4) ---
         return _thermal_body_submit(p, info)
     from ankusdrive import jobs
+    from ankusdrive.analysis import elmer as _elmer
     from ankusdrive.analysis import meshbridge as _mb
     from ankusdrive.analysis import plausibility as _pl
     elmer_bin = info["path"]
@@ -22003,7 +21971,7 @@ def _h_thermal_transient_submit(p):
         def _work():
             proc = _run_solver("elmer", [elmer_bin, sif], cwd=case_dir,
                                   capture_output=True, text=True)
-            return _prepared_trust(case_dir, sif, {
+            return _elmer.prepared_trust(case_dir, sif, {
                 "ok": proc.returncode == 0,
                 "returncode": proc.returncode,
                 "solver": "elmer",
@@ -22040,7 +22008,6 @@ def _h_thermal_transient_submit(p):
     key = _solve_key(p, "thermal_transient", {"slab": slab})
 
     def _work():
-        from ankusdrive.analysis import elmer as _elmer
         cdir = _cases.new("elmer_slab")
         built = _elmer.write_slab_transient_case(cdir, **slab)
         proc = _run_solver("elmer", [elmer_bin, built["sif"]], cwd=cdir,
@@ -22057,7 +22024,7 @@ def _h_thermal_transient_submit(p):
         parsed = _elmer.parse_slab_scalars(cdir, built["scalars"])
         if parsed:
             out.update(parsed)                       # t_center_c, t_surface_c, ...
-        return _seal(cdir, built["sif"], _pl.disown(out, doubts)) if out["ok"] else out
+        return _elmer.seal(cdir, built["sif"], _pl.disown(out, doubts)) if out["ok"] else out
 
     return jobs.submit("thermal_transient", _work, key=key,
                        meta={"mode": "slab", "duration_s": slab["duration_s"],
@@ -22092,6 +22059,7 @@ def _h_thermal_radiation_submit(p):
     if not info["ok"]:                               # graceful degradation (verified)
         return info
     from ankusdrive import jobs
+    from ankusdrive.analysis import elmer as _elmer
     from ankusdrive.analysis import plausibility as _pl
     elmer_bin = info["path"]
     vf_bin = _sibling_bin(elmer_bin, "ViewFactors", "elmer")
@@ -22110,7 +22078,7 @@ def _h_thermal_radiation_submit(p):
                 _run_solver("elmer", [vf_bin, sif], cwd=case_dir, capture_output=True, text=True)
             proc = _run_solver("elmer", [elmer_bin, sif], cwd=case_dir,
                                   capture_output=True, text=True)
-            return _prepared_trust(case_dir, sif, {
+            return _elmer.prepared_trust(case_dir, sif, {
                 "ok": proc.returncode == 0,
                 "returncode": proc.returncode,
                 "solver": "elmer",
@@ -22146,7 +22114,6 @@ def _h_thermal_radiation_submit(p):
     key = _solve_key(p, "thermal_radiation", {"plates": plates})
 
     def _work():
-        from ankusdrive.analysis import elmer as _elmer
         from ankusdrive.analysis import thermal as _thermal
         cdir = _cases.new("elmer_rad")
         built = _elmer.write_radiation_plates_case(cdir, **plates)
@@ -22180,7 +22147,15 @@ def _h_thermal_radiation_submit(p):
             out["flux_out_1_w_m2"] = round(parsed["flux_out_1_w_m2"], 6)
             if strips["flux_w_m2"] != 0:
                 out["oracle_ratio"] = round(parsed["flux_w_m2"] / strips["flux_w_m2"], 5)
-        return _seal(cdir, built["sif"], _pl.disown(out, doubts)) if out["ok"] else out
+            # each plate is held at its temperature on the far side
+            drop = abs(parsed["flux_out_1_w_m2"]) * plates["plate_thickness_m"] / plates["k_plate"]
+            if drop > 0.02 * abs(plates["t1_c"] - plates["t2_c"]):
+                out["warnings"] = [f"t1_c and t2_c hold on the plates' far sides: {drop:.3g} K falls across plate 1 itself, so the facing "
+                                   "surfaces are closer together than they are. A thinner plate or a higher k_plate leaves the gap alone"]
+        if not out["ok"]:
+            return out
+        return _elmer.seal(cdir, built["sif"], _pl.disown(out, doubts + _thermal.gap_doubts(
+            *(plates[k] for k in ("t1_c", "t2_c", "t_surround_c", "gap_m")), out.get("flux_w_m2"))))
 
     return jobs.submit("thermal_radiation", _work, key=key,
                        meta={"mode": "plates", "t1_c": plates["t1_c"],
@@ -22221,6 +22196,7 @@ def _h_cht_channel_submit(p):
         return info
 
     from ankusdrive import jobs
+    from ankusdrive.analysis import elmer as _elmer
     from ankusdrive.analysis import cht as _cht
     from ankusdrive.analysis import plausibility as _pl
     elmer_bin = info["path"]
@@ -22236,7 +22212,7 @@ def _h_cht_channel_submit(p):
         def _work_prepared():
             proc = _run_solver("elmer", [elmer_bin, sif], cwd=case_dir,
                                   capture_output=True, text=True)
-            return _prepared_trust(case_dir, sif, {
+            return _elmer.prepared_trust(case_dir, sif, {
                 "ok": proc.returncode == 0,
                 "returncode": proc.returncode,
                 "solver": "elmer",
@@ -22303,7 +22279,7 @@ def _h_cht_channel_submit(p):
         if not out["ok"]:
             return out
         doubts, unsettled = _cht.channel_doubts(params, p.get("mu_fluid"), out)
-        return _seal(cdir, built["sif"], _pl.undecided(_pl.disown(out, doubts), unsettled))
+        return _elmer.seal(cdir, built["sif"], _pl.undecided(_pl.disown(out, doubts), unsettled))
 
     return jobs.submit("cht_channel", _work, key=key,
                        meta={"mode": "channel",
@@ -22326,6 +22302,7 @@ def _h_cht_graetz_submit(p):
         return info
 
     from ankusdrive import jobs
+    from ankusdrive.analysis import elmer as _elmer
     from ankusdrive.analysis import cht as _cht
     from ankusdrive.analysis import plausibility as _pl
     elmer_bin = info["path"]
@@ -22341,7 +22318,7 @@ def _h_cht_graetz_submit(p):
         def _work_prepared():
             proc = _run_solver("elmer", [elmer_bin, sif], cwd=case_dir,
                                   capture_output=True, text=True)
-            return _prepared_trust(case_dir, sif, {
+            return _elmer.prepared_trust(case_dir, sif, {
                 "ok": proc.returncode == 0,
                 "returncode": proc.returncode,
                 "solver": "elmer",
@@ -22389,7 +22366,7 @@ def _h_cht_graetz_submit(p):
                 out["nu_ratio"] = round(parsed["nu_fit"] / built["nu_exact"], 4)
         if not out["ok"]:
             return out
-        return _seal(cdir, built["sif"], _pl.disown(out, [
+        return _elmer.seal(cdir, built["sif"], _pl.disown(out, [
             *_cht.fluid_property_doubts(*(built[k] for k in ("k_fluid", "rho_fluid", "cp_fluid", "mu_fluid"))),
             _pl.outside("temperature_c", built["t_in_c"], "t_in_c"), _pl.outside("temperature_c", built["t_wall_c"], "t_wall_c"),
             *(_pl.outside("size_mm", 1000.0 * built[k], f"{k} (here in mm)") for k in ("gap_m", "length_m"))]))
@@ -22781,6 +22758,7 @@ def _h_em_induction_heating_submit(p):
         return info
 
     from ankusdrive import jobs
+    from ankusdrive.analysis import elmer as _elmer
     from ankusdrive.analysis import em as _em
     from ankusdrive.analysis import plausibility as _pl
     elmer_bin = info["path"]
@@ -22796,7 +22774,7 @@ def _h_em_induction_heating_submit(p):
         def _work_prepared():
             proc = _run_solver("elmer", [elmer_bin, sif], cwd=case_dir,
                                   capture_output=True, text=True)
-            return _prepared_trust(case_dir, sif, {
+            return _elmer.prepared_trust(case_dir, sif, {
                 "ok": proc.returncode == 0,
                 "returncode": proc.returncode,
                 "solver": "elmer",
@@ -22851,7 +22829,7 @@ def _h_em_induction_heating_submit(p):
                     parsed["t_mean_final_k"] / built["dt_mean_exact_k"], 5)
         if not out["ok"]:
             return out
-        return _seal(cdir, built["sif"], _pl.disown(out, built["doubts"] + _em.heating_doubts(
+        return _elmer.seal(cdir, built["sif"], _pl.disown(out, built["doubts"] + _em.heating_doubts(
             out.get("t_surface_final_k"), built["oracle"]["mu_r"], built["card"])))
 
     return jobs.submit("em_induction_heating", _work, key=key,

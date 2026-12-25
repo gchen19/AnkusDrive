@@ -121,7 +121,8 @@ def _wall_doubt(fluid: str, state: dict, t_wall_c: float) -> str | None:
     """Why the fluid at the wall is not the one whose properties were used: it has boiled, condensed or frozen there."""
     from . import fluids
     try:
-        wall = fluids.fluid_props(fluid, t_wall_c + 273.15, state["P_Pa"])
+        # bubbles need a wall some 5 K above the boiling point
+        wall = fluids.fluid_props(fluid, t_wall_c + 273.15 - (5.0 if t_wall_c + 273.15 > state["T_K"] else 0.0), state["P_Pa"])
     except ValueError:
         return None
     # past its critical point a fluid at 1 atm is a gas under another name

@@ -171,7 +171,7 @@ def test_the_wall_has_its_own_phase():
         print("    SKIP: no CoolProp")
         return
     duct = dict(geometry="duct", characteristic_mm=10, length_mm=500, t_ambient_c=20, velocity_m_s=1, fluid="water")
-    assert cv.h_estimate(t_surface_c=80, **duct)["valid_range_ok"] is True
+    assert all(cv.h_estimate(t_surface_c=t, **duct)["valid_range_ok"] is True for t in (80, 103))
     for t, words in ((170, "boils"), (-15, "solid")):
         r = cv.h_estimate(t_surface_c=t, **duct)
         assert r["valid_range_ok"] is False and any(words in w for w in r["warnings"]), (t, r["warnings"])

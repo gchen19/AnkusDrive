@@ -452,18 +452,25 @@ def quenched_cube(m, **props):
                  duration_s=60, t_initial_c=200, t_ambient_c=25, char_length_mm=8, n_steps=20, **props)
 
 
-def hot_block_fem(m):
-    """10 W on 25 cm2 is 4000 W/m2; typed as 4 W per mm2."""
-    b, hot, wet = block(m)
-    an = ask(m, "fem_new_analysis")["handle"]
-    ask(m, "fem_set_solver", analysis=an, tunables={"AnalysisType": "thermomech", "ThermoMechType": "pure heat transfer"})
-    ask(m, "fem_set_material", analysis=an, body=b, material=AL)
-    for tags, c in ((hot, {"flux_type": "DFlux", "flux": 4e6}), (wet, {"flux_type": "Convection", "ambient_temp": 25, "film_coef": 25})):
-        ask(m, "fem_add_constraint", analysis=an, kind="heatflux", refs=[{"handle": b, "tag": t} for t in tags], **c)
-    ask(m, "fem_add_constraint", analysis=an, kind="initial_temperature", refs=[], temperature=25)
-    ask(m, "fem_mesh", analysis=an, body=b, char_length=10, element_order="2nd")
-    ask(m, "fem_run", analysis=an)
-    return m.call("fem_thermal_results", analysis=an)
+def block_fem(flux, film):
+    """The block, 25 cm2 of it heated, as fem_thermal_results reports it."""
+    def run(m):
+        b, hot, wet = block(m)
+        an = ask(m, "fem_new_analysis")["handle"]
+        ask(m, "fem_set_solver", analysis=an, tunables={"AnalysisType": "thermomech", "ThermoMechType": "pure heat transfer"})
+        ask(m, "fem_set_material", analysis=an, body=b, material=AL)
+        for tags, c in ((hot, {"flux_type": "DFlux", "flux": flux}), (wet, {"flux_type": "Convection", "ambient_temp": 25, "film_coef": film})):
+            ask(m, "fem_add_constraint", analysis=an, kind="heatflux", refs=[{"handle": b, "tag": t} for t in tags], **c)
+        ask(m, "fem_add_constraint", analysis=an, kind="initial_temperature", refs=[], temperature=25)
+        ask(m, "fem_mesh", analysis=an, body=b, char_length=10, element_order="2nd")
+        ask(m, "fem_run", analysis=an)
+        return m.call("fem_thermal_results", analysis=an)
+    return run
+
+
+def block_fem_stands(m):
+    r = block_fem(4e3, 25)(m)
+    return {"trusted": trusted(r), "max_c": r["temperatures_c"]["max"]}
 
 
 def one_magnet(br_t=1.2, keys=(), **a):
@@ -505,13 +512,6 @@ def slab_again(keys=(), **a):
     def run(m):
         first = solve(m, "thermal_transient_submit", half_thickness_mm=10, h_conv=500, duration_s=60, k=16, cp=500, **a)
         return (stands if keys else said)("thermal_transient_submit", *keys, case_dir=first["case_dir"])(m)
-    return run
-
-
-def cooled_block_fem(film):
-    def run(m):
-        b, hot, wet = block(m)
-        return fem_heat(m, b, [(hot, {"flux_type": "DFlux", "flux": 4e3}), (wet, {"flux_type": "Convection", "ambient_temp": 25, "film_coef": film})], 10)
     return run
 
 
@@ -676,7 +676,7 @@ CASES += [
     bad("conduction-below-absolute-zero", REGIME, "A bar cooled by drawing 200 W out of one end", bar_field(
         "thermal", "AL6061-T6", {"flux_w": -200}, {"h": 500, "t_ambient_c": 25}), r"absolute zero",
         "at h = 500 over 1 cm2 the film would need 4000 K; from 25 C there are 298", ELMER),
-    bad("fem-heat-flux-per-mm2", UNIT, "10 W into the aluminium block with the flux typed per mm2 (CalculiX)", hot_block_fem,
+    bad("fem-heat-flux-per-mm2", UNIT, "10 W into the aluminium block with the flux typed per mm2 (CalculiX)", block_fem(4e6, 25),
         r"max = .*not physical", "4e6 W/m2 for 4e3: a rise of 60 000 K", ["warpage"]),
     bad("conduction-density-g-cm3", UNIT, "Warm-up of a copper bar with rho = 8.96", cooled_bar(
         {"k": 398, "rho": 8.96, "cp": 385}, duration_s=20), r"rho.*kg/m3", "copper is 8960 kg/m3: it warms 1000 times too fast", ELMER),
@@ -811,13 +811,18 @@ CASES += [
         r"rho.*kg/m3", "the deck is the same, so is what is wrong with it", ELMER),
     bad("cht-water-boils", REGIME, "A water cold plate at 20 W/cm2 and 5 mm/s: how hot is the wall?", said(
         "cht_channel_submit", velocity_m_s=0.005, flux_w_m2=2e5, nx=40), r"water at .* C is steam", "the outlet alone would be 210 C", ELMER),
-    bad("induction-past-curie", REGIME, "Mild steel of mu_r 16 heated for 3 s at 1e5 A/m", said(
-        "em_induction_heating_submit", conductor="steel-mild", mu_r=16, h_surface_a_m=1e5, heat_duration_s=1.5), r"770 C|melted",
+    bad("cht-k-in-mw", UNIT, "The water cold plate with k = 600 (mW/m/K)", said(
+        "cht_channel_submit", velocity_m_s=0.05, flux_w_m2=5e3, k_fluid=600, nx=40), r"k_fluid = 600 W/m/K", "water is 0.6", ELMER),
+    bad("radiation-near-field", REGIME, "Radiation from 400 C across a gap of 1 um", said(
+        "thermal_radiation_submit", t1_c=400, t2_c=25, width_m=1e-5, gap_m=1e-6, plate_thickness_m=1e-6, n_x=40), r"gap_m.*waves",
+        "the heat's waves are 4.3 um long there; near fields carry many times the black-body flux", ELMER),
+    bad("induction-past-curie", REGIME, "Mild steel of mu_r 16 heated for 5 s at 1e5 A/m", said(
+        "em_induction_heating_submit", conductor="steel-mild", mu_r=16, h_surface_a_m=1e5, heat_duration_s=5), r"stops being magnetic at 770 C",
         "iron is not magnetic above 770 C, so the skin deepens fourfold there", ELMER),
     bad("induction-melts-copper", UNIT, "Copper at 1e4 A/m peak for 1 s, the field typed as 1e6", said(
         "em_induction_heating_submit", conductor="copper", h_surface_a_m=1e6, heat_duration_s=1), r"t_surface_final_k.*(melted|not physical)",
         "10 000 times the power: a rise far past copper's 1085 C", ELMER),
-    bad("fem-film-off-scale", UNIT, "The aluminium block cooled by h = 25 W/m2K typed per mm2 (CalculiX)", cooled_block_fem(25e6),
+    bad("fem-film-off-scale", UNIT, "The aluminium block cooled by h = 25 W/m2K typed per mm2 (CalculiX)", block_fem(4e3, 25e6),
         r"film_coef = .*W/m2K", "steam condensing in drops gives 3e5", ["warpage"]),
     bad("magnet-of-soft-iron", SIZE, "A magnet of Br 0.2 T whose mu_r is given as 1000", iron_beside_magnet(1000, 1000), r"mu_r = 1000 is iron's",
         "recoil permeability is 1.05 for NdFeB and at most about 5 for AlNiCo", NGS),
@@ -882,6 +887,8 @@ CASES += [
     good("ok-linear-iron", "The ring core of mu_r 1000 at 120 ampere-turns", linear_core(120, 1000, keep=True),
          {"b_t": [0.96, "1%"]}, "mu0 mu_r NI / (2 pi r) at 25 mm", NGS),
     good("ok-strongest-magnet", "A 10 mm cube of N55, Br 1.5 T", one_magnet(1.5, keys=("energy_j",)), {}, "N55 is 1.47 to 1.52 T", NGS),
+    good("ok-fem-block", "The aluminium block, 10 W in and h = 25 W/m2K (CalculiX)", block_fem_stands, {"max_c": [87.1, "3%"]},
+         "10 W / (25 x 65 cm2) = 61.5 K above 25 C, and 0.5 K through the block", ["warpage"]),
     good("ok-prepared-case-again", "The slab of rho 7900 again, by its case_dir", slab_again(rho=7900, keys=("scalars_final",)), {},
          "the deck is as it was built", ELMER),
     good("ok-charged-plastic", "A 40 mm bar of plastic at 10 kV", bar_field(

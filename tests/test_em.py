@@ -156,8 +156,8 @@ def test_what_no_conductor_or_coil_is():
 def test_heating_doubts():
     steel, copper = (materials.get(n) for n in ("steel-mild", "copper"))
     doubts = em.heating_doubts
-    assert doubts(None, 16, steel) == [] == doubts(700, 16, steel) == doubts(1000, 1, steel) == doubts(900, 1, copper)
-    assert "770 C" in doubts(800, 16, steel)[0] and "melted" in doubts(1200, 1, copper)[0]
+    assert doubts(None, 16, steel) == [] == doubts(700, 16, steel) == doubts(1000, 1, steel) == doubts(1050, 1, copper)
+    assert "770 C" in doubts(800, 16, steel)[0] and "melted" in doubts(1070, 1, copper)[0]
 
 
 def test_steel_saturates():

@@ -285,6 +285,13 @@ def test_strip_exchange_limits():
 _SIGMA = 5.670374419e-8
 
 
+def test_gap_doubts():
+    # black bodies at 400 and 25 C exchange 11196 W/m2; at 400 C the waves are 4.3 um long
+    assert th.gap_doubts(400, 25, 25, 1e-5, 11100.0) == [] == th.gap_doubts(20, -196, 20, 2e-5)
+    assert "tunnels" in th.gap_doubts(400, 25, 25, 1e-6, 100.0)[0] and "tunnels" in th.gap_doubts(-100, -196, -196, 1e-5)[0]
+    assert "black bodies" in th.gap_doubts(400, 25, 25, 0.01, -2.8e6)[0]
+
+
 def test_radiation_two_plate_closed_form():
     # §M2 anchor: T1=500C, T2=100C, eps1=eps2=0.8 -> q = sigma*dT4/(1/e1+1/e2-1).
     r = th.radiation_exchange(500, 100, 0.8, 0.8)
