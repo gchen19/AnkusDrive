@@ -4316,8 +4316,9 @@ def solve_deck_submit(
     case_dir holds just one. `read` names text outputs to return, e.g. ['x.dat'], 20 kB each. For
     a deck with a part's mesh in it, run fem_mesh and fem_run and edit the .inp in their workdir.
 
-    Only the solver's own programs run, and a deck that holds code (Lua, #calc, coded, its own
-    libraries) is refused unless the install allows run_script. Nothing checks the physics:
+    Only the solver's own programs run, and a deck that would run code of its own (Lua, #calc,
+    coded, a library it names) or read or write a file outside case_dir is refused — checked as
+    the case stands when submitted — unless the install allows run_script. Nothing checks the physics:
     compare with a hand estimate and refine the mesh. Returns {job_id,
     status, cache_hit}; job_result gives {ok, returncode, errors, wall_s, written: {file: bytes},
     text: {file: content}, stdout_tail}."""

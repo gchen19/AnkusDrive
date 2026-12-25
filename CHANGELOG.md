@@ -45,10 +45,10 @@ refusals changed; read the "Changed" list before upgrading.
   time step.
 - `impact_dynamics_submit` solves an elastic drop itself, in seconds rather than
   minutes, and follows the part until it leaves the floor.
-- `solve_deck_submit` runs a CalculiX, Elmer or OpenFOAM deck the caller wrote. It starts
+- `solve_deck_submit` runs a CalculiX, Elmer, OpenFOAM or SU2 deck the caller wrote. It starts
   only the solver's own programs, refuses code inside an OpenFOAM or Elmer deck, and holds a
-  CalculiX `*INCLUDE` to the case (CalculiX loads no deck-supplied code of its own), unless
-  `ANKUSDRIVE_ALLOW_RUN_SCRIPT` is on.
+  CalculiX `*INCLUDE` or an SU2 config's file names to the case (neither loads deck-supplied code
+  of its own), unless `ANKUSDRIVE_ALLOW_RUN_SCRIPT` is on.
 - `body_conduction_submit`: heat, DC current and electrostatics on one or more CAD
   solids, each with its own material, steady or transient.
 - `acoustic_fem_submit kind='body'`: eigenfrequencies of a CAD air volume.
