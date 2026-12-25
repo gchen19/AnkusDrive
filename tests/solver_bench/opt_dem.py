@@ -199,10 +199,10 @@ def pipe_study(m):
 
 
 def misspelled_condition(m):
-    return _res(m.job("study_submit", variables=[{"name": "vf", "values": [0.3, 0.5, 0.7]}],
-                      responses=[{"name": "c", "tool": "topology_optimize_submit", "metric": "compliance",
-                                  "conditions": {"nelx": 20, "nely": 8, "max_iter": 5,
-                                                 "keep_fracton": "$vf"}}]))
+    r = _res(m.job("study_submit", variables=[{"name": "vf", "values": [0.3, 0.5, 0.7]}],
+                   responses=[{"name": "c", "tool": "topology_optimize_submit", "metric": "compliance",
+                               "conditions": {"nelx": 20, "nely": 8, "max_iter": 5, "keep_fracton": "$vf"}}]))
+    return {"named": int("topology_optimize_submit has no argument 'keep_fracton'" in str(r.get("__error__")))}
 
 
 # --- mesh convergence ----------------------------------------------------------------
@@ -441,7 +441,7 @@ CASES = [
     _case("study_pipe", "Laminar pressure drop of a 0.5 m pipe over four diameters.", pipe_study,
           {f"dp_{d}mm": [v, "0.1%"] for d, v in _HP.items()}, "Hagen-Poiseuille"),
     _case("study_misspelled_condition", "Sweep the kept fraction with its name misspelled.",
-          misspelled_condition, "refuse", "the sweep would not vary anything"),
+          misspelled_condition, {"named": [1, 0]}, "the sweep would not vary anything"),
     _case("gci_roache", "Mesh convergence of Roache's published three-grid example.", roache,
           {"stands_behind_it": [1, 0], "order": [1.78617, 1e-4], "gci_pct": [0.103083, 1e-4], "limit": [0.9713, 1e-4]},
           "Roache's worked example, as on the NASA grid-convergence page"),
