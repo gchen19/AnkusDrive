@@ -330,15 +330,29 @@ def coolest_sink(**solid):
     return run
 
 
+def _specified_sink(m, solid):
+    m.call("new_document", name="spec")
+    h = m.call("add_primitive", kind="box", w=100, d=80, h=10)["handle"]
+    spec = _sink(solid)
+    m.call("declare_performance", handle=h, requirements=[
+        {"name": "t", "limit": {"max": 60}, **spec, "conditions": {**spec["conditions"], "area_mm2": 20000}}])
+    return h
+
+
 def spec_on_a_sink(**solid):
     def run(m):
-        m.call("new_document", name="spec")
-        h = m.call("add_primitive", kind="box", w=100, d=80, h=10)["handle"]
-        spec = _sink(solid)
-        m.call("declare_performance", handle=h, requirements=[
-            {"name": "t", "limit": {"max": 60}, **spec, "conditions": {**spec["conditions"], "area_mm2": 20000}}])
-        r = m.call("verify_performance", handle=h)
+        r = m.call("verify_performance", handle=_specified_sink(m, solid))
         return r if "__error__" in r else {"t_c": r["results"][0]["measured"], "claims_the_spec_is_met": int(r["ok"])}
+    return run
+
+
+def study_of_a_spec(**solid):
+    """What verify_performance measured, taken as the response of a study."""
+    def run(m):
+        r = _res(m.job("study_submit", variables=[{"name": "tier", "values": ["auto", "solver"]}], responses=[
+            {"name": "t", "tool": "verify_performance", "metric": "results.0.measured",
+             "conditions": {"handle": _specified_sink(m, solid), "tier": "$tier"}}]))
+        return r if "__error__" in r else {"t_c": r["responses"]["t"]["max"], "stands_behind_it": _stands(r)}
     return run
 
 
@@ -548,6 +562,10 @@ CASES = [
           {"t_c": [50, 0.01], "claims_the_spec_is_met": [0, 0]}, "25 + P/(h A) by hand"),
     _case("spec_on_a_sink_of_aluminium", "The same, in aluminium.", spec_on_a_sink(k_w_mk=200, density_kg_m3=2700),
           {"t_c": [50, 0.01], "claims_the_spec_is_met": [1, 0]}, "25 + P/(h A) by hand"),
+    _case("study_of_a_spec_on_unknown_metal", "A study of what verify_performance measures on the sink of no material.", study_of_a_spec(),
+          {"t_c": [50, 0.01], "stands_behind_it": [0, 0]}, "the verdict's row holds the number and the doubt"),
+    _case("study_of_a_spec_on_aluminium", "The same, in aluminium.", study_of_a_spec(k_w_mk=200, density_kg_m3=2700),
+          {"t_c": [50, 0.01], "stands_behind_it": [1, 0]}, "25 + P/(h A) by hand"),
     _invalid("dem_pack_friction_80deg", REGIME, "Packing of beads with a contact friction angle of 80 degrees.",
              dem("dem_pack_submit", n_spheres=150, radius_m=0.004, box_m=[0.05, 0.05], friction_deg=80,
                  young_pa=1e6, steps=8000), "friction", "tan 80 = 5.7; rubber on rubber, the grippiest pair, is about 1.2",

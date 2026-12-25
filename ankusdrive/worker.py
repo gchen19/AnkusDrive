@@ -6259,7 +6259,7 @@ def _evaluate_measurement(req, payload, tier, metric=None, band=None):
                     "detail": f"the tool produced no {metric!r} to measure"})
         return row
     reasons = _pf.check_trust(payload if isinstance(payload, dict) else {},
-                              req.get("trust"))
+                              req.get("trust"), metric)
     try:
         verdict = _pf.evaluate_limit(value, req["limit"],
                                      _band_of(payload, band))
@@ -6267,10 +6267,12 @@ def _evaluate_measurement(req, payload, tier, metric=None, band=None):
         row.update({"state": "indeterminate", "measured": value, "detail": str(e)})
         return row
     row.update(verdict)
-    if verdict["state"] != "fail":               # an open doubt takes a pass away, not a fail
-        reasons += _pf.unsettled(payload)
-    if reasons:                                  # trust failure can only remove a pass
+    open_ = _pf.unsettled(payload, metric)
+    if open_ or _pf.disowned(payload, metric):
+        row["valid_range_ok"] = None if open_ else False
+    if reasons or open_ and verdict["state"] != "fail":   # an open doubt takes a pass away, not a fail
         row["state"] = "indeterminate"
+    if reasons := reasons + open_:
         row["trust_reasons"] = reasons
         row["detail"] = row["detail"] + " — but " + "; ".join(reasons)
     return row
@@ -6390,7 +6392,8 @@ def _h_verify_performance(p):
 
     Returns {handle, tier, ok, n_requirements, passed, failed, indeterminate, escalate,
     results: [{name, tier, metric, state, measured, limit, band_pct, worst_case,
-    best_case, margin, margin_pct, detail, trust_reasons?, screen?}]}."""
+    best_case, margin, margin_pct, detail, trust_reasons?, valid_range_ok? (false or null, as
+    the measuring tool said), screen?}]}."""
     import time as _time
 
     from ankusdrive import jobs
@@ -6574,9 +6577,9 @@ def _study_cell(resp, payload):
                 cell[key] = payload[key]
         if isinstance(payload.get("trust"), dict):
             cell["converged"] = payload["trust"].get("converged", cell.get("converged"))
-    if why := _pf.disowned(payload):
+    if why := _pf.disowned(payload, metric):
         cell.update(valid_range_ok=False, warnings=why)
-    elif why := _pf.unsettled(payload):
+    elif why := _pf.unsettled(payload, metric):
         cell.update(valid_range_ok=None, warnings=why)
     return cell
 
@@ -6973,7 +6976,7 @@ def _h_optimize_submit(p):
 
     def _measure_block(block, params, use_screen, handle):
         """One measurement of one block at one tier: run the tool, wait out an async
-        solve, and return (value, band_pct, payload, no_band); no_band marks a mesh-based
+        solve, and return (value, band_pct, payload, metric, no_band); no_band marks a mesh-based
         number that came without an error band."""
         src = block.get("screen") if (use_screen and block.get("screen")) else block
         conds = _subst_params(dict(src.get("conditions") or src.get("args") or {}),
@@ -7023,7 +7026,7 @@ def _h_optimize_submit(p):
         band = _band_of(payload if isinstance(payload, dict) else {},
                         src.get("band_pct", block.get("band_pct")))
         numeric = numeric and payload.get("fidelity") != "exact"
-        return value, band, payload, numeric and band is None
+        return value, band, payload, metric, numeric and band is None
 
     def _unmeasured(params, detail, key):
         """A point that could not be built or measured: scored out, with the cause kept."""
@@ -7052,22 +7055,23 @@ def _h_optimize_submit(p):
         except Exception as e:                       # noqa: BLE001 - a point, not a raise
             return _unmeasured(params, "the recipe did not build at these parameters: "
                                        f"{type(e).__name__}: {e}", key)
-        cons_rows, violations = [], []
+        cons_rows, violations, doubts, open_ = [], [], [], []
         try:
             what = "the objective"
-            obj_value, obj_band, payload, _ = _measure_block(objective, params, use_screen, handle)
-            doubts, open_ = [(what, w) for w in _pf.disowned(payload)], [(what, w) for w in _pf.unsettled(payload)]
+            obj_value, obj_band, payload, metric, _ = _measure_block(objective, params, use_screen, handle)
+            doubts += [(what, w) for w in _pf.disowned(payload, metric)]
+            open_ += [(what, w) for w in _pf.unsettled(payload, metric)]
             for con in norm_cons:
                 what = f"constraint {con['name']!r}"
-                value, band, payload, no_band = _measure_block(con, params, use_screen, handle)
+                value, band, payload, metric, no_band = _measure_block(con, params, use_screen, handle)
                 verdict = _pf.evaluate_limit(value, con["limit"], band)
                 verdict["name"] = con["name"]
                 if no_band:
                     verdict["unverified"] = True
                 reasons = _pf.check_trust(payload if isinstance(payload, dict) else {},
-                                          con.get("trust")) + _pf.unsettled(payload)
-                doubts += [(what, w) for w in _pf.disowned(payload)]
-                open_ += [(what, w) for w in _pf.unsettled(payload)]
+                                          con.get("trust"), metric) + _pf.unsettled(payload, metric)
+                doubts += [(what, w) for w in _pf.disowned(payload, metric)]
+                open_ += [(what, w) for w in _pf.unsettled(payload, metric)]
                 if reasons and verdict["state"] == "pass":
                     verdict["state"] = "indeterminate"
                     verdict["trust_reasons"] = reasons
@@ -18438,7 +18442,9 @@ def _h_slice_gcode_submit(p):
                     out["deposited_ratio"] = round(
                         stats["filament_cm3"] * 1000.0
                         / analytic["deposited_volume_mm3"], 4)
-        elif not out["ok"]:
+        elif out["ok"]:
+            _no_results(out, "PrusaSlicer")
+        else:
             said = [ln.strip() for ln in out["stdout_tail"].splitlines()
                     if ln.strip() and " => " not in ln]
             out["reason"] = "the slicer refused the part: " + " ".join(said[-3:])
@@ -19801,9 +19807,7 @@ def _h_em_fullwave_submit(p):
     def _work():
         out = _run_em_fullwave_gpl(problem, python_exe, timeout=timeout)
         out["backend"] = "openEMS (subprocess-isolated, GPL-3.0)"
-        if not out.get("ok"):
-            return out
-        return _pl.disown(out, doubts)
+        return _solve_disown(out, doubts)
 
     return jobs.submit("em_fullwave", _work, key=key,
                        meta={"problem": kind})
@@ -19882,6 +19886,8 @@ def _h_fsi_pressure_plate_submit(p):
         out["backend"] = ("preCICE OpenFOAM↔CalculiX "
                           "(subprocess-isolated, LGPL coupling)")
         out["reynolds"] = limits["reynolds"]
+        if out.get("tip_peak_m") is None:
+            _no_results(out, "the coupled solve")
         return _solve_disown(out, [*limits["why"], fsi.flap_bent_too_far(out.get("tip_peak_m"), params["youngs_pa"])])
 
     return jobs.submit("fsi_pressure_plate", _work, key=key,
@@ -25451,6 +25457,8 @@ def _molding_openinjmoldsim_submit(p, of_bin):
             out["gate"] = _mf.fill_gate(
                 parsed, fill_fraction_pass=full,
                 machine_max_pressure_pa=float(p.get("machine_max_pressure_pa", 1.8e8)))
+        else:
+            _no_results(out, "openInjMoldSim")
         return _elmer.prepared_trust(case_dir, "", out) if out["ok"] else _solve_disown(out, [])
 
     return jobs.submit("molding_fill", _work, key=key,

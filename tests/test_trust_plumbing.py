@@ -7,6 +7,7 @@ Run:  python3 tests/test_trust_plumbing.py
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -141,6 +142,31 @@ def test_a_packing_run_that_fails_is_not_lost_behind_the_fill():
     assert len(calls) == 2 and r["ok"] is False and "packing" in r["reason"] and r["gate"]["pass"] is None, r
 
 
+def test_a_prepared_fill_that_writes_nothing_is_no_answer():
+    with tempfile.TemporaryDirectory() as d, patched((solvers, "openinjmoldsim_bin", lambda: "/bin/openInjMoldSim"),
+                                                     (solvers, "openinjmoldsim_bashrc", lambda: "/bashrc")):
+        r = reply("molding_fill_submit", case_dir=d)
+        assert r["ok"] is False and "wrote no results" in r["reason"] and r["valid_range_ok"] is False, r
+        with patched((molding_fill, "parse_fill", lambda *a, **k: dict(FULL)), (molding_fill, "solved_fill_time", lambda *a, **k: 0.2)):
+            r = reply("molding_fill_submit", case_dir=d, fill_end=0.99)
+        assert r["ok"] and r["fill"]["filled_fraction"] == 0.98 and r["valid_range_ok"] is None, r
+
+
+def test_a_slicer_that_writes_nothing_is_no_answer():
+    done = SimpleNamespace(returncode=0, stdout="", stderr="")
+    with tempfile.TemporaryDirectory() as d, patched((subprocess, "run", lambda *a, **k: done)):
+        Path(d, "part.stl").write_text("solid part\nendsolid part\n", encoding="utf-8")
+        r = reply("slice_gcode_submit", stl_path=os.path.join(d, "part.stl"))
+    assert r["ok"] is False and "wrote no results" in r["reason"], r
+
+
+def test_a_field_solve_that_fails_keeps_what_was_wrong_with_the_question():
+    fails = {"ok": False, "error": "the solved field disagrees with the exact guide", "alpha_fdtd": 130}
+    with patched((W, "_em_fullwave_gpl_python", lambda: "python3"), (W, "_run_em_fullwave_gpl", lambda *a, **k: dict(fails))):
+        r = reply("em_fullwave_submit", problem="dipole_s11", length_mm=150, f_start_ghz=0.5e9, f_stop_ghz=1.5e9)
+    assert r["valid_range_ok"] is False and "GHz" in r["warnings"][0] and "exact guide" in r["warnings"][-1], r
+
+
 def test_a_coupling_that_does_not_converge_is_not_in_range():
     def fsi(**out):
         with patched((solvers, "require_solver", lambda *a: {"ok": True}), (solvers, "fsi_stack_status", lambda: {"ok": True}),
@@ -148,6 +174,8 @@ def test_a_coupling_that_does_not_converge_is_not_in_range():
                      (fsi_case, "run_coupled_fsi", lambda d, timeout_s: {"tip_peak_m": 1e-4, **out})):
             return reply("fsi_pressure_plate_submit")
     assert fsi(ok=True)["valid_range_ok"] is True
+    r = fsi(ok=True, tip_peak_m=None)                 # both solvers ended well, and the tip was never recorded
+    assert r["ok"] is False and "wrote no results" in r["reason"] and r["valid_range_ok"] is False, r
     r = fsi(ok=False, reason="2 time windows did not converge")
     assert r["valid_range_ok"] is False and "converge" in r["warnings"][0], r
 
@@ -267,8 +295,24 @@ def test_a_doubt_the_tool_could_not_settle_reaches_the_verdict():
         if not settled:
             for words in (row["detail"], " ".join(study["warnings"]), " ".join(opt["warnings"])):
                 assert "Biot number not checked" in words, words
-    # it takes a pass away; a spec that is missed stays missed
-    assert verdict_on("thermal_lumped", "t_steady_c", {"max": 40.0}, "power_w", **lumped)[0]["state"] == "fail"
+    # it takes a pass away; a spec that is missed stays missed, and says what was left open
+    row = verdict_on("thermal_lumped", "t_steady_c", {"max": 40.0}, "power_w", **lumped)[0]
+    assert row["state"] == "fail" and row["valid_range_ok"] is None and "Biot number not checked" in row["detail"], row
+
+
+def test_a_verdict_measured_by_a_study_carries_its_doubt():
+    # a ball in air at Mach 0.09 and 0.87, through verify_performance as a study's response
+    for v, stands_ in ((30, True), (300, False)):
+        req = {"name": "drag", "tool": "cfd_body_drag", "metric": "cd", "limit": {"max": 9.0},
+               "conditions": {"shape": "sphere", "diameter_mm": 50, "velocity_m_s": v}}
+        contract = {"requirements": [performance.validate_requirement(req)]}
+        with patched((W, "_shape_of", lambda h: (None, None)), (W, "_geometry_signature", lambda s: "sig"),
+                     (W, "_read_performance", lambda o: contract), (W, "_write_performance_verdict", lambda o, r: None)):
+            r = reply("study_submit", variables=[{"name": "tier", "values": ["auto"]}], responses=[
+                {"name": "cd", "tool": "verify_performance", "metric": "results.0.measured", "conditions": {"handle": "h", "tier": "$tier"}}])
+        cell = r["points"][0]["responses"]["cd"]
+        assert 0.3 < cell["value"] < 0.6 and cell.get("valid_range_ok", True) is stands_ is r["valid_range_ok"], r
+        assert stands_ or "Mach 0.87" in " ".join(r["warnings"]), r
 
 
 def test_a_study_with_one_bad_point_keeps_its_range():

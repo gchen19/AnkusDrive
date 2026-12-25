@@ -216,13 +216,23 @@ def failed(payload) -> str | None:
                or "the solve failed" + (f" (returncode {code})" if code else ""))
 
 
-def disowned(payload) -> list:
-    """Why the tool that returned ``payload`` does not stand behind it; empty when it does.
-    It does not when its solve ``failed``, when ``valid_range_ok`` or ``trust.trusted`` is false, or ``gated`` is and there
-    is no trust block: beside one, ``gated`` only says whether an oracle covers that solve
-    path, which a requirement can demand."""
-    if not isinstance(payload, dict):
-        return []
+def _along(payload, metric) -> list:
+    """``payload`` and each dict inside it on the way to ``metric``: a study's cell, a verdict's row or an
+    oracle block has a word of its own on the number it holds."""
+    steps = str(metric or "").split(".")[:-1]
+    return [d for n in range(len(steps) + 1)
+            if isinstance(d := _get_path(payload, ".".join(steps[:n])) if n else payload, dict)]
+
+
+def disowned(payload, metric=None) -> list:
+    """Why the tool that returned ``payload`` does not stand behind it, or behind the part of it that holds
+    ``metric``; empty when it does. It does not when its solve ``failed``, when ``valid_range_ok`` or
+    ``trust.trusted`` is false, or ``gated`` is and there is no trust block: beside one, ``gated`` only
+    says whether an oracle covers that solve path, which a requirement can demand."""
+    return next((why for d in _along(payload, metric) if (why := _disowns(d))), [])
+
+
+def _disowns(payload) -> list:
     if why := failed(payload):
         return [why]
     trust = payload.get("trust") if isinstance(payload.get("trust"), dict) else None
@@ -230,19 +240,23 @@ def disowned(payload) -> list:
     if not out_of_range and (trust is None or trust.get("trusted") is not False):
         return []
     why = [str(w) for w in (*((trust or {}).get("reasons") or []),
-                            *((payload.get("warnings") or []) if out_of_range else []))]
+                            *((payload.get("warnings") or payload.get("trust_reasons") or []) if out_of_range else []))]
     return why or ["the tool marks its own answer as not to be relied on"]
 
 
-def unsettled(payload) -> list:
-    """Why the tool that returned ``payload`` can neither stand behind it nor disown it
-    (``valid_range_ok`` None: something it needs to judge was not given); empty when it does either."""
-    if not isinstance(payload, dict) or payload.get("valid_range_ok", True) is not None or disowned(payload):
+def unsettled(payload, metric=None) -> list:
+    """Why the tool that returned ``payload`` can neither stand behind it (or the part that holds ``metric``)
+    nor disown it (``valid_range_ok`` None: something it needs to judge was not given); empty when it does either."""
+    if disowned(payload, metric):
         return []
-    return [str(w) for w in payload.get("warnings") or []] or ["the tool could not check that its answer holds here"]
+    open_ = next((d for d in _along(payload, metric) if d.get("valid_range_ok", True) is None), None)
+    if open_ is None:
+        return []
+    return [str(w) for w in open_.get("warnings") or open_.get("trust_reasons") or []] or [
+        "the tool could not check that its answer holds here"]
 
 
-def check_trust(payload: dict, trust: dict | None) -> list:
+def check_trust(payload: dict, trust: dict | None, metric=None) -> list:
     """Reasons a measurement is not admissible as proof, given the requirement's ``trust``
     demands. Empty list = admissible.
 
@@ -253,11 +267,11 @@ def check_trust(payload: dict, trust: dict | None) -> list:
       ``gated``        — require the solve path to have a verified oracle
 
     A demand the payload cannot answer is itself a reason: silence is not evidence. An answer
-    its own tool disowns is never admissible, demand or none."""
+    its own tool disowns, whole or where it holds ``metric``, is never admissible, demand or none."""
     if not trust:
-        return disowned(payload)
+        return disowned(payload, metric)
     # a demand for `gated` words that failure itself, below
-    reasons = disowned({**payload, "gated": None} if trust.get("gated") else payload)
+    reasons = disowned({**payload, "gated": None} if trust.get("gated") else payload, metric)
     if trust.get("converged"):
         conv = _get_path(payload, "trust.converged")
         if conv is None:

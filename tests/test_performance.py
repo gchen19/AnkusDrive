@@ -123,6 +123,20 @@ def test_an_unchecked_answer_is_neither_disowned_nor_vouched_for():
         assert pf.unsettled(payload) == [], payload
 
 
+def test_the_part_that_holds_the_number_has_a_word_of_its_own():
+    # a study's point, a verdict's row: the reply as a whole stands, this number does not
+    study = {"valid_range_ok": True, "warnings": ["1 of 2 points"], "points": [
+        {"dp": {"value": 1.0, "valid_range_ok": False, "warnings": ["Mach 2"]}}, {"dp": {"value": 2.0}},
+        {"dp": {"value": 3.0, "valid_range_ok": None, "trust_reasons": ["Pass mu_fluid"]}}, {"ok": False, "returncode": 1, "dp": {"value": 4.0}}]}
+    for i, (bad, open_) in enumerate(((["Mach 2"], []), ([], []), ([], ["Pass mu_fluid"]), (["the solve failed (returncode 1)"], []))):
+        metric = f"points.{i}.dp.value"
+        assert (pf.disowned(study, metric), pf.unsettled(study, metric)) == (bad, open_), metric
+        assert pf.check_trust(study, None, metric) == bad, metric
+    for metric in (None, "", "valid_range_ok", "points.9.dp.value", "points.x", "nothing.here"):
+        assert pf.disowned(study, metric) == pf.unsettled(study, metric) == [], metric
+    assert pf.disowned([1.0, 2.0], "1") == pf.unsettled(3.0, "value") == []
+
+
 def test_requirement_schema_is_policed():
     ok = pf.validate_requirement({
         "name": "dp", "metric": "pressure_drop_pa", "tool": "cfd_internal_flow_submit",

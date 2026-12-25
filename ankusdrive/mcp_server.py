@@ -4231,7 +4231,8 @@ def impact_dynamics_submit(
     contact_duration_s (main strike), strikes, separated,
     arrested, restitution, spin_rad_s, second_hit_expected, energy_end_ratio,
     peak_von_mises_mpa, peak_stress_location_mm, bar_stress_mpa, force_history,
-    gate: {pass, score, band_pct, checks, utilisation, warnings}, valid_range_ok, warnings}."""
+    gate: {pass, score, band_pct, checks, utilisation, warnings}, valid_range_ok (false: pass
+    is null), warnings}."""
     params: dict = {"body": body, "direction": direction, "method": method,
                     "plastic": plastic, "gravity": gravity}
     for k, v in (("contact", contact),
@@ -4999,7 +5000,7 @@ def verify_performance(handle: str, tier: str = "auto") -> dict:
 
     Returns {handle, tier, ok, n_requirements, passed, failed, indeterminate, escalate,
     results: [{name, tier, metric, state, measured, limit, band_pct, worst_case,
-    best_case, margin, margin_pct, detail, trust_reasons?, screen?, job_id?}]}."""
+    best_case, margin, margin_pct, detail, trust_reasons?, valid_range_ok?, screen?, job_id?}]}."""
     return _call("verify_performance", handle=handle, tier=tier)
 
 
