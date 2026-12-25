@@ -22059,22 +22059,30 @@ def _h_solve_deck_submit(p):
             rc, log = None, f"stopped after timeout_s={timeout:g}"
         full = log
         if solver == "openfoam":                         # _run_foam returns a tail; the logs are on disk
-            full = "".join(open(os.path.join(case_dir, n), encoding="utf-8", errors="replace").read()
-                           for n in sorted(os.listdir(case_dir)) if n.startswith("log.")) or log
+            logs = []
+            for n in sorted(os.listdir(case_dir)):
+                p_ = os.path.join(case_dir, n)
+                try:                                     # only this run's logs; an earlier run's log.*
+                    if n.startswith("log.") and os.path.getmtime(p_) >= t0 - 1:   # would mark a good run failed
+                        with open(p_, encoding="utf-8", errors="replace") as fh:
+                            logs.append(fh.read())
+                except OSError:                          # a vanished or dangling log: skip it
+                    continue
+            full = "".join(logs) or log
         if solver == "openfoam" and rc and not full.strip():
             full = log
         errors = [ln.strip()[:300] for ln in full.splitlines()
                   if re.search(r"\*ERROR|ERROR:|FOAM FATAL|^Error |diverg", ln)][:12]
         text = {}
         for name in wanted:
-            full = inside(name)
+            path = inside(name)
             try:
                 # only what this run wrote: returning a file that was already there would hand back
                 # any readable file on the host (an .ssh key, a .env) that case_dir happened to hold.
-                if os.path.getmtime(full) < t0 - 1:
+                if os.path.getmtime(path) < t0 - 1:
                     text[name] = "not written by this run"
                     continue
-                with open(full, encoding="utf-8", errors="replace") as fh:
+                with open(path, encoding="utf-8", errors="replace") as fh:
                     text[name] = fh.read(20_000)
             except OSError as e:
                 text[name] = f"unreadable: {e.strerror}"
@@ -22084,8 +22092,11 @@ def _h_solve_deck_submit(p):
                 if len(made) >= 60:                  # stop; do not stat a whole home directory
                     break
                 f = os.path.join(root, n)
-                if os.path.getmtime(f) >= t0 - 1:
-                    made[os.path.relpath(f, case_dir)] = os.path.getsize(f)
+                try:                                 # a dangling symlink must not crash the finished job
+                    if os.path.getmtime(f) >= t0 - 1:
+                        made[os.path.relpath(f, case_dir)] = os.path.getsize(f)
+                except OSError:
+                    continue
             if len(made) >= 60:
                 break
         # a fixed-form solver can stop on an error and still exit 0
