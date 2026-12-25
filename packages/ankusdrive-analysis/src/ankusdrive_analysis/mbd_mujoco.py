@@ -267,8 +267,6 @@ class _Sim:
                 a, b = m.body(_bname(lc["link_a"])).id, m.body(_bname(lc["link_b"])).id
                 self.points.append((m.equality(f"C{k}{s}").id, a, np.array(lc["at_a_m"], float) + off,
                                     b, np.array(lc["at_b_m"], float) + off, k))
-                # where the pin pushes on each part, for the bending moments of mj_rnePostConstraint
-                m.eq_data[self.points[-1][0], :3], m.eq_data[self.points[-1][0], 3:6] = self.points[-1][2], self.points[-1][4]
         self.drives = []
         for k, dr in enumerate(spec.get("drivers") or []):
             i = dr["link"]
@@ -806,7 +804,7 @@ def validate(spec: dict) -> None:
                 raise ValueError(f"link {i}: its parents form a cycle; close loops with loop_closures")
             seen.add(j)
             j = int(links[j].get("parent", -1))
-    if all(lk.get("joint_type") == "fixed" and not lk.get("flex") for lk in links) and not (spec.get("base") or {}).get("mass_kg"):
+    if all(lk.get("joint_type") == "fixed" for lk in links) and not (spec.get("base") or {}).get("mass_kg"):
         raise ValueError("every joint is fixed: nothing can move")
     named = [lk["name"] for lk in links if lk.get("name")]
     if len(named) != len(set(named)):

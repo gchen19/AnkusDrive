@@ -77,7 +77,6 @@ AnkusDrive now runs the equation solver on one thread.
 documentation.
 
 | Need | Candidate | Licence | Verdict |
-|---|---|---|---|
 | Mechanisms, contact | [MuJoCo](https://pypi.org/project/mujoco/) | Apache-2.0 | **Adopted.** Tested. Wheels for Linux, macOS and Windows; PyBullet has none past Python 3.11 |
 | Flexible links, exact joints | [Exudyn](https://pypi.org/project/exudyn/) | BSD-like | **Adopted** for links that bend. Tested: slider-crank torque within 0.1 % at a 1 ms step, where PyBullet was 4 % off |
 | Joints, contact and flexible bodies in one | [Project Chrono](https://anaconda.org/conda-forge/pychrono) | BSD-3 | Tested, accurate. Conda only, and several of its solver settings fail silently |
@@ -100,7 +99,6 @@ quiddity 0.7.3 on 13 parts with 96 planted features. The scores were the same af
 trip through FreeCAD.
 
 | Parts | Right | Missed | False |
-|---|---|---|---|
 | 8 machined | 62 | 3 | 1 |
 | 3 moulded | 16 | 6 | 2 |
 | 2 sheet metal | 9 | 0 | 0 |
@@ -140,7 +138,6 @@ What it says:
   named it. The transcripts showed where the turns went.
 
 | Where the turns went | Change |
-|---|---|
 | Asking "is it done yet": 40 to 60 calls for one solve. The agent rendered pictures to pass the time, and one killed the session | `job_status` and `job_result` wait for the job |
 | Building the same study again to check convergence, ten or more calls each time | `fem_solve`, named in the server's instructions; `fem_mesh` replaces the mesh |
 | A model with two materials took over 120 s to write, and the session died with the document in it | FreeCAD's search replaced: 105 s became 2.4 s |
@@ -165,3 +162,43 @@ How far to trust it:
 5. **Panel:** twelve harder tasks exist (H1 to H12). Five are designs that are analysed again, and two
    cannot be met as asked. Still missing: a paid run on them, so whether they separate the arms is
    not known; more trials; and a weaker model, which may gain more from checked tools.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+| Mechanisms | **Replaced** PyBullet with MuJoCo | Closed loops, CAD inertia, springs, stops, friction, gears, contact, reactions; gates on loop closure, energy and time step | No flexible links. A planet gear on a moving carrier needs a workaround. The force of hitting a stop depends on the time step |
+| Manufacturability | Own geometry checks | One ray caster for walls, undercuts and tool reach; rules per process; additive screen; flat patterns keep their holes | Works face by face. No feature recognition, tool, fastener or service access, casting depth, or toolpath time |
+| Structural | Keep CalculiX | `fem_solve`, a study in one call with its convergence; buckling, thermal stress, prestress, contact, several bodies, reactions, principal stress | Bolt preload, tie, springs, bearing loads; harmonic sweep of a CAD part; angled composite plies |
+| Heat and EM | Keep Elmer and openEMS | One tool for heat, current and electrostatics on CAD solids; radiation between faces | Magnetostatics with saturation, force, torque; properties that vary with temperature |
+
+
+
+| Flexible links, exact joints | [Exudyn](https://pypi.org/project/exudyn/) | BSD-like | **Next to add.** Tested: slider-crank torque within 0.1 % at a 1 ms step, where PyBullet was 4 % off |
+| EM resonances on CAD | [NGSolve](https://pypi.org/project/ngsolve/) | LGPL-2.1 | **Good next step.** Tested: cavity modes within 0.02 % in 0.3 s. Installs with pip, unlike openEMS |
+| Feature recognition for DFX | [quiddity](https://pypi.org/project/quiddity/) | Apache-2.0 | Evaluate first. Not tested |
+
+
+
+
+
+
+
+
+
+
+
+1. **Structural:** bolt preload, bearing loads and springs. They come up in most real assemblies.
+2. **Mechanisms:** Exudyn for flexible links, beside MuJoCo.
+3. **Manufacturability:** tool, fastener and service access. Try quiddity for the features first.
+4. **EM:** NGSolve for resonances and for magnetostatics with saturation and force.
+5. **Panel:** harder tasks, more trials, and a weaker model, which may gain more from checked tools.

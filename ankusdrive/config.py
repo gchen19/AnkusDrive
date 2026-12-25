@@ -3,7 +3,7 @@
 Every non-default path in AnkusDrive used to be an environment variable (~24
 ``ANKUSDRIVE_*`` vars). That is brittle for a local MCP server: the vars must be
 set in the exact shell/launcher that spawns ``ankusdrive mcp``, but MCP hosts
-(Claude Desktop, ``claude mcp add``, Smithery) launch the command with a
+(Claude Desktop, ``claude mcp add``) launch the command with a
 *minimal* env, so the user's shell exports don't carry over — "works in my
 terminal, unresolved under the MCP host" (issue #199).
 

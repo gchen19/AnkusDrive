@@ -7,6 +7,7 @@
 # WHAT IT DOES
 #   Two solver shapes, two install paths:
 #     * pip-wheel solvers (MBD: MuJoCo, Exudyn; EM: NGSolve; topology: solidspy/topopt; optics:
+#     * pip-wheel solvers (MBD: MuJoCo; topology: solidspy/topopt; optics:
 #       rayoptics + optiland for sequential lens design/optimize; fluids: CoolProp
 #       for thermophysical f(T,P) props — the DEFAULT source behind the convection/
 #       CFD screens, issue #100) — a thin `pip install '.[<extra>]'` into the worker's

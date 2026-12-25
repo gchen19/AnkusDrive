@@ -67,3 +67,14 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+    "mbd_mujoco:run",
+
+
+
+
+
+
+
+

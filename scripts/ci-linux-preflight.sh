@@ -95,6 +95,7 @@ else:
 REQUIRED = (
     "bempp", "blender", "calculix", "elmer", "exudyn", "kraken", "mujoco", "ngsolve", "openems", "openfoam",
     "optiland", "precice", "prusaslicer", "rayoptics", "topopt", "yade",
+    "bempp", "blender", "calculix", "elmer", "kraken", "mujoco", "openems", "openfoam",
 )
 # Per-platform exclusions (#363): the image lists, one "<solver><TAB><reason>" per line,
 # what THIS architecture deliberately lacks (e.g. Blender on arm64 — no build exists). An

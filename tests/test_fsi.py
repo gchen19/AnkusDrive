@@ -136,18 +136,22 @@ def test_force_balance_reads_the_run():
         t = [0.01 * i for i in range(101)]
         (solid / "flap.inp").write_text("*DENSITY\n 3000\n", encoding="utf-8")
         (solid / "interface_beam.nam").write_text("*NSET\n" + "".join(f"{i}, \n" for i in range(1, 21)), encoding="utf-8")
-        load = "Time D0 D1 Force0 Force1\n" + "".join(f"{x} {10 * 0.01 * x * x} 0 {10.0 if x else 0.0} 0\n" for x in t)
-        (solid / "precice-Solid-watchintegral-Flap-Load.log").write_text(load, encoding="utf-8")
 
         def write(force, clamp):
+            (solid / "precice-Solid-watchintegral-Flap-Load.log").write_text("Time D0 D1 Force0 Force1\n" + "".join(
+                f"{x} {10 * 0.01 * x * x} 0 {10.0 if x else 0.0} 0\n" for x in t), encoding="utf-8")
             (forces / "force.dat").write_text("# Time\n" + "".join(f"{x} ({force} 0 0)\n" for x in t), encoding="utf-8")
             (solid / "flap.dat").write_text("".join(
                 f" total force (fx,fy,fz) for set NFIX1 and time  {x}\n\n  {-clamp} 0 0\n" for x in t), encoding="utf-8")
             return fsi_case.force_balance(d)
         good = write(10.0, 4.0)
-        assert good["balanced"] and abs(good["flap_momentum_ns"] - 300 * 0.02 * 0.99) < 1e-3, good
+        assert good["balanced"] and good["momentum_settled"], good
+        assert good["flap_moved_mm"] == 10.0 and abs(good["flap_expected_mm"] - 10.0) < 0.2, good
         assert write(12.0, 4.0)["balanced"] is False  # the load did not arrive whole
         assert write(10.0, 6.0)["balanced"] is False  # the clamp carries too much
+        t = t[:5]                                     # five instants: the start still shows
+        assert write(10.0, 4.0)["balanced"] and not write(10.0, 4.0)["momentum_settled"]
+        assert write(10.0, -200.0)["balanced"] is False
 
 
 # --- live coupled solve (skip when the preCICE FSI stack is absent) -----------
@@ -177,6 +181,8 @@ def test_fsi_coupled_plate_deflects():
     assert res["ok"], ("coupled solve did not complete cleanly:\n--- fluid ---\n"
                        f"{res.get('fluid_log_tail')}\n--- solid ---\n{res.get('log_tail')}")
     assert res["returncode_fluid"] == 0 and res["returncode_solid"] == 0, res
+    bal = res["force_balance"]
+    assert bal and bal["balanced"] and bal["interface_error_pct"] < 0.01, bal
     assert res["coupling_converged"], "preCICE did not reach the final time window"
     assert res["time_windows"] >= 4, res["time_windows"]
 

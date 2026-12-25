@@ -49,4 +49,6 @@ exec docker run --rm "${tty_flag[@]}" \
     elif ! grep -qs "^ngsolve" "${ANKUSDRIVE_HEAVY_EXCLUSIONS:-/dev/null}"; then
       printf "ngsolve\tno arm64 wheel on PyPI\n" >> "${ANKUSDRIVE_HEAVY_EXCLUSIONS:-/dev/null}"
     fi
+    # The pinned image predates the mbd extra moving from PyBullet to MuJoCo. A rebuilt
+    python3 -c "import mujoco" 2>/dev/null || pip install -q "mujoco==4.2.0"
     exec "$@"' ankusdrive-heavy "$@"

@@ -85,6 +85,8 @@ def _host_fluid_props(name, T_K, P_Pa):
     return solvers.run_wheel("fluids:fluid_props", {"name": name, "T_K": T_K, "P_Pa": P_Pa}, timeout_s=60)
 
 
+
+
 def _respond(obj):
     os.write(_RESPONSE_FD, (json.dumps(obj) + "\n").encode())
 
@@ -16340,6 +16342,8 @@ def _h_fem_solve(p):
         if not sizes or sizes[-1] <= 0:
             raise ValueError("char_length must be above 0")
     n_modes = int(p.get("n_modes", 3))
+    if study == "modal" and not any(c["kind"] in ("fixed", "displacement") for c in todo):
+        n_modes += 6                              # a free part's rigid motions come first
 
     a = _h_fem_new_analysis({"name": p.get("name", "Analysis")})["handle"]
     _h_fem_set_solver({"analysis": a, "tunables": {
@@ -23388,71 +23392,28 @@ def _case_code_allowed():
         return False
 
 
-def _elmer_code(case_dir, deck):
-    """What in an Elmer deck would run code, or None: Lua, a library that is not Elmer's own, or MATC
-    writing files."""
-    todo, seen = [deck], set()
-    while todo:
-        name = todo.pop()
-        full = os.path.join(case_dir, name)
-        if name in seen or not os.path.isfile(full):
-            continue
-        seen.add(name)
-        with open(full, encoding="utf-8", errors="replace") as fh:
-            text = re.sub(r"\\[ \t]*\n", " ", fh.read())
-        for line in text.splitlines():
-            if re.search(r"\blua\b", line, re.I):                    # "!---LUA BEGIN" is a comment that runs
-                return f"Lua in {name}"
-            line = line.split("!")[0].strip()
-            if "#" in line:                                          # "# os.execute(...)" is Lua too
-                return f"Lua ('#') in {name}"
-            if re.search(r"\b(?:fopen|save|system)\s*\(", line, re.I):   # MATC writes files anywhere
-                return f"a MATC call that writes files in {name}"
-            lib = re.search(r"""\bprocedure\b[^"']*["']([^"']+)["']""", line, re.I)
-            if lib and (re.search(r"[/\\]", lib[1]) or any(
-                    os.path.exists(os.path.join(case_dir, lib[1] + ext)) for ext in ("", ".so", ".dll", ".dylib"))):
-                return f"the library {lib[1]!r} in {name}"
-            inc = re.match(r"""(?:include\s+|.*\bsource\s*\(\s*)["']?([^"')\s]+)""", line, re.I)
-            if inc:
-                if re.search(r"[/\\]", inc[1]):
-                    return f"an include from elsewhere ({inc[1]}) in {name}"
-                todo.append(inc[1])
-    return None
+def _foam_env(case_dir):
+    """The environment OpenFOAM's programs run in, or {} without OpenFOAM."""
+    import subprocess
+
+    from ankusdrive import solvers
+    bashrc = solvers.openfoam_bashrc()
+    if not bashrc:
+        return {}
+    r = subprocess.run(solvers.bash_argv(f"source '{bashrc}' >/dev/null 2>&1\nenv -0", case_dir), cwd=case_dir, stdin=subprocess.DEVNULL,
+                       capture_output=True, timeout=60)
+    return dict(v.split("=", 1) for v in r.stdout.decode("utf-8", "replace").split("\0") if "=" in v)
 
 
-def _foam_library(case_dir):
-    """A library an OpenFOAM case would load that is not OpenFOAM's own, or None. The switch below
-    does not cover `libs (...)`, but a library from elsewhere needs a path there."""
-    case_dir = os.path.realpath(case_dir)
-    todo, seen = [os.path.join(root, n) for root, _dirs, names in os.walk(case_dir) for n in names], set()
-    while todo:
-        full = os.path.realpath(todo.pop())
-        if full in seen or not os.path.isfile(full) or os.path.getsize(full) > 64_000_000:
-            continue
-        seen.add(full)
-        with open(full, "rb") as fh:
-            raw = fh.read()
-        if b"lib" not in raw and b"#include" not in raw:
-            continue
-        text = re.sub(r"/\*.*?\*/|//[^\n]*", " ", raw.decode("utf-8", "replace"), flags=re.S)
-        name = os.path.relpath(full, case_dir)
-        for libs in re.findall(r"\blibs?\s+([^;]*);|\blibs?\s*(\([^)]*\))", text):
-            if re.search(r"[/\\$]", "".join(libs)):
-                return f"{''.join(libs).strip()} in {name}"
-        for inc in re.findall(r"""#include(?:IfPresent)?\s+["<]([^">]+)[">]""", text):
-            inc = re.sub(r"\$\{?FOAM_CASE\}?|<case>", lambda _m: case_dir, inc)
-            if "$" in inc:
-                return f"#include {inc} in {name}, which cannot be checked"
-            todo.append(os.path.join(os.path.dirname(full), inc))
-    return None
-
-
-def _refuse_case_code(solver, case_dir, deck=None):
+def _refuse_case_code(solver, case_dir, deck=None, steps=()):
     """ValueError when a caller's case would run code of its own and the install does not allow it."""
     if _case_code_allowed():
         return
-    code = _elmer_code(case_dir, deck) if solver == "elmer" else \
-        _foam_library(case_dir) if solver == "openfoam" else None
+    from ankusdrive import ccx_code, elmer_code, foam_code, su2_code
+    code = elmer_code.in_deck(case_dir, deck) if solver == "elmer" else \
+        foam_code.in_commands(case_dir, steps) or foam_code.in_case(case_dir, _foam_env(case_dir)) if solver == "openfoam" else \
+        ccx_code.in_deck(case_dir, deck) if solver == "calculix" and deck else \
+        su2_code.in_deck(case_dir, deck) if solver == "su2" and deck else None
     if code:
         from ankusdrive import script_policy
         raise ValueError(f"the case holds code: {code}. This install does not run code an agent supplies. "
@@ -23520,9 +23481,12 @@ def _run_foam(case_dir, argv_list, env_bashrc, unset_sigfpe=False, timeout=None,
     if unset_sigfpe:
         script += "unset FOAM_SIGFPE\n"
     if untrusted:
-        # the case and its commands came from the caller: OpenFOAM's own programs only
+        # the case and its commands came from the caller: OpenFOAM's own programs only. PATH puts
+        # $FOAM_USER_APPBIN and the site bin ahead of the installation's $FOAM_APPBIN, and a caller
+        # can plant a program there (foam_code._foreign_libdirs treats those dirs as its own), so the
+        # name must RESOLVE to $FOAM_APPBIN — not merely exist there while PATH runs another.
         script += "".join(
-            f'[ -x "$FOAM_APPBIN/{app}" ] || [ -x "$FOAM_USER_APPBIN/{app}" ] || '
+            f'[ "$(command -v "{app}" 2>/dev/null)" = "$FOAM_APPBIN/{app}" ] || '
             f'{{ echo "{app} is not an OpenFOAM program"; exit 126; }}\n'
             for app in dict.fromkeys(str(a[0]) for a in argv_list))
         script += "" if _case_code_allowed() else _FOAM_NO_CODE
@@ -23666,7 +23630,7 @@ def _openfoam_submit(p, kind):
     if is_openfoam:
         steps = _deck_foam_steps(case_dir, [app] if p.get("application") else None)[-1:]
         app = steps[0][0]
-        _refuse_case_code("openfoam", case_dir)
+        _refuse_case_code("openfoam", case_dir, steps=steps)
 
         def has(*rel):
             return os.path.exists(os.path.join(case_dir, *rel))
@@ -23684,6 +23648,13 @@ def _openfoam_submit(p, kind):
         su2_argv = shlex.split(str(p["application"]), posix=(os.name == "posix"))
         if not su2_argv or not re.fullmatch(r"SU2_\w+(\.exe)?", su2_argv[0]):
             raise ValueError("application must be one of SU2's own programs, such as 'SU2_CFD flow.cfg'")
+    if not is_openfoam:                              # SU2: its config stays in the case and names no file outside it
+        from ankusdrive.foam_code import _inside
+        cfg = su2_argv[1] if su2_argv and len(su2_argv) > 1 else solvers.su2_case_config(case_dir)
+        if cfg:
+            if not _inside(os.path.join(case_dir, cfg), case_dir):
+                raise ValueError(f"the SU2 config {cfg!r} is outside case_dir")
+            _refuse_case_code("su2", case_dir, cfg)
     key = _solve_key(p, f"cfd_{kind}_flow",
                            {"case_dir": os.path.abspath(case_dir), "app": app})
 
@@ -23776,8 +23747,8 @@ def _h_solve_deck_submit(p):
             raise ValueError("mesh= converts a .unv or .msh file for elmer only")
         inside(mesh)
         grid = [_sibling_bin(info["path"], "ElmerGrid", "elmer"), kind, "2", mesh, "-autoclean", "-out", "mesh"]
-    _refuse_case_code(solver, case_dir, deck)
-    steps = _deck_foam_steps(case_dir, p.get("commands")) if solver == "openfoam" else None
+    steps = _deck_foam_steps(case_dir, p.get("commands")) if solver == "openfoam" else []
+    _refuse_case_code(solver, case_dir, deck, steps)
     bashrc = solvers.openfoam_bashrc() if solver == "openfoam" else None
     threads, timeout = _fem_omp_threads(), float(p.get("timeout_s", 3600))
     if timeout <= 0:
@@ -23807,25 +23778,47 @@ def _h_solve_deck_submit(p):
             rc, log = None, f"stopped after timeout_s={timeout:g}"
         full = log
         if solver == "openfoam":                         # _run_foam returns a tail; the logs are on disk
-            full = "".join(open(os.path.join(case_dir, n), encoding="utf-8", errors="replace").read()
-                           for n in sorted(os.listdir(case_dir)) if n.startswith("log.")) or log
+            logs = []
+            for n in sorted(os.listdir(case_dir)):
+                p_ = os.path.join(case_dir, n)
+                try:                                     # only this run's logs; an earlier run's log.*
+                    if n.startswith("log.") and os.path.getmtime(p_) >= t0 - 1:   # would mark a good run failed
+                        with open(p_, encoding="utf-8", errors="replace") as fh:
+                            logs.append(fh.read())
+                except OSError:                          # a vanished or dangling log: skip it
+                    continue
+            full = "".join(logs) or log
         if solver == "openfoam" and rc and not full.strip():
             full = log
         errors = [ln.strip()[:300] for ln in full.splitlines()
                   if re.search(r"\*ERROR|ERROR:|FOAM FATAL|^Error |diverg", ln)][:12]
         text = {}
         for name in wanted:
+            path = inside(name)
             try:
-                with open(inside(name), encoding="utf-8", errors="replace") as fh:
+                # only what this run wrote: returning a file that was already there would hand back
+                # any readable file on the host (an .ssh key, a .env) that case_dir happened to hold.
+                if os.path.getmtime(path) < t0 - 1:
+                    text[name] = "not written by this run"
+                    continue
+                with open(path, encoding="utf-8", errors="replace") as fh:
                     text[name] = fh.read(20_000)
             except OSError as e:
                 text[name] = f"unreadable: {e.strerror}"
-        made = {}
+        made, seen = {}, 0
         for root, _dirs, names in os.walk(case_dir):
             for n in names:
+                if len(made) >= 60 or seen >= 5000:  # bound the matches AND the walk: case_dir may be a
+                    break                            # home directory or project root, which we do not stat whole
+                seen += 1
                 f = os.path.join(root, n)
-                if len(made) < 60 and os.path.getmtime(f) >= t0 - 1:
-                    made[os.path.relpath(f, case_dir)] = os.path.getsize(f)
+                try:                                 # a dangling symlink must not crash the finished job
+                    if os.path.getmtime(f) >= t0 - 1:
+                        made[os.path.relpath(f, case_dir)] = os.path.getsize(f)
+                except OSError:
+                    continue
+            if len(made) >= 60 or seen >= 5000:
+                break
         # a fixed-form solver can stop on an error and still exit 0
         return {"ok": rc == 0 and not any("*ERROR" in e or "FOAM FATAL" in e for e in errors),
                 "returncode": rc, "solver": solver, "case_dir": case_dir, "errors": errors,
@@ -25356,12 +25349,14 @@ def _h_molding_fill_submit(p):
         case_dir = p["case_dir"]
         if not os.path.isdir(case_dir):
             raise ValueError(f"molding_fill_submit case_dir not found: {case_dir}")
-        app = p.get("application", "interFoam")
+        steps = _deck_foam_steps(case_dir, [p.get("application", "interFoam")])[-1:]
+        app = steps[0][0]                                # a plain OpenFOAM program, nothing a shell reads
+        _refuse_case_code("openfoam", case_dir, steps=steps)   # and no case code unless run_script is on
         key = _solve_key(p, "molding_fill",
                                {"prepared": os.path.abspath(case_dir), "app": app})
 
         def _work_prepared():
-            rc, tail = _run_foam(case_dir, [[app]], env_bashrc)
+            rc, tail = _run_foam(case_dir, steps, env_bashrc, untrusted=True)
             return {"ok": rc == 0, "returncode": rc, "solver": "openfoam",
                     "backend": f"interFoam VOF (prepared case, {app})",
                     "application": app, "case_dir": case_dir, "stdout_tail": tail}

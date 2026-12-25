@@ -151,6 +151,27 @@ refusals changed; read the "Changed" list before upgrading.
 - Pip-installed solvers were not found by the FreeCAD worker, so the tools that need them
   refused on machines that had them.
 
+
+
+
+- `solve_deck_submit` runs a CalculiX, Elmer, OpenFOAM or SU2 deck the caller wrote. It starts
+  only the solver's own programs, refuses code inside an OpenFOAM or Elmer deck, and holds a
+  CalculiX `*INCLUDE` or an SU2 config's file names to the case (neither loads deck-supplied code
+  of its own), unless `ANKUSDRIVE_ALLOW_RUN_SCRIPT` is on.
+- `acoustic_fem_submit kind='body'`: eigenfrequencies of a CAD air volume.
+
+
+  OpenFOAM's `#calc`, `coded`, `systemCall` and libraries of the case's own (however it
+  names them: another `-case`, an include, a linked folder, or a plain library name the linker
+  would resolve from a user library directory) are off unless `ANKUSDRIVE_ALLOW_RUN_SCRIPT`
+  is on. The same for Elmer (MATC file calls, Lua, a library a deck names, a shell command a deck
+  reaches through `Mesh Command` or `Solver Input File`, and a mesh, restart, results directory or
+  output file it points outside the case). An SU2 config may name files — a mesh, a
+  restart, results, `CONFIG_LIST` sub-configs — only inside the case; like CalculiX, SU2 loads no
+  deck-supplied code of its own. `application` used to run any program.
+
+
+
 ## [0.7.0] — 2026-12-22
 
 0.7.0 splits AnkusDrive in two. The engineering math that never needed FreeCAD (the
