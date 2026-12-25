@@ -64,11 +64,8 @@ def _youngs_mpa(youngs_gpa, material):
             card = materials.get(material)
         except materials.MaterialNotFound:
             card = None
-        if card:
-            try:
-                return materials.numeric(card, "youngs_mpa")
-            except KeyError:
-                pass
+        if card and (known := materials.numeric(card, "youngs_mpa")):
+            return known
     raise ValueError("provide youngs_gpa or a material with a Young's modulus")
 
 
@@ -170,7 +167,7 @@ def plate_check(
     if why := fem_trust.stress_doubt(sigma, e_mpa, material, y):
         warnings.append(f"the plate has {why}")
 
-    return {
+    return plausibility.undecided({
         "shape": shape,
         "support": support,
         "aspect_ratio": round(ratio, 4),
@@ -186,4 +183,4 @@ def plate_check(
         "valid_range_ok": not warnings,
         "warnings": warnings,
         "escalate_to": "fem_run",
-    }
+    }, fem_trust.stress_unheld(sigma, e_mpa, material, y))

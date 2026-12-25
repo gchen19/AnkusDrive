@@ -43,6 +43,7 @@ _NUMERIC = {
     "density_kg_m3":         ("Density", 1.0, "kg/m^3"),
     "yield_mpa":             ("yield_strength", 1.0, "MPa"),
     "uts_mpa":               ("ultimate_strength", 1.0, "MPa"),
+    "ucs_mpa":               ("compressive_strength", 1.0, "MPa"),
     "fatigue_mpa":           ("fatigue_endurance", 1.0, "MPa"),
     "fracture_mpa_sqrt_m":   ("fracture_toughness", 1.0, "MPa*m^0.5"),
     "thermal_conductivity_w_mk": ("thermal_conductivity", 1.0, "W/m/K"),

@@ -52,6 +52,16 @@ def _resolve(explicit, material, accessor, what):
     raise ValueError(f"provide {what} or a material that carries it")
 
 
+def _sideways_n(length_mm, width_mm, height_mm, e_mpa, support="cantilever"):
+    """The end or central load at which a strip bent on edge tips over and twists (Timoshenko, Theory of Elastic
+    Stability, 6.3 and 6.4); infinite for one bent the flat way."""
+    b, h = width_mm, height_mm
+    if h <= b:
+        return math.inf
+    twist = h * b ** 3 / 3.0 * (1.0 - 0.63 * b / h) / 2.6
+    return {"cantilever": 4.013, "simply_supported": 16.94}[support] * e_mpa * math.sqrt(h * b ** 3 / 12.0 * twist) / length_mm ** 2
+
+
 # --- plastic collapse ---------------------------------------------------------
 
 def plastic_collapse(
@@ -116,6 +126,12 @@ def plastic_collapse(
         warnings.append(
             f"length / height = {L / h:.4g}: this strip bends by {math.degrees(turn):.0f} degrees before it yields, which "
             "shortens the lever that this theory keeps. Check that height_mm is in mm, or use elastica_deflection")
+    # as stiff as steel, unless the material says otherwise
+    tips = _sideways_n(L, b, h, materials.numeric(fem_trust.named_card(material) or {}, "youngs_mpa") or 210000.0, support)
+    if tips < p_collapse:
+        warnings.append(
+            f"bent on edge, this strip buckles sideways at about {tips:.3g} N, before it collapses at {p_collapse:.3g} N, "
+            "unless it is held sideways along its length. Use fem_buckling")
 
     applied_moment = None
     margin_yield = margin_collapse = None
@@ -253,16 +269,24 @@ def elastica_deflection(
     tip_x = x_over_l * L                          # projection on undeformed axis
     axial_drawin = L - tip_x                       # how much the tip pulls back
     linear_tip = alpha / 3.0 * L                   # PL³/3EI
-    if height_mm and i_mm4 is None:
-        why = fem_trust.stress_doubt(load_n * tip_x * height_mm / 2.0 / inertia, e_mpa, material, _card_yield(material))
+    open_stress = None
+    if height_mm:
+        root = load_n * tip_x * height_mm / 2.0 / inertia
+        why = fem_trust.stress_doubt(root, e_mpa, material, _card_yield(material))
         if why:
             warnings.append(f"the elastica is elastic, and at the root it has {why}")
+        open_stress = fem_trust.stress_unheld(root, e_mpa, material, _card_yield(material))
         # shear adds 0.78 (h/L)^2 of the bending deflection
         if L < 4.0 * height_mm:
             warnings.append(f"length / height = {L / height_mm:.3g}: a beam this stocky also shears, which adds "
                             f"{0.78 * (height_mm / L) ** 2:.0%} to its deflection. Use fem_solve")
+    else:
+        open_stress = "the stress at the root was not checked: give height_mm beside i_mm4"
+    if width_mm and height_mm and i_mm4 is None and load_n > (tips := _sideways_n(L, width_mm, height_mm, e_mpa)):
+        warnings.append(f"bent on edge, this strip buckles sideways at about {tips:.3g} N, unless it is held sideways along its "
+                        "length. Use fem_buckling")
 
-    return {
+    return plausibility.undecided({
         "alpha": round(alpha, 6),
         "tip_slope_deg": round(math.degrees(theta0), 4),
         "tip_disp_mm": round(tip_disp, 6),
@@ -277,7 +301,7 @@ def elastica_deflection(
         "valid_range_ok": not warnings,
         "warnings": warnings,
         "escalate_to": "fem_set_nonlinear_material",
-    }
+    }, open_stress)
 
 
 # --- Hertz contact ------------------------------------------------------------

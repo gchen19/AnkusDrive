@@ -437,8 +437,10 @@ def run_buckling(ccx, inp, omp_threads):
 
 
 def static_twin(text):
-    """A buckling deck with its step solved as a static one: the stress under the loads as applied."""
+    """A buckling or prestressed modal deck with its loads as one static step: the stress under them as applied."""
     head, mark, step = text.partition("*STEP")
+    if ", PERTURBATION" in step:
+        return head + mark + step.partition("*END STEP")[0] + "*NODE FILE\nU\n*EL FILE\nS\n*END STEP\n"
     step = re.sub(r"(?im)^\*BUCKLE.*\n(?:[^*\n].*\n)*", "*STATIC\n", step)
     return head + mark + step
 

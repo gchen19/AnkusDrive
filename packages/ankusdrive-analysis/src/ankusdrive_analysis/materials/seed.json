@@ -621,6 +621,17 @@
       "process_basis": "typical"
     },
     {
+      "name": "Glass",
+      "category": "glass",
+      "YoungsModulus": "70000 MPa",
+      "PoissonRatio": "0.22",
+      "Density": "2500 kg/m^3",
+      "ultimate_strength": "45 MPa",
+      "cte": "9e-6 1/K",
+      "basis": "typical",
+      "source": "Annealed soda-lime float glass: EN 572-1 (ultimate_strength is its characteristic bending strength)"
+    },
+    {
       "name": "N-BK7",
       "category": "glass",
       "YoungsModulus": "82000 MPa",
@@ -628,13 +639,14 @@
       "Density": "2510 kg/m^3",
       "thermal_conductivity": "1.114 W/m/K",
       "specific_heat": "858 J/kg/K",
+      "ultimate_strength": "50 MPa",
       "cte": "7.1e-6 1/K",
       "max_service_temp": "500 C",
       "rough_cost": "20.0 USD/kg",
       "refractive_index": "1.5168",
       "abbe_number": "64.17",
       "basis": "typical",
-      "source": "SCHOTT N-BK7 datasheet / refractiveindex.info (n_d)"
+      "source": "SCHOTT N-BK7 datasheet / refractiveindex.info (n_d); ultimate_strength: bending strength of ground and polished glass for design, SCHOTT TIE-33"
     },
     {
       "name": "AL2024-T3",
@@ -668,6 +680,7 @@
       "PoissonRatio": "0.26",
       "Density": "7150 kg/m^3",
       "ultimate_strength": "293 MPa",
+      "compressive_strength": "965 MPa",
       "fatigue_endurance": "128 MPa",
       "fracture_toughness": "18 MPa*m^0.5",
       "thermal_conductivity": "46 W/m/K",

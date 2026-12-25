@@ -3532,7 +3532,7 @@ def fem_set_material(
     "PoissonRatio": "0.30", "Density": "7900 kg/m^3"}, or a whole material_get card. Values
     carry their unit. Calling again for the same solids replaces it. A thermal run also needs
     "ThermalConductivity" ('167 W/m/K'), "SpecificHeat" ('896 J/kg/K') and "ThermalExpansionCoefficient" ('23.6e-6 1/K').
-    "yield_strength" ('250 MPa') is what results are checked against."""
+    "yield_strength" ('250 MPa') is what results are checked against; brittle: ultimate_strength, compressive_strength."""
     params = {"analysis": analysis, "body": body, "material": material, "name": name}
     if solids is not None:
         params["solids"] = solids
@@ -3820,8 +3820,9 @@ def fem_run(analysis: str, workdir: str | None = None) -> dict:
     Name a `workdir` to keep the .inp/.frd/.dat. Raises if ccx fails (with its *ERROR
     lines), if forces do not balance, or if fem_run_submit is still running on this analysis.
     Returns {workdir, status: 'ok', returncode, analysis_type, applied_force_n,
-    reaction_force_n, reactions_n, result_objects, analysis, trust: {trusted, reasons}}.
-    trusted false: past yield, large deflection or locked linear tets, and what to do."""
+    reaction_force_n, reactions_n, result_objects, analysis, trust: {trusted, reasons,
+    not_checked?}, valid_range_ok?}. trusted false: past yield, large deflection or locked
+    linear tets, and what to do. valid_range_ok null: a strength nobody gave decides."""
     params = {"analysis": analysis}
     if workdir is not None:
         params["workdir"] = workdir
