@@ -82,14 +82,21 @@ def whole_forces(text, newtons, warnings=None):
     """Make each force load add up to what was asked, `newtons` in the deck's order. FreeCAD shares
     a force out by the area of flat facets, so on a face with round edges up to 1% went missing.
 
-    When the deck's *CLOAD blocks do not line up with `newtons` the forces are left exactly as
-    FreeCAD wrote them (so nothing is mis-scaled), and, if a `warnings` list is given, a line
-    saying the totals were not corrected is appended to it so the caller can pass it on."""
+    When the deck has a force-load section whose *CLOAD blocks do not line up with `newtons`, the
+    forces are left exactly as FreeCAD wrote them (so nothing is mis-scaled), and, if a `warnings`
+    list is given, a line saying the totals were not corrected is appended to it so the caller can
+    pass it on. A deck with no force-load section (e.g. a frequency run that wrote no force cards)
+    is left alone without a warning."""
     head, title, rest = text.partition("** constraints force node loads\n")
     block, end, tail = rest.partition("\n****")
     cards = re.split(r"(?m)^(?=\*CLOAD)", block)
     if len(cards) != len(newtons) + 1:
-        if warnings is not None:
+        # A deck with no force-load section at all is not an anomaly worth a word: FreeCAD leaves
+        # out every constraint its analysis type has no card for, so a frequency run without
+        # prestress has force constraints in `newtons` but writes no *CLOAD for them. There is
+        # nothing to rescale and no area-weighting error, since that error is a property of the
+        # *CLOAD blocks. Warn only when the section is present but its blocks do not line up.
+        if warnings is not None and title:
             warnings.append(
                 f"The {len(newtons)} applied force load(s) could not be lined up with the "
                 f"{len(cards) - 1} *CLOAD block(s) in the deck, so their totals were left as FreeCAD "

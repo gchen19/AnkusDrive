@@ -210,13 +210,20 @@ def test_forces_add_up_to_what_was_asked():
     assert ccx_deck.whole_forces(text, [20.0, 5.0], warnings=warnings) == out
     assert warnings == [], "a deck it rescales raises no warning"
 
-    # a mismatch is left alone (not mis-scaled) but is now reported through the warnings list
+    # a section it cannot line up is left alone (not mis-scaled) but is now reported
     warnings = []
     assert ccx_deck.whole_forces(text, [20.0], warnings=warnings) == text, "a deck it does not recognise is left alone"
     assert len(warnings) == 1 and "1%" in warnings[0], warnings
     assert "2 *CLOAD" in warnings[0] and "1 applied force" in warnings[0], warnings
     # the warnings argument is optional and the skip still returns the text unchanged without it
     assert ccx_deck.whole_forces(text, [20.0]) == text
+
+    # a deck with no force-load section at all (e.g. a frequency run that wrote no force cards,
+    # though its analysis still has force constraints in `newtons`) is left alone with no warning
+    no_section = "*HEADING\nt\n*STEP\n*STATIC\n*END STEP\n"
+    warnings = []
+    assert ccx_deck.whole_forces(no_section, [20.0], warnings=warnings) == no_section
+    assert warnings == [], "no force-load section means nothing to rescale and no warning"
 
 
 # --- through FreeCAD and ccx --------------------------------------------------
