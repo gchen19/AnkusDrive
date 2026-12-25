@@ -14406,12 +14406,12 @@ def _fem_joint_check(p, refs):
         return {"Reach": 1.05 * gap + 0.02 * size}, extra
     if kind == "spring":
         k = float(p["stiffness"])
-        if not k > 0:
+        if not (k > 0 and math.isfinite(k)):
             raise ValueError("stiffness is the whole support's, in N/mm, above zero")
         return {"Stiffness": k, "Way": _fem_vector(p["direction"], "direction") if p.get("direction") is not None
                 else App.Vector()}, {}
     force = units.quantity(p["force"], "force").magnitude("N")
-    if not force > 0:
+    if not (force > 0 and math.isfinite(force)):
         raise ValueError(f"the force of a {kind} is in N and above zero")
     axis, _at, radius, hole = _fem_cylinder(refs, kind)
     if kind == "bolt_preload":

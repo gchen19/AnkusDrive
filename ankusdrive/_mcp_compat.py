@@ -98,7 +98,6 @@ def run_in_threads(manager, names) -> None:
         tool = manager._tools.get(name)
         if tool is not None and not tool.is_async:
             tool.fn, tool.is_async = threaded(tool.fn), True
-__all__ = ["MAJOR", "Server", "ToolError", "as_tool_error", "run_in_threads"]
 
 
 
