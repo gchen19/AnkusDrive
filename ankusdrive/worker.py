@@ -17363,7 +17363,8 @@ def _h_fsi_interface_balance(p):
     coupled solve carries (Newton's third law across the coupling surface); the
     relative residual is the conservation error. See ankusdrive.analysis.fsi.
     Returns {area_mm2, reference_load_n, fluid_force_n, solid_reaction_n,
-    residual_n, relative_residual, balanced, fidelity, escalate_to}."""
+    residual_n, relative_residual, balanced, fidelity, valid_range_ok,
+    warnings, escalate_to}."""
     from ankusdrive.analysis import fsi
     return fsi.interface_balance(**p)
 
@@ -19400,7 +19401,7 @@ def _h_optics_solid_trace(p):
     """Rays through a solid of one refractive index in air, in the model's own coordinates
     (mm): Snell and total internal reflection on the part's exact faces (`model`), or on an
     STL with interpolated normals (`stl_path`). The maths is analysis/optics.trace_solid."""
-    from ankusdrive.analysis import optics
+    from ankusdrive.analysis import optics, plausibility
     rays = p.get("rays")
     if not rays:
         raise ValueError("optics_solid_trace needs a non-empty `rays` list "
@@ -19451,7 +19452,9 @@ def _h_optics_solid_trace(p):
                          f"[{box.XMax:.4g}, {box.YMax:.4g}, {box.ZMax:.4g}] mm: move the origins or directions")
     if p.get("want_paths"):
         out["paths"] = [[[round(v, 5) for v in q] for q in r["path"]] for r in traced]
-    return out
+    # some 20 wavelengths of light: smaller, diffraction and not Snell's law says where it goes
+    return plausibility.disown(out, [size < 0.02 and f"the part is {size:.2g} mm across, a few wavelengths of light: rays do not hold there. "
+                                     "Check its unit, it is read in mm"])
 
 
 # --- full-wave EM: openEMS FDTD (GPL-3.0, subprocess-isolated) -----------------
@@ -19669,7 +19672,7 @@ def _h_fsi_pressure_plate_submit(p):
         out["backend"] = ("preCICE OpenFOAM↔CalculiX "
                           "(subprocess-isolated, LGPL coupling)")
         out["reynolds"] = limits["reynolds"]
-        return plausibility.disown(out, [*limits["why"], fsi.flap_bent_too_far(out.get("tip_peak_m"))])
+        return plausibility.disown(out, [*limits["why"], fsi.flap_bent_too_far(out.get("tip_peak_m"), params["youngs_pa"])])
 
     return jobs.submit("fsi_pressure_plate", _work, key=key,
                        meta={"backend": "precice-openfoam-calculix"})
@@ -19996,7 +19999,7 @@ def _h_acoustic_radiation_submit(p):
     if unused:
         raise ValueError(f"problem={kind!r} does not use {', '.join(unused)}: leave them out or change `problem`")
     if kind == "scattering":
-        a = float(p.get("a_m") or 1.0)
+        a = float(1.0 if p.get("a_m") is None else p["a_m"])
         why = []
         ka_list = [float(x) for x in p.get("ka_list") or [1.0, 2.0, 3.0, 4.0]]
         theta = [float(t) for t in p.get("theta_deg") or [180.0]]
@@ -20009,8 +20012,9 @@ def _h_acoustic_radiation_submit(p):
     elif kind in ("radiation", "mesh_solve"):
         rho, c = float(p.get("rho", 1.204)), float(p.get("c", 343.0))
         freq, u_amp = float(p.get("freq_hz", 2000.0)), float(p.get("u_amp", 1.0))
-        if min(rho, c, freq) <= 0:
-            raise ValueError("rho, c and freq_hz must be > 0")
+        if not abs(u_amp) < float("inf"):
+            raise ValueError(f"u_amp = {u_amp} is not a number")
+        plausibility.positive(rho=rho, c=c, freq_hz=freq, a_m=p.get("a_m"), h=p.get("h"), r_m=p.get("r_m"), scale_to_m=p.get("scale_to_m"))
         wl = c / freq
         if kind == "radiation":
             a = float(p.get("a_m") or 0.1)
@@ -20046,7 +20050,7 @@ def _h_acoustic_radiation_submit(p):
         # flat elements cut the corners of a thin rod: keep the volume it moves
         u_amp *= area / (0.5 * float(np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1).sum()))
         meta = {"n_faces": len(tri)}
-        why = _bem.doubts(rho, c, float(p.get("u_amp", 1.0)))
+        why = _bem.doubts(rho, c, float(p.get("u_amp", 1.0)), freq, a)
 
         def _solve():
             out = _bem.radiation(tri, freq, u_amp, [centre[0], centre[1], centre[2] + r_m], rho, c)
@@ -21556,7 +21560,7 @@ def _molding_warpage_submit(p, info):
                 " (no corpus/explicit value) — treat the absolute warp as "
                 "order-of-magnitude; pass youngs_mpa/poisson/cte_per_k to calibrate")
         out["gate"] = gate
-        doubts = [w for w in (*why, _warp.bowed_too_far(gate["max_warp_mm"], span_mm)) if w]
+        doubts = [w for w in (*why, plausibility.outside("molded_wall_mm", wall_mm, "the wall"), _warp.bowed_too_far(gate["max_warp_mm"], span_mm)) if w]
         if doubts:
             gate["pass"] = None                      # no verdict on the part
         return plausibility.disown(out, doubts)
@@ -22326,8 +22330,9 @@ def _acoustic_body_modes_submit(p):
     if not shape.Solids:
         raise ValueError(f"{p['body']} has no solid: model the air itself (the inside of the box), not its walls")
     c, n_modes = float(p.get("c_m_s", 343.0)), int(p.get("n_modes", 6))
-    if not 1 <= n_modes <= 50 or c <= 0:
-        raise ValueError("n_modes must be 1..50 and c_m_s > 0")
+    plausibility.positive(c_m_s=c)
+    if not 1 <= n_modes <= 50:
+        raise ValueError("n_modes must be 1..50")
     why = _ac.medium(c)
     open_faces = sorted({int(str(f).replace("Face", "")) for f in p.get("open_faces") or []})
     if any(not 1 <= f <= len(shape.Faces) for f in open_faces):
@@ -22335,7 +22340,7 @@ def _acoustic_body_modes_submit(p):
     # five quadratic elements to the shortest wavelength asked for, read off the mode count
     bb = shape.BoundBox
     longest = max(bb.XLength, bb.YLength, bb.ZLength)
-    why.append(_ac.room_too_large(longest / 1e3, c, "the model is in millimetres"))
+    why.append(_ac.room_no_box([v / 1e3 for v in (bb.XLength, bb.YLength, bb.ZLength)], c, "the model is in millimetres"))
     k = max((6 * math.pi ** 2 * (n_modes + 1) / shape.Volume) ** (1 / 3), math.pi * (n_modes + 1) / longest / 3)
     edge = min(2 * math.pi / k / 5, longest / 6)
     # a mesh much coarser than the radius of a pipe folds over; small fillets do not matter
@@ -22451,6 +22456,7 @@ def _h_acoustic_fem_submit(p):
     if kind == "duct":
         params = {k: float(p[k]) for k in ("length_m", "kl", "c_m_s")
                   if p.get(k) is not None}
+        plausibility.positive(**params)
         if p.get("n_elements") is not None:
             params["n_elements"] = int(p["n_elements"])
         key = _solve_key(p, "acoustic_fem", {"duct": params})
@@ -22485,8 +22491,8 @@ def _h_acoustic_fem_submit(p):
                     out["reason"] = "the solved end pressure is over 2 % from the exact one"
             c, length = params.get("c_m_s", 343.0), params.get("length_m", 1.0)
             # a pipeline driven at an audible high mode is an ordinary duct
-            slow = built["frequency_hz"] < 1.0 and _ac.room_too_large(length, c, "length_m is in metres")
-            return plausibility.disown(out, [*_ac.medium(c), slow])
+            slow = built["frequency_hz"] < 1.0 and _ac.room_no_box([length], c, "length_m is in metres")
+            return plausibility.disown(out, [*_ac.medium(c), slow, _ac.sound_dies_out(built["frequency_hz"], c)])
 
         return jobs.submit("acoustic_fem", _work, key=key,
                            meta={"kind": "duct"})
@@ -22494,6 +22500,7 @@ def _h_acoustic_fem_submit(p):
     if kind == "cavity":
         params = {k: float(p[k]) for k in ("lx_m", "ly_m", "span_pct", "c_m_s")
                   if p.get(k) is not None}
+        plausibility.positive(**params)
         for k in ("nx", "ny", "mode_nx", "mode_ny", "n_steps"):
             if p.get(k) is not None:
                 params[k] = int(p[k])
@@ -22528,8 +22535,8 @@ def _h_acoustic_fem_submit(p):
                     out["reason"] = ("no resonance sign-flip captured in the sweep "
                                      "window: raise nx and ny")
             c = params.get("c_m_s", 343.0)
-            return plausibility.disown(out, [*_ac.medium(c), _ac.room_too_large(
-                max(params.get("lx_m", 0.5), params.get("ly_m", 0.4)), c, "lx_m and ly_m are in metres")])
+            return plausibility.disown(out, [*_ac.medium(c), _ac.room_no_box(
+                [params.get("lx_m", 0.5), params.get("ly_m", 0.4)], c, "lx_m and ly_m are in metres")])
 
         return jobs.submit("acoustic_fem", _work_cavity, key=key,
                            meta={"kind": "cavity"})
@@ -25074,8 +25081,9 @@ def _molding_lubrication_submit(p):
     melt_c, mold_c = float(p.get("melt_temp_c", 220.0)), float(p.get("mold_temp_c", 60.0))
     peak = float(p.get("peak_pressure_mpa", 2.0)) * 1e6
     resin, stop_c = p.get("resin", "PS"), 100.0               # no-flow temperature of the solve below
+    machine, full = float(p.get("machine_max_pressure_pa", 1.8e8)), float(p.get("fill_fraction_pass", 0.97))
     why = _mf.fill_limits(length_mm=length * 1e3, wall_mm=wall * 1e3, peak_pressure_mpa=peak / 1e6, melt_temp_c=melt_c,
-                          mold_temp_c=mold_c, resin=resin)
+                          mold_temp_c=mold_c, machine_mpa=machine / 1e6, fill_fraction_pass=full, resin=resin)
     # the front must arrive before the wall's middle has cooled to the no-flow temperature
     freeze = None
     if mold_c < stop_c < melt_c:
@@ -25085,8 +25093,7 @@ def _molding_lubrication_submit(p):
     fill = _mf.lubrication_fill(resin=resin, length_m=length, height_m=wall, melt_temp_k=melt_c + 273.15,
                                 peak_pressure_pa=peak, end_time_s=limit)
     fill.update(front_x_frac=fill["filled_fraction"], last_to_fill_x_frac=1.0, max_pressure_pa=peak)
-    gate = _mf.fill_gate(fill, machine_max_pressure_pa=float(p.get("machine_max_pressure_pa", 1.8e8)),
-                         fill_fraction_pass=float(p.get("fill_fraction_pass", 0.97)))
+    gate = _mf.fill_gate(fill, machine_max_pressure_pa=machine, fill_fraction_pass=full)
     gate["fidelity"] = "correlation"
     out = {"ok": True, "backend": "lubrication front equation, Cross-WLF, isothermal",
            "resin": resin, "length_mm": length * 1e3, "wall_thickness_mm": wall * 1e3,
@@ -25124,9 +25131,10 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
     machine_pmax = float(p.get("machine_max_pressure_pa", 1.8e8))
     fill_pass = float(p.get("fill_fraction_pass", 0.97))
     fill_end = float(p.get("fill_end", 0.98))
-    from ankusdrive.analysis import molding_fill as _mf1
+    from ankusdrive.analysis import molding_fill as _mf1, plausibility
     if why := _mf1.fill_limits(length_mm=length_m * 1e3, wall_mm=height_m * 1e3, peak_pressure_mpa=peak_pa / 1e6,
-                               melt_temp_c=melt_k - 273.15, mold_temp_c=mold_k - 273.15, resin=resin):
+                               melt_temp_c=melt_k - 273.15, mold_temp_c=mold_k - 273.15, machine_mpa=machine_pmax / 1e6,
+                               fill_fraction_pass=fill_pass, resin=resin):
         raise ValueError("; ".join(why))                     # not worth the hour
     expected = _mf1.lubrication_fill(resin=resin, length_m=length_m, height_m=height_m, melt_temp_k=melt_k,
                                      peak_pressure_pa=peak_pa)["fill_time_s"]
@@ -25163,6 +25171,12 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
     # mold-shrinkage band for the verdict.
     hold_pa = float(p.get("hold_pressure_pa", peak_pa))
     room_k = float(p.get("room_temp_c", 23.0)) + 273.15
+    plausibility.require("injection_pressure_mpa", hold_pa / 1e6, "hold_pressure_pa / 1e6")
+    if p.get("eject_temp_c") is not None and not max(room_k, mold_k) < eject_k < melt_k:
+        raise ValueError(f"eject_temp_c = {eject_k - 273.15:g} C must lie between the mould's or the room's {max(room_k, mold_k) - 273.15:g} C "
+                         f"and the melt's {melt_k - 273.15:g} C. Check that all are in C, not kelvin")
+    if not -60.0 < room_k - 273.15 < 100.0:
+        raise ValueError(f"room_temp_c = {room_k - 273.15:g} C is no room. Check that it is in C, not kelvin")
     try:
         from ankusdrive.analysis import materials as _materials
         _card = _materials.get(resin) or {}
@@ -25275,7 +25289,7 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
                         "warps_toward": ("wallLow" if pack_wall_h_low < pack_wall_h_high
                                          else "wallHigh"),
                     }
-        return out
+        return plausibility.disown(out, [])
 
     # 3 us steps at some 15 ms each on one core
     return jobs.submit("molding_fill", _work, key=key,
@@ -25285,16 +25299,36 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
                              "stages": stages})
 
 
+def _vof_inlet(p):
+    """(length, wall, gate height, inlet speed) of the velocity-driven fill, SI."""
+    length_m, height_m = float(p.get("length_mm", 100.0)) / 1000.0, float(p.get("wall_thickness_mm", 2.0)) / 1000.0
+    gate_m = float(p.get("gate_height_mm", height_m * 500.0)) / 1000.0
+    U = p.get("inject_velocity_m_s")
+    if U is None:
+        q = p.get("flow_rate_cm3_s")
+        U = 0.5 if q is None else float(q) * 1e-6 / (gate_m * float(p.get("depth_mm", 1.0)) / 1000.0)
+    return length_m, height_m, gate_m, float(U)
+
+
 def _refuse_melt(p):
-    """Refuse a velocity-driven fill, minutes of solve, by a melt or a plaque that cannot be."""
+    """Refuse a velocity-driven fill, minutes of solve, by a melt, a flow or a plaque that cannot be."""
     from ankusdrive.analysis import molding_fill as _mf, plausibility
+    plausibility.positive(**{k: p.get(k) for k in ("inject_velocity_m_s", "flow_rate_cm3_s", "gate_height_mm", "depth_mm", "end_time_s")})
+    length_m, height_m, gate_m, U = _vof_inlet(p)
     rho = float(p.get("melt_rho_kg_m3", 900.0))
     nu = p.get("carreau", {}).get("nu0") if p.get("carreau") else p.get("melt_nu_m2_s")
     name = "carreau nu0" if p.get("carreau") else "melt_nu_m2_s"
-    why = _mf.fill_limits(length_mm=float(p.get("length_mm", 100.0)), wall_mm=float(p.get("wall_thickness_mm", 2.0)))
-    why += plausibility.fluid(float(1.0e-3 if nu is None else nu) * rho, rho, f"{name} x melt_rho_kg_m3", "melt_rho_kg_m3")
-    if p.get("inject_velocity_m_s") is not None:             # the solver's air cannot be squeezed ahead of the front
-        why.append(plausibility.compressible(float(p["inject_velocity_m_s"]), 1.2))
+    nu = float(1.0e-3 if nu is None else nu)
+    why = _mf.fill_limits(length_mm=length_m * 1e3, wall_mm=height_m * 1e3,
+                          machine_mpa=float(p.get("machine_max_pressure_pa", 1.8e8)) / 1e6,
+                          fill_fraction_pass=float(p.get("fill_fraction_pass", 0.97)))
+    why += plausibility.fluid(nu * rho, rho, f"{name} x melt_rho_kg_m3", "melt_rho_kg_m3")
+    if fast := plausibility.compressible(U, 1.2):            # the solver's air cannot be squeezed ahead of the front
+        why.append(f"the melt enters at {U:.3g} m/s, too fast for the air ahead of it: {fast}")
+    re = 2.0 * U * gate_m / nu if nu > 0 else 0.0
+    if re > 2800.0:                                          # on the hydraulic diameter: 1400 on the gap
+        why.append(f"the flow is turbulent, Reynolds number {re:.3g} at {U:.3g} m/s, and this solve is laminar. "
+                   f"{name} is in m2/s: a resin melt is 0.001 to 10")
     if any(why):
         raise ValueError("; ".join(w for w in why if w))
 
@@ -25400,17 +25434,10 @@ def _h_molding_fill_submit(p):
                            meta={"backend": "interFoam", "case_dir": case_dir})
 
     # --- build the 2-D interFoam cavity-fill validation case -----------------
-    length_m = float(p.get("length_mm", 100.0)) / 1000.0
-    height_m = float(p.get("wall_thickness_mm", 2.0)) / 1000.0
+    length_m, height_m, gate_m, U = _vof_inlet(p)
     depth_m = float(p.get("depth_mm", 1.0)) / 1000.0
     nx = int(p.get("nx", 120))
     ny = int(p.get("ny", 8))
-    gate_m = float(p.get("gate_height_mm", height_m * 500.0)) / 1000.0
-    U = p.get("inject_velocity_m_s")
-    if U is None:
-        q = p.get("flow_rate_cm3_s")
-        U = 0.5 if q is None else float(q) * 1e-6 / (gate_m * depth_m)
-    U = float(U)
     end_time_s = float(p.get("end_time_s", max(2.0 * length_m * height_m / (gate_m * U), 0.05)))
     melt_rho = float(p.get("melt_rho_kg_m3", 900.0))
     melt_nu = float(p.get("melt_nu_m2_s", 1.0e-3))
@@ -25423,7 +25450,7 @@ def _h_molding_fill_submit(p):
         "et": end_time_s, "rho": melt_rho, "nu": melt_nu, "carreau": carreau}})
 
     def _work():
-        from ankusdrive.analysis import molding_fill as _mf
+        from ankusdrive.analysis import molding_fill as _mf, plausibility
         cdir = _cases.new("foam_mold_fill")
         built = _mf.write_cavity_case(
             cdir, length_m=length_m, height_m=height_m, depth_m=depth_m,
@@ -25451,7 +25478,7 @@ def _h_molding_fill_submit(p):
             out["gate"] = _mf.fill_gate(
                 parsed, expected_fill_time_s=built["expected_fill_time_s"],
                 machine_max_pressure_pa=machine_pmax, fill_fraction_pass=fill_pass)
-        return out
+        return plausibility.disown(out, [])
 
     return jobs.submit("molding_fill", _work, key=key,
                        meta={"backend": "interFoam", "length_mm": length_m * 1000.0,

@@ -49,6 +49,7 @@ and the gate are all testable on the no-solver CI lane; only the *solve* needs
 
 from __future__ import annotations
 
+import math
 import os
 
 from . import materials, plausibility
@@ -64,6 +65,8 @@ def check_inputs(*, youngs_mpa: float, poisson: float, cte_per_k: float, dT_thro
                  material: str | None = None) -> list:
     """Raises ``ValueError`` on a property no solid has; returns why the warp is not to be relied
     on: a property far from the named ``material``'s, or a ``dT_through_k`` no mould can give."""
+    if not math.isfinite(dT_through_k):
+        raise ValueError(f"dT_through_k = {dT_through_k} is not a number")
     plausibility.require("youngs_mpa", youngs_mpa, "youngs_mpa")
     plausibility.require("cte_per_k", cte_per_k, "cte_per_k")
     if not 0.0 <= poisson < 0.5:
@@ -71,12 +74,14 @@ def check_inputs(*, youngs_mpa: float, poisson: float, cte_per_k: float, dT_thro
     card = materials.get(material) if material else {}
     why = [plausibility.far_from(name, v, materials.numeric(card, name) if card else None, material, unit)
            for name, v, unit in (("youngs_mpa", youngs_mpa, "MPa"), ("cte_per_k", cte_per_k, "1/K"))]
-    # the bow freezes in once both skins are solid, the colder no colder than the coolant, some 20 C;
-    # the hottest-freezing thermoplastic, PEEK, is solid by 270 C
-    solid = (materials.numeric(card, "eject_temp_c") if card else None) or 270.0
-    if abs(dT_through_k) > solid - 20.0:
-        why.append(f"dT_through_k = {dT_through_k:g} K is more than can freeze in: {material or 'a resin'} is solid only below "
-                   f"{solid:g} C and the coolant is some 20 C. A mould gives 1 to 40 K")
+    # the bow freezes in once both skins are solid, the colder no colder than the coolant: 20 C, or some 40 K
+    # under the mould of a resin that needs a hot one. Nylon 6/6 has the widest gap on file, 170 to 40 C
+    solid, mold = (materials.numeric(card, k) if card else None for k in ("eject_temp_c", "mold_temp_c"))
+    most = solid - max(20.0, (mold or 0.0) - 40.0) if solid else 130.0
+    if abs(dT_through_k) > most:
+        why.append(f"dT_through_k = {dT_through_k:g} K is more than can freeze in, {most:g} K: "
+                   + (f"{material} is solid only below {solid:g} C" if solid else "both faces are solid resin")
+                   + " and the coolant holds the colder face up. A mould gives 1 to 40 K")
     return [w for w in why if w]
 
 

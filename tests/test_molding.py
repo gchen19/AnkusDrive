@@ -226,6 +226,19 @@ def test_moldability_refuses_and_disowns():
         raise AssertionError("90 per kelvin was let through")
 
 
+def test_screens_refuse_what_is_no_number():
+    nan = float("nan")
+    for bad in (dict(t_ambient_c=nan), dict(t_solidify_c=nan), dict(warn_ratio=nan), dict(fail_ratio=0.0), dict(sink_factor=-1.5), dict(t_ambient_c=-300.0)):
+        try:
+            mo.moldability_screen(**{"nominal_mm": 2.0, "material": "ABS", **bad})
+        except ValueError:
+            continue
+        raise AssertionError(f"{bad} was let through")
+    for mold, ok in ((-20.0, True), (-196.0, False)):                             # chilled glycol, liquid nitrogen
+        out = mo.molding_screen(wall_thickness_mm=2.0, material="ABS", t_mold_c=mold)
+        assert out["valid_range_ok"] is ok and ok != ("t_mold_c" in " ".join(out["warnings"])), out
+
+
 # --- runner -------------------------------------------------------------------
 
 def _discover():

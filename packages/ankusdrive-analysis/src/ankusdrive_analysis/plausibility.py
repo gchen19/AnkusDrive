@@ -15,6 +15,8 @@ those the caller gave a second opinion on: a named material, or a named fluid.
 """
 from __future__ import annotations
 
+import math
+
 # quantity: (lowest, highest, unit, what sits at the ends, an everyday value)
 BANDS = {
     "youngs_mpa": (0.01, 1.3e6, "MPa", "soft gel to diamond", "steel is 210000 MPa"),
@@ -34,7 +36,11 @@ BANDS = {
     "molded_wall_mm": (0.05, 100.0, "mm", "a micro-molded film to a thick lens", "most walls are 1 to 4 mm"),
     "melt_diffusivity_mm2_s": (0.03, 10.0, "mm2/s", "foamed resin to metal-filled feedstock",
                                "a plain resin is 0.1 mm2/s, which is 1e-7 m2/s"),
+    "mold_temp_c": (-60.0, 300.0, "C", "chilled brine to a mould for PEEK film", "moulds run at 20 to 120 C"),
     "injection_pressure_mpa": (0.01, 500.0, "MPa", "a pour to the strongest machine", "machines give 50 to 200 MPa"),
+    "size_mm": (1e-5, 1e7, "mm", "a 10 nm coating to 10 km of rock", "1 m is 1000 mm, 1 um 0.001"),
+    # water freezes at 0.96 GPa and 20 C; the strongest waterjet pumps reach 0.65
+    "flow_pressure_pa": (0.0, 1e9, "Pa", "still fluid to past the strongest waterjet pump", "a water main runs at 5e5 Pa"),
 }
 
 
@@ -57,7 +63,16 @@ def require(quantity: str, value, name: str | None = None) -> None:
         raise ValueError(why)
 
 
-def far_from(name: str, value, reference, source: str, unit: str = "", factor: float = 10.0) -> str | None:
+def positive(**values) -> None:
+    """Raise ``ValueError`` for the first of these arguments that is zero, negative or not finite.
+    None passes: it was not given."""
+    for name, value in values.items():
+        if value is not None and not 0.0 < float(value) < math.inf:
+            raise ValueError(f"{name} must be > 0, not {value}")
+
+
+def far_from(name: str, value, reference, source: str, unit: str = "", factor: float = 10.0,
+             fix: str = "check the unit, or name the material it belongs to") -> str | None:
     """Why ``value`` contradicts ``reference``, the figure of what the caller named (``source``,
     such as "Copper"): more than ``factor`` times above or below it. None when they agree."""
     if value is None or not reference:
@@ -66,8 +81,7 @@ def far_from(name: str, value, reference, source: str, unit: str = "", factor: f
     if 1.0 / factor <= ratio <= factor:
         return None
     unit = unit and f" {unit}"
-    return (f"{name} = {float(value):.3g}{unit} is {ratio:.2g} times the {float(reference):.3g}{unit} of {source}: "
-            "check the unit, or name the material it belongs to")
+    return (f"{name} = {float(value):.3g}{unit} is {ratio:.2g} times the {float(reference):.3g}{unit} of {source}: {fix}")
 
 
 def fluid(mu_pa_s, rho_kg_m3, mu_name: str = "mu_pa_s", rho_name: str = "rho_kg_m3") -> list:

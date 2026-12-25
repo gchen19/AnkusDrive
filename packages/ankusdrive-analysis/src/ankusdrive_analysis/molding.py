@@ -123,8 +123,8 @@ def molding_screen(
     fill_ok, fidelity, band_pct, valid_range_ok, warnings, escalate_to}. Raises
     ValueError on a non-positive thickness/length, an unknown material, missing
     properties, or temperatures out of order (need mold < eject < melt)."""
-    if wall_thickness_mm <= 0:
-        raise ValueError("wall_thickness_mm must be > 0")
+    plausibility.positive(wall_thickness_mm=wall_thickness_mm, flow_length_mm=flow_length_mm, alpha_mm2_s=alpha_mm2_s,
+                          flow_ratio_limit=flow_ratio_limit)
     if material is not None and material not in _POLYMERS:
         raise ValueError(
             f"unknown material {material!r}; choose from {sorted(_POLYMERS)} "
@@ -138,8 +138,6 @@ def molding_screen(
     if None in (t_melt, t_mold, t_eject) or alpha is None:
         raise ValueError(
             "provide a material, or all of t_melt_c/t_mold_c/t_eject_c + alpha_mm2_s")
-    if alpha <= 0:
-        raise ValueError("alpha_mm2_s must be > 0")
     if not t_mold < t_eject < t_melt:
         raise ValueError(
             f"need t_mold_c < t_eject_c < t_melt_c, got {t_mold} / {t_eject} / {t_melt}")
@@ -152,13 +150,12 @@ def molding_screen(
     why = [plausibility.outside("molded_wall_mm", s, "wall_thickness_mm"),
            plausibility.outside("melt_diffusivity_mm2_s", alpha, "alpha_mm2_s"),
            plausibility.far_from("alpha_mm2_s", alpha_mm2_s, defaults[3], material, "mm2/s"),
+           plausibility.outside("mold_temp_c", t_mold, "t_mold_c"),
            melt_too_hot(t_melt, _SCREEN_CHART[material][0] if material else None)]
     warnings: list[str] = []
     fidelity, band = "exact", None
     flow_ratio = fill_ok = None
     if flow_length_mm is not None:
-        if flow_length_mm <= 0:
-            raise ValueError("flow_length_mm must be > 0")
         if lt_limit is None:
             raise ValueError(
                 "fill check needs a material or an explicit flow_ratio_limit")
@@ -369,12 +366,13 @@ def thickness_screen(
     sink_risk_samples, cooling_time_s, pass, score, fidelity, band_pct,
     valid_range_ok, warnings, escalate_to}. Raises ValueError when neither samples nor nominal
     are given, or a sample/nominal is non-positive."""
+    plausibility.positive(nominal_mm=nominal_mm, sink_factor=sink_factor, warn_ratio=warn_ratio, fail_ratio=fail_ratio)
     samples: list[float] = []
     if wall_samples is not None:
         samples = [float(s) for s in wall_samples]
     if not samples and nominal_mm is None:
         raise ValueError("thickness_screen needs wall_samples or nominal_mm")
-    if any(s <= 0 for s in samples):
+    if not all(0 < s < math.inf for s in samples):
         raise ValueError("wall_samples must all be > 0")
 
     if samples:
@@ -384,8 +382,6 @@ def thickness_screen(
         t_min = t_max = t_mean = float(nominal_mm)
 
     nominal = float(nominal_mm) if nominal_mm is not None else t_mean
-    if nominal <= 0:
-        raise ValueError("nominal_mm must be > 0")
 
     warnings: list[str] = []
     card = _card_for(material)
@@ -560,8 +556,10 @@ def shrinkage_estimate(
         raise ValueError(
             "shrinkage_estimate could not resolve a solidification temperature; "
             "pass t_solidify_c or a known molding resin")
+    if not t_ambient_c > -273.15:
+        raise ValueError(f"t_ambient_c = {t_ambient_c:g} is below absolute zero, -273.15 C")
     delta_t = t_solidify - t_ambient_c
-    if delta_t <= 0:
+    if not delta_t > 0:
         raise ValueError(
             f"need t_solidify_c > t_ambient_c; got ΔT = {delta_t} °C")
 

@@ -58,14 +58,28 @@ def friction_layer_m(f_hz: float, c_m_s: float) -> float:
     return math.sqrt((1.5e-5 if c_m_s < 1000.0 else 1.0e-6) / (math.pi * f_hz))
 
 
-def room_too_large(length_m: float, c_m_s: float, sizes: str) -> str | None:
-    """Why a room this long is no closed rigid box: its first mode, c/2L, is under 1 Hz, where the
-    measured infrasound range ends (ISO 7196) and any door or duct lets the pressure out."""
-    f = c_m_s / (2.0 * length_m)
-    if f >= 1.0:
+def sound_dies_out(f_hz: float, c_m_s: float) -> str | None:
+    """Why no wave runs at this frequency: with a friction layer over a tenth of the wavelength the
+    fluid's own viscosity takes most of it within one wave (Stokes), from 0.25 GHz in air."""
+    if 10.0 * friction_layer_m(f_hz, c_m_s) <= c_m_s / f_hz:
         return None
-    return (f"the first resonance is at {f:.2g} Hz: under 1 Hz sound ends (ISO 7196) and no room is closed and rigid. "
-            f"Check the unit: {sizes}")
+    return (f"{f_hz:.3g} Hz is past where this fluid carries sound: its viscosity damps the wave out within one wavelength, "
+            f"{1e9 * c_m_s / f_hz:.2g} nm. Check the units of the frequency and the size")
+
+
+def room_no_box(sizes_m, c_m_s: float, sizes: str) -> str | None:
+    """Why a room of these sides is no closed rigid box: its first mode, c/2L, is under 1 Hz, where the
+    measured infrasound range ends (ISO 7196) and any door or duct lets the pressure out, or the
+    wall's friction layer fills its narrowest side."""
+    f = c_m_s / (2.0 * max(sizes_m))
+    if f < 1.0:
+        return (f"the first resonance is at {f:.2g} Hz: under 1 Hz sound ends (ISO 7196) and no room is closed and rigid. "
+                f"Check the unit: {sizes}")
+    layer = friction_layer_m(f, c_m_s)
+    if min(sizes_m) / 2.0 < layer:
+        return (f"the narrowest side, {1e3 * min(sizes_m):.2g} mm, is filled by the wall's friction layer, {1e3 * layer:.2g} mm at "
+                f"{f:.3g} Hz: the air sticks and nothing resonates. Check the unit: {sizes}")
+    return None
 
 
 def _cavity_modes(lx_m, ly_m, lz_m, c, n_modes):
@@ -123,15 +137,16 @@ def acoustic_screen(
     helmholtz → {f_resonance_hz, neck_radius_mm, l_eff_mm}; mass_law → {tl_db,
     fm_product}; duct_cutoff → {f_cutoff_hz, geometry}. Raises ValueError on an
     unknown kind, missing inputs for the kind, or non-positive dimensions."""
+    plausibility.positive(lx_mm=lx_mm, ly_mm=ly_mm, lz_mm=lz_mm, neck_area_mm2=neck_area_mm2, neck_length_mm=neck_length_mm,
+                          cavity_volume_mm3=cavity_volume_mm3, frequency_hz=frequency_hz, c_m_s=c_m_s,
+                          surface_density_kg_m2=surface_density_kg_m2, duct_width_mm=duct_width_mm, duct_diameter_mm=duct_diameter_mm)
     warnings: list[str] = []
     if c_m_s is not None:
         c = float(c_m_s)
-        if c <= 0:
-            raise ValueError("c_m_s must be > 0")
         warnings += medium(c)
     else:
-        if t_ambient_c <= -273.15:
-            raise ValueError(f"t_ambient_c = {t_ambient_c:g} is below absolute zero, -273.15 C")
+        if not -273.15 < t_ambient_c < math.inf:
+            raise ValueError(f"t_ambient_c = {t_ambient_c:g} must be over absolute zero, -273.15 C")
         c = speed_of_sound(t_ambient_c)
         if not -190.0 <= t_ambient_c <= 1000.0:      # liquid below; above, gamma falls and c is 4 % high
             warnings.append(f"t_ambient_c = {t_ambient_c:g} C is outside -190 to 1000 C, where air is a gas of "
@@ -155,7 +170,7 @@ def acoustic_screen(
         out["fidelity"] = "exact"
         out["modes"] = [{"f_hz": round(f, 3), "n": n} for f, n in modes]
         out["f_fundamental_hz"] = round(modes[0][0], 3)
-        if why := room_too_large(max(lx_mm, ly_mm, lz_mm) / 1e3, c, "lx_mm, ly_mm and lz_mm are in millimetres"):
+        if why := room_no_box([v / 1e3 for v in (lx_mm, ly_mm, lz_mm)], c, "lx_mm, ly_mm and lz_mm are in millimetres"):
             warnings.append(why)
 
     elif kind == "helmholtz":
@@ -237,7 +252,7 @@ def acoustic_screen(
             warnings.append(
                 f"{name} = {size:g} is a bore filled by the wall's friction layer, {layer * 1e3:.2g} mm at 100 Hz: "
                 "sound is damped out in it. Check the unit: it is in millimetres")
-        if why := room_too_large(size / 1e3, c, f"{name} is in millimetres"):
+        if why := room_no_box([size / 1e3], c, f"{name} is in millimetres"):
             warnings.append(why)
 
     else:

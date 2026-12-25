@@ -153,6 +153,23 @@ def test_screen_disowns_unit_slips():
         raise AssertionError("-300 C was let through")
 
 
+def test_narrow_rooms_and_dead_frequencies():
+    film = dict(kind="cavity_modes", lx_mm=100.0, ly_mm=80.0)
+    assert _screen(**film, lz_mm=0.12)[0] is True
+    ok, why = _screen(**film, lz_mm=0.1)
+    assert ok is False and "narrowest side" in why, why
+    # Stokes: the wave is gone in one wavelength from c^2 / (100 pi nu), 0.25 GHz in air
+    assert ac.sound_dies_out(2.4e8, 343.0) is None and "wavelength" in ac.sound_dies_out(2.6e8, 343.0)
+    assert ac.sound_dies_out(5e9, 1480.0) is None                                 # acoustic microscopes run in water at 1 to 5 GHz
+    for bad in (float("nan"), float("inf"), 0.0, -80.0):
+        try:
+            _screen(**dict(film, ly_mm=bad), lz_mm=2.0)
+        except ValueError as e:
+            assert "ly_mm" in str(e)
+        else:
+            raise AssertionError(f"ly_mm = {bad} was let through")
+
+
 def test_medium_pairs_density_with_sound_speed():
     for c, rho in ((343, 1.204), (1480, 998), (1007, 0.166), (1310, 0.084), (134, 6.1), (1480, 14.4), (210, 450), (100, 950),
                    (4600, 2400), (343, None)):       # air, water, He, H2, SF6, H2 at 200 bar, dense CO2, bubbly water, liquid Al

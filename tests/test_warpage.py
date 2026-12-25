@@ -292,6 +292,11 @@ def test_inputs_no_moulding_has():
         why = W.check_inputs(**dict(pp, **change), material="PP")
         assert len(why) == 1 and word in why[0] and "PP" in why[0], (change, why)
     assert "dT_through_k" in W.check_inputs(**dict(pp, dT_through_k=5000.0))[0]
+    # a hot mould's far face is hot too: PEEK, solid at 270 C over a 190 C mould
+    peek = dict(youngs_mpa=3600.0, poisson=0.38, cte_per_k=4.7e-5)
+    for dt, ok in ((115.0, True), (125.0, False)):
+        assert (W.check_inputs(**peek, dT_through_k=dt, material="PEEK") == []) is ok, dt
+    assert W.check_inputs(**dict(pp, dT_through_k=125.0)) == [] and W.check_inputs(**dict(pp, dT_through_k=135.0))
     for change, word in ((dict(cte_per_k=80.0), "cte_per_k"), (dict(youngs_mpa=2.5e9), "youngs_mpa"), (dict(poisson=0.5), "poisson")):
         try:
             W.check_inputs(**dict(pp, **change))

@@ -288,13 +288,29 @@ def test_bempp_scattering_gate():
 
 def test_monopole_disowns_what_linear_acoustics_cannot_hold():
     ball = dict(a_m=0.05, freq_hz=1000.0)
-    for kw in (ball, dict(ball, u_amp=10.0), dict(ball, rho=998.0, c=1480.0), dict(a_m=0.05, freq_hz=59000.0), dict(a_m=1e-3, freq_hz=20.0)):
+    for kw in (ball, dict(ball, u_amp=10.0), dict(ball, rho=998.0, c=1480.0), dict(a_m=0.05, freq_hz=59000.0), dict(a_m=1e-3, freq_hz=20.0, u_amp=0.1)):
         out = ab.monopole_sphere(**kw)
         assert out["valid_range_ok"] is True, (kw, out["warnings"])
     for kw, word in ((dict(ball, u_amp=50.0), "u_amp"), (dict(ball, c=1480.0), "gas's density"), (dict(ball, rho=998.0), "liquid's density"),
-                     (dict(ball, a_m=50.0), "a_m"), (dict(ball, a_m=0.05, freq_hz=61000.0), "breathe")):
+                     (dict(ball, a_m=50.0), "a_m"), (dict(a_m=1e-3, freq_hz=150.0), "skin moves"),
+                     (dict(a_m=1e-6, freq_hz=3e8, u_amp=1e-3), "carries sound"), (dict(ball, a_m=0.05, freq_hz=61000.0), "breathe")):
         out = ab.monopole_sphere(**kw)
         assert out["valid_range_ok"] is False and word in " ".join(out["warnings"]), (kw, out)
+    assert ab.monopole_sphere(a_m=1e-3, freq_hz=165.0)["valid_range_ok"] is True
+
+
+def test_what_the_series_and_the_elements_cannot_sum():
+    assert abs(ab.rigid_sphere_scattering(ka=1e-6)["form_function_abs"] / (5e-12 / 3) - 1) < 1e-3       # Rayleigh, 5/3 ka^2
+    assert ab.rigid_sphere_scattering(ka=1000.0)["valid_range_ok"] is True
+    assert abs(ab.scattering(1.0, 1e-3, [180.0])["backscatter_abs"] / (5e-6 / 3) - 1) < 0.01
+    for solve in (lambda: ab.rigid_sphere_scattering(ka=1e-7), lambda: ab.rigid_sphere_scattering(ka=2e9), lambda: ab.scattering(1.0, 1e-4, [180.0]),
+                  lambda: ab.scattering(1.0, 0.0, [180.0]), lambda: ab.monopole_sphere(0.05, 1000.0, u_amp=float("nan"))):
+        try:
+            solve()
+        except ValueError as e:
+            assert "ka" in str(e) or "u_amp" in str(e)
+        else:
+            raise AssertionError("an input past the solver's range was let through")
 
 
 # --- runner -------------------------------------------------------------------

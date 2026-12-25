@@ -21,6 +21,7 @@ import os
 import sys
 import time
 import traceback
+import types
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -478,12 +479,21 @@ def test_slab_and_source_refuse_the_impossible():
 
 def test_lens_doubts():
     from ankusdrive.analysis import optics_design as od
-    glass, index = [{"material": "N-BK7"}, {}], [{"material": 1.5168}, {}]
+    glass, index = [{"material": "N-BK7", "thickness": 4.0}, {}], [{"material": 1.5168, "thickness": 4.0}, {}]
     white = [0.4861, 0.5876, 0.6563]
-    assert od._doubts({"surfaces": glass}, white, 5.0, True) == [] and od._doubts({"surfaces": index}, white[:1], 0.6, True) == []
-    assert od._doubts({"surfaces": index}, white, 5.0, False) == []
-    assert "dispersion" in od._doubts({"surfaces": index}, white, 5.0, True)[0]
-    assert "f/0.5" in od._doubts({"surfaces": glass}, white, -0.33, True)[0]
+
+    def doubts(surfaces, wls=white, fno=5.0, spot=True, epd=10.0):
+        paraxial = types.SimpleNamespace(FNO=lambda: fno, EPD=lambda: epd)
+        return od._doubts({"surfaces": surfaces}, wls, types.SimpleNamespace(paraxial=paraxial), spot)
+
+    assert doubts(glass) == doubts(index, white[:1], 0.6) == doubts(index, spot=False) == []
+    assert "dispersion" in doubts(index)[0] and "f/0.5" in doubts(glass, fno=-0.33)[0]
+    # a 50 um microlens and a spectacle lens of 30 m hold; the same lens typed in metres does not
+    assert doubts(glass, fno=4.0, epd=0.05) == doubts(glass, fno=7570.0, epd=4.0) == doubts(glass, epd=4e4) == []
+    assert "diffraction" in doubts(glass, epd=0.005)[0] and "over 100 m" in doubts(glass, epd=1e6)[0]
+    mirror = {"material": "mirror", "thickness": -20.0}
+    back = {"material": "N-BK7", "thickness": -4.0}
+    assert doubts([mirror, back, {}]) == [] and "faces cross" in doubts([back, {}])[0] and "faces cross" in doubts([mirror, *glass])[0]
 
 
 # --- runner (mirrors tests/test_cfd.py) ---------------------------------------
