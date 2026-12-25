@@ -48,6 +48,8 @@ angles degrees, matching the rest of ``ankusdrive``.
 
 import math
 
+from . import plausibility
+
 # --- 1. the K-factor corpus ---------------------------------------------------
 #
 # K locates the neutral fibre as a fraction of thickness from the INSIDE surface.
@@ -156,7 +158,12 @@ def k_factor(thickness_mm, inner_radius_mm, material=None, k=None, bend_class_=N
     a sentence, not a token — it is echoed into the unfold report so an agent
     reading the flat length can see the assumption that produced it."""
     if k is not None:
-        return {"k": float(k), "source": "supplied by caller",
+        k = float(k)
+        if not 0.0 <= k <= 1.0:
+            raise ValueError(f"k_factor = {k:g} puts the neutral fibre outside the sheet: it is a fraction of the "
+                             "thickness, 0.3 to 0.5 for press-brake bends, not percent")
+        return {"k": k, "source": "supplied by caller" + (
+                    "" if k <= 0.5 else ": past mid-thickness, so halve it if it is a DIN 6935 factor"),
                 "bend_class": bend_class_ or bend_class(material),
                 "r_over_t": (round(inner_radius_mm / thickness_mm, 4)
                              if thickness_mm else None),
@@ -578,7 +585,7 @@ def attach(model, region_id, a, b, *, kind=FLANGE, length_mm=10.0, angle_deg=90.
         "angle_deg": angle, "inner_radius": radius, "direction": direction,
         "leg_tangent": leg, "length_mm": float(length_mm),
         "length_from": (length_from if kind != TAB else "tangent"),
-        "k": None if k is None else float(k),
+        "k": None if k is None else k_factor(t, radius, k=k)["k"],
     }
     # The child's local +x runs from b to a, NOT from a to b. Reversing it is what
     # keeps every region's local frame right-handed against its own CCW polygon:
@@ -777,11 +784,11 @@ def _bend_table_lookup(bend_table, thickness, radius, angle, tol=1e-3):
     a row matches it OUTRANKS the K corpus and the result is labelled exact — the
     shop's number is the ground truth for that shop."""
     for row in bend_table or []:
-        if abs(float(row.get("thickness_mm", thickness)) - thickness) > tol:
+        if not abs(float(row.get("thickness_mm", thickness)) - thickness) <= tol:
             continue
-        if abs(float(row.get("inner_radius_mm", radius)) - radius) > tol:
+        if not abs(float(row.get("inner_radius_mm", radius)) - radius) <= tol:
             continue
-        if abs(float(row.get("angle_deg", angle)) - angle) > 1e-6:
+        if not abs(float(row.get("angle_deg", angle)) - angle) <= 1e-6:
             continue
         return row
     return None
@@ -852,6 +859,11 @@ def unfold(model, k=None, bend_table=None):
                             "a bend-table row for a 180-degree bend must give "
                             "allowance_mm; a deduction is undefined there")
                     ba = 2.0 * ossb - float(row["deduction_mm"])
+                # The neutral fibre lies in the sheet; a thickness of slack, for air bends open up past their nominal radius
+                most = bend_allowance(angle, radius, t, 1.0) + t
+                if not -t <= ba <= most:
+                    raise ValueError(f"the bend_table row for {angle:g} deg at R={radius:g}, t={t:g} gives an allowance of {ba:g} mm, "
+                                     f"where the sheet has at most {most:.3g}: allowance_mm and deduction_mm are in mm")
                 kinfo = {"k": None, "source": "measured shop bend table row",
                          "bend_class": None, "r_over_t": round(radius / t, 4),
                          "fidelity": "exact", "band_pct": 0.0}
@@ -1249,9 +1261,20 @@ def check_bends(bends, thickness_mm, material=None, holes=None, interferences=No
     thresholds, not measurements, so no scatter band applies and ``band_pct`` is
     None — rank and gate with them, do not read them as predictions. Returns
     ``{ok, findings, rules, thickness_mm, material, min_bend_radius_mm, fidelity,
-    band_pct}``; never raises on a thin corpus."""
+    band_pct}``; never raises on a thin corpus, only on a size that is not a number."""
     t = float(thickness_mm)
+    plausibility.positive(thickness_mm=t, min_flange_t=min_flange_t, hole_to_bend_t=hole_to_bend_t)
+    for item in (*bends, *(holes or [])):
+        for key in ("inner_radius_mm", "angle_deg", "outer_length_mm", "leg_tangent_mm", "distance_to_bend_mm"):
+            if item.get(key) is not None and not math.isfinite(float(item[key])):
+                raise ValueError(f"{item.get('id', item.get('name'))}: {key} must be finite, not {item[key]}")
+    for b in bends:
+        if not 0.0 <= float(b.get("angle_deg", -1.0)) <= 180.0:     # 0 is a tab, which no rule looks at
+            raise ValueError(f"{b.get('id', b.get('name'))}: angle_deg is the bend from flat, 0 to 180, up or down")
     findings = list(extra_findings or [])
+    if t < 0.05:
+        findings.append({"code": "thickness_unit", "severity": "fail", "value_mm": t, "limit_mm": 0.05,
+                         "message": f"thickness_mm = {t:g} is a foil no brake bends: 2 mm is 2, not 0.002"})
     mbr = min_bend_radius(t, material)
     if not mbr["known"] and material:
         findings.append({

@@ -143,6 +143,11 @@ def test_dipole_resonance_oracle():
     # band brackets the centre, lo<centre<hi (shorter k → lower f)
     assert d["freq_lo_ghz"] < d["resonant_freq_ghz"] < d["freq_hi_ghz"], d
 
+    # MHz read as GHz gives a dipole that is real only on a chip: it is said, and stands
+    for r in (ew.dipole_resonance(freq_ghz=2450), ew.dipole_resonance(length_mm=0.15)):
+        assert r["valid_range_ok"] is True and "GHz" in r["warnings"][0], r
+    assert ew.dipole_resonance(freq_ghz=60)["warnings"] == []
+
     # inverse direction: feed the centre frequency, recover ~the same length
     back = ew.dipole_resonance(freq_ghz=d["resonant_freq_ghz"])
     assert abs(back["resonant_length_mm"] - 150.0) < 1e-3, back["resonant_length_mm"]

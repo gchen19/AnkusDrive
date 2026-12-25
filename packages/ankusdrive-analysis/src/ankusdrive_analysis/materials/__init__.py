@@ -21,6 +21,7 @@ section) and ``docs/SIMULATION_TOOLS.md`` (family 2).
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 _SEED_PATH = Path(__file__).with_name("seed.json")
@@ -309,9 +310,10 @@ def select(criteria: dict | None = None, rank_by: str = "specific_strength") -> 
     passes a max (conservative). rank_by: strength | stiffness | cost | density |
     specific_strength | specific_stiffness.
 
-    Returns {rank_by, count, criteria, candidates:[{name, score, ...numerics}, ...]}
-    best-first. An empty filter yields candidates:[] (not the closest miss).
-    Raises KeyError on an unknown criterion or rank_by."""
+    Returns {rank_by, count, criteria, candidates:[{name, score, ...numerics}, ...],
+    warnings} best-first. An empty filter yields candidates:[] (not the closest miss), and
+    warnings names each criterion that no card meets, with the range they have.
+    Raises KeyError on an unknown criterion or rank_by, ValueError on a bound that is not finite."""
     criteria = criteria or {}
     corpus = _load_corpus()
 
@@ -325,6 +327,8 @@ def select(criteria: dict | None = None, rank_by: str = "specific_strength") -> 
         kind, acc = raw_key.split("_", 1)
         if acc not in _NUMERIC and acc not in _NUMERIC_RANGE:
             raise KeyError(f"unknown criterion accessor: {acc!r}")
+        if not math.isfinite(float(bound)):
+            raise ValueError(f"{raw_key} must be finite, not {bound}")
         parsed.append((kind, acc, float(bound)))
 
     survivors = [c for c in corpus.values() if _passes(c, parsed)]
@@ -348,9 +352,15 @@ def select(criteria: dict | None = None, rank_by: str = "specific_strength") -> 
             "youngs_gpa": numeric(c, "youngs_gpa"),
             "cost_usd_kg": numeric(c, "cost_usd_kg"),
         })
+    warnings = []
+    for kind, acc, bound in () if candidates else parsed:
+        have = [v for v in (numeric(c, acc) for c in corpus.values()) if v is not None]
+        if have and (bound > max(have) if kind == "min" else bound < min(have)):
+            warnings.append(f"no material has {acc} {'over' if kind == 'min' else 'under'} {bound:g}: the list runs from "
+                            f"{min(have):g} to {max(have):g}. Check the unit")
     return {
         "rank_by": rank_by, "count": len(candidates),
-        "criteria": criteria, "candidates": candidates,
+        "criteria": criteria, "candidates": candidates, "warnings": warnings,
     }
 
 

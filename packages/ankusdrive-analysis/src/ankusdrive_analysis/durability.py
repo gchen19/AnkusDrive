@@ -206,7 +206,8 @@ def fracture_check(
     safety_factor, margin, critical_crack_mm, pass, warnings, valid_range_ok}. `pass` =
     K < K_IC. A crack past a_c yields safety_factor < 1 and a negative margin (never a
     false-positive SF). valid_range_ok and `pass` are false where K does not decide: stress
-    over 0.8 of the card's yield, compression, or a metal crack under 0.02 mm. Raises
+    over 0.8 of the card's yield or past any solid's, compression, or a metal crack under
+    0.02 mm. Raises
     ValueError without a usable K_IC or for a non-positive crack."""
     P.positive(crack_len_mm=crack_len_mm, geometry_factor=geometry_factor)
     if not math.isfinite(stress_mpa):
@@ -218,7 +219,7 @@ def fracture_check(
         raise ValueError(
             f"no fracture toughness for {material!r}; pass fracture_toughness_mpa_sqrt_m"
         )
-    why, soft = [], []
+    why, soft = [P.outside("strength_mpa", max(stress_mpa, 0.01), "stress_mpa")], []
     if material != _DEFAULT_MATERIAL:
         why.append(P.far_from("fracture_toughness_mpa_sqrt_m", fracture_toughness_mpa_sqrt_m,
                               _mat_value(material, "fracture_mpa_sqrt_m"), material, "MPa.sqrt(m)"))
@@ -231,7 +232,9 @@ def fracture_check(
     elif y and stress_mpa > 0.8 * y:
         why.append(f"the stress of {stress_mpa:.3g} MPa is over 0.8 of {material}'s yield, {y:.3g} MPa: the section goes plastic "
                    "and fails by collapse before K reaches the toughness")
-    if crack_len_mm < 0.02 and kic >= 10.0:         # brittle glass and ceramics do fail from such flaws
+    # Glass and ceramics do fail from such flaws, and so does cemented carbide, up to 25 MPa.sqrt(m), whose grains are 1 um
+    brittle = 25.0 if fracture_toughness_mpa_sqrt_m is not None and material == _DEFAULT_MATERIAL else 10.0
+    if crack_len_mm < 0.02 and kic >= brittle:
         why.append(f"crack_len_mm = {crack_len_mm:.3g} is smaller than a metal's grain, where K does not govern, and than any "
                    "inspection finds. Check the unit: it is mm, not m")
     if not 0.3 <= geometry_factor <= 10.0:
@@ -297,7 +300,7 @@ def wear_estimate(
         raise ValueError("load_n and sliding_dist_m must be >= 0")
     if material_pair and len(material_pair) != 2:
         raise ValueError(f"material_pair is two names, not {len(material_pair)}")
-    why = []
+    why, soft = [], []
     if material_pair and (wear_coef is None or hardness_mpa is None):
         missing = [m for m in material_pair if _category(m) is None]
         if missing:
@@ -310,6 +313,7 @@ def wear_estimate(
         why.append(f"wear_coef = {wear_coef:.3g} is under any that was measured, 1e-10 with full lubrication: K is dimensionless, "
                    "and a rate in m2/N has to be multiplied by the hardness in Pa")
     cats = [(_category(m) or "?") for m in (material_pair or [])]
+    bearing = None                                          # hardness of the metal under a coat, which carries the load
 
     if wear_coef is not None:
         k, coef_basis = wear_coef, "explicit"
@@ -321,11 +325,17 @@ def wear_estimate(
 
     if hardness_mpa is not None:
         h, h_basis = hardness_mpa, "explicit"
-        # case hardening makes a mild steel ten times harder than its yield says
+        # case hardening makes a mild steel ten times harder than its yield says; a coat has its own hardness, from
+        # hard anodising at 3000 MPa to diamond-like carbon at 40000, and Archard's is that of the face that rubs
         yields = [y for y in (_mat_value(m, "yield_mpa") for m in material_pair or []) if y]
         if yields:
-            why.append(P.far_from("hardness_mpa", hardness_mpa, 3.0 * min(yields),
-                                  "3 x yield for the softer of the pair", "MPa", 20.0))
+            base = 3.0 * min(yields)
+            coat = hardness_mpa > 20.0 * base and 2000.0 <= hardness_mpa <= 40000.0
+            (soft if coat else why).append(P.far_from(
+                "hardness_mpa", hardness_mpa, base, "3 x yield for the softer of the pair", "MPa", 20.0,
+                "taken as a hard coat's, so the volume holds only until the coat is through. It is MPa, not psi" if coat
+                else "check the unit, or name the material it belongs to"))
+            bearing = base if coat else None
     elif material_pair:
         yields = [_mat_value(m, "yield_mpa") for m in material_pair]
         yields = [y for y in yields if y]
@@ -336,8 +346,9 @@ def wear_estimate(
     else:
         h, h_basis = 1000.0, "default"
     # Burwell and Strang (1952): wear is proportional to load up to a pressure of H/3
-    if apparent_area_mm2 is not None and load_n / apparent_area_mm2 > h / 3.0:
-        why.append(f"a contact pressure of {load_n / apparent_area_mm2:.3g} MPa is over a third of the hardness, {h:.3g} MPa: the "
+    bearing = bearing or h
+    if apparent_area_mm2 is not None and load_n / apparent_area_mm2 > bearing / 3.0:
+        why.append(f"a contact pressure of {load_n / apparent_area_mm2:.3g} MPa is over a third of the hardness, {bearing:.3g} MPa: the "
                    "softer part yields and wear runs away, faster than this law. Spread the load")
     if max_depth_mm is not None and apparent_area_mm2 is None:
         why.append("max_depth_mm was checked against nothing: pass apparent_area_mm2, which the depth is worked out from")
@@ -355,6 +366,7 @@ def wear_estimate(
         "coef_basis": coef_basis,
         "hardness_basis": h_basis,
         "pass": ok,
+        "warnings": [w for w in soft if w],
     }, why)
 
 
@@ -386,7 +398,7 @@ def creep_flag(
         )
     if not math.isfinite(t_svc):
         raise ValueError(f"max_service_temp_c = {max_service_temp_c} must be finite")
-    why = [P.outside("strength_mpa", max(abs(stress_mpa), 1.0), "stress_mpa")]
+    why, soft = [P.outside("strength_mpa", max(abs(stress_mpa), 1.0), "stress_mpa")], []
     if max(temp_c, t_svc) > 4000.0:
         why.append(f"{max(temp_c, t_svc):.4g} C is past the melting point of every solid (tantalum hafnium carbide, 3900): check "
                    "temp_c and max_service_temp_c")
@@ -401,7 +413,9 @@ def creep_flag(
                    "any temperature under such a load, so its service temperature says nothing. Use its creep-rupture curve")
     card_t = _mat_value(material, "service_temp_c")
     if max_service_temp_c is not None and card_t is not None and abs(max_service_temp_c - card_t - 273.15) < 5.0:
-        why.append(f"max_service_temp_c = {max_service_temp_c:g} is {material}'s {card_t:g} C in kelvin: pass it in degrees Celsius")
+        # with the default material the limit may well be another's: 677 C is alloy 718's
+        (why if material != _DEFAULT_MATERIAL else soft).append(
+            f"max_service_temp_c = {max_service_temp_c:g} is {material}'s {card_t:g} C in kelvin: pass it in degrees Celsius")
     margin = t_svc - temp_c
     risk = temp_c >= t_svc
     return P.disown({
@@ -413,4 +427,5 @@ def creep_flag(
         "pass": not risk,
         "reason": ("operating temp at/above service limit — run a creep analysis"
                    if risk else "below service temperature"),
+        "warnings": soft,
     }, why)

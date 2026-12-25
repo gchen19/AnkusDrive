@@ -123,7 +123,7 @@ def spring_check(
     {spring_index, wahl_factor, rate_n_mm, force_n, deflection_mm, shear_stress_mpa,
     slenderness, buckling_flag, allowable_shear_mpa, shear_sf, pass, warnings,
     valid_range_ok}; the last and pass are false for an index outside 3-20 or a spring
-    pushed solid.
+    pushed solid. Leave free_length_mm out for an extension spring.
 
     G and the allowable come from `material` unless overridden. `shear_modulus_mpa`
     sets G directly; `allowable_shear_mpa` replaces the 0.45·UTS estimate, which
@@ -260,15 +260,15 @@ def chain_drive(
     k_r: float | None = None,
 ) -> dict:
     """Rate an ANSI roller-chain drive (ASME B29.1). Rated at the lower of the
-    link-plate-fatigue (HP1=0.004*N1^1.08*n1^0.9*P^(3-0.07P), low speed) and
+    link-plate-fatigue (HP1=0.004*N1^1.08*n1^0.9*P^(3-0.07P), 0.0022 for No. 41, low speed) and
     roller-impact (HP2=1000*Kr*N1^1.5*P^0.8/n1^1.5, high speed) envelopes, P in
     inches. Give chain_pitch_mm (matching add_sprocket) OR a chain_number
     ("40","60",...) for pitch+Kr; strands scale by the B29.1 factor. Powers in W.
     Returns {rated_power_w, type1_power_w, type2_power_w, governing, strands,
     strand_factor, ..., power_sf?, pass, warnings, valid_range_ok}; the last and pass are
     false where the pins gall (too fast for the pitch). `k_r` overrides the roller-impact
-    constant the chain_number lookup supplies (29 for the 25-240 series, 17 for
-    the lightweight #41) — needed for a chain outside the ANSI table."""
+    constant (17 for No. 40-240, 29 for No. 25 and 35, 3.4 for No. 41) for a chain
+    outside the ANSI table: give it with chain_pitch_mm."""
     params = {"teeth_small": teeth_small, "speed_rpm": speed_rpm, "strands": strands}
     for k, v in (("chain_pitch_mm", chain_pitch_mm), ("chain_number", chain_number),
                  ("power_w", power_w), ("k_r", k_r)):
@@ -1360,8 +1360,8 @@ def gdt_check(
     parallelism | angularity | concentricity | runout | total_runout |
     profile_line | profile_surface. actual is the measured deviation; for position
     pass offset={x,y} to use the diametral 2*hypot(x,y). mmc_bonus adds bonus
-    tolerance. Returns {control, zone, effective_zone, actual, margin, pass,
-    datum_refs}."""
+    tolerance. All in mm. Returns {control, zone, effective_zone, actual, margin, pass,
+    datum_refs, warnings, valid_range_ok}."""
     params = {"control": control, "zone": zone, "mmc_bonus": mmc_bonus}
     if actual is not None:
         params["actual"] = actual

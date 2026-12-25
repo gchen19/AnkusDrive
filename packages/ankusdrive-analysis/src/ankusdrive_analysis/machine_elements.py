@@ -49,6 +49,11 @@ def _misread(factor: float | None, what: str, check: str) -> str | None:
     return f"{what} carries {factor:.3g} times this load, and designs carry 1 to 20. Check the unit: {check}"
 
 
+def _past_solids(stress: float, name: str) -> str | None:
+    """Why no solid carries this stress, or None: 5 GPa of it is a load in the wrong unit."""
+    return P.outside("strength_mpa", max(stress, 0.01), name)
+
+
 def _unlisted(material: str | None, assumed: str) -> str | None:
     """Why a default stood in for the property of a material that has no card, or None if it has one."""
     try:
@@ -116,7 +121,7 @@ def bolted_joint_check(
     preload_pct_proof, tightening_stress_mpa (von Mises, with torque_nm),
     bolt_stress_with_load_mpa, separation_load_n, separation_margin, pass, governing,
     warnings, valid_range_ok}. valid_range_ok and pass go false when the preload would break
-    the bolt or not grip at all, or the pitch, nut factor or proof strength is no bolt's."""
+    the bolt or not grip at all, or the pitch, nut factor, proof strength or stress is no bolt's."""
     P.positive(bolt_dia_mm=bolt_dia_mm, pitch_mm=pitch_mm, k_factor=k_factor, torque_nm=torque_nm)
     if not math.isfinite(external_load_n) or not math.isfinite(preload_n or 0.0):
         raise ValueError("external_load_n and preload_n must be finite")
@@ -145,10 +150,14 @@ def bolted_joint_check(
         from . import standards
         # property class without a named size: derive Sp ignoring the >M16 split
         proof_strength_mpa = standards.thread_property_class(property_class)["proof_strength_mpa"]
-    # The coarsest threads, M1 to M3, have a pitch of a quarter to a sixth of the diameter.
-    if pitch_mm is not None and pitch_mm > 0.3 * bolt_dia_mm:
+    # The coarsest machine threads, M1 to M3, have a pitch of a quarter to a sixth of the diameter; screws that cut or
+    # form their own thread reach 0.45 of it and end near 6.3 mm. An inch bolt under 7 mm has 20 threads per inch or more.
+    if pitch_mm is not None and pitch_mm > (0.5 if bolt_dia_mm <= 7.0 else 0.3) * bolt_dia_mm:
         raise ValueError(f"pitch_mm = {pitch_mm:g} is no thread for a {bolt_dia_mm:g} mm bolt: it is the distance "
                          f"between threads, at most a quarter of the diameter ({25.4 / pitch_mm:.3g} mm if it is threads per inch)")
+    if pitch_mm is not None and pitch_mm > 0.3 * bolt_dia_mm:
+        soft.append(f"a pitch of {pitch_mm:g} mm on {bolt_dia_mm:g} mm is a tapping screw's: the stress area is the ISO metric "
+                    "thread's formula, so check it against the screw's own core diameter")
     if pitch_mm is not None and pitch_mm < 0.05:    # the finest watch screws have 0.075 mm
         raise ValueError(f"pitch_mm = {pitch_mm:g} is finer than any thread: it is mm, 1.5 for an M10")
     if at is None:
@@ -212,6 +221,7 @@ def bolted_joint_check(
     elif pct_proof < 0.01:
         why.append(f"a preload of {preload_n:.3g} N is under 1% of proof, less than a locknut's own drag: check the "
                    "unit (preload_n is N, not kN)")
+    why.append(_past_solids(bolt_stress_with_load, "the bolt stress from external_load_n (N)"))
     if sep_margin >= _MISREAD and external_load_n > 0:
         soft.append(f"the joint holds {sep_margin:.3g} times this external load: if that is a surprise, external_load_n is N, not kN")
     ok = not reasons
@@ -338,7 +348,8 @@ def spring_check(
     Index C = D/d; Wahl Kw = (4C-1)/(4C-4) + 0.615/C; rate k = G d^4/(8 D^3 Na);
     corrected shear stress tau = Kw * 8 F D / (pi d^3). Provide force_n OR
     deflection_mm. G defaults from the Materials DB (E, nu -> G = E/2(1+nu)),
-    else 79300 MPa. Buckling flagged when free_length/D exceeds ~2.6.
+    else 79300 MPa. Buckling flagged when free_length/D exceeds ~2.6. Leave free_length_mm
+    out for an extension spring, which has no solid length and does not buckle.
 
     Returns {spring_index, wahl_factor, rate_n_mm, force_n, deflection_mm,
     shear_stress_mpa, slenderness, buckling_flag, allowable_shear_mpa,
@@ -405,13 +416,14 @@ def spring_check(
     if free_length_mm is not None and deflection_mm > free_length_mm - active_coils * wire_dia_mm:
         why.append(f"the spring is solid after {max(free_length_mm - active_coils * wire_dia_mm, 0.0):.3g} mm "
                    f"(free length less {active_coils:g} coils of wire), so it cannot deflect {deflection_mm:.3g} mm, and "
-                   "force no longer follows the rate")
+                   "force no longer follows the rate. For an extension spring leave free_length_mm out")
     # Wahl's stress and the rate are for close coils; at a pitch of pi D the wire climbs at 45 degrees
     pitch = max(free_length_mm or 0.0, deflection_mm) / active_coils
     if pitch > math.pi * coil_mean_dia_mm:
         why.append(f"{pitch:.3g} mm of height per coil on a {coil_mean_dia_mm:g} mm coil is no helical spring: check that the "
                    "lengths are mm and the force N, or take a stiffer wire")
 
+    why.append(_past_solids(tau, "the wire's shear stress"))
     slip = _misread(shear_sf, "the wire", "force_n is N, not kN, and allowable_shear_mpa is MPa")
     (soft if shear_sf > 1.0 else why).append(slip)  # a unit load is a fair way to ask for the rate
     ok = shear_sf >= 1.0 and not (buckling is True)
@@ -459,7 +471,7 @@ def gear_rating(
 
     valid_range_ok and `pass` go false where that is no rating: above 10 m/s without
     dynamic_factor, under 12 teeth (undercut) without lewis_form_factor, or a load 500
-    times under the tooth's strength (a warning only below module 1) or over it.
+    times under the tooth's strength (a warning only up to module 1.27) or over it.
 
     Returns {tangential_force_n, pitch_dia_mm, pitch_line_velocity_m_s,
     lewis_form_factor, dynamic_factor, dynamic_factor_estimate, bending_stress_mpa,
@@ -504,10 +516,7 @@ def gear_rating(
     kv = None
     if v is not None:
         kv = (3.56 + math.sqrt(v)) / 3.56               # Barth, hobbed or shaped teeth, V in m/s
-        if dynamic_factor is None and v > 10.0:
-            why.append(f"at {v:.3g} m/s the teeth hit each other and this stress is static: above 10 m/s it needs a dynamic "
-                       f"factor, about {kv:.2g} for hobbed teeth. Pass dynamic_factor")
-        elif v > 200.0:
+        if v > 200.0:
             why.append(f"a pitch line at {v:.3g} m/s is past the fastest turbine gears (200 m/s): check the speed")
     # ISO 54 modules run from 0.05 to 100 mm; faces from thin sheet to long pinion wire
     if not 0.05 <= module_mm <= 100.0 or not 0.2 <= face_width_mm / module_mm <= 200.0:
@@ -516,7 +525,11 @@ def gear_rating(
     if allowable_bending_mpa is not None and allowable_bending_mpa > 1500.0:
         why.append(f"allowable_bending_mpa = {allowable_bending_mpa:.3g} MPa is past any gear steel: carburized teeth are allowed "
                    "about 450")
+    if dynamic_factor is not None and dynamic_factor > 5.0 * (kv or 2.0):    # cast teeth have twice Barth's figure for hobbed ones
+        why.append(f"dynamic_factor = {dynamic_factor:.3g} is no Kv: it runs from 1 to about 3"
+                   + (f", and is near {kv:.2g} for hobbed teeth at {v:.3g} m/s" if kv else ""))
     bending_stress = (dynamic_factor or 1.0) * tangential_force_n / (face_width_mm * module_mm * y)
+    why.append(_past_solids(bending_stress, "the bending stress from this load (W or N)"))
 
     if allowable_bending_mpa is None:
         fe = _mat_value(material, "fatigue_mpa")
@@ -528,9 +541,12 @@ def gear_rating(
     sf = allowable_bending_mpa / bending_stress
     slip = _misread(sf, "the tooth", ("power_w is W, not kW" if power_w is not None else "tangential_force_n is N, not kN")
                     + ", and the module and face are mm")
-    # Instrument and clock gears are as coarse as they can be cut, not as fine as they could be loaded
-    (soft if sf > 1.0 and module_mm < 1.0 else why).append(slip)
-    if kv is not None and dynamic_factor is None and v <= 10.0 and 1.0 <= sf < kv:
+    # Instrument gears, AGMA's fine pitch (20 per inch, module 1.27, and finer), are cut for size, not for strength
+    (soft if sf > 1.0 and module_mm <= 1.27 else why).append(slip)
+    if kv is not None and dynamic_factor is None and v > 10.0:
+        why.append(f"at {v:.3g} m/s the teeth hit each other and this stress is static: above 10 m/s it needs a dynamic "
+                   f"factor, about {kv:.2g} for hobbed teeth, which leaves a safety factor of {sf / kv:.2g}. Pass dynamic_factor")
+    elif kv is not None and dynamic_factor is None and 1.0 <= sf < kv:
         soft.append(f"this is the static stress: with a dynamic factor of {kv:.2g}, usual for hobbed teeth at {v:.3g} m/s, "
                     f"the safety factor is {sf / kv:.2g}. Pass dynamic_factor")
     return P.disown({
@@ -607,8 +623,9 @@ def belt_drive(
         fastest = 50.0 if vbelt_groove_deg else 100.0
         if v > fastest:
             why.append(f"{v:.3g} m/s is past what {'V-belts' if vbelt_groove_deg else 'flat belts'} run at ({fastest:.0f} m/s)")
-        # pull per mass is stress over density: a working belt of polyamide, aramid or steel is near 2.5e4 m2/s2
-        if belt_mass_kg_m > 50.0 or t1 / belt_mass_kg_m > 2e5:
+        # pull per mass is stress over density: a working belt of polyamide, aramid or steel is near 2.5e4 m2/s2. The widest
+        # steel-cord conveyor belts have 200 kg/m, and are that heavy because they pull
+        if belt_mass_kg_m > 300.0 or (belt_mass_kg_m > 50.0 and fe / belt_mass_kg_m < 1000.0) or t1 / belt_mass_kg_m > 2e5:
             why.append(f"belt_mass_kg_m = {belt_mass_kg_m:g} is no belt for {t1:.3g} N of pull: a V-belt is 0.1 to 1 kg per "
                        "metre. Check the unit")
     elif v > 30.0:
@@ -813,7 +830,8 @@ def chain_drive(
     strand_factor, teeth_small, speed_rpm, chain_pitch_mm, required_power_w?,
     power_sf?, pass, warnings, valid_range_ok}. `pass` is True when power_w is None, else
     rated >= power_w. valid_range_ok and `pass` are false 1.5 times above the speed where the pins
-    gall, under 9 teeth, for a pitch no chain has, or for a chain 500 times too strong or weak.
+    gall, under 9 teeth, for a pitch no chain has, a k_r that is not the chain_number's, or a
+    chain 500 times too strong (a warning only for No. 25, the smallest) or too weak.
     Raises ValueError on bad geometry / an unknown chain_number."""
     if not 3 <= teeth_small <= 1000:
         raise ValueError(f"teeth_small = {teeth_small} is no sprocket: it is >= 3, and 11 to 30 is usual")
@@ -837,6 +855,9 @@ def chain_drive(
                        f"{pitch_in * 25.4:g} mm: give one or the other")
         if k_r is None:
             k_r = tbl_kr
+        elif abs(k_r / tbl_kr - 1.0) > 0.01:
+            why.append(f"k_r = {k_r:g} is not the roller-impact constant of a No. {key} chain, {tbl_kr:g}: leave it out, or give "
+                       "chain_pitch_mm in place of chain_number for a chain outside the ANSI table")
     if chain_pitch_mm is None or chain_pitch_mm <= 0:
         raise ValueError("provide chain_pitch_mm (or a chain_number) > 0")
     if k_r is None:                                  # by the pitch alone: No. 25 and 35 are under 10 mm
@@ -886,10 +907,11 @@ def chain_drive(
         out["power_sf"] = round(rated / power_w, 3) if power_w > 0 else None
         out["pass"] = rated >= power_w
         if power_w > 0:
-            why.append(_misread(rated / power_w, "the chain", "power_w is W, not kW"))
+            (soft if rated > power_w and chain_pitch_mm < 6.4 else why).append(     # nothing smaller to choose than a No. 25
+                _misread(rated / power_w, "the chain", "power_w is W, not kW"))
     else:
         out["pass"] = True
-    out["warnings"] = soft
+    out["warnings"] = [w for w in soft if w]
     return P.disown(out, why)
 
 
@@ -955,7 +977,7 @@ def weld_group(
     direct_shear_n_per_mm, max_shear_n_per_mm, worst_point_mm, required_leg_mm,
     leg_mm?, throat_stress_mpa?, shear_sf?, pass (null without leg_mm), warnings,
     valid_range_ok}. valid_range_ok and pass are false for a weld shorter than 4 legs (AWS
-    D1.1), a leg no fillet has, or an allowable no filler has. Raises ValueError on empty /
+    D1.1), a leg no fillet has, or an allowable or stress no filler has. Raises ValueError on empty /
     zero-length geometry or a non-positive allowable."""
     if not segments:
         raise ValueError("provide at least one weld segment")
@@ -1041,6 +1063,7 @@ def weld_group(
         out["throat_stress_mpa"] = round(throat_stress, 3)
         out["shear_sf"] = round(sf, 3) if sf is not None else None
         out["pass"] = throat_stress <= allowable_shear_mpa
+        why.append(_past_solids(throat_stress, "the throat stress from force_n (N)"))
         slip = _misread(sf, "the weld", "force_n is N, not kN, and the segments are mm")
         if slip:                                    # the plate and the heat size a weld, so a strong one is real
             (soft if sf > 1.0 else why).append(slip)

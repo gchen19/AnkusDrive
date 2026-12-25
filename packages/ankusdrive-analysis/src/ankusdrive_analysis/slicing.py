@@ -110,7 +110,7 @@ def slice_estimate(
     print_time_min, infill_fraction, fidelity, band_pct, warnings, valid_range_ok};
     the last is false when volume, box, area and nozzle cannot belong to one print."""
     plausibility.positive(layer_height_mm=layer_height_mm, nozzle_mm=nozzle_mm, print_speed_mm_s=print_speed_mm_s,
-                          area_mm2=area_mm2)
+                          area_mm2=area_mm2, filament_dia_mm=filament_dia_mm)
     if not 0.0 <= volume_mm3 < math.inf:
         raise ValueError("volume_mm3 must be >= 0")
     if not bbox_mm or len(bbox_mm) < 3:

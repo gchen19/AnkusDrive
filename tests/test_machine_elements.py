@@ -710,6 +710,61 @@ def test_gear_far_from_its_load():
     small = me.gear_rating(0.5, 20, 5, tangential_force_n=0.2)
     _stands(small)
     assert "not kN" in small["warnings"][0]
+    # AGMA's fine pitch ends at module 1.27; the next module up is sized by its load
+    dial = {"teeth": 40, "face_width_mm": 10, "tangential_force_n": 3}
+    _stands(me.gear_rating(1, **dial))
+    _stands(me.gear_rating(1.25, **dial))
+    _disowned(me.gear_rating(1.5, **dial), "the tooth carries")
+    _stands(me.chain_drive(15, 60, chain_number="25", power_w=0.05))
+    _disowned(me.chain_drive(15, 60, chain_number="35", power_w=0.05), "the chain carries")
+    _disowned(me.chain_drive(15, 60, chain_number="25", power_w=50000), "the chain carries")
+
+
+def test_stress_past_any_solid():
+    big = {"module_mm": 3, "teeth": 20, "face_width_mm": 30}
+    _disowned(me.gear_rating(**big, power_w=5.5e6, pinion_speed_rpm=1450), "bending stress")
+    fast = {**big, "power_w": 20000, "pinion_speed_rpm": 6000}
+    _disowned(me.gear_rating(**fast), "a safety factor of 6.1")
+    _disowned(me.gear_rating(**fast, dynamic_factor=22), "dynamic_factor")
+    _stands(me.gear_rating(**fast, dynamic_factor=5))       # cast teeth
+    seg = [((0, 0), (0, 100)), ((60, 0), (60, 100))]
+    _disowned(me.weld_group(seg, [0, -20e6], [30, 50], leg_mm=6), "throat stress")
+    r = me.weld_group(seg, [0, -200000], [30, 50], leg_mm=6)                # overloaded, and answered as that
+    assert r["valid_range_ok"] is True and r["pass"] is False, r
+    m10 = {"bolt_size": "M10", "property_class": "8.8", "torque_nm": 50}
+    _disowned(me.bolted_joint_check(**m10, external_load_n=5e6), "bolt stress")
+    assert me.bolted_joint_check(**m10, external_load_n=50000)["valid_range_ok"] is True
+    _disowned(me.spring_check(2, 16, 10, force_n=5000), "shear stress")
+
+
+def test_threads_that_are_not_iso_metric():
+    for d, p in ((4.2, 1.4), (2.9, 1.1), (4, 1.79)):        # ISO 1478, and a screw for plastics
+        r = me.bolted_joint_check(bolt_dia_mm=d, pitch_mm=p, preload_n=1200, proof_strength_mpa=400, preload_target_pct=0.5)
+        assert r["valid_range_ok"] is True and "tapping screw" in r["warnings"][0], r
+    assert me.bolted_joint_check(bolt_dia_mm=3, pitch_mm=0.5, preload_n=2000)["warnings"] == []
+    # threads per inch: 1/4-20, 3/4-10, 1-8; and a threadbar, whose area is not this formula's
+    for d, p in ((6.35, 20), (19.05, 10), (25.4, 8), (26.5, 13)):
+        _refused("pitch_mm", me.bolted_joint_check, bolt_dia_mm=d, pitch_mm=p, preload_n=50000)
+
+
+def test_a_chain_number_has_its_own_impact_constant():
+    _disowned(me.chain_drive(17, 3000, chain_number="41", power_w=600, k_r=17), "No. 41")
+    _disowned(me.chain_drive(17, 2000, chain_number="60", k_r=29), "No. 60")
+    _stands(me.chain_drive(17, 2000, chain_number="60", k_r=17))
+    _stands(me.chain_drive(17, 1000, chain_pitch_mm=12.7, k_r=20))
+
+
+def test_heavy_belts_pull():
+    conveyor = {"large_pulley_dia_mm": 1600, "center_distance_mm": 2e6, "small_pulley_rpm": 60}
+    _stands(me.belt_drive(1.5e6, 1600, belt_mass_kg_m=100, tight_side_limit_n=1.2e6, **conveyor))
+    _disowned(me.belt_drive(5000, 1600, belt_mass_kg_m=100, **conveyor), "belt_mass_kg_m")     # grams
+    _disowned(me.belt_drive(1.5e6, 1600, belt_mass_kg_m=400, **conveyor), "belt_mass_kg_m")
+
+
+def test_an_extension_spring_has_no_solid_length():
+    pull = {"wire_dia_mm": 1.0, "coil_mean_dia_mm": 10, "active_coils": 40, "deflection_mm": 40, "allowable_shear_mpa": 900}
+    _disowned(me.spring_check(**pull, free_length_mm=60), "extension spring leave free_length_mm out")
+    _stands(me.spring_check(**pull))
 
 
 # --- runner -------------------------------------------------------------------

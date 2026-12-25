@@ -247,12 +247,16 @@ def dipole_resonance(
         }
 
     warnings += [w for w in (frequency_doubt(out_freq / 1e9), _pl.outside("size_mm", L * 1e3, "the length")) if w]
+    stands = not warnings
+    if stands and L < 1e-3:                          # real on a chip and in terahertz optics, so only a note
+        warnings.append(f"a dipole {L * 1e3:.3g} mm long for {out_freq / 1e9:.4g} GHz: freq_ghz is GHz (2.45, not 2450) and "
+                        "length_mm is mm")
     out.update({
         "shortening": round(shortening, 6),
         "half_wavelength_mm": round(half_lambda, 6),
         "fidelity": "banded",
         "band_pct": band_pct,
-        "valid_range_ok": not warnings,
+        "valid_range_ok": stands,
         "warnings": warnings,
         "escalate_to": "em_fullwave_submit",
     })

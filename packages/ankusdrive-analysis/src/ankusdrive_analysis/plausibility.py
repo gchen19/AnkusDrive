@@ -53,7 +53,7 @@ BANDS = {
                                  "steel is 1.3e-5 m2/s (13 mm2/s), plastics 1e-7, water 1.4e-7, air 2.2e-5"),
     "current_density_a_mm2": (0.0, 5000.0, "A/mm2", "none to superconducting strand",
                               "copper carries about 5 A/mm2 for long and melts within 4 ms at 5000"),
-    "flux_density_t": (0.0, 50.0, "T", "none to the strongest steady magnet, 45 T",
+    "flux_density_t": (0.0, 101.0, "T", "none to the strongest pulsed magnet that survives, 100 T",
                        "a strong permanent magnet has 0.5 T at its face, iron saturates near 2 T"),
     "electric_field_v_m": (0.0, 2e9, "V/m", "none to the breakdown of diamond", "air breaks down at 3e6 V/m, plastics near 2e7"),
     "relative_permeability": (0.99, 1e6, "", "a diamagnet to annealed metallic glass",

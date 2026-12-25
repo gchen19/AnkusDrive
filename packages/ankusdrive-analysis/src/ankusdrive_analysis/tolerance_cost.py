@@ -431,10 +431,13 @@ def suggest_loosening(
     ``max_steps`` (the cap bit — re-run on the returned chain to keep going), or
     ``no_margin``. ``steps == []`` with ``saving == 0`` is the honest "already as
     loose as it goes" answer — the loop never invents a saving. Raises ValueError
-    on an empty chain or an unknown process."""
+    on an empty chain, an unknown process, limits out of order or fewer than 1000 samples."""
     if not chain:
         raise ValueError("chain must contain at least one dimension")
     _proc(process)
+    plausibility.positive(target_cpk=target_cpk, step_grades=step_grades, coarsest_it=coarsest_it)
+    if samples < 1000:
+        raise ValueError(f"samples = {samples} is too few to hold a cpk with: 1000 or more")
     if why := tolerance.misread_bands(chain):
         raise ValueError("; ".join(why))
 
