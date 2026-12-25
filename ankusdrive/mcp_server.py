@@ -4313,7 +4313,8 @@ def solve_deck_submit(
     `solver`: 'calculix' (`input`='x.inp'), 'elmer' ('x.sif'; `mesh`='part.unv' or '.msh' is first
     converted by ElmerGrid into mesh/), 'openfoam' (`commands`=['blockMesh', 'simpleFoam'], default
     blockMesh then controlDict's application) or 'su2' ('x.cfg'). `input` may be left out when
-    case_dir holds just one. `read` names text outputs to return, e.g. ['x.dat'], 20 kB each. For
+    case_dir holds just one. `read` names text outputs to return, e.g. ['x.dat'], 20 kB each —
+only files the run itself wrote, never one that was already in case_dir. For
     a deck with a part's mesh in it, run fem_mesh and fem_run and edit the .inp in their workdir.
 
     Only the solver's own programs run, and a deck that would run code of its own (Lua, #calc,

@@ -132,6 +132,12 @@ def test_calculix():
         top = [ln.split() for ln in r["text"]["a.dat"].splitlines() if ln.split()[:1] == ["7"]][0]
         assert abs(float(top[3]) - 0.001) < 1e-8, top          # 210 N on 1 mm2 of 210 GPa
         assert "a.frd" in r["written"], r["written"]
+        # read= hands back only what the run wrote, never a file that was already in case_dir
+        Path(d, "secret").write_text("PRIVATE KEY\n", encoding="utf-8")
+        time.sleep(1.1)                                         # its mtime is clearly before the run's t0
+        r = solve(w, solver="calculix", case_dir=d, read=["a.dat", "secret"])
+        assert r["text"]["secret"] == "not written by this run", r["text"].get("secret")
+        assert r["text"].get("a.dat") not in (None, "not written by this run"), r["text"]
         # an edited deck is a new problem, not the last answer
         Path(d, "a.inp").write_text(CUBE.replace("52.5", "105."), encoding="utf-8")
         r = solve(w, solver="calculix", case_dir=d, read=["a.dat"])

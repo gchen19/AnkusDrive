@@ -22067,17 +22067,27 @@ def _h_solve_deck_submit(p):
                   if re.search(r"\*ERROR|ERROR:|FOAM FATAL|^Error |diverg", ln)][:12]
         text = {}
         for name in wanted:
+            full = inside(name)
             try:
-                with open(inside(name), encoding="utf-8", errors="replace") as fh:
+                # only what this run wrote: returning a file that was already there would hand back
+                # any readable file on the host (an .ssh key, a .env) that case_dir happened to hold.
+                if os.path.getmtime(full) < t0 - 1:
+                    text[name] = "not written by this run"
+                    continue
+                with open(full, encoding="utf-8", errors="replace") as fh:
                     text[name] = fh.read(20_000)
             except OSError as e:
                 text[name] = f"unreadable: {e.strerror}"
         made = {}
         for root, _dirs, names in os.walk(case_dir):
             for n in names:
+                if len(made) >= 60:                  # stop; do not stat a whole home directory
+                    break
                 f = os.path.join(root, n)
-                if len(made) < 60 and os.path.getmtime(f) >= t0 - 1:
+                if os.path.getmtime(f) >= t0 - 1:
                     made[os.path.relpath(f, case_dir)] = os.path.getsize(f)
+            if len(made) >= 60:
+                break
         # a fixed-form solver can stop on an error and still exit 0
         return {"ok": rc == 0 and not any("*ERROR" in e or "FOAM FATAL" in e for e in errors),
                 "returncode": rc, "solver": solver, "case_dir": case_dir, "errors": errors,
