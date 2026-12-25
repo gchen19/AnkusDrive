@@ -170,10 +170,24 @@ def test_crank_range_agrees_with_the_position_solver():
 
 def test_lengths_in_two_units():
     mixed = kin.mixed_units
-    assert mixed(crank_mm=50, conrod_mm=150) is None and mixed(crank_mm=0.5, conrod_mm=400) is None     # an eccentric
-    assert "same unit" in mixed(crank_mm=0.05, conrod_mm=150)
-    assert mixed(ground=100, crank=40, coupler=120, rocker=80) is None
-    assert "crank = 0.04" in mixed(ground=100, crank=0.04, coupler=101, rocker=80)
+    assert mixed(1000, crank_mm=50, conrod_mm=150) is None and mixed(1000, crank_mm=0.5, conrod_mm=400) is None     # an eccentric
+    assert "same unit" in mixed(1000, crank_mm=0.05, conrod_mm=150)
+    assert mixed(500, ground=100, crank=40, coupler=120, rocker=80) is None and mixed(500, ground=1000, crank=2.1, coupler=1000, rocker=300) is None
+    assert "crank = 0.04" in mixed(500, ground=100, crank=0.04, coupler=101, rocker=80)
+    assert "coupler = 0.1" in mixed(500, ground=90, crank=40, coupler=0.1, rocker=80)          # the longest link, in metres
+
+
+def test_a_number_that_is_none_is_refused():
+    nan, bar = float("nan"), dict(ground=100, crank=40, coupler=120, rocker=80)
+    for f in (lambda: kin.slider_crank(nan, 150), lambda: kin.slider_crank(50, 150, nan), lambda: kin.slider_crank(50, math.inf),
+              lambda: kin.grashof_classify(**dict(bar, coupler=nan)), lambda: kin.grashof_classify(**dict(bar, crank=0)),
+              lambda: kin.fourbar_sweep(**bar, coupler_point=(nan, 0)), lambda: kin.gruebler_dof(0, []), lambda: kin.gruebler_dof(1, ["revolute"])):
+        try:
+            got = f()
+        except ValueError:
+            continue
+        raise AssertionError(got)
+    assert kin.gruebler_dof(2, ["revolute"]) == 1
 
 
 def test_missing_lengths_are_named():

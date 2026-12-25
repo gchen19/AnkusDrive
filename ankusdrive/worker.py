@@ -20083,7 +20083,7 @@ def _h_mechanism_kinematics(p):
         return plausibility.disown(kin.slider_crank(
             crank_mm=p["crank_mm"], conrod_mm=p["conrod_mm"],
             wrist_offset_mm=float(p.get("wrist_offset_mm", 0.0))),
-            [kin.mixed_units(crank_mm=p["crank_mm"], conrod_mm=p["conrod_mm"])])
+            [kin.mixed_units(1000, crank_mm=p["crank_mm"], conrod_mm=p["conrod_mm"])])
     if mech == "fourbar":
         grashof = kin.grashof_classify(crank=p["crank"], coupler=p["coupler"],
                                        rocker=p["rocker"], ground=p["ground"])
@@ -20095,7 +20095,7 @@ def _h_mechanism_kinematics(p):
         return plausibility.disown({"mobility_dof": kin.gruebler_dof(4, [{"type": "revolute"}] * 4),
                 "grashof": grashof, "crank_range_deg": kin.crank_range(
                     p["crank"], p["coupler"], p["rocker"], p["ground"]), **sweep},
-                [kin.mixed_units(**{k: p[k] for k in needs["fourbar"]})])
+                [kin.mixed_units(500, **{k: p[k] for k in needs["fourbar"]})])
     if mech == "gruebler":
         return {"mobility_dof": kin.gruebler_dof(
             int(p["n_links"]), p.get("joints", []), planar=bool(p.get("planar", True)))}
@@ -20152,6 +20152,14 @@ def _mbd_check_keys(p):
             raise ValueError(f"links[{i}]: the handle already gives the shape and its centre; leave out {', '.join(both)}")
 
 
+def _mbd_finite(v, what=""):
+    """An infinity or a NaN anywhere among the arguments would run for ever, or come back as an answer."""
+    if isinstance(v, float) and not math.isfinite(v):
+        raise ValueError(f"{what} is {v}, not a number to calculate with")
+    for k, x in v.items() if isinstance(v, dict) else enumerate(v) if isinstance(v, (list, tuple)) else ():
+        _mbd_finite(x, f"{what}[{k}]" if isinstance(k, int) else f"{what}.{k}" if what else k)
+
+
 def _mbd_vec(v, what):
     try:
         out = [float(x) for x in v]
@@ -20194,9 +20202,9 @@ def _mbd_density(item, vol_mm3, what, doubts):
             raise
         card = None
     if item.get("mass_g") is not None:
-        if card:                                # a thin shell in its bounding box is a hundredth of the solid one
+        if card:                                # a cabinet of thin sheet is a hundredth of its box; kg for g is a thousandth
             doubts.append(plausibility.far_from(f"{what}: mass_g", item["mass_g"], card * vol_mm3 / 1000.0,
-                                                f"that much solid {item['material']}", "g", 100.0))
+                                                f"that much solid {item['material']}", "g", 300.0))
         return float(item["mass_g"]) / vol_mm3
     if item.get("density_g_cm3") is not None:
         rho = float(item["density_g_cm3"])
@@ -20311,6 +20319,7 @@ def _mbd_spec(p):
     ankusdrive_analysis.mbd_mujoco.run takes. Main thread (it reads FreeCAD shapes).
     Returns (spec, warnings)."""
     import math as _m
+    _mbd_finite(p)
     _mbd_check_keys(p)
     links = p["links"]
     has_cad = any(lk.get("handle") for lk in links)
@@ -21664,17 +21673,18 @@ def _resolve_impact_props(p):
     return E, nu, rho, (float(sy) if sy is not None else None)
 
 
-def _impact_doubts(p, v, E, rho):
+def _impact_doubts(p, v, E, rho, sy):
     """Why the impact solve's answer does not hold: a value that contradicts the named material, or
     a strike past what the model describes."""
     from ankusdrive.analysis import impact, materials, plausibility
     card = materials.get(p["material"]) if p.get("material") else {}
-    fast = impact.past_small_strain(v, E, rho, plastic=bool(p.get("plastic")))
-    if fast and E >= 40e3 and not p.get("plastic"):
-        fast += ". For a metal that yields use plastic=True"
-    return [*(plausibility.far_from(k, p.get(k), materials.numeric(card, k), p["material"], unit)
-              for k, unit in (("youngs_mpa", "MPa"), ("density_kg_m3", "kg/m3"), ("yield_mpa", "MPa")) if card),
-            fast, impact.air_borne(p.get("drop_height_mm"))]
+    odd = impact.contradictions(card, p.get("material"), **{k: p.get(k) for k in ("youngs_mpa", "density_kg_m3", "yield_mpa")})
+    fast = impact.past_small_strain(v, E, rho, sy)
+    v_y = sy and 1e6 * sy / math.sqrt(E * 1e6 * rho)
+    if not fast and v_y and v > v_y and not p.get("plastic"):
+        fast = (f"a strike at {v:.4g} m/s yields the face, which stays elastic up to {v_y:.3g} m/s at {sy:.4g} MPa: force and stress are upper "
+                "bounds. Use plastic=True")
+    return [*(odd or plausibility.solid("the part", E, rho, sy)), fast, impact.odd_fall(p.get("drop_height_mm"))]
 
 
 def _impact_disown(out, why):
@@ -21754,8 +21764,8 @@ def _impact_dynamics_submit(p):
             raise ValueError("drop_height_mm must be > 0")
         v = math.sqrt(2.0 * _imp.G0_MM_S2 * float(h_drop)) / 1e3
     v = float(v)
-    if v <= 0:
-        raise ValueError("velocity_m_s must be > 0")
+    if not 0 < v < math.inf:
+        raise ValueError("velocity_m_s and drop_height_mm must be > 0")
     E, nu, rho, sy = _resolve_impact_props(p)
     plastic = bool(p.get("plastic", False))
     if plastic and sy is None:
@@ -21796,7 +21806,7 @@ def _impact_dynamics_submit(p):
         time_step_s=p.get("time_step_s"), max_time_step_s=p.get("max_time_step_s"),
         gravity=bool(p.get("gravity", True)), samples=p.get("samples"),
         contact=p.get("contact", "auto"))
-    g_limit, why = p.get("deceleration_limit_g"), _impact_doubts(p, v, E, rho)
+    g_limit, why = p.get("deceleration_limit_g"), _impact_doubts(p, v, E, rho, sy)
     twin = _screen.bar_impact(v, built["extent_mm"], youngs_gpa=E / 1e3,
                               density_kg_m3=rho)
 
@@ -21885,7 +21895,7 @@ def _impact_elastic_job(p, case_dir, E, nu, rho, sy, v, nodes_n, tets):
         raise ValueError(f"the mesh has {nodes_n} nodes, more than {_IMPACT_MAX_NODES}: "
                          "raise char_length_mm (4000 nodes resolve most drops)")
     direction, g_limit = _imp.drop_direction(p.get("direction", "-z")), p.get("deceleration_limit_g")
-    why = _impact_doubts(p, v, E, rho)
+    why = _impact_doubts(p, v, E, rho, sy)
     twin = {"youngs_mpa": E, "poisson": nu, "density_kg_m3": rho}
 
     def _work():

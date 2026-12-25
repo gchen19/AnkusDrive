@@ -360,7 +360,12 @@ def test_the_tool_refuses_what_it_would_have_ignored():
            (dict(links=[dict(box, initial_deg=45, limits_deg=[0, 10])]), "outside its limits"),
            (dict(links=[box], gravity=[0, -9.81]), "gravity"), (dict(links=[box], dt_s=-1e-3), "dt_s"),
            (dict(links=[box], gears=[dict(link_a=0, link_b=0)]), "ratio"),
-           (dict(links=[box], base=dict(mass_kg=3)), "mass_kg"))
+           (dict(links=[box], base=dict(mass_kg=3)), "mass_kg"),
+           (dict(links=[dict(box, com_mm=[math.nan, 0, 0])]), "links[0].com_mm[0] is nan"),
+           (dict(links=[box], drivers=[dict(link=0, rate_dps=math.inf)]), "drivers[0].rate_dps is inf"),
+           (dict(links=[dict(box, damping=-0.1)]), "must be >= 0"),
+           (dict(links=[box], loads=[dict(link=0, force_n=[1, 0, 0], t_start_s=0.05, t_end_s=6e-5)]), "loads[0] is never on"),
+           (dict(links=[box], springs=[dict(link_a=0, link_b=-1, at_a_mm=[0, 0, 0], at_b_mm=[0, 0, 9], stiffness_n_mm=1, free_length_mm=9, damping_n_s_mm=-1)]), "springs[0]"))
     with Worker() as w:
         for ask, words in bad:
             try:
@@ -390,7 +395,7 @@ def test_the_tool_refuses_what_it_would_have_ignored():
             else:
                 raise AssertionError(f"accepted {link}")
         # a named material is a second opinion on the mass; one nobody knows is none
-        for grams, stuff, word in ((0.188, "Steel-A36", "mass_g = 0.188 g is 0.001 times"), (20, "Steel-A36", None), (0.188, "unobtainium", None)):
+        for grams, stuff, word in ((0.188, "Steel-A36", "mass_g = 0.188 g is 0.001 times"), (1, "Steel-A36", None), (0.188, "unobtainium", None)):
             r = solve(links=[dict(box, mass_g=grams, material=stuff)])
             assert r["gated"] is (word is None) and (not word or word in r["warnings"][0]), (grams, stuff, r["warnings"])
         r = solve(links=[dict(box, mass_g=None, density_g_cm3=0.2, material="AL6061-T6")])
@@ -421,11 +426,12 @@ def test_ordinary_mechanisms_raise_no_doubt():
     steel = 7850.0
     fair = [
         _doubts(*slider_crank(10.0)["links"], loop_closures=slider_crank(10.0)["loop_closures"]),
-        _doubts(_arm()), _doubts(_arm(), gravity=(0, 0, 0)), _doubts(_arm(), gravity=(0, 0, -50 * G)),
+        _doubts(_arm()), _doubts(_arm(), gravity=(0, 0, 0)), _doubts(_arm(), gravity=(0, 0, -500 * G)),
         _doubts(_arm((0.002, 2e-4, 2e-4), steel * 8e-11)),                          # a 2 mm watch lever
         _doubts(_arm((30, 1, 1), 3000)),                                            # a crane's boom
         _doubts(_arm((2, 0.3, 0.3), 2.0)),                                          # a frame of foam, 11 kg/m3
         _doubts(_arm((0.002,) * 3, 1.0, com_m=[0.3, 0, 0])),                        # a point mass on a long lever
+        _doubts(_arm((0.005,) * 3, steel * 1.25e-7, com_m=[0, 0, -2])),             # a steel bob on a 2 m string
         _doubts(_arm((0.02,) * 3, 5.0, com_m=[0, 0, 0], joint_type="prismatic")),   # a load on a token box
         _doubts(_arm(), _arm((0.001,) * 3, 0.5, name="tip", parent=0, joint_type="fixed", joint_pos_m=[0.2, 0, 0], com_m=[0, 0, 0])),
         _doubts(_arm(), _arm((0.01,) * 3, 1e-6, name="dummy", parent=0, com_m=[0, 0, 0])),   # a massless joiner
@@ -463,7 +469,7 @@ def test_a_spring_and_a_speed_have_limits():
 def test_the_step_is_judged_by_the_turn_it_takes():
     judge = _mm()._judge_step
     spin = dict(links=[_arm()], drivers=[dict(link=0, mode="velocity", law=60.0)])
-    run = dict(dt=1e-3, turn=2.9, contact=False)
+    run = dict(dt=1e-3, n=1000, turn=2.9, contact=False)
     assert judge(spin, run, False) is None and "3.1 degrees" in judge(spin, dict(run, turn=3.1), False)
     assert judge(spin, dict(run, turn=19.0), True) is None and "360 degrees" in judge(spin, dict(run, turn=360.0), True)
     assert "check_dt on" in judge(spin, dict(run, contact=True), False) and judge(spin, dict(run, contact=True), True) is None
@@ -473,6 +479,35 @@ def test_the_step_is_judged_by_the_turn_it_takes():
     assert "spring" in judge(hung, dict(run, dt=4.1e-3, turn=0), False)
     blow = dict(links=[_arm()], loads=[dict(link=0, t_start_s=0.01, t_end_s=0.012)])
     assert judge(blow, dict(run, dt=2e-4, turn=0), False) is None and "short load" in judge(blow, run, False)
+
+
+def test_a_step_that_jumps_over_the_drive_is_named():
+    """A sine seen once a period is a constant, and a pulse between two steps is nothing: halving such a step agrees."""
+    mm = _mm()
+
+    def over(law, dt, end=1.0, most=0.1, **k):
+        return mm.overlooked(dict(links=[_arm()], drivers=[dict(link=0, mode="torque", law=law)] if law else [], **k), dt, round(end / dt), most)
+    wave, pulse = dict(amplitude=-2.0, freq_hz=10, phase_deg=30, offset=5), dict(table=[[0, 0], [.101, 0], [.102, 5], [.103, 0], [1, 0]])
+    assert "at t = " in over(wave, 0.1) and over(wave, 0.05) and over(wave, 0.3) and over(wave, 0.01) is None and over(wave, 1 / 120, most=0.02) is None
+    assert "arm at t = 0.102" in over(pulse, 0.05) and over(pulse, 1e-4) is None and over(pulse, 0.05, end=0.1) is None
+    assert over(dict(table=[[0, 0], [.1, 0], [.1001, 5], [1, 5]]), 0.02) is None                                # a step in torque
+    assert over(dict(table=[[-1, 0], [0, 0], [.3, 1.5], [1, 1.5]], smooth=True), 0.02) is None                  # a move from rest to rest
+    assert over(dict(amplitude=1, freq_hz=0), 0.1) is None and over(3.0, 0.1) is None
+    blow = [dict(link=0, t_start_s=0.101, t_end_s=0.106)]
+    assert "load on arm" in over(None, 0.05, loads=blow) and over(None, 1e-3, loads=blow) is None and over(None, 0.05, end=0.1, loads=blow) is None
+    assert "not ms" in mm.never_on(dict(loads=blow), 0.1)[0] and not mm.never_on(dict(loads=[*blow, dict(link=0)]), 0.2)
+    spec = dict(links=[_arm()], drivers=[dict(link=0, mode="torque", law=dict(table=[[0, 0], [50, 0], [50.0005, 5], [50.001, 0]]))])
+    assert mm.auto_dt(spec, 60.0) >= 60 / mm._MAX_RETRY / 2 and mm.auto_dt(dict(links=[_arm()], drivers=[dict(link=0, mode="torque", law=dict(table=[[0, 0], [.1013, 0], [.1023, 5], [.1033, 0]]))]), 1.0) < 5e-4
+
+
+def test_a_shaft_turning_about_itself_is_slow_at_its_ends():
+    """400 mm of 20 mm shaft at 60 000 rpm: 63 m/s at its skin, 89 at its box's corner, and 1257 if its half length were its radius."""
+    def fastest(axis):
+        spec = dict(links=[dict(name="shaft", mass_kg=1.0, half_extents_m=[.2, .01, .01], joint_axis=axis)], drivers=[dict(link=0, mode="velocity", law=2000 * math.pi)])
+        return _mm().run(spec, 0.002, gravity=(0, 0, 0))
+    assert fastest([1, 0, 0])["gated"]
+    r = fastest([0, 0, 1])
+    assert r["gated"] is False and any("1.26e+03 m/s" in w for w in r["warnings"]), r["warnings"]
 
 
 def test_an_unchecked_step_is_no_pass():
@@ -498,7 +533,7 @@ def test_an_unchecked_step_is_no_pass():
 
 
 BY_HAND = (test_ordinary_mechanisms_raise_no_doubt, test_what_no_mechanism_has_is_named, test_a_spring_and_a_speed_have_limits,
-           test_the_step_is_judged_by_the_turn_it_takes)
+           test_the_step_is_judged_by_the_turn_it_takes, test_a_step_that_jumps_over_the_drive_is_named)
 
 
 # --- runner -------------------------------------------------------------------

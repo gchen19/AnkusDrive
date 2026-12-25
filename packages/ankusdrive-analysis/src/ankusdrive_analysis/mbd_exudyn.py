@@ -29,7 +29,7 @@ import math
 import numpy as np
 
 from . import plausibility
-from .mbd_mujoco import _box_inertia, _drive_stops, _pinv, doubts, explain, make_law, overstretched, too_fast, validate
+from .mbd_mujoco import _box_inertia, _drive_stops, _pinv, doubts, explain, make_law, never_on, overlooked, overstretched, too_fast, validate
 
 _MAX_STEPS = 100_000
 _TOL = 2.0                              # % that the peaks may move between the two finest runs
@@ -1255,14 +1255,7 @@ def _bar_doubts(spec) -> list:
         rho, e, sy = fx["rho_a"] / fx["A"], fx["E"] / 1e6, (fx.get("yield") or 0.0) / 1e6
         out += [plausibility.outside("youngs_mpa", e, f"{who}: youngs_mpa"), plausibility.outside("strength_mpa", sy or None, f"{who}: yield_mpa")]
         out.append(plausibility.outside("density_kg_m3", rho, f"{who}: the density its mass_g gives its section"))
-        # Ashby's modulus-density chart: under 1 GPa there are only polymers, foams and rubbers, PTFE the densest at 2200
-        if rho > 2500 and e < 1000:
-            out.append(f"{who} is as soft as {e:.4g} MPa, which nothing as dense as {rho:.4g} kg/m3 is: youngs_mpa is in MPa, not GPa (steel is 210000), "
-                       "and a payload is a link of its own, not part of mass_g")
-        # a crystal shears apart at a tenth of its modulus (Frenkel); only rubber, never past 100 MPa, holds more
-        if sy > 100 and sy > 0.1 * e:
-            out.append(f"{who} has a yield of {sy:.4g} MPa and a modulus of {e:.4g} MPa: no solid holds a tenth of its modulus. "
-                       "Both are in MPa; steel is 210000 and 250")
+        out += plausibility.solid(who, e, rho, sy)
     return [w for w in out if w]
 
 
@@ -1288,6 +1281,8 @@ def _first_steps(spec, duration, hz):
     for s in spec.get("springs") or []:
         m = min([spec["links"][int(s[k])]["mass_kg"] for k in ("link_a", "link_b") if int(s[k]) >= 0] or [1.0])
         dt = min(dt, 2 * math.pi * math.sqrt(m / s["stiffness_n_m"]) / 60) if s["stiffness_n_m"] > 0 else dt
+    while duration / dt < _MAX_STEPS / 5 and overlooked({**spec, "loads": None}, dt, math.ceil(duration / dt), 0.1):
+        dt /= 2
     return dt
 
 
@@ -1362,7 +1357,7 @@ def run(spec: dict, duration_s: float = 1.0, dt_s: float | None = None, gravity=
         raise ValueError("damping_ratio is 0 to 0.5")
     if not 0 <= settle_s < max(duration_s, 1e-30):
         raise ValueError("settle_s must be less than duration_s")
-    why = doubts(spec, gravity) + _bar_doubts(spec)
+    why = doubts(spec, gravity) + _bar_doubts(spec) + never_on(spec, duration_s)
     try:
         return _study(spec, duration_s, dt_s, gravity, samples, check, damping_ratio, settle_s, why)
     except (ValueError, RuntimeError) as e:
@@ -1495,8 +1490,11 @@ def _study(spec, duration_s, dt_s, gravity, samples, check, damping_ratio, settl
     worst = buckling(spec, at, gravity, look["model"], k, free, (look["t"], look["d"]))
     lengths = [(float(r["d"][("stretch", k)].min()), float(r["d"][("stretch", k)].max())) for k in range(len(r["model"].springs))]
     speed, name = max((float(np.linalg.norm(np.diff(r["d"][("x", int(n))], axis=0), axis=1).max()) / r["dt"], names[i]) for n, i in r["model"].nodes)
-    return plausibility.disown({**out, **_report(spec, at, r, twins[dt], changes, energy, warnings, damping_ratio, duration_s,
-                                                 settle_s, since, samples, worst)}, [*why, too_fast(name, speed), *_spring_doubts(spec, lengths)])
+    out.update(_report(spec, at, r, twins[dt], changes, energy, warnings, damping_ratio, duration_s, settle_s, since, samples, worst))
+    # a short load is smeared over the step it falls in, with its impulse; a drive is read at the steps
+    if missed := overlooked({**spec, "loads": None}, r["dt"], round(duration_s / r["dt"]), 0.1):
+        out["gates"]["time_step"] = False
+    return plausibility.disown(out, [*why, missed, too_fast(name, speed), *_spring_doubts(spec, lengths)])
 
 
 def _losses(spec, at, gravity, first, state, bending, ratio):
@@ -1708,7 +1706,7 @@ def _report(spec, at, r, twin, changes, energy, warnings, zeta, duration, settle
                  "peak_deflection_mm": round(1000 * float(bend[b_at]), 6), "deflection_at": {
                      "t_s": round(float(t[b_at[0]]), 6), "along_mm": round(1000 * float(s[b_at[1]]), 3)},
                  "measured_from": lk["from"], "elements": len(s) - 1}
-        deep = float(lk["deep"][keep][lk["stress"][keep].max(axis=2) > peak / 2].max())       # where and when it is worked
+        deep = float(lk["deep"][keep][lk["stress"][keep].max(axis=2) >= peak / 2].max())       # where and when it is worked
         ok = _judge(fx, nm, entry, peak, float(lk["strain"][keep].max()), deep, warnings, float(lk["stress"].max()))
         small, slender, whole = small and ok[0], slender and ok[1], whole + [ok[2]]
         if slides_along(spec, i)[1] == "end":

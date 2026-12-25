@@ -92,6 +92,22 @@ def compressible(velocity_m_s, rho_kg_m3, sound_speed_m_s: float = 343.2) -> str
             "so pressure and drag are not to be relied on")
 
 
+def solid(name: str, youngs_mpa, density_kg_m3, yield_mpa=None) -> list:
+    """Why one solid cannot have this modulus with this density or this yield, or an empty list. Each may be
+    in its band and the pair still a unit slip: 210 for steel's 210 GPa is a fair plastic, until it weighs 7850 kg/m3."""
+    e, rho, why = float(youngs_mpa), float(density_kg_m3), []
+    # Ashby's chart: no metal or ceramic this dense is softer than 10 GPa, no plain polymer denser than PTFE's 2200. Rubber
+    # packed with ferrite or metal powder is both, but softer than 40 MPa; no structural metal's GPa is under 45, magnesium's
+    if 40 <= e < 1000 and rho > 2500:
+        why.append(f"{name} has a modulus of {e:.4g} MPa, which nothing as dense as {rho:.4g} kg/m3 has: check for GPa given as MPa "
+                   "(steel is 210000 MPa, 210 GPa) and the density (steel is 7850 kg/m3, 7.85 g/cm3)")
+    # drawn nylon fibre holds a fifth of its modulus; only rubber, under 100 MPa, holds more
+    if yield_mpa is not None and yield_mpa > 100 and yield_mpa > 0.5 * e:
+        why.append(f"{name} has a yield of {float(yield_mpa):.4g} MPa and a modulus of {e:.4g} MPa: no solid holds half its modulus. "
+                   "Check their units: steel has 250 MPa and 210000 MPa")
+    return why
+
+
 def disown(out: dict, why) -> dict:
     """Mark a tool's result ``out`` as not to be relied on, for each reason in ``why`` (None is
     skipped), and return it. No field an agent could read as a yes stays true: ``gated``,

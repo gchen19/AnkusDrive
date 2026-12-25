@@ -610,14 +610,15 @@ def _bar_why(e=210e9, rho=7850.0, sy=None):
 def test_real_solids_raise_no_doubt():
     for name, e, rho, sy in (("steel", 210e9, 7850, 350e6), ("music wire", 207e9, 7850, 2200e6), ("lead", 16e9, 11340, 12e6),
                              ("tungsten", 400e9, 19300, 750e6), ("carbon fibre", 230e9, 1800, 4900e6), ("titanium", 114e9, 4430, 880e6),
-                             ("PTFE", 0.5e9, 2200, 23e6), ("rubber", 5e6, 1200, 20e6), ("balsa", 3e9, 150, 20e6), ("polyethylene", 0.2e9, 920, 10e6)):
+                             ("PTFE", 0.5e9, 2200, 23e6), ("rubber", 5e6, 1200, 20e6), ("balsa", 3e9, 150, 20e6), ("polyethylene", 0.2e9, 920, 10e6),
+                             ("ferrite rubber", 20e6, 3700, None), ("drawn nylon", 5e9, 1140, 900e6)):
         assert not _bar_why(e, rho, sy), (name, _bar_why(e, rho, sy))
 
 
 def test_what_no_solid_is_is_named():
     for (e, rho, sy), word in (((2.1e17, 7850, None), "youngs_mpa = 2.1e+11 MPa is not physical"), ((210e9, 7850, 3.5e14), "yield_mpa = 3.5e+08 MPa is not physical"),
                                ((210e6, 7850, None), "nothing as dense"), ((210e9, 7.85, None), "7.85 kg/m3 is not physical"),
-                               ((69e6, 2000, 276e6), "a tenth of its modulus")):
+                               ((69e6, 2000, 276e6), "half its modulus")):
         assert any(word in w for w in _bar_why(e, rho, sy)), (word, _bar_why(e, rho, sy))
 
 
@@ -635,6 +636,18 @@ def test_yield_is_judged():
     assert judge(free, 1.04e9) is None and not said and judge(free, 1.06e9) is False and "no yield_mpa" in said[0]
     assert judge(fx.beam([0.4, 0.01, 0.01], 0.05, 2.3e9), 0.009 * 2.3e9) is None and not said
     assert [fx._all(x) for x in ([True, True], [True, None], [None, False], [])] == [True, None, False, True]
+
+
+def test_a_bar_with_nothing_on_it_has_an_answer():
+    r = _fx().run(dict(links=[bar("bar", [0.4, 0.01, 0.01], joint_type="fixed")]), 0.02, gravity=(0, 0, 0))
+    assert r["gated"] and r["links"][0]["peak_stress_mpa"] < 1e-9, (r["links"], r["warnings"])
+
+
+def test_a_pulse_its_steps_jump_over_is_named():
+    pulse = dict(table=[[0, 0], [.013, 0], [.014, 2], [.015, 0], [.1, 0]])
+    s = dict(links=[bar("bar", [0.2, 0.02, 0.02])], drivers=[dict(link=0, mode="torque", law=pulse)])
+    r = _fx().run(s, 0.1, dt_s=0.01, gravity=(0, 0, 0))
+    assert r["gated"] is False and r["gates"]["time_step"] is False and any("jump over what drives bar" in w for w in r["warnings"]), r["warnings"]
 
 
 def test_past_its_yield_is_not_gated():
