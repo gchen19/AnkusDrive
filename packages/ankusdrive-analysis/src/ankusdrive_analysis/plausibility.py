@@ -23,7 +23,10 @@ BANDS = {
     "density_kg_m3": (10.0, 23000.0, "kg/m3", "foam to osmium", "steel is 7850 kg/m3"),
     "bulk_density_kg_m3": (10.0, 15000.0, "kg/m3", "foam beads to tungsten powder", "dry sand is 1600 kg/m3"),
     "fluid_density_kg_m3": (0.01, 14000.0, "kg/m3", "a thin gas to mercury", "water is 998 kg/m3, air 1.2"),
-    "viscosity_pa_s": (5e-6, 1e5, "Pa.s", "hydrogen to pitch-like melts", "water is 1.0e-3 Pa.s, air 1.8e-5"),
+    "viscosity_pa_s": (2e-6, 1e5, "Pa.s", "liquid helium to pitch-like melts", "water is 1.0e-3 Pa.s, air 1.8e-5"),
+    "bore_mm": (0.001, 2e4, "mm", "a chromatography capillary to the largest tunnel", "a garden hose is 13 mm"),
+    # water freezes at 0.96 GPa and 20 C; the strongest waterjet pumps reach 0.65
+    "flow_pressure_pa": (0.0, 1e9, "Pa", "still fluid to past the strongest waterjet pump", "a water main runs at 5e5 Pa"),
     "conductivity_w_mk": (0.004, 2500.0, "W/m/K", "a vacuum panel to diamond", "steel is 50 W/m/K, copper 398"),
     "specific_heat_j_kgk": (100.0, 15000.0, "J/kg/K", "uranium to hydrogen", "steel is 480 J/kg/K, water 4180"),
     "metal_conductivity_s_m": (1e4, 1e9, "S/m", "graphite to cold pure metal", "copper is 5.8e7 S/m"),
@@ -73,7 +76,7 @@ def fluid(mu_pa_s, rho_kg_m3, mu_name: str = "mu_pa_s", rho_name: str = "rho_kg_
     if why:
         return why
     mu, rho = float(mu_pa_s), float(rho_kg_m3)
-    if rho < 50.0 and mu > 2e-4:                     # hot gases stay under 1e-4 Pa.s
+    if rho < 300.0 and mu > 2e-4:                    # hot gases, liquid hydrogen (71 kg/m3) and dense CO2 stay under 1e-4
         return [f"{rho_name} = {rho:.3g} kg/m3 is a gas's density and {mu_name} = {mu:.3g} Pa.s a liquid's viscosity: "
                 "no fluid has both. Check the unit: water is 998 kg/m3 (0.998 g/cm3) and 1.0e-3 Pa.s"]
     if rho > 300.0 and mu < 3e-5:                    # dense supercritical CO2 is 4e-5 Pa.s

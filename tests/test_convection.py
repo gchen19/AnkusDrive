@@ -215,6 +215,21 @@ def test_geometry_velocity_mismatch_raises():
 
 # --- runner -------------------------------------------------------------------
 
+def test_fast_air_and_a_viscosity_not_the_fluids():
+    def h(v, **a):
+        return cv.h_estimate("flat_plate", 300, 80, 20, velocity_m_s=v, **a)
+    assert h(100)["valid_range_ok"] is True
+    fast = h(250)
+    assert fast["valid_range_ok"] is False and "compressible" in fast["warnings"][0], fast
+    # a liquid's numbers beside the default fluid name are no Mach number
+    assert not any("Mach" in w for w in h(120, k_w_mk=0.6, nu_m2_s=1e-6, pr=7.0)["warnings"])
+    duct = dict(geometry="duct", characteristic_mm=10, t_surface_c=30, t_ambient_c=20, velocity_m_s=1.0, length_mm=1000,
+                fluid="water", k_w_mk=0.6, pr=7.0)
+    assert cv.h_estimate(**duct, nu_m2_s=1e-6)["valid_range_ok"] is True
+    slip = cv.h_estimate(**duct, nu_m2_s=1.0)
+    assert slip["valid_range_ok"] is False and "nu_m2_s" in " ".join(slip["warnings"]), slip
+
+
 def _discover():
     return [
         (name, fn) for name, fn in sorted(globals().items())

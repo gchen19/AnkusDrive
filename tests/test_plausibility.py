@@ -46,7 +46,8 @@ def test_unit_slips_are_out_of_band():
                                      ("density_kg_m3", 7850, (1e-3, 1e3)), ("bulk_density_kg_m3", 1400, (1e-3, 1e3)),
                                      ("cte_per_k", 8e-5, (1e6,)), ("specific_heat_j_kgk", 480, (1e-3,)),
                                      ("metal_conductivity_s_m", 5.8e7, (1e-7, 1e-6, 1e2)), ("shear_modulus_mpa", 79.3e3, (1e6,)),
-                                     ("relative_permittivity", 1, (8.854e-12,)), ("refractive_index", 1.5, (1 / 3, 4))):
+                                     ("relative_permittivity", 1, (8.854e-12,)),
+                                     ("bore_mm", 13, (1e4,)), ("flow_pressure_pa", 6.5e8, (1e3,)), ("refractive_index", 1.5, (1 / 3, 4))):
         assert P.outside(quantity, right) is None, (quantity, right)
         for f in factors:
             why = P.outside(quantity, right * f, "arg")
@@ -62,9 +63,10 @@ def test_unit_slips_are_out_of_band():
 
 def test_fluids():
     for mu, rho in ((1.002e-3, 998.2), (1.81e-5, 1.204), (1.41, 1261), (0.29, 891), (1.55e-3, 13550), (3.4e-5, .3),
-                    (8.8e-6, .084), (1.9e-5, .166), (6.7e-5, 700), (1.3e-4, 1200), (5e4, 1400)):
-        assert P.fluid(mu, rho) == [], (mu, rho)     # water, air, glycerin, oil, mercury, hot gas, H2, He, CO2, R134a, a melt
-    for mu, rho in ((1.002e-3, 1.0), (1.8e-5, 998), (1.0e-3, 9.98e5), (1.002e-9, 998), (float("nan"), 998)):
+                    (8.8e-6, .084), (1.9e-5, .166), (6.7e-5, 700), (1.3e-4, 1200), (5e4, 1400),
+                    (1.3e-5, 71), (3e-6, 125), (3e-5, 299)):
+        assert P.fluid(mu, rho) == [], (mu, rho)     # water, air, glycerin, oil, mercury, hot gas, H2, He, CO2, R134a, a melt; liquid H2, liquid He, dense CO2
+    for mu, rho in ((1.002e-3, 1.0), (1.002e-3, 62.4), (1.0e-6, 998), (1.8e-5, 998), (1.0e-3, 9.98e5), (1.002e-9, 998), (float("nan"), 998)):
         assert len(P.fluid(mu, rho)) == 1, (mu, rho)
 
 

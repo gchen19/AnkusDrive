@@ -301,7 +301,112 @@ def test_screens_refuse_or_flag_what_they_cannot_answer():
     assert "Mach" in cfd.bluff_body_drag("cube_face_on", 1e4, 600)["warnings"][0]
 
 
+def _stands(r, *words):
+    """The result is stood behind; or, given words, disowned with a warning that has each of them."""
+    if not words:
+        assert r["valid_range_ok"] is True, r["warnings"]
+        return
+    assert r["valid_range_ok"] is False and r.get("fidelity") != "exact", r
+    assert any(all(w in why for w in words) for why in r["warnings"]), (words, r["warnings"])
+
+
+def test_fluid_that_contradicts_its_name():
+    pipe = dict(diameter_mm=25, length_mm=1200, velocity_m_s=2.0)
+    for given in (dict(mu_pa_s=1.0, rho_kg_m3=998.2), dict(mu_pa_s=1.0), dict(mu_pa_s=1.0, rho_kg_m3=1000.0),
+                  dict(mu_pa_s=1.41e-3, fluid="glycerin-20c"), dict(mu_pa_s=290.0, rho_kg_m3=880.0, fluid="oil-sae30-20c")):
+        _stands(cfd.pipe_pressure_drop(**pipe, **given), "mu_pa_s", "unit", "fluid")
+    for given in (dict(rho_kg_m3=1.0), dict(mu_pa_s=1.002e-3, rho_kg_m3=62.4), dict(mu_pa_s=1.002e-3, rho_kg_m3=998200.0)):
+        _stands(cfd.pipe_pressure_drop(**pipe, **given), "rho_kg_m3", "unit")
+    for shape in (lambda **a: cfd.sphere_drag(50, 1.0, **a), lambda **a: cfd.cylinder_crossflow_drag(50, 1.0, **a),
+                  lambda **a: cfd.bluff_body_drag("cube_face_on", 2500, 1.0, cd=1.1, **a),
+                  lambda **a: cfd.flat_plate_drag(50, 1.0, **a), lambda **a: cfd.stokes_sphere_drag(0.1, 1e-3, **a)):
+        _stands(shape(mu_pa_s=1.0, rho_kg_m3=998.2), "mu_pa_s", "unit")
+        _stands(shape(mu_pa_s=1.002e-3, rho_kg_m3=998.2))
+    slow = dict(pipe, velocity_m_s=0.1)
+    # thick on purpose: another density, another name, or under 100 times water
+    for given in (dict(mu_pa_s=2.9, rho_kg_m3=890.0), dict(mu_pa_s=0.97, rho_kg_m3=970.0), dict(mu_pa_s=0.09, rho_kg_m3=998.2),
+                  dict(mu_pa_s=1.0, rho_kg_m3=998.2, fluid="xanthan solution"), dict(fluid="glycerin-20c", mu_pa_s=12.0),
+                  dict(mu_pa_s=3e-6, rho_kg_m3=125.0, fluid="liquid helium"), dict(mu_pa_s=1.3e-5, rho_kg_m3=71.0)):
+        _stands(cfd.pipe_pressure_drop(**slow, **given))
+
+
+def test_gas_speed_and_pressure_drop():
+    def pipe(v, length=1000, d=100, **a):
+        return cfd.pipe_pressure_drop(d, length, velocity_m_s=v, **{"fluid": "air-20c", **a})
+    _stands(pipe(102))
+    _stands(pipe(104), "Mach 0.30", "compressible")
+    _stands(cfd.pipe_pressure_drop(25, 40000, velocity_m_s=20.0, fluid="air-20c"))                  # 9 % of an atmosphere
+    _stands(cfd.pipe_pressure_drop(25, 60000, velocity_m_s=20.0, fluid="air-20c"), "tenth", "compressible")
+    # the limit follows the absolute pressure: 33 kPa is nothing at 10 bar and all there is in a vacuum line
+    _stands(pipe(10, 1e6, 200, mu_pa_s=1.81e-5, rho_kg_m3=12.04))
+    _stands(pipe(20, 1e5, 25, mu_pa_s=1.81e-5, rho_kg_m3=0.12), "tenth")
+    # other gases: hydrogen is fast, SF6 slow, exhaust at 600 C faster than air
+    _stands(pipe(200, fluid="hydrogen", mu_pa_s=8.8e-6, rho_kg_m3=0.084))
+    _stands(pipe(45, fluid="SF6", mu_pa_s=1.5e-5, rho_kg_m3=6.1), "Mach 0.34")
+    _stands(pipe(150, mu_pa_s=3.9e-5, rho_kg_m3=0.40))
+    assert abs(cfd.sound_speed("air-20c", 1.81e-5) - 343) < 3 and abs(cfd.sound_speed("", 1.46e-5) - 300) < 5
+    _stands(cfd.pipe_pressure_drop(10, 1000, velocity_m_s=200))                                     # a liquid
+
+
+def test_no_pipe_has_that_bore_or_pressure():
+    _stands(cfd.pipe_pressure_drop(0.1, 50, velocity_m_s=5e-3))                                    # glass capillary
+    _stands(cfd.pipe_pressure_drop(0.025, 1.2, velocity_m_s=2.0))                                  # odd, not wrong
+    assert "25 um" in cfd.pipe_pressure_drop(0.025, 1.2, velocity_m_s=2.0)["warnings"][0]
+    _stands(cfd.pipe_pressure_drop(1.0, 1000, velocity_m_s=300))                                   # 6 kbar
+    _stands(cfd.pipe_pressure_drop(0.025, 1200, flow_rate_lpm=59), "diameter_mm", "unit")
+    _stands(cfd.pipe_pressure_drop(25000, 1e6, velocity_m_s=1.0), "diameter_mm", "unit")
+    _stands(cfd.pipe_pressure_drop(0.02, 10, velocity_m_s=0.1, fluid="air-20c"))                   # 3 % of slip
+    _stands(cfd.pipe_pressure_drop(0.005, 10, velocity_m_s=0.1, fluid="air-20c"), "mean free path")
+    # an orifice, a pipe that never develops, and their neighbours
+    _stands(cfd.pipe_pressure_drop(1200, 25, velocity_m_s=2.0), "length_mm", "diameter_mm")
+    _stands(cfd.pipe_pressure_drop(1200, 1300, velocity_m_s=2.0))
+    _stands(cfd.pipe_pressure_drop(25, 100, velocity_m_s=0.08), "develops")
+    _stands(cfd.pipe_pressure_drop(25, 1100, velocity_m_s=0.08))
+    _stands(cfd.pipe_pressure_drop(25, 1200, velocity_m_s=2.0, roughness_mm=45), "roughness_mm", "unit")
+    _stands(cfd.pipe_pressure_drop(25, 1200, velocity_m_s=2.0, roughness_mm=1.2))
+    _stands(cfd.pipe_pressure_drop(10, 1000, velocity_m_s=0.3), "transitional")
+
+
+def test_body_out_of_the_drag_curves_reach():
+    _stands(cfd.sphere_drag(0.05, 0.2))                                                            # dust, settling
+    _stands(cfd.sphere_drag(0.05, 30.0))                                                           # a spray droplet
+    _stands(cfd.sphere_drag(0.004, 1e-3))
+    _stands(cfd.sphere_drag(0.0005, 1e-3), "mean free path", "unit")
+    _stands(cfd.sphere_drag(5, 102.0))
+    _stands(cfd.sphere_drag(5, 110.0), "compressible")
+    _stands(cfd.sphere_drag(1, 40.0, fluid="water-20c"))
+    _stands(cfd.sphere_drag(1, 60.0, fluid="water-20c"), "cavitates")
+    car = dict(shape="car_modern", frontal_area_mm2=2.2e6, velocity_m_s=30.0)
+    _stands(cfd.bluff_body_drag(**car, cd=300), "cd = 300", "counts")
+    _stands(cfd.bluff_body_drag(**car, cd=0.02))
+    _stands(cfd.bluff_body_drag("parachute", 5e6, 6.0, cd=2.3))
+    _stands(cfd.bluff_body_drag("bead", 1e-4, 1.0, cd=0.47), "creeping")                            # 100 mm2 in m2
+    _stands(cfd.flat_plate_drag(1000, 7.0, fluid="air-20c"))
+    _stands(cfd.flat_plate_drag(1000, 30.0, fluid="air-20c"), "turbulent")
+    _stands(cfd.flat_plate_drag_turbulent(1000, 30.0, fluid="air-20c"))
+    _stands(cfd.flat_plate_drag_turbulent(500, 200.0, fluid="air-20c"), "compressible")
+
+
+def test_reference_sizes_belong_to_the_body():
+    cube, wing = (0.05, 0.05, 0.05), (0.2, 1.0, 0.024)
+    ok = ((0.0025, 0.0025, 0.05, cube), (0.015, 0.0025, 0.05, cube),                    # its frontal and its wetted area
+          (0.2, 0.024, 0.2, wing), (0.4, 0.024, 0.024, wing), (0.024, 0.024, 1.0, wing))  # planform, wetted, thickness, span
+    for case in ok:
+        assert cfd.reference_doubts(*case) == [], case
+    assert "frontal_area_mm2" in cfd.reference_doubts(2.5e-9, 0.0025, 0.05, cube)[0]     # m2 given as mm2
+    assert "frontal_area_mm2" in cfd.reference_doubts(0.25, 0.0025, 0.05, cube)[0]
+    for wrong in (5e-5, 50.0):
+        why = cfd.reference_doubts(0.0025, 0.0025, wrong, cube)
+        assert len(why) == 1 and "reference_length_mm" in why[0] and "unit" in why[0], why
+
+
 def test_solve_gate_stops_at_what_was_checked():
+    for turb, family, inside, outside in (("laminar", "internal_pipe", 2000, 5e4), ("kOmegaSST", "internal_pipe", 5e4, 1500),
+                                          ("laminar", "external_flat_plate", 1e5, 2e6), ("kOmegaSST", "external_flat_plate", 2e6, 1e5)):
+        assert cfd.solve_gate(turb, family, reynolds=inside)["gated"] is True, (turb, family)
+        assert cfd.solve_gate(turb, family, reynolds=outside)["gated"] is False, (turb, family)
+    fast = cfd.solve_gate("kOmegaSST", "external_body", reynolds=1.3e5, doubts=cfd.body_doubts(5, 400, 1.81e-5, 1.204))
+    assert fast["gated"] is False and "Mach" in fast["reason"], fast
     assert cfd.solve_gate("laminar", "external_body", reynolds=100)["gated"] is True
     for re_out in (0.01, 1e5):
         assert cfd.solve_gate("laminar", "external_body", reynolds=re_out)["gated"] is False

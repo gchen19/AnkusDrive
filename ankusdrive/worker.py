@@ -22186,6 +22186,9 @@ def _h_cht_channel_submit(p):
                 "laminar: get h from h_estimate(geometry='duct') and use thermal_composite_wall")
     else:
         warnings.append("laminar flow assumed: pass mu_fluid to have the Reynolds number checked")
+    asked = dict(rho=params.get("rho_fluid", 1000.0), cp=params.get("cp_fluid", 4180.0), k=params.get("k_fluid", 0.6),
+                 k_solid=params.get("k_solid", 1.0), velocity_m_s=params.get("velocity_m_s", 0.001), gap_m=height,
+                 mu=float(p["mu_fluid"]) if p.get("mu_fluid") is not None else None)
     key = _solve_key(p, "cht_channel", {"channel": params})
 
     def _work():
@@ -22223,7 +22226,7 @@ def _h_cht_channel_submit(p):
                 out["ok"] = False
                 out["reason"] = ("the solution misses the exact energy balance or wall drop by "
                                  "more than 3 %: raise ny_fluid and nx")
-        return out
+        return _cfd_disown(out, _cht.channel_doubts(**asked, hottest_c=out.get("t_interface_mean_c")))
 
     return jobs.submit("cht_channel", _work, key=key,
                        meta={"mode": "channel",
@@ -22306,7 +22309,8 @@ def _h_cht_graetz_submit(p):
             out["nu_fit"] = parsed["nu_fit"]
             if parsed["nu_fit"]:
                 out["nu_ratio"] = round(parsed["nu_fit"] / built["nu_exact"], 4)
-        return out
+        return _cfd_disown(out, _cht.channel_doubts(params.get("rho_fluid", 1000.0), params.get("cp_fluid", 4000.0),
+                                                    params.get("k_fluid", 80.0), params.get("mu_fluid", 0.02)))
 
     return jobs.submit("cht_graetz", _work, key=key, meta={"mode": "graetz"})
 
@@ -23526,6 +23530,16 @@ def _foam_mesh_then_solve(case_dir, cmds, env_bashrc, check):
     return rc, tail, problem
 
 
+def _cfd_disown(out, why):
+    """``out`` with every field that reads as a yes false if the input is out of the solver's reach
+    (``why``) or its own audit distrusts it: ``gated`` alone lets a design requirement pass."""
+    from ankusdrive.analysis import plausibility
+    plausibility.disown(out, why)
+    if out.get("ok") is False or (out.get("trust") or {}).get("trusted") is False:
+        out.update({k: False for k in ("gated", "valid_range_ok") if k in out})
+    return out
+
+
 def _regime_reason(reynolds, turbulence):
     """Why the turbulence model does not fit an internal flow at this Re, or None."""
     if turbulence == "laminar" and reynolds > 2300:
@@ -23869,6 +23883,7 @@ def _cfd_pipe_rans_submit(p):
         diameter_m=D, velocity_m_s=velocity, nu_m2_s=nu))
     end_time = int(p.get("end_time", 2000))
 
+    fluid = p.get("fluid", "water-20c")
     oracle = _cfd.pipe_pressure_drop(
         diameter_mm=diameter_mm, length_mm=length_mm, velocity_m_s=velocity,
         mu_pa_s=mu, rho_kg_m3=rho)
@@ -23885,7 +23900,7 @@ def _cfd_pipe_rans_submit(p):
             n_axial=n_axial, n_radial=n_radial, end_time=end_time)
         rc, tail = _run_foam(cdir, [["blockMesh"], ["simpleFoam"]], env_bashrc)
         trust = _cfd_audit(cdir, env_bashrc, wall_treatment="wall_function",
-                           want_yplus=True)
+                           want_yplus=True, reasons=[_regime_reason(built["reynolds"], "kOmegaSST")])
         dpdx_cole = built["friction_factor_colebrook"] / D * 0.5 * rho * velocity ** 2
         out = {
             "ok": rc == 0,
@@ -23909,7 +23924,7 @@ def _cfd_pipe_rans_submit(p):
             out["pressure_drop_pa"] = round(parsed["dpdx_pa_m"] * L, 4)
             out["n_cells"] = parsed["n_cells"]
             out["colebrook_ratio"] = round(parsed["dpdx_pa_m"] / dpdx_cole, 4)
-        return out
+        return _cfd_disown(out, _cfd.pipe_doubts(diameter_mm, velocity, mu, rho, fluid, out.get("pressure_drop_pa")))
 
     return jobs.submit("cfd_internal_flow", _work, key=key,
                        meta={"mode": "pipe_rans", "diameter_mm": diameter_mm,
@@ -23952,6 +23967,7 @@ def _cfd_pipe_submit(p):
     n_radial = int(p.get("n_radial", 15))
     end_time = int(p.get("end_time", 4000))
 
+    fluid = p.get("fluid", "water-20c")
     hp = _cfd.pipe_pressure_drop(diameter_mm=diameter_mm, length_mm=length_mm,
                                  velocity_m_s=velocity, mu_pa_s=mu, rho_kg_m3=rho)
     env_bashrc = solvers.openfoam_bashrc()
@@ -23988,7 +24004,7 @@ def _cfd_pipe_submit(p):
             if hp["hagen_poiseuille_pa"] > 0:
                 out["hp_ratio"] = round(parsed["dp_developed_pa"]
                                         / hp["hagen_poiseuille_pa"], 4)
-        return out
+        return _cfd_disown(out, _cfd.pipe_doubts(diameter_mm, velocity, mu, rho, fluid, out.get("pressure_drop_pa")))
 
     return jobs.submit("cfd_internal_flow", _work, key=key,
                        meta={"mode": "pipe", "diameter_mm": diameter_mm,
@@ -24111,6 +24127,7 @@ def _cfd_body_submit(p):
             diameter_mm=float(p["diameter_mm"]), length_mm=float(p["length_mm"]),
             velocity_m_s=velocity, mu_pa_s=mu, rho_kg_m3=rho)
     body_volume = shape.Volume * 1e-9
+    fluid = p.get("fluid", "water-20c")
     key = _solve_key(p, "cfd_internal_flow", {"body": {"nu": nu, "rho": rho, "U": velocity}})
 
     def _work():
@@ -24157,6 +24174,8 @@ def _cfd_body_submit(p):
         if squeeze > 1.5:
             reynolds = max(reynolds, speed[fast] * port_dh[fast] / nu * squeeze ** 0.5)
             cells_across = min(across, port_dh[fast] / (0.5 * cell) / squeeze ** 0.5)
+        # the mean speed in the throat: a turbulent profile's peak is 1.25 times its mean
+        throat = ((ports and ports["peak_speed_m_s"]) or 0.0) / (2.0 if turbulence == "laminar" else 1.25)
         out["reynolds"] = round(reynolds, 3)
         out["trust"] = _cfd_audit(
             case_dir, env_bashrc, want_yplus=turbulence != "laminar",
@@ -24180,7 +24199,9 @@ def _cfd_body_submit(p):
         if hp and hp["hagen_poiseuille_pa"] > 0:
             out["hagen_poiseuille_pa"] = hp["hagen_poiseuille_pa"]
             out["hp_ratio"] = round(ports["static_drop_pa"] / hp["hagen_poiseuille_pa"], 4)
-        return out
+        return _cfd_disown(out, _cfd.pipe_doubts(
+            1000.0 * port_dh[fast], max(speed[fast], throat), mu, rho, fluid, ports["total_loss_pa"],
+            name="the opening's hydraulic diameter"))
 
     return jobs.submit("cfd_internal_flow", _work, key=key,
                        meta={"mode": "body", "inlet_face": inlet_i, "outlet_face": outlet_ref})
@@ -24266,6 +24287,7 @@ def _cfd_channel_su2_submit(p):
         # default to the gate's Re = 50, which converges in a few hundred iterations
         velocity = 50.0 * mu / (rho * 2.0 * height_mm / 1000.0)
     velocity = float(velocity)
+    fluid = p.get("fluid", "water-20c")
 
     case_dir = p.get("write_to") or _cases.new("su2_channel")
     built = _su2.write_channel_case(
@@ -24296,7 +24318,7 @@ def _cfd_channel_su2_submit(p):
             "gated": bool(built["laminar"]),
         }
         if not hist.get("ok"):
-            out["reason"] = hist.get("reason")
+            out["reason"], out["gated"] = hist.get("reason"), False
             return out
         dp = hist["pressure_drop_pa"]
         out.update({
@@ -24308,11 +24330,15 @@ def _cfd_channel_su2_submit(p):
             # means the ANSWER stopped moving — not that a residual bottomed out
             "converged": hist["iterations"] < int(p.get("max_iterations", 3000)),
         })
+        why = _cfd.pipe_doubts(2.0 * height_mm, velocity, mu, rho, fluid, dp, name="twice channel_height_mm")
         if not out["laminar"]:
-            out.setdefault("warnings", []).append(
+            why.append(
                 f"Re = {built['reynolds']:.0f} is past the ~1400 plane-channel "
                 "transition, so the laminar closed form is not the right oracle here")
-        return out
+        if not out["converged"]:
+            why.append(f"the solve stopped at its {hist['iterations']} iterations with the pressure drop still "
+                       "moving: it has not converged, raise max_iterations")
+        return _cfd_disown(out, why)
 
     return jobs.submit("cfd_channel_su2", _work, key=key,
                        meta={"case_dir": case_dir, "kind": "internal",
@@ -24396,7 +24422,11 @@ def _cfd_flat_plate_rans_submit(p):
             if oracle["cf_mixed"] > 0:
                 out["cf_mixed_ratio"] = round(
                     parsed["cf_momentum"] / oracle["cf_mixed"], 4)
-        return out
+        why = _cfd.body_doubts(plate_length_mm, velocity, mu, rho, p.get("fluid", "air-20c"))
+        if built["reynolds_l"] < 5e5:
+            why.append(f"Re_L = {built['reynolds_l']:.3g} is below transition (5e5): the plate is laminar but the solve "
+                       "is kOmegaSST: use 'laminar'")
+        return _cfd_disown(out, why)
 
     return jobs.submit("cfd_external_flow", _work, key=key,
                        meta={"mode": "flat_plate_rans",
@@ -24439,7 +24469,7 @@ def _cfd_flat_plate_submit(p):
     height_m = float(p.get("height_m", 1.5))
     end_time = int(p.get("end_time", 3000))
 
-    bl = _cfd.flat_plate_drag(length_mm=plate_length_mm, velocity_m_s=velocity,
+    bl = _cfd.flat_plate_drag(length_mm=plate_length_mm, velocity_m_s=velocity, fluid=p.get("fluid", "air-20c"),
                               width_mm=thickness_m * 1000.0, mu_pa_s=mu, rho_kg_m3=rho)
     env_bashrc = solvers.openfoam_bashrc()
     key = _solve_key(p, "cfd_external_flow", {"plate": {
@@ -24480,7 +24510,7 @@ def _cfd_flat_plate_submit(p):
             out["n_cells"] = parsed["n_cells"]
             if bl["cf_avg"] > 0:
                 out["blasius_ratio"] = round(parsed["cf_solved"] / bl["cf_avg"], 4)
-        return out
+        return _cfd_disown(out, bl["warnings"])
 
     return jobs.submit("cfd_external_flow", _work, key=key,
                        meta={"mode": "flat_plate", "plate_length_mm": plate_length_mm,
@@ -24535,10 +24565,11 @@ def _tunnel_inputs(p):
     bbox_max = (bb.XMax * 1e-3, bb.YMax * 1e-3, bb.ZMax * 1e-3)
     # frontal area: the tessellated silhouette (exact for a convex body — see
     # meshbridge.projected_area), overridable when the body is re-entrant
+    projected = _mb.projected_area(tris, dhat)
     if p.get("frontal_area_mm2") is not None:
         frontal, frontal_source = float(p["frontal_area_mm2"]) / 1e6, "override"
     else:
-        frontal, frontal_source = _mb.projected_area(tris, dhat), "projected"
+        frontal, frontal_source = projected, "projected"
     ref_len = (float(p["reference_length_mm"]) / 1000.0
                if p.get("reference_length_mm") is not None
                else max(bb.XLength, bb.YLength, bb.ZLength) * 1e-3)
@@ -24546,7 +24577,11 @@ def _tunnel_inputs(p):
 
     # honesty guard: a steady LAMINAR solve past the laminar envelope is a number
     # that looks converged and is physically meaningless. Say so in the payload.
-    warnings = []
+    sides = (bb.XLength * 1e-3, bb.YLength * 1e-3, bb.ZLength * 1e-3)
+    warnings = (_cfd.body_doubts(max(sides) * 1e3, velocity, mu, rho, p.get("fluid", "air-20c"))
+                + _cfd.reference_doubts(frontal, projected, ref_len, sides))
+    if turbulence != "laminar" and reynolds < 1000.0:
+        warnings.append(f"Re = {reynolds:.3g} is laminar but the solve is kOmegaSST: use 'laminar'")
     if turbulence == "laminar" and reynolds > 1000.0:
         warnings.append(
             f"Re = {reynolds:.3g} (on the {ref_len * 1000:.4g} mm reference length) is "
@@ -24623,8 +24658,8 @@ def _cfd_external_body_submit(p):
     # #262: `gated` is a property of the (turbulence model, case family) pair, not of
     # `turbulence == "laminar"`. The registry lives with the oracles it cites.
     from ankusdrive.analysis import cfd as _cfd_gate
-    gate = _cfd_gate.solve_gate(turbulence, "external_body", reynolds=reynolds)
-    if not gate["gated"] and gate["reason"]:
+    gate = _cfd_gate.solve_gate(turbulence, "external_body", reynolds=reynolds, doubts=inp["warnings"])
+    if not gate["gated"] and gate["reason"] and gate["reason"] not in warnings:
         warnings.append(gate["reason"])
 
     case_dir = _cases.new("foam_tunnel")
@@ -24651,7 +24686,7 @@ def _cfd_external_body_submit(p):
         viscous_share = abs(parsed["drag_viscous_n"]) / drag if drag else 1.0
         gated = _cfd_gate.solve_gate(
             turbulence, "external_body", reynolds=reynolds, viscous_share=viscous_share,
-            lift_to_drag=parsed["lift_force_n"] / drag if drag else None)
+            lift_to_drag=parsed["lift_force_n"] / drag if drag else None, doubts=inp["warnings"])
         out = {
             "ok": rc == 0,
             "trust": _cfd_audit(
@@ -24697,7 +24732,7 @@ def _cfd_external_body_submit(p):
             out["ok"] = False
             out["warnings"] = out["warnings"] + [
                 "the forces function object wrote nothing — no force to report"]
-        return out
+        return _cfd_disown(out, ())
 
     return jobs.submit("cfd_external_flow", _work, key=key,
                        meta={"mode": "body", "velocity_m_s": velocity,
@@ -24793,7 +24828,7 @@ def _h_cfd_mesh_independence_submit(p):
     Returns the degradation dict, or {job_id, status, cache_hit}; poll job_result for
     {ok, family, metric, levels: [{label, value, n_cells, cell_size_m, converged,
     case_dir}], grid_convergence: {observed_order, extrapolated_value, gci_pct,
-    monotonic, asymptotic_ratio, warnings, ...}, band_pct, warnings}."""
+    monotonic, asymptotic_ratio, warnings, ...}, band_pct, valid_range_ok, warnings}."""
     info = _require_solver("openfoam")
     if not info["ok"]:                               # graceful degradation (verified)
         return info
@@ -24834,7 +24869,7 @@ def _h_cfd_mesh_independence_submit(p):
                           "end_time": inp["end_time"], "cmds": built["cmds"]})
         family, rho = "external_body", inp["rho"]
         velocity, frontal, dhat = inp["velocity"], inp["frontal"], inp["dhat"]
-        rans, reason = inp["turbulence"] != "laminar", (inp["warnings"] or [None])[0]
+        rans, doubts = inp["turbulence"] != "laminar", list(inp["warnings"])
         key_body = {"nu": inp["nu"], "rho": rho}
     else:
         import math as _math
@@ -24857,7 +24892,8 @@ def _h_cfd_mesh_independence_submit(p):
         from ankusdrive.analysis import openfoam as _of0
         rans = _is_rans(p)
         reynolds = velocity * D / nu
-        reason = _regime_reason(reynolds, "kOmegaSST" if rans else "laminar")
+        regime = _regime_reason(reynolds, "kOmegaSST" if rans else "laminar")
+        doubts, fluid = [regime] if regime else [], p.get("fluid", "water-20c")
         n_axial0 = int(p.get("n_axial") or (100 if rans else 120))
         # with wall functions the FINEST mesh is the one that must keep y+ above 30
         n_radial0 = int(p.get("n_radial") or (round(_of0.pipe_rans_radial_cells(
@@ -24888,7 +24924,8 @@ def _h_cfd_mesh_independence_submit(p):
         from ankusdrive.analysis import verification as _ver
         out = {"ok": True, "family": family, "metric": metric, "levels": [],
                "turbulence": "kOmegaSST" if rans else "laminar",
-               "warnings": [reason] if reason else []}
+               "warnings": []}
+        why = list(doubts)
         for case in cases:
             rc, tail, problem = _foam_mesh_then_solve(
                 case["case_dir"], case["cmds"], env_bashrc,
@@ -24928,11 +24965,11 @@ def _h_cfd_mesh_independence_submit(p):
             })
             if value is None:
                 out["ok"] = False
-                out["warnings"].append(
+                why.append(
                     f"level {case['label']} produced no {metric} (returncode {rc}) — "
                     "the study cannot be completed without it")
             elif (res or {}).get("converged") is False and (settled is None or settled > 0.5):
-                out["warnings"].append(
+                why.append(
                     f"level {case['label']} hit its iteration cap without converging; "
                     "an unconverged level makes the extrapolation meaningless")
 
@@ -24947,11 +24984,12 @@ def _h_cfd_mesh_independence_submit(p):
                 out["warnings"].extend(gci["warnings"])
             except ValueError as e:
                 out["ok"] = False
-                out["warnings"].append(f"grid convergence could not be computed: {e}")
+                why.append(f"grid convergence could not be computed: {e}")
         if family == "internal_pipe":
+            why += _cfd.pipe_doubts(diameter_mm, velocity, mu, rho, fluid, vals[0])
             out["hagen_poiseuille_pa"] = hp["hagen_poiseuille_pa"]
             out["correlation_pa"] = hp["pressure_drop_pa"]
-        return out
+        return _cfd_disown(out, why)
 
     return jobs.submit("cfd_mesh_independence", _work, key=key,
                        meta={"family": family, "metric": metric,

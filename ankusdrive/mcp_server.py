@@ -4452,7 +4452,7 @@ def cht_channel_submit(
 
     Returns the degradation dict or {job_id, status, cache_hit}; poll job_result for {ok,
     t_interface_mean_c, t_outer_mean_c, t_outlet_mean_c (flow-weighted), t_out_exact_c,
-    energy_balance_ratio, dt_solid_k, dt_solid_exact_k, solid_drop_ratio, warnings,
+    energy_balance_ratio, dt_solid_k, dt_solid_exact_k, solid_drop_ratio, valid_range_ok, warnings,
     case_dir}."""
     params = {"flux_w_m2": flux_w_m2, "velocity_m_s": velocity_m_s,
               "t_in_c": t_in_c, "length_m": length_m,
@@ -4500,7 +4500,7 @@ def cht_graetz_submit(
 
     Returns the degradation dict or {job_id, status, cache_hit}; poll job_result
     for {ok, u_max_over_mean (≈1.5), nu_fit, nu_exact, nu_ratio (≈1, ±10 %),
-    nu_slug, reynolds, prandtl, pe_cell, case_dir}."""
+    nu_slug, reynolds, prandtl, pe_cell, valid_range_ok, warnings, case_dir}."""
     params = {}
     if case_dir is not None:
         params.update({"case_dir": case_dir, "sif": sif})
@@ -5142,7 +5142,7 @@ def cfd_mesh_independence_submit(
     {ok, family, metric, levels: [{label, value, cell_size_m, n_cells, converged,
     returncode, case_dir}], grid_convergence: {observed_order, extrapolated_value,
     gci_pct, monotonic, asymptotic_ratio, order_clamped, warnings, ...}, band_pct,
-    extrapolated_value, hagen_poiseuille_pa (pipe family), warnings}."""
+    extrapolated_value, hagen_poiseuille_pa (pipe family), valid_range_ok, warnings}."""
     params = {"levels": levels, "refinement_ratio": refinement_ratio,
               "turbulence": turbulence}
     for k, v in (("fluid", fluid), ("model", model), ("body", body), ("velocity_m_s", velocity_m_s),

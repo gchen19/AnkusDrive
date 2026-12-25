@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import math
 
+from . import plausibility
+from .cfd import sound_speed
 from .thermal import _STEFAN_BOLTZMANN
 
 _GRAVITY = 9.80665  # m/s^2
@@ -104,6 +106,25 @@ def _fluid_film_properties(fluid: str, t_k: float) -> dict:
     return {"k_w_mk": fp["conductivity"], "nu_m2_s": fp["kinematic_viscosity"],
             "pr": fp["prandtl"], "beta_per_k": fp.get("expansion_per_k"),
             "warnings": fp["warnings"]}
+
+
+def _doubts(fluid: str, t_k: float, nu_m2_s: float, pr: float, velocity_m_s: float) -> list:
+    """Why these film properties contradict the named fluid, or the stream is too fast for a
+    low-speed correlation. ``fluid`` left at 'air' beside a liquid's Prandtl number is not a name."""
+    if fluid == "air":
+        fast = (plausibility.compressible(velocity_m_s, 1.2, 20.05 * math.sqrt(t_k))
+                if 0.5 < pr < 1.2 else None)
+        return [fast] if fast else []
+    from . import fluids
+    try:
+        fp = fluids.fluid_props(fluid, t_k, 101325.0)
+    except ValueError:
+        return []
+    if not fp.get("ok"):
+        return []
+    why = (plausibility.compressible(velocity_m_s, fp["density"], sound_speed(fluid, fp["viscosity"])),
+           plausibility.far_from("nu_m2_s", nu_m2_s, fp["kinematic_viscosity"], fluid, "m2/s", factor=100.0))
+    return [w for w in why if w]
 
 
 def _churchill_chu(ra: float, pr: float, lead: float, pr_const: float) -> float:
@@ -211,7 +232,7 @@ def h_estimate(
             f"fluid {fluid!r} needs explicit film properties: {', '.join(missing)}")
     kf, nu_f, pr_f = props["k_w_mk"], props["nu_m2_s"], props["pr"]
 
-    warnings: list[str] = list(props.get("warnings", ()))
+    warnings: list[str] = [*props.get("warnings", ()), *_doubts(fluid, t_props_k, nu_f, pr_f, velocity_m_s)]
     reynolds = rayleigh = None
     if natural:
         dt, beta = abs(t_surface_c - t_ambient_c), props["beta_per_k"]

@@ -986,7 +986,7 @@ def cfd_pipe_flow(
 
     Returns {reynolds, regime, velocity_m_s, flow_rate_m3_s, friction_factor,
     colebrook_friction_factor, relative_roughness, pressure_drop_pa, wall_shear_pa,
-    hagen_poiseuille_pa, laminar, warnings, fidelity, band_pct, escalate_to}."""
+    hagen_poiseuille_pa, laminar, valid_range_ok, warnings, fidelity, band_pct, escalate_to}."""
     params = {"diameter_mm": diameter_mm, "length_mm": length_mm, "fluid": fluid,
               "roughness_mm": roughness_mm}
     for k, v in (("flow_rate_lpm", flow_rate_lpm), ("velocity_m_s", velocity_m_s),
