@@ -8,6 +8,12 @@
 > repo-scanned `smithery.yaml` format appears to be gone and the real deliverable is
 > likely an MCPB bundle. Kept for the sequencing rationale and the per-phase scope,
 > not as a to-do list.
+>
+> **2026-12-23: Phase C is closed.** Smithery ended its API, accounts and publishing CLI
+> on 2026-10-31 ([notice](https://smithery.ai/future)), so there is nowhere to publish to.
+> The AnkusDrive listing is gone, and `smithery.yaml` and the bundle relabel script were
+> removed from this repo; git history has them up to v0.7.0. Epic #296 carries the
+> hosted-server design that `smithery.yaml`'s comments used to repeat.
 
 Goal: turn AnkusDrive into something a stranger can install and wire into
 Claude Desktop / Claude Code / Cursor without reading the source. Today

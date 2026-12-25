@@ -107,12 +107,6 @@ jobs:
         # this sweeps for any that bypass it and pins the per-kind rewrites.
         run: python tests/test_install_hints.py
 
-      - name: Smithery stopgap — the Smithery copy changes only what Smithery rejects (#201)
-        # Until smithery-ai/cli#801, scripts/smithery_mcpb.py relabels the release
-        # bundle uv -> python and drops the sample tools. The relabel is only safe
-        # while mcp_config still launches via `uv run`; this pins that.
-        run: python tests/test_smithery_mcpb.py
-
       - name: Introspection image — Dockerfile keeps building for Glama (#201)
         # Static half: COPYs cover pyproject's readme/license-files, .dockerignore
         # admits them, base digest-pinned. The introspection-image job builds it.

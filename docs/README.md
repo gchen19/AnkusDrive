@@ -58,7 +58,7 @@ current gaps.
 | [`DESIGN_TO_SPEC_KICKOFF.md`](archive/DESIGN_TO_SPEC_KICKOFF.md) | Epic #222, closed 2026-08-03 — wind tunnel, trust layer, performance contracts. Also carries the CFD gotchas worth not rediscovering. |
 | [`VALIDATE_THE_ARTIFACT.md`](archive/VALIDATE_THE_ARTIFACT.md) | RFC §11.10 geometry-realizes-declaration, delivered — the companion record to `KICKOFF_validate_the_artifact.md`. |
 | [`AIRTIGHT_INVARIANTS_PLAN.md`](archive/AIRTIGHT_INVARIANTS_PLAN.md) | Issue #19, closed — functional-invariant checks for enclosed-flow parts (`declare_intent`/`verify_intent`). |
-| [`PUBLISHING_PLAN.md`](archive/PUBLISHING_PLAN.md) | Getting to a pip-installable package and an MCP listing. Phases A/B shipped (`ankusdrive` on PyPI); C/D are tracked in epic #303, not here. |
+| [`PUBLISHING_PLAN.md`](archive/PUBLISHING_PLAN.md) | Getting to a pip-installable package and an MCP listing. Phases A/B shipped (`ankusdrive` on PyPI); C (Smithery) is closed, the service shut down; D is tracked in epic #303. |
 
 > **Note:** several of these are cited from source code and tests (e.g.
 > `ankusdrive/realize.py`, `ankusdrive/solvers.py`, `ankusdrive/worker.py`, `tests/`)
