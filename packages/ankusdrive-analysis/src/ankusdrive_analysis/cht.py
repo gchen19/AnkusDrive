@@ -876,6 +876,8 @@ def parse_graetz_channel(
             continue
         xs.append(x)
         theta.append(t_wall_c - tb)
+    if theta and theta[0] < 0:                         # a wall that cools the fluid
+        theta = [-t for t in theta]
     mdot_cp = rho_fluid * u_mean * gap_m * cp_fluid    # solved flux, per depth
     nu = fit_nusselt(xs, theta, dh=2.0 * gap_m, mdot_cp=mdot_cp,
                      k_fluid=k_fluid, perimeter=2.0)

@@ -107,6 +107,8 @@ def test_undecided():
 def test_disown():
     assert P.disown({"x": 1}, [None]) == {"x": 1, "warnings": [], "valid_range_ok": True}
     assert P.disown({"valid_range_ok": False}, []) == {"valid_range_ok": False, "warnings": []}
+    assert P.disown({"valid_range_ok": None}, [])["valid_range_ok"] is None and P.disown({"valid_range_ok": None}, ["b"])["valid_range_ok"] is False
+    assert P.disown({"pass": None}, ["b"])["pass"] is None        # nobody gave a limit, so none was missed
     assert P.disown({"pass": True, "warnings": ["a"]}, ["b", None]) == {
         "pass": False, "warnings": ["a", "b"], "valid_range_ok": False}
     assert P.disown({"gated": True}, ["b"]) == {"gated": False, "warnings": ["b"]}

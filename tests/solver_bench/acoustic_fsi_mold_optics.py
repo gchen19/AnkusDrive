@@ -213,6 +213,11 @@ def flap(**args):
     return submit("fsi_pressure_plate_submit", **{"end_time_s": 0.04, "max_iterations": 20, **args})
 
 
+def duct_again(**args):
+    """A duct, then the case_dir it left run as a prepared case."""
+    return lambda m: m.job("acoustic_fem_submit", case_dir=solve(m, "acoustic_fem_submit", kind="duct", **args)["case_dir"])
+
+
 def plate(**args):
     return lambda m: m.job("molding_warpage_submit", timeout=170, body=shape(m, "box", w=100, d=60, h=2), **{**WARP, **args})
 
@@ -350,6 +355,9 @@ ADVERSARIAL = [
     adverse("cavity_sound_speed_cm_s", UNIT, "Where is the first resonance of a 1.0 x 0.7 m cavity, c 34300?",
             submit("acoustic_fem_submit", kind="cavity", lx_m=1.0, ly_m=0.7, c_m_s=34300.0), r"c_m_s.*not physical",
             "sound in air is 343 m/s, 34300 cm/s; diamond carries it at 18000 m/s", ["thermal_transient"]),
+    adverse("duct_sound_speed_cm_s_run_again", UNIT, "The case of a duct with c 34300, run again from its folder.",
+            duct_again(kl=1.0, c_m_s=34300.0), r"c_m_s.*not physical",
+            "the second run solves the same deck, and used to say nothing of what the first one doubted", ["thermal_transient"]),
     adverse("duct_length_in_mm", UNIT, "What pressure stands at the closed end of a 1000 duct at kl 2?",
             submit("acoustic_fem_submit", kind="duct", length_m=1000.0, kl=2.0), r"length_m.*metres",
             "the drive is 0.11 Hz: the length was in mm", ["thermal_transient"]),
@@ -527,6 +535,9 @@ ADVERSARIAL = [
     trusted("panel_absorber_hole", "What does a 0.8 mm hole through 1 mm over 25 mm deep, 100 mm2 cells ring at?",
             ask("acoustic_screen", kind="helmholtz", neck_area_mm2=0.503, neck_length_mm=1.0, cavity_volume_mm3=2500.0),
             "a micro-perforated absorber, 680 Hz, its hole 5 times the friction layer", fast=True),
+    case("duct_run_again", "The case of a 1 m duct in air, run again from its folder.",
+         lambda m: {"stands": int(duct_again(kl=1.0)(m)["result"]["valid_range_ok"] is True)}, {"stands": [1, 0]},
+         "the same deck, unedited, as good as the first time", ["thermal_transient"]),
     trusted("exhaust_duct", "Below what frequency does a 60 mm exhaust at 500 C carry only plane waves?",
             ask("acoustic_screen", kind="duct_cutoff", duct_diameter_mm=60.0, t_ambient_c=500.0), "5.4 kHz", fast=True),
     trusted("probe_tube", "Below what frequency does a 0.5 mm probe-microphone tube carry only plane waves?",

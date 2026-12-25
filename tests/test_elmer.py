@@ -64,7 +64,8 @@ def test_a_prepared_case_keeps_its_verdict_while_unedited():
             f.write("! edited")
         edited = elmer.prepared_trust(d, sif, dict(ran))
         assert edited["valid_range_ok"] is None and "prepared case" in edited["warnings"][0], edited
-        assert elmer.prepared_trust(d, sif, {"ok": False}) == {"ok": False}
+        failed = elmer.prepared_trust(d, sif, {"ok": False, "returncode": 1})
+        assert failed["valid_range_ok"] is False and "returncode 1" in failed["warnings"][0], failed
 
 
 def test_slab_sif_carries_material_bc_and_probes():

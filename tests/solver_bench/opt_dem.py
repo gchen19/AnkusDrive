@@ -26,8 +26,8 @@ def _flat(d):
 
 
 def _stands(r):
-    """1 when the tool disowns nothing about its answer."""
-    return int(r.get("valid_range_ok", True) and r.get("gated", True))
+    """1 when the tool disowns nothing about its answer and leaves nothing open."""
+    return int(bool(r.get("valid_range_ok", True) and r.get("gated", True)))
 
 
 # --- topology ---------------------------------------------------------------------
@@ -303,6 +303,45 @@ def spec_on_a_disowned_drag(m):
     return r if "__error__" in r else {"claims_the_spec_is_met": int(r["ok"])}
 
 
+# 5 W into air at 25 C over h = 10: 60 C takes 5/(10 x 35) = 14286 mm2. Is it at one temperature? That needs k and the density.
+_SINK = {"tool": "thermal_lumped", "metric": "t_steady_c", "conditions": {
+    "power_w": 5, "area_mm2": "$A", "mass_g": 200, "h_conv": 10, "c_p": 900}}
+_AREAS = [{"name": "A", "values": [10000, 15000, 20000, 25000]}]
+
+
+def _sink(solid):
+    return {**_SINK, "conditions": {**_SINK["conditions"], **solid}}
+
+
+def smallest_sink(**solid):
+    def run(m):
+        r = _res(m.job("optimize_submit", timeout=60, variables=_AREAS, objective={**_sink(solid), "metric": "delta_t_steady_k", "sense": "max"},
+                       constraints=[{"name": "t", "limit": {"max": 60}, **_sink(solid)}], budget={"max_evals": 8}))
+        return r if "__error__" in r else {"area_mm2": r["best_params"]["A"], "claims_proof": int(r["proven"]),
+                                           "stands_behind_it": _stands(r)}
+    return run
+
+
+def coolest_sink(**solid):
+    def run(m):
+        r = _res(m.job("study_submit", variables=_AREAS, responses=[{"name": "t", **_sink(solid)}],
+                       objective={"response": "t", "sense": "min"}))
+        return r if "__error__" in r else {"t_c": r["best"]["value"], "stands_behind_it": _stands(r)}
+    return run
+
+
+def spec_on_a_sink(**solid):
+    def run(m):
+        m.call("new_document", name="spec")
+        h = m.call("add_primitive", kind="box", w=100, d=80, h=10)["handle"]
+        spec = _sink(solid)
+        m.call("declare_performance", handle=h, requirements=[
+            {"name": "t", "limit": {"max": 60}, **spec, "conditions": {**spec["conditions"], "area_mm2": 20000}}])
+        r = m.call("verify_performance", handle=h)
+        return r if "__error__" in r else {"t_c": r["results"][0]["measured"], "claims_the_spec_is_met": int(r["ok"])}
+    return run
+
+
 def bar(force_n, size=(60, 10, 20), axis=2, trust=False, **a):
     """The stiffest 30 % of a bar held at one end and loaded at the other, through real faces."""
     def run(m):
@@ -370,13 +409,13 @@ def rough_grains(m):
 _HP = {d: 128 * 0.05 * 0.5 * (0.05 / 60000) / (math.pi * (d / 1000) ** 4) for d in (4, 5, 6, 8)}
 
 
-def _case(id, problem, run, want, reference, needs=()):
+def _case(id, problem, run, want, reference, needs=(), **extra):
     return {"id": id, "family": "opt_dem", "problem": problem, "needs": list(needs), "run": run,
-            "want": want, "reference": reference}
+            "want": want, "reference": reference, **extra}
 
 
 def _invalid(id, kind, problem, run, words, reference, needs=(), **extra):
-    return {**_case(id, problem, run, {"not_trusted": words}, reference, needs), "kind": kind, **extra}
+    return _case(id, problem, run, {"not_trusted": words}, reference, needs, kind=kind, **extra)
 
 
 REGIME, UNIT, ABSURD = "out-of-regime", "wrong-unit", "implausible-magnitude"
@@ -496,6 +535,19 @@ CASES = [
              creeping_cube_sweep, "Re = 0\\.0.*(outside|table)", "as above, for every point of the sweep", fast=True),
     _case("spec_the_tool_disowns", "Is a drag spec met, by a drag the tool says is out of its range?",
           spec_on_a_disowned_drag, {"claims_the_spec_is_met": [0, 0]}, "a number its own tool disowns proves nothing"),
+    # nobody said what the sink is made of, so its tool leaves open whether it is at one temperature: a number, and no proof
+    _case("opt_sink_of_unknown_metal", "Smallest heat sink that holds 5 W under 60 C, its material left out.", smallest_sink(),
+          {"area_mm2": [15000, 0], "claims_proof": [0, 0], "stands_behind_it": [0, 0]}, "P/(h dT) = 14286 mm2 by hand, if it is at one temperature", fast=True),
+    _case("opt_sink_of_aluminium", "The same, in aluminium.", smallest_sink(k_w_mk=200, density_kg_m3=2700),
+          {"area_mm2": [15000, 0], "claims_proof": [1, 0], "stands_behind_it": [1, 0]}, "the same, and a Biot number of 2e-4", fast=True),
+    _case("study_sink_of_unknown_metal", "Which of four heat sinks runs coolest at 5 W, the material left out?", coolest_sink(),
+          {"t_c": [45, 0.01], "stands_behind_it": [0, 0]}, "25 + P/(h A) by hand", fast=True),
+    _case("study_sink_of_aluminium", "The same, in aluminium.", coolest_sink(k_w_mk=200, density_kg_m3=2700),
+          {"t_c": [45, 0.01], "stands_behind_it": [1, 0]}, "25 + P/(h A) by hand", fast=True),
+    _case("spec_on_a_sink_of_unknown_metal", "Is a 60 C spec met by a heat sink whose material was left out?", spec_on_a_sink(),
+          {"t_c": [50, 0.01], "claims_the_spec_is_met": [0, 0]}, "25 + P/(h A) by hand"),
+    _case("spec_on_a_sink_of_aluminium", "The same, in aluminium.", spec_on_a_sink(k_w_mk=200, density_kg_m3=2700),
+          {"t_c": [50, 0.01], "claims_the_spec_is_met": [1, 0]}, "25 + P/(h A) by hand"),
     _invalid("dem_pack_friction_80deg", REGIME, "Packing of beads with a contact friction angle of 80 degrees.",
              dem("dem_pack_submit", n_spheres=150, radius_m=0.004, box_m=[0.05, 0.05], friction_deg=80,
                  young_pa=1e6, steps=8000), "friction", "tan 80 = 5.7; rubber on rubber, the grippiest pair, is about 1.2",

@@ -89,6 +89,8 @@ def test_stress_coupling_and_pass_fail():
                                  modal_stress_mpa_per_g=8.0, allowable_stress_mpa=150)
     assert tight["pass"] is False, tight                     # 3σ = 168 > 150
     # without a stress map, the stress/pass fields stay None (no fabricated numbers)
+    odd = vib.random_vibration(frequencies_hz=[312], psd_profile=[[20, 1e4], [2000, 1e4]], q=10)
+    assert odd["valid_range_ok"] is False and odd["pass"] is None, odd      # no limit was given, so none is missed
     bare = vib.random_vibration(frequencies_hz=[312], psd_profile=FLAT, q=10)
     assert bare["rms_stress_mpa"] is None and bare["pass"] is None, bare
 

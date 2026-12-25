@@ -551,9 +551,9 @@ def seal(case_dir, sif, out):
 
 
 def prepared_trust(case_dir, sif, out):
-    """The trust fields of a prepared case: those of the build, while its deck is as built; else unsettled."""
+    """The trust fields of a prepared case that ran: those of the build, while its deck is as built; else unsettled."""
     if not out["ok"]:
-        return out
+        return _pl.disown(out, [f"the solve failed (returncode {out.get('returncode')})"])
     try:
         with open(os.path.join(case_dir, "trust.json"), encoding="utf-8") as f:
             kept = json.load(f)

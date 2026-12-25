@@ -483,6 +483,10 @@ echo "== DOE studies (sampling; swept Hagen-Poiseuille D^-4 oracle; async fan-ou
 python3 tests/test_study.py
 
 echo
+echo "== How a verdict travels (failed or unsure solve -> reply -> verify/study/optimize; stand-in solver, no FreeCAD) =="
+python3 tests/test_trust_plumbing.py
+
+echo
 echo "== Optimize-to-spec (bounded Nelder-Mead; closed-form binding-constraint oracle) =="
 python3 tests/test_optimize.py
 

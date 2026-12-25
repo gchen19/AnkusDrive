@@ -204,13 +204,27 @@ def evaluate_limit(measured, limit: dict, band_pct=None) -> dict:
     }
 
 
+def failed(payload) -> str | None:
+    """Why the solve behind ``payload`` gave no answer (``ok`` false), or None. A number may still
+    be in it, read from a log. A verdict or a study is ``ok`` false when a part misses its spec or a
+    point failed, which is an answer: only a solver's reply names its solver, return code or reason."""
+    if not isinstance(payload, dict) or payload.get("ok") is not False or not {
+            "reason", "error", "returncode", "solver"} & set(payload):
+        return None
+    code = payload.get("returncode")
+    return str(payload.get("reason") or payload.get("error")
+               or "the solve failed" + (f" (returncode {code})" if code else ""))
+
+
 def disowned(payload) -> list:
     """Why the tool that returned ``payload`` does not stand behind it; empty when it does.
-    It does not when ``valid_range_ok`` or ``trust.trusted`` is false, or ``gated`` is and there
+    It does not when its solve ``failed``, when ``valid_range_ok`` or ``trust.trusted`` is false, or ``gated`` is and there
     is no trust block: beside one, ``gated`` only says whether an oracle covers that solve
     path, which a requirement can demand."""
     if not isinstance(payload, dict):
         return []
+    if why := failed(payload):
+        return [why]
     trust = payload.get("trust") if isinstance(payload.get("trust"), dict) else None
     out_of_range = payload.get("valid_range_ok") is False or (trust is None and payload.get("gated") is False)
     if not out_of_range and (trust is None or trust.get("trusted") is not False):
@@ -218,6 +232,14 @@ def disowned(payload) -> list:
     why = [str(w) for w in (*((trust or {}).get("reasons") or []),
                             *((payload.get("warnings") or []) if out_of_range else []))]
     return why or ["the tool marks its own answer as not to be relied on"]
+
+
+def unsettled(payload) -> list:
+    """Why the tool that returned ``payload`` can neither stand behind it nor disown it
+    (``valid_range_ok`` None: something it needs to judge was not given); empty when it does either."""
+    if not isinstance(payload, dict) or payload.get("valid_range_ok", True) is not None or disowned(payload):
+        return []
+    return [str(w) for w in payload.get("warnings") or []] or ["the tool could not check that its answer holds here"]
 
 
 def check_trust(payload: dict, trust: dict | None) -> list:
