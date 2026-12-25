@@ -65,9 +65,27 @@ def check(points) -> list:
         if (b1 - b0) < 0.98 * MU_0 * (h1 - h0):
             raise ValueError(f"bh: between H = {h0:g} and {h1:g} A/m B rises more slowly than in air (mu0), which no "
                              "material does; are the pairs [H in A/m, B in T]?")
+    h, b = max(pts[1:], key=lambda p: p[1] / p[0])
+    if b / h > 1.2e6 * MU_0:
+        raise ValueError(f"bh: {b:g} T at {h:g} A/m is a relative permeability of {b / h / MU_0:.2g}, more than any material "
+                         "reaches (about 1e6). H is in A/m: multiply by 1000 if the table is in kA/m, by 79.6 if in oersted")
+    if any(b > 1.5 and h < 20 for h, b in pts):
+        raise ValueError("bh: no steel carries 1.5 T at under 20 A/m. H is in A/m: multiply by 1000 if the table is in kA/m, "
+                         "by 79.6 if in oersted")
     if max(b for _h, b in pts) > 5.0:
         raise ValueError("bh: B above 5 T; are the pairs [H in A/m, B in tesla]?")
     return pts
+
+
+def doubts(points) -> str:
+    """What looks like the wrong unit in a curve that is just possible, or ""."""
+    h, b = max(points[1:], key=lambda p: p[1] / p[0])
+    if b / h > 2e5 * MU_0:
+        return (f"its B-H table has {b:g} T at {h:g} A/m, a relative permeability of {b / h / MU_0:.2g}, which only special "
+                "nickel or amorphous alloys reach; is H in A/m and not kA/m?")
+    if any(b > 1.8 and h < 300 for h, b in points):
+        return "its B-H table passes 1.8 T below 300 A/m, where steels need thousands; is H in A/m and not kA/m?"
+    return ""
 
 
 def curve(spec):

@@ -21660,15 +21660,84 @@ def _ngs_items(items, what, allowed):
     return items
 
 
+def _ngs_one(shape):
+    """The solids of a shape as one body: those that touch or overlap are joined, faces kept."""
+    return shape.Solids[0] if len(shape.Solids) == 1 else shape.Solids[0].multiFuse(shape.Solids[1:])
+
+
+def _ngs_bodies(handles):
+    """_bridge_shape for bodies of one material each: (one shape per body, all of them as one shape
+    with shared faces, the solids of each body, how many separate pieces each body has)."""
+    shapes = []
+    for h in handles:
+        obj = _shape_handle_to_obj(h)
+        if not getattr(obj, "Shape", None) or not obj.Shape.Solids:
+            raise ValueError(f"{h!r} has no solid to mesh")
+        shapes.append(_ngs_one(obj.Shape))           # solids of one body that touch or overlap
+    pieces = [len(_shared_faces(s)[1]) for s in shapes]
+    if len(shapes) == 1:
+        return shapes, shapes[0], [list(range(1, len(shapes[0].Solids) + 1))], pieces
+    whole = shapes[0].generalFuse(shapes[1:])[0]
+    total = sum(s.Volume for s in shapes)
+    if abs(whole.Volume - total) > 1e-6 * total:
+        raise ValueError(f"the bodies overlap by about {total - whole.Volume:.4g} mm3, so the "
+                         "material there is ambiguous; cut one from the other with boolean_op")
+    groups = [[i for i, s in enumerate(whole.Solids, 1) if s.common(o).Volume > 0.5 * s.Volume] for o in shapes]
+    return shapes, whole, groups, pieces
+
+
+def _ngs_sharp_edges(faces, solids):
+    """Edges where two walls meet at more than 180 degrees of cavity: [{size, center, near}], and
+    the slowest rate at which wall loss converges there. ``faces``: [(face, wall kind)].
+
+    The field at such an edge goes as distance to the power pi/angle - 1; between a magnetic wall
+    and a metal one, as if the angle were twice as wide."""
+    owners, out, rate = {}, [], 1.0
+    for i, (f, _k) in enumerate(faces):
+        for e in f.Edges:
+            owners.setdefault(e.hashCode(), []).append((e, i))
+    seen = []
+    for entries in owners.values():
+        e = entries[0][0]
+        mine = sorted({i for g, i in entries if g.isSame(e)})
+        if len(mine) != 2 or e.Length < 1e-6 or any(e.isSame(g) for g in seen):
+            continue
+        seen.append(e)
+        a, b = e.ParameterRange
+        p, t = e.valueAt(0.5 * (a + b)), e.tangentAt(0.5 * (a + b))
+        step, into = 1e-3 * e.Length, []
+        for i in mine:                  # the direction that runs from the edge into each face
+            f = faces[i][0]
+            d = t.cross(f.normalAt(*f.Surface.parameter(p)))
+            d.normalize()
+            into.append(min((d, d * -1.0), key=lambda v: f.distToShape(Part.Vertex(p + v * step))[0]))
+        angle, middle = math.degrees(into[0].getAngle(into[1])), into[0] + into[1]
+        if angle < 170.0:
+            middle.normalize()
+            if not any(s.isInside(p + middle * step, 1e-7, False) for s in solids):
+                angle = 360.0 - angle
+        kinds = {faces[i][1] for i in mine}
+        wide = angle * (2 if "magnetic" in kinds and len(kinds) > 1 else 1)
+        if wide < 190.0:
+            continue
+        near = min((f.distToShape(Part.Vertex(e.valueAt(a + (b - a) * at)))[0] for at in (0.25, 0.5, 0.75)
+                    for i, (f, _k) in enumerate(faces) if i not in mine), default=e.Length)
+        out.append({"size": e.Length, "center": list(e.CenterOfMass), "near": max(near, 1e-3 * e.Length)})
+        if "conductor" in kinds:
+            rate = min(rate, max(360.0 / wide - 1.0, 0.02))
+    return out, rate
+
+
 def _ngs_export(solids, names, case_dir, faces=None):
     """Write the solids (and what to call them) for ngs_geometry.load."""
     comp = Part.makeCompound(solids)
     path = os.path.join(case_dir, "model.brep")
     comp.exportBrep(path)
-    out = {"brep": path, "solids": [{"name": n, "size": s.Volume, "center": list(s.CenterOfMass)}
-                                    for s, n in zip(solids, names)]}
+    out = {"brep": path, "solids": [{"name": n, "size": s.Volume, "center": list(s.CenterOfMass),
+                                     "skin": sum(f.Area for f in s.Faces)} for s, n in zip(solids, names)]}
     if faces is not None:
-        out["faces"] = [{"name": n, "size": f.Area, "center": list(f.CenterOfMass)} for f, n in faces]
+        out["faces"] = [{"name": n, "size": f.Area, "center": list(f.CenterOfMass),
+                         "skin": sum(e.Length for e in f.Edges)} for f, n in faces]
     return out
 
 
@@ -21732,8 +21801,16 @@ def _h_em_cavity_modes_submit(p):
             raise ValueError(f"{what}: give conductor (a metal's name) or sigma (S/m), and mu_r for iron"
                              + (f"; unknown {sorted(unknown)}" if unknown else ""))
         sigma = _em.conductor_conductivity(d["conductor"]) if d.get("conductor") else d["sigma"]
-        return {"kind": "conductor", "sigma": _ngs_number(sigma, f"{what}: sigma", above=0),
-                "mu_r": _ngs_number(d.get("mu_r", 1.0), f"{what}: mu_r", low=1)}
+        sigma = _ngs_number(sigma, f"{what}: sigma", above=0)
+        if not 1e4 <= sigma <= 1e9:
+            raise ValueError(f"{what}: {sigma:g} S/m is not a metal's conductivity. sigma is in S/m: copper is 5.8e7 "
+                             "(58 MS/m), stainless steel 1.4e6; use 'perfect' for a superconductor")
+        if sigma > 7e7:
+            warnings.append(f"{what}: {sigma:g} S/m is more than any metal has at room temperature (silver 6.1e7)")
+        if d.get("mu_r") is None and "steel" in str(d.get("conductor", "")).lower() and "stainless" not in d["conductor"].lower():
+            warnings.append(f"{what}: {d['conductor']} is magnetic, but mu_r was taken as 1, so Q is an upper bound. It falls "
+                            "as the root of mu_r at the working frequency; give {sigma, mu_r}")
+        return {"kind": "conductor", "sigma": sigma, "mu_r": _ngs_number(d.get("mu_r", 1.0), f"{what}: mu_r", low=1)}
 
     fill = p.get("fill") or {}
     if set(fill) - {"eps_r", "mu_r", "loss_tangent"}:
@@ -21741,9 +21818,10 @@ def _h_em_cavity_modes_submit(p):
     obj = _shape_handle_to_obj(name)
     if not getattr(obj, "Shape", None) or not obj.Shape.Solids:
         raise ValueError(f"{name!r} has no solid")
+    loose = []
     if p.get("housing"):
-        voids = []
-        for s in obj.Shape.Solids:
+        voids, metal_parts = [], _ngs_one(obj.Shape).Solids      # a pot and its lid enclose a void only together
+        for s in metal_parts:
             for sh in s.Shells:
                 if not sh.isSame(s.OuterShell):
                     v = Part.makeSolid(sh)
@@ -21753,9 +21831,24 @@ def _h_em_cavity_modes_submit(p):
         if not voids:
             raise ValueError(f"{name!r} encloses no sealed void. A cavity with an opening has no edge there for the "
                              "field: model the empty space itself as a solid and pass it as cavity")
-        space = voids[0] if len(voids) == 1 else Part.makeCompound(voids)
+        space = _ngs_one(Part.makeCompound(voids))
+        loose = [s for s in metal_parts if s.common(space).Volume > 1e-6 * s.Volume]
+        if loose:                                    # a rod or a screw modelled as its own solid
+            space = space.cut(loose)
+            warnings.append(f"{name} holds {len(loose)} separate solid{'s' * (len(loose) > 1)} inside its void, taken as "
+                            "the wall metal too. If one is a dielectric, leave it out of the housing and give it in bodies")
+        if not space.Solids:
+            raise ValueError(f"the void in {name!r} is full of metal")
     else:
         space = obj.Shape
+        if len(space.Solids) > 1:
+            for i, s in enumerate(space.Solids):
+                for t in space.Solids[:i]:
+                    if s.common(t).Volume > 0.999 * min(s.Volume, t.Volume):
+                        raise ValueError(f"{name!r} has a solid inside another, and cavity is all empty space. Cut metal "
+                                         "out of the cavity; give a dielectric as its own handle in bodies")
+            warnings.append(f"cavity {name} has {len(space.Solids)} solids, taken together as empty space")
+            space = _ngs_one(space)
     parts = [(space, medium(fill, "fill"), "cavity")]
     for i, b in enumerate(bodies):
         shape = _shape_handle_to_obj(b["handle"]).Shape
@@ -21763,12 +21856,13 @@ def _h_em_cavity_modes_submit(p):
             raise ValueError(f"{b['handle']!r} has no solid")
         out = shape.Volume - shape.common(space).Volume
         if out > 1e-6 * shape.Volume:
-            raise ValueError(f"bodies[{i}] ({b['handle']}) sticks {out:.4g} mm3 out of the cavity")
+            raise ValueError(f"bodies[{i}] ({b['handle']}) sticks {out:.4g} mm3 out of the cavity"
+                             + (", or into a solid that is part of the housing" if loose else ""))
         for other, _m, label in parts[1:]:
             if shape.common(other).Volume > 1e-6 * shape.Volume:
                 raise ValueError(f"bodies {label} and {b['handle']} overlap, so the material there is ambiguous")
         parts.append((shape, medium(b, f"bodies[{i}]"), b["handle"]))
-    whole = parts[0][0].generalFuse([s for s, _m, _n in parts[1:]])[0] if len(parts) > 1 or len(space.Solids) > 1 else space
+    whole = parts[0][0].generalFuse([s for s, _m, _n in parts[1:]])[0] if len(parts) > 1 else space
     solids, owner = list(whole.Solids), []
     for s in solids:
         mine = [i for i, (shape, _m, _n) in enumerate(parts) if s.common(shape).Volume > 0.5 * s.Volume]
@@ -21809,7 +21903,10 @@ def _h_em_cavity_modes_submit(p):
     case_dir = _cases.new("ngsolve_cavity")
     faces = [(f, "inside" if n in inner else walls[placed.get(n, 0)]["name"]) for n, f in enumerate(whole.Faces, 1)]
     used = {n for _f, n in faces}
-    spec = {**_ngs_export(solids, names, case_dir, faces), "walls": [w for w in walls if w["name"] in used],
+    kinds = {w["name"]: w["kind"] for w in walls}
+    sharp, rate = _ngs_sharp_edges([(f, kinds[n]) for f, n in faces if n != "inside"], solids)
+    spec = {**_ngs_export(solids, names, case_dir, faces), "sharp": sharp, "edge_rate": rate,
+            "walls": [w for w in walls if w["name"] in used],
             "bodies": [{"name": f"r{i}", **m, "volume": sum(s.Volume for s, o in zip(solids, owner) if o == i)}
                        for i, (_s, m, _n) in enumerate(parts) if i in owner],
             "n_modes": n_modes, "tolerance": tol, "mesh_mm": mesh_mm, "warnings": warnings}
@@ -21918,7 +22015,7 @@ def _h_em_magnetostatic_submit(p):
     tol = _ngs_number(p.get("tolerance_pct", 1.0), "tolerance_pct", above=0) / 100
     mesh_mm = None if p.get("mesh_mm") is None else _ngs_number(p["mesh_mm"], "mesh_mm", above=0)
     warnings, sources = [], {}
-    objs, whole, groups = _bridge_shape(handles)     # refuses overlaps, joins touching faces
+    objs, whole, groups, separate = _ngs_bodies(handles)
     bodies = []
     for i, it in enumerate(items):
         name, h = f"b{i}", it["handle"]
@@ -21928,7 +22025,10 @@ def _h_em_magnetostatic_submit(p):
                 raise ValueError(f"{what}: give current_a (in one turn) and turns; ampere-turns are their product")
             bodies.append({"name": name, "kind": "coil", "current_a": _ngs_number(it["current_a"], f"{what}: current_a"),
                            "turns": _ngs_number(it.get("turns", 1), f"{what}: turns", above=0),
-                           **_coil_path(objs[i].Shape, it, what)})
+                           **_coil_path(objs[i], it, what)})
+            if separate[i] > 1:
+                warnings.append(f"{h} is {separate[i]} separate solids, and turns {bodies[-1]['turns']:g} is their total, shared "
+                                "by cross-section. For that many turns in each, multiply it or give each its own handle")
         elif i < len(coils) + len(iron):
             what = f"iron[{i - len(coils)}]"
             given = [k for k in ("steel", "bh", "mu_r") if it.get(k) is not None]
@@ -21940,17 +22040,22 @@ def _h_em_magnetostatic_submit(p):
                 body["mu_r"] = _ngs_number(it["mu_r"], f"{what}: mu_r", low=1)
             else:
                 body["bh"], sources[h] = _bh.curve(it[given[0]])
+                if _bh.doubts(body["bh"]):
+                    warnings.append(f"{h}: {_bh.doubts(body['bh'])}")
             bodies.append(body)
         else:
             what = f"magnets[{i - len(coils) - len(iron)}]"
             if it.get("br_t") is None or it.get("direction") is None:
                 raise ValueError(f"{what}: give br_t (remanence in T) and direction (S to N, 'z' or [x, y, z])")
             br = _ngs_number(it["br_t"], f"{what}: br_t", above=0)
+            if br > 3:
+                raise ValueError(f"{what}: br_t {br:g} T is more than twice what any magnet has (NdFeB reaches about 1.5 T); "
+                                 "it is in tesla, 1 T = 1000 mT = 10000 G")
             if br > 1.6:
                 warnings.append(f"{h}: Br = {br:g} T is more than any magnet material has (NdFeB reaches about 1.5 T)")
             bodies.append({"name": name, "kind": "magnet", "mu_r": _ngs_number(it.get("mu_r", 1.05), f"{what}: mu_r", low=1),
                            "br_t": [br * c for c in _ngs_axis(it["direction"], f"{what}: direction")]})
-    if not magnets and not applied and not any(b["kind"] == "coil" and b["current_a"] for b in bodies):
+    if not magnets and not any(applied or ()) and not any(b["kind"] == "coil" and b["current_a"] for b in bodies):
         raise ValueError("nothing makes a field: give a coil a current, a magnet, or applied_field_t")
 
     # touching bodies pull on each other through no air, so their split is not a magnetic question
@@ -21980,14 +22085,20 @@ def _h_em_magnetostatic_submit(p):
             wanted.append(sorted(mine))
 
     def com_of(g):
-        vol = sum(objs[i].Shape.Volume for i in g)
+        vol = sum(objs[i].Volume for i in g)
         c = App.Vector()
         for i in g:
-            for s in objs[i].Shape.Solids:
+            for s in objs[i].Solids:
                 c += s.CenterOfMass * (s.Volume / vol)
         return list(c)
     about = _mbd_vec(p["torque_about_mm"], "torque_about_mm") if p.get("torque_about_mm") is not None else None
     probes = [_mbd_vec(q, f"probes_mm[{i}]") for i, q in enumerate(p.get("probes_mm") or [])]
+    for i, q in enumerate(probes):
+        for n, o in enumerate(objs[len(coils):], len(coils)):
+            if any(f.distToShape(Part.Vertex(App.Vector(*q)))[0] < 1e-6 for f in o.Faces):
+                warnings.append(f"probe {i + 1} lies on the surface of {handles[n]}, where the field along the face jumps. "
+                                "The value is the one on either side of it; move the probe off the face to choose")
+                break
     loops, flux_refs = [], []
     for i, r in enumerate(p.get("flux_faces") or []):
         what = f"flux_faces[{i}]"
@@ -22019,7 +22130,7 @@ def _h_em_magnetostatic_submit(p):
         return info
     names = [f"b{of_solid[n]}" for n in range(1, len(whole.Solids) + 1)]
     case_dir = _cases.new("ngsolve_magnetic")
-    spec = {**_ngs_export(whole.Solids, names, case_dir), "bodies": bodies, "center": list(center), "radius": radius,
+    spec = {**_ngs_export(whole.Solids, names, case_dir), "forces_asked": p.get("forces_on") is not None, "bodies": bodies, "center": list(center), "radius": radius,
             "groups": [{"bodies": [f"b{i}" for i in g], "about": about or com_of(g)} for g in wanted],
             "probes": probes, "loops": loops, "applied_field_t": applied, "tolerance": tol, "mesh_mm": mesh_mm,
             "warnings": warnings}
@@ -22034,7 +22145,8 @@ def _h_em_magnetostatic_submit(p):
             out[k] = {handles[int(b[1:])]: v for b, v in out[k].items()}
         for c in out["coils"].values():
             c["inductance_h"] = {handles[int(b[1:])]: v for b, v in c["inductance_h"].items()}
-        force_names = {f"force {i + 1}": "force on " + ", ".join(f["bodies"]) for i, f in enumerate(out["forces"])}
+        force_names = {f"{k} {i + 1}": f"{k} on " + ", ".join(f["bodies"]) for i, f in enumerate(out["forces"])
+                       for k in ("force", "torque")}
 
         def label(k):
             return force_names.get(k) or named(k)

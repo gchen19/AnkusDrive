@@ -4692,11 +4692,12 @@ def em_cavity_modes_submit(
     """Resonant frequencies and unloaded Q of a closed microwave cavity from CAD (NGSolve FEM),
     asynchronous. Needs the `em` extra. For a box or guide cutoff alone, waveguide_cutoff is instant.
 
-    Give `cavity`, a solid that IS the empty space inside, or `housing`, a metal part with a sealed
-    void. Cut metal posts out of the cavity. `bodies`: dielectrics inside [{handle, eps_r,
+    Give `cavity`, a solid that IS the empty space inside, or `housing`, a metal part (or pot and
+    lid in one handle) with a sealed void; loose solids in that void count as metal. Cut metal posts
+    out of the cavity. `bodies`: dielectrics inside [{handle, eps_r,
     loss_tangent?, mu_r?}]; do not cut them out. `fill` {eps_r, loss_tangent, mu_r}: what fills the
-    rest (default vacuum). `wall`: the metal, a name ('copper', 'aluminum', 'silver'), {sigma (S/m),
-    mu_r?} or 'perfect'. `walls` changes some faces: [{faces: [index, tag or {handle, face}],
+    rest (default vacuum). `wall`: the metal, a name ('copper', 'aluminum', 'silver'), {sigma (S/m,
+    copper 5.8e7), mu_r?} or 'perfect'. `walls` changes some faces: [{faces: [index, tag or {handle, face}],
     conductor | sigma, or symmetry: 'electric' | 'magnetic'}]; use symmetry on a cut plane.
     Openings and ports are not modelled: the cavity is closed.
 
@@ -4704,8 +4705,9 @@ def em_cavity_modes_submit(
     {modes [{mode, f_ghz, f_change_pct, q_unloaded, q_change_pct, q_wall, q_dielectric,
     degenerate_with, e_energy_xyz and h_energy_xyz (share of field energy along x, y, z: tells
     TM010 from TE111), e_energy_in (share per body)}] lowest first, whole degenerate sets,
-    gates, gated, meshes, warnings}. *_change_pct is the move between the last two meshes;
-    `gated` true means frequency settled within tolerance_pct and Q within 20 times that."""
+    gates, gated, meshes, warnings}. f_change_pct is the move between the last two meshes, taken as
+    a third of the error; q_change_pct estimates the error of Q. `gated` true: frequency is good to
+    tolerance_pct and Q to 20 times that. Edges are taken as perfectly sharp. Seconds to minutes."""
     params = {"wall": wall, "n_modes": n_modes, "tolerance_pct": tolerance_pct}
     for k, v in (("cavity", cavity), ("housing", housing), ("bodies", bodies), ("fill", fill),
                  ("walls", walls), ("mesh_mm", mesh_mm)):
@@ -4731,15 +4733,15 @@ def em_magnetostatic_submit(
     solenoid and magnet pull, torque, B, flux, inductance, energy. Asynchronous. Needs the `em`
     extra. The air is made for you and reaches to infinity: pass no air box. No eddy currents.
 
-    - coils [{handle, current_a, turns (1), axis, center_mm?, toroidal?}]: a ring-like solid of any
-      outline. axis 'z', '-x' or [x, y, z] is the field direction inside it (right-hand rule). The
+    - coils [{handle, current_a, turns (1; the handle's total if it holds several rings), axis,
+      center_mm?, toroidal?}]: a ring-like solid of any outline. axis 'z', '-x' or [x, y, z] is the field direction inside it (right-hand rule). The
       axis passes through the hole at the solid's centre, or at center_mm. toroidal true: a hollow
       ring wound round a ring core; current runs along the axis through the hole.
     - iron [{handle, steel | bh | mu_r}]: steel 'ss400' (structural), 'm400-50a', 'm19'
       (electrical sheet); bh [[H A/m, B T], ...] rising; mu_r never saturates.
     - magnets [{handle, br_t, direction (S to N), mu_r (1.05)}].
-    - forces_on: handles, or lists of handles moving as one. Default: each group of touching bodies.
-      A touching pair cannot be split: leave the real gap.
+    - forces_on: handles, or lists of handles moving as one; name those that matter, or [] for none.
+      Default: each group of touching bodies. A touching pair cannot be split: leave the real gap.
     - probes_mm [[x, y, z], ...]; flux_faces [{handle, face}] or a one-face sheet, along its normal.
     - applied_field_t [x, y, z]: a uniform outside field.
 
@@ -4747,10 +4749,12 @@ def em_magnetostatic_submit(
     [{bodies, force_n, torque_nm, about_mm, uncertainty_n, uncertainty_nm}], coils {handle:
     {ampere_turns, flux_linkage_wb, inductance_h (to each coil, at this saturation),
     current_density_a_mm2, jxb_force_n}}, bodies {handle: {b_mean_t, b_peak_t, h_demag_a_m
-    (magnets)}}, energy_j, coenergy_j, probes [{b_t, b_abs_t}], fluxes [{flux_wb, b_mean_t}],
-    change_pct per answer, gates, gated, warnings, meshes}. `gated` true: the B-H iteration converged,
-    a finer mesh moved nothing by more than tolerance_pct, a wider air ball agrees, force came
-    out the same two ways, and the forces on all bodies add to zero."""
+    (magnets)}}, energy_j, coenergy_j, probes [{b_t, b_abs_t, uncertainty_t}], fluxes
+    [{flux_wb, b_mean_t}], change_pct (each answer's own move between the last two meshes), gates,
+    gated, warnings, meshes}. `gated` true: the B-H iteration converged, B, flux and energy are good
+    to tolerance_pct and forces to twice that, force came out the same two ways, and all forces add
+    to zero. What does not count in it (a torque or an unnamed force small beside the rest, a value
+    lost near zero) is in warnings. One to ten minutes; thin gaps and saturated iron are slowest."""
     params = {"tolerance_pct": tolerance_pct}
     for k, v in (("coils", coils), ("iron", iron), ("magnets", magnets), ("forces_on", forces_on),
                  ("probes_mm", probes_mm), ("flux_faces", flux_faces), ("applied_field_t", applied_field_t),
