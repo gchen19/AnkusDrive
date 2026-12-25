@@ -266,7 +266,7 @@ ADVERSARIAL = [
             flap(inlet_velocity_m_s=150.0, nu_m2_s=0.6, youngs_pa=2e10, time_window_s=0.002, end_time_s=0.008), r"compressible",
             "Mach 0.44 in an incompressible solver", ["fsi"]),
     adverse("fsi_flap_folds_over", REGIME, "How far does a flap of 0.1 MPa gel bend at 30 m/s?",
-            flap(inlet_velocity_m_s=30.0, youngs_pa=1e5, end_time_s=0.6, time_window_s=0.02), r"flap.*small deflection",
+            flap(inlet_velocity_m_s=30.0, youngs_pa=1e5, end_time_s=0.4, time_window_s=0.02), r"flap.*small deflection",
             "the flap's deck is geometrically linear; the tip passes 0.3 of its height, where a linear tip is 10 % off", ["fsi"]),
     adverse("fsi_steel_flap_time_step", REGIME, "How does a steel flap swing, stepped at the default 0.01 s?",
             flap(youngs_pa=2.1e11), r"time_window_s.*period", "its first period is 0.012 s: one step per swing", ["fsi"]),
