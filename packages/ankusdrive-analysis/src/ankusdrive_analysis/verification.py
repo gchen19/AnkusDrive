@@ -36,6 +36,9 @@ _FS_TWO_MESH = 3.0
 _ORDER_MIN = 0.5
 _ORDER_MAX = 4.0
 
+# Levels that differ by less than this wander within the noise of the solves
+_NOISE = 0.05
+
 
 def _observed_order(f1: float, f2: float, f3: float, r21: float, r32: float) -> dict:
     """Fit the observed order of convergence p from three solutions on meshes with
@@ -104,14 +107,19 @@ def grid_convergence(
     meaningful — the usual cause is an unconverged solve, not a mesh effect);
     ``asymptotic_ratio`` far from 1 means the meshes are not yet in the asymptotic range
     where the theory applies; ``order_clamped`` True means the fitted order was outside
-    0.5–4 and the band was computed with the clamped value.
+    0.5–4 and the band was computed with the clamped value. Where the levels diverge, oscillate or creep
+    (an order under 0.5) by more than 5 %, ``valid_range_ok`` is False and the band is void.
 
     Returns {n_levels, values, cell_sizes, refinement_ratios, observed_order,
     order_used, order_clamped, extrapolated_value, gci_pct, gci_coarse_pct, band_pct,
     relative_error_pct, monotonic, asymptotic_ratio, safety_factor, converged_fit,
-    warnings}. Raises ValueError on fewer than 2 values, a values/mesh length mismatch,
-    non-monotone mesh sizes, or non-positive sizes/counts."""
+    valid_range_ok, warnings}. Raises ValueError on fewer than 2 values, a values/mesh length mismatch,
+    non-monotone mesh sizes, non-positive sizes/counts, or a number that is not finite."""
     vals = [float(v) for v in values]
+    if not all(math.isfinite(v) for v in vals):
+        raise ValueError(f"values must all be finite, not {vals}: a level without an answer has no place in the study")
+    if not 0.0 < float(assumed_order) < math.inf:
+        raise ValueError(f"assumed_order must be > 0, not {assumed_order}")
     if len(vals) < 2:
         raise ValueError("grid convergence needs at least 2 mesh levels "
                          "(3 to observe the order rather than assume it)")
@@ -124,15 +132,15 @@ def grid_convergence(
         h = [float(v) for v in cell_sizes]
     else:
         counts = [float(v) for v in cell_counts]
-        if any(c <= 0 for c in counts):
-            raise ValueError("cell_counts must all be > 0")
+        if not all(0.0 < c < math.inf for c in counts):
+            raise ValueError("cell_counts must all be > 0 and finite")
         if dimensions not in (1, 2, 3):
             raise ValueError("dimensions must be 1, 2 or 3")
         h = [c ** (-1.0 / dimensions) for c in counts]
     if len(h) != len(vals):
         raise ValueError("values and the mesh description must be the same length")
-    if any(v <= 0 for v in h):
-        raise ValueError("cell sizes must be > 0")
+    if not all(0.0 < v < math.inf for v in h):
+        raise ValueError("cell sizes must be > 0 and finite")
     if any(a >= b for a, b in zip(h, h[1:])):
         raise ValueError("meshes must be ordered FINEST FIRST (strictly increasing "
                          "cell size)")
@@ -157,6 +165,9 @@ def grid_convergence(
                 "extrapolation assumes monotone convergence, so the band below is not "
                 "meaningful — check that every level actually converged before "
                 "blaming the mesh")
+        if fit["sign"] == 0 and fit["eps21"]:
+            warnings.append("the two coarser levels agree and the finest does not: the answer started to move only there, so the "
+                            "band below is not meaningful. Refine once more")
         # Differences that grow as the mesh is refined (a fitted order <= 0): no limit exists.
         # The formula's absolute value turned that into a positive order.
         e21, e32 = abs(fit["eps21"]), abs(fit["eps32"])
@@ -208,6 +219,9 @@ def grid_convergence(
     e_a21 = abs((f1 - f2) / f1) if f1 != 0 else float("inf")
     gci21 = fs * e_a21 / denom
 
+    if f1 == 0 != f2:
+        warnings.append("the finest value is 0, so no percentage of it is a band: study another quantity, or this one plus a constant")
+
     gci32 = asym = None
     if len(vals) == 3:
         f3, r32 = vals[2], ratios[1]
@@ -221,6 +235,9 @@ def grid_convergence(
                     "not reached the range where the extrapolation theory holds; treat "
                     "gci_pct as a lower bound on the real uncertainty")
 
+    # two finer levels alike to the last digit (eps21 = 0) have converged, whatever the coarsest said
+    aimless = diverging or not monotonic and vals[0] != vals[1] or observed is not None and observed < _ORDER_MIN
+    void = max(vals) - min(vals) > _NOISE * abs(f1) and (aimless or f1 == 0)
     return {
         "n_levels": len(vals),
         "values": vals,
@@ -240,5 +257,6 @@ def grid_convergence(
         "safety_factor": fs,
         "converged_fit": converged_fit,
         "fidelity": "verification",
+        "valid_range_ok": not void,
         "warnings": warnings,
     }

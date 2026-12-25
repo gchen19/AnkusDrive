@@ -379,7 +379,7 @@ def _stands(id, problem, tool, args, want, reference):
     """Its neighbour inside the limit: the numbers in ``want``, and the tool stands behind them."""
     def run(m):
         r = m.call(tool, **args)
-        return r if "__error__" in r else {**r, "stands": int(r.get("valid_range_ok") is not False and r["pass"] is True)}
+        return r if "__error__" in r else {**r, "stands": int(r.get("valid_range_ok") is True and r["pass"] is True)}
     return _case(id, problem, run, {"stands": [1, 0], **want}, reference, fast=True)
 
 
@@ -459,9 +459,9 @@ CASES = [
     _case("access-cross-recess", "Do tools reach every screw, when one has a cross recess?", _cross_recess,
           {"said_unknown": [1, 0], "read": [1, 0]}, "The bolt is free; the other's drive cannot be read"),
     _case("misspelt-argument", "dfm_check with min_wall misspelt",
-          lambda m: (m.call("new_document", name="cube"),
-                     m.call("dfm_check", handle=_box(m, 20, 20, 20), process="cnc", minimum_wall_mm=5))[1],
-          "refuse", "An argument that is ignored is an answer to another question"),
+          lambda m: (m.call("new_document", name="cube"), {"named": int("has no argument 'minimum_wall_mm'" in str(
+              m.call("dfm_check", handle=_box(m, 20, 20, 20), process="cnc", minimum_wall_mm=5).get("__error__")))})[1],
+          {"named": [1, 0]}, "An argument that is ignored is an answer to another question"),
 ]
 
 # Machine elements and durability: hand calculations asked outside what they model, worst first, then the
@@ -666,10 +666,10 @@ CASES += [
            {"part_bbox_mm": [200, 150, 100], "carton_mm": [300000, 200000, 150000], "mass_g": 1500}, r"container",
            "1.8 million tonnes of billable weight, and it fits"),
     _wrong("stackup-tolerance-in-micrometres", "wrong-unit", "A stack of 20 and 30 mm with +/-50 (um)", "tolerance_stackup",
-           {"chain": [{"name": "a", "nominal": 20, "tol": 50}, {"name": "b", "nominal": 30, "tol": 50}]}, r"um",
+           {"chain": [{"name": "a", "nominal": 20, "tol": 50}, {"name": "b", "nominal": 30, "tol": 50}]}, r"mm and not um",
            "The 20 mm part would be down to -30 mm long"),
     _wrong("tolerance-price-in-micrometres", "wrong-unit", "The price of holding 20 mm to +/-50 (um)", "tolerance_cost_check",
-           {"chain": [{"name": "a", "nominal": 20, "tol": 50}]}, r"um", "Passed as the cheapest tolerance there is"),
+           {"chain": [{"name": "a", "nominal": 20, "tol": 50}]}, r"mm and not um", "Passed as the cheapest tolerance there is"),
     _wrong("fit-size-in-metres", "wrong-unit", "H7/g6 on 20 mm given as 0.02", "fit_class", {"basic_size": 0.02, "fit": "H7/g6"},
            r"basic_size is in mm", "The 10 um tolerance is half the hole"),
     _wrong("slice-volume-in-cm3", "wrong-unit", "Filament of a print of 9.626 (cm3 into mm3)", "slice_estimate",
@@ -737,8 +737,12 @@ CASES += [
             {"wire_dia_mm": 4, "coil_mean_dia_mm": 14, "active_coils": 6, "force_n": 100}, {"spring_index": [3.5, 1e-3]}, "14/4"),
     _stands("spring-bronze", "A phosphor bronze spring by its shear modulus", "spring_check",
             {**SPRING, "force_n": 20, "shear_modulus_mpa": 41000}, {"rate_n_mm": [2.002, "0.5%"]}, "G d^4/(8 D^3 n)"),
-    _stands("chain-ordinary", "2 kW on a No. 60 chain at 500 rpm", "chain_drive",
-            {"teeth_small": 17, "speed_rpm": 500, "chain_number": "60", "power_w": 2000}, {}, "Rated about 10 kW (ANSI tables)"),
+    _stands("chain-ordinary", "7 kW on a No. 60 chain at 500 rpm", "chain_drive",
+            {"teeth_small": 17, "speed_rpm": 500, "chain_number": "60", "power_w": 7000}, {"rated_power_w": [7317, "1%"]},
+            "0.004 x 17^1.08 x 500^0.9 x 0.75^2.9475 = 9.8 hp"),
+    _stands("chain-fast", "7.5 kW on a No. 60 chain at 2000 rpm", "chain_drive",
+            {"teeth_small": 17, "speed_rpm": 2000, "chain_number": "60", "power_w": 7500}, {"rated_power_w": [7892, "1%"]},
+            "1000 x 17 x 17^1.5 x 0.75^0.8 / 2000^1.5 = 10.6 hp: roller impact governs"),
     _stands("fatigue-high-but-elastic", "1045 steel at 100 +/- 150 MPa", "fatigue_check",
             {"stress_range_mpa": 300, "mean_stress_mpa": 100, "material": "Steel-1045"}, {"safety_factor": [1.385, "1%"]},
             "1/(150/275 + 100/565); the peak is 250 of 310"),

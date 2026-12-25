@@ -212,6 +212,20 @@ def test_transient_1d_trust():
             raise AssertionError(cold)
 
 
+def test_transient_1d_melts_or_is_a_foil():
+    plate = dict(half_thickness_mm=10, h_conv=100, duration_s=10)
+    _trust(th.thermal_transient_1d(material="ABS", t_initial_c=1500, **plate), "t_initial_c.*ABS has melted")
+    _trust(th.thermal_transient_1d(material="Copper", t_initial_c=20, t_ambient_c=1400, **plate))    # 60 C at its surface
+    _trust(th.thermal_transient_1d(material="Copper", t_initial_c=20, t_ambient_c=1400, **{**plate, "duration_s": 1e4}), "t_surface_c.*melted")
+    _trust(th.thermal_transient_1d(material="Steel-A36", t_initial_c=900, **plate))
+    _trust(th.thermal_transient_1d(k=16, alpha_m2_s=4.1e-6, t_initial_c=1500, **plate))
+    steel = dict(material="Steel-A36", h_conv=500, t_initial_c=800)
+    for half, seconds, holds in ((0.01, 20, False), (0.1, 100, False), (0.01, 0.1, True), (1.0, 100, True), (10.0, 20, True), (1.0, 1e5, True)):
+        _trust(th.thermal_transient_1d(half_thickness_mm=half, duration_s=seconds, **steel), *[] if holds else ["half_thickness_mm.*foil"])
+    # the same question to the solve
+    assert th.slab_doubts(10, 10, 280, 1500, 900, materials.get("ABS")) and th.slab_doubts(10, 10, 280, 20, None, {}) == []
+
+
 def test_transient_1d_errors():
     # no properties resolvable
     try:

@@ -13,6 +13,7 @@ caveats is worse than no GCI, because it looks like rigour.
 
 Run:  python3 tests/test_verification.py
 """
+import math
 import sys
 import time
 import traceback
@@ -139,6 +140,19 @@ def test_growing_differences_are_called_a_divergence():
     assert ver.grid_convergence(grows, cell_sizes=sizes)["diverging"] is True
 
 
+def test_a_study_that_goes_nowhere_is_disowned():
+    sizes = [1.0, 2.0, 4.0]
+    for vals in ([1.0, 1.3, 0.9], [300, 200, 150], [18.3583, 13.1942, 9.25], [1.0, 1.3, 1.1], [1.0, 1.1, 1.22], [7.5, 7.0, 7.0], [0.0, 0.1, 0.4]):
+        r = ver.grid_convergence(vals, cell_sizes=sizes)
+        assert r["valid_range_ok"] is False and r["warnings"], (vals, r)
+    # converged, within the noise of the solves, or converging as it should
+    for vals in ([7, 7, 7], [7, 7.0001, 7.01], [1, 1.0005, 1.0007], [1.0, 1.01, 1.05], [1.0, 1.001, 1.0005], [7, 7, 7.5], [0.97050, 0.96854, 0.96178],
+                 [1.0, 1.1, 1.4], [0, 0, 0]):
+        r = ver.grid_convergence(vals, cell_sizes=sizes)
+        assert r["valid_range_ok"] is True, (vals, r)
+    assert ver.grid_convergence([1.0, 1.2], cell_sizes=[1.0, 1.5])["valid_range_ok"] is True      # an honest, wide band
+
+
 def test_a_divergence_is_fitted_on_unequal_refinement():
     """5 h^-0.45 on ratios 1.3 and 2: the fixed point ran away and raised OverflowError."""
     sizes = [1.0, 1.3, 2.6]
@@ -161,6 +175,13 @@ def test_input_validation():
         dict(values=vals, cell_sizes=[0.0, 2.0, 4.0]),            # zero size
         dict(values=vals, cell_counts=[0, 100, 200]),             # zero count
         dict(values=vals, cell_counts=[8000, 1000, 125], dimensions=4),
+        dict(values=[1003.0, math.nan, 1048.0], cell_sizes=sizes),
+        dict(values=[math.inf, 1012.0, 1048.0], cell_sizes=sizes),
+        dict(values=vals, cell_sizes=[math.nan, 2.0, 4.0]),
+        dict(values=vals, cell_sizes=[1.0, 2.0, math.inf]),
+        dict(values=vals, cell_counts=[8000, math.nan, 125]),
+        dict(values=vals[:2], cell_sizes=sizes[:2], assumed_order=math.nan),
+        dict(values=vals[:2], cell_sizes=sizes[:2], assumed_order=0.0),
     ]
     for kwargs in bad:
         try:

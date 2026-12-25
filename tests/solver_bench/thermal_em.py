@@ -868,6 +868,21 @@ CASES += [
     bad("h-estimate-not-a-number", SIZE, "h of a plate of length NaN", said(
         "h_estimate", geometry="flat_plate", characteristic_mm=float("nan"), t_surface_c=65, velocity_m_s=5), r"characteristic_mm must be > 0",
         "h came back NaN with valid_range_ok true"),
+    bad("transient-1d-in-metres", UNIT, "Cooling of a 20 mm steel plate in water, its half thickness typed as 0.01", said(
+        "thermal_transient_1d", half_thickness_mm=0.01, h_conv=500, duration_s=20, material="Steel-A36", t_initial_c=800),
+        r"half_thickness_mm.*foil", "636 C at the centre after 20 s, and came out 25"),
+    bad("slab-in-metres", UNIT, "The same plate solved (thermal_transient_submit, plane wall)", said(
+        "thermal_transient_submit", half_thickness_mm=0.01, h_conv=500, duration_s=20, material="Steel-A36", t_initial_c=800),
+        r"half_thickness_mm.*foil", "as above", ELMER),
+    bad("transient-1d-melted", REGIME, "Cooling of a 20 mm plate of ABS from 1500 C", said(
+        "thermal_transient_1d", half_thickness_mm=10, h_conv=100, duration_s=10, material="ABS", t_initial_c=1500),
+        r"t_initial_c.*ABS has melted", "ABS burns by 500 C"),
+    bad("slab-melted", REGIME, "The same plate solved (thermal_transient_submit, plane wall)", said(
+        "thermal_transient_submit", half_thickness_mm=10, h_conv=100, duration_s=10, material="ABS", t_initial_c=1500),
+        r"t_initial_c.*ABS has melted", "as above", ELMER),
+    bad("skin-depth-anomalous", REGIME, "Skin depth at 1 GHz of copper of residual resistance ratio 100 at 4 K", said(
+        "em_skin_depth", frequency_hz=1e9, conductivity_s_m=5.8e9), r"electrons fly .*anomalous",
+        "0.2 um by the formula; its electrons fly 4 um between collisions"),
     # The controls: ordinary questions near those limits, which every guard must let through.
     good("ok-conduction-ceramic", "20 W along an alumina bar, k = 25, h = 2e4 below", cooled_bar({"k": 25}, h=2e4, keys=("t_max_c",)),
          {"t_max_c": [25 + 20 / 1e-4 * (0.04 / 25 + 1 / 2e4), "0.5%"]}, "q (L/k + 1/h) + 25 C", ELMER),
@@ -928,6 +943,23 @@ CASES += [
     good("ok-transient-1d-cryogenic", "A copper plate at 20 K, k 2000 and cp 7", stands(
         "thermal_transient_1d", half_thickness_mm=5, h_conv=500, duration_s=10, k=2000, rho=8960, cp=7, t_initial_c=-253, t_ambient_c=-269), {},
         "copper loses its heat capacity and gains conductivity in the cold"),
+    good("ok-transient-1d-foil", "A 20 um steel foil after 0.1 s in water", stands(
+        "thermal_transient_1d", half_thickness_mm=0.01, h_conv=500, duration_s=0.1, material="Steel-A36", t_initial_c=800), {}, "1.3 time constants"),
+    good("ok-transient-1d-in-hot-gas", "A 20 mm copper plate after 10 s in 1400 C gas", stands(
+        "thermal_transient_1d", "t_surface_c", half_thickness_mm=10, h_conv=100, duration_s=10, material="Copper", t_initial_c=20, t_ambient_c=1400),
+        {"t_surface_c": [20 + 1380 * (1 - math.exp(-100 * 10 / (8960 * 385 * 0.01))), "3%"]}, "1 - exp(-h t / (rho cp L)): the gas is past copper's 1085 C, the copper is not"),
+    good("ok-slab-in-hot-gas", "The same plate solved", stands(
+        "thermal_transient_submit", "t_surface_c", half_thickness_mm=10, h_conv=100, duration_s=10, material="Copper", t_initial_c=20, t_ambient_c=1400),
+        {"t_surface_c": [20 + 1380 * (1 - math.exp(-100 * 10 / (8960 * 385 * 0.01))), "3%"]}, "as above", ELMER),
+    good("ok-h-estimate-pressurised-water", "h of water at 310 C and 155 bar in a 12 mm channel, 5 m/s, its properties given", stands(
+        "h_estimate", "h_conv_w_m2k", geometry="duct", characteristic_mm=12, length_mm=4000, t_surface_c=340, t_ambient_c=310, velocity_m_s=5,
+        k_w_mk=0.54, nu_m2_s=1.2e-7, pr=0.92), {"h_conv_w_m2k": [0.023 * 5e5 ** 0.8 * 0.92 ** 0.4 * 0.54 / 0.012, "15%"]}, "Dittus-Boelter"),
+    good("ok-h-estimate-hydrogen", "h on a generator rotor in hydrogen at 180 m/s, the properties given and the gas not named", stands(
+        "h_estimate", geometry="flat_plate", characteristic_mm=500, t_surface_c=90, t_ambient_c=45, velocity_m_s=180, k_w_mk=0.19, nu_m2_s=2.9e-5,
+        pr=0.7), {}, "sound does 1350 m/s in it: Mach 0.13"),
+    good("ok-h-estimate-near-critical", "Natural convection of CO2 at 80 bar and 36 C, beta 0.08", stands(
+        "h_estimate", geometry="vertical_plate", characteristic_mm=50, t_surface_c=40, t_ambient_c=32, fluid="scCO2", k_w_mk=0.06, nu_m2_s=6.5e-8,
+        pr=5, beta_per_k=0.08), {}, "a fluid near its critical point expands that much"),
     good("ok-h-estimate-drift", "h on the plate at 1 m/s", stands(
         "h_estimate", geometry="flat_plate", characteristic_mm=100, t_surface_c=65, t_ambient_c=25, velocity_m_s=1), {}, "Gr / Re^2 = 0.1"),
     good("ok-h-estimate-rarefied", "h of a plate in air at 6 mbar, its properties given", stands(
@@ -942,6 +974,18 @@ CASES += [
         "em_field", kind="solenoid", current_a=2, turns_per_m=20000, mu_r=2000, length_mm=60, radius_mm=20), {}, "N limits the rod's gain"),
     good("ok-wire-field", "Field 1 mm from a wire at 10 A", stands("em_field", "b_mt", kind="wire", current_a=10, distance_mm=1),
          {"b_mt": [2.0, "0.1%"]}, "mu0 I / (2 pi r)"),
+    good("ok-skin-depth-sea-water", "Skin depth of sea water at 10 kHz", stands(
+        "em_skin_depth", "skin_depth_m", frequency_hz=1e4, conductivity_s_m=4, conductor="sea water"), {"skin_depth_m": [2.5165, "0.1%"]},
+        "sqrt(2 / (w mu0 sigma))"),
+    good("ok-conduction-sea-water", "Resistance of a 40 mm cell of sea water, 1 mA", powered_bar(
+        {"material": "sea water", "sigma": 4}, keys=("resistance_ohm",), amps=1e-3), {"resistance_ohm": [100, "0.5%"]}, "L / (sigma A)", ELMER),
+    case("ok-dc-resistance-at-4-k", "Resistance of 1 km of 1 mm2 copper stabiliser at 4 K, sigma 6e9", lambda m: (lambda r: {
+        "says_cold": int(r["valid_range_ok"] is None and "few kelvin" in str(r["warnings"])), "resistance_ohm": r["resistance_ohm"]})(m.call(
+            "em_dc_resistance", length_mm=1e6, area_mm2=1.0, conductivity_s_m=6e9)), {"says_cold": [1, 0], "resistance_ohm": [1 / 6, "0.1%"]},
+         "L / (sigma A); nobody said it is cold, so the tool cannot vouch for it", fast=True),
+    good("ok-dc-resistance-on-a-chip", "0.017 V along 0.1 mm of a 0.02 um2 copper line", stands(
+        "em_dc_resistance", "current_a", length_mm=0.1, area_mm2=2e-8, conductor="copper", voltage_v=0.017), {"current_a": [1.972e-4, "0.1%"]},
+        "1 MA/cm2, the usual design limit of electromigration"),
     good("ok-dc-resistance-graphite", "A graphite electrode with sigma 1.2e5", stands(
         "em_dc_resistance", "resistance_ohm", length_mm=1000, area_mm2=1e4, conductivity_s_m=1.2e5, voltage_v=2),
         {"resistance_ohm": [8.333e-4, "0.1%"]}, "L / (sigma A)"),

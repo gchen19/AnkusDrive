@@ -1026,7 +1026,7 @@ CASES = [
          {f"t{i}": [1, 0] for i in range(6)}, "All within theory; rubber at 5 MPa is a real material", needs=(),
          fast=True),
     case("STR-CTL-11-unusual-but-real", "Extreme real parts: an AFM probe, a 40 m girder, a ferrite rubber strip, a fibre, a "
-         "drawn wire, pure lead, a leaf spring, a tape spring, a rubber ball, a rail wheel, a wafer, a bell",
+         "drawn wire, pure lead, a leaf spring, a tape spring, a rubber ball, a rail wheel, a wafer, a bell, bronze-filled PTFE",
          lambda m: {f"t{i}": screen(t, "ok", **a)(m)["trusted"] for i, (t, a) in enumerate((
              ("beam_modal", dict(length_mm=0.1, width_mm=0.01, height_mm=0.0005, youngs_gpa=250, density_kg_m3=3100)),
              ("beam_modal", dict(length_mm=40000, width_mm=500, height_mm=2000, youngs_gpa=210, density_kg_m3=7850,
@@ -1040,8 +1040,9 @@ CASES = [
              ("hertz_contact", dict(load_n=1, radius_mm=20, youngs1_gpa=0.003, poisson1=0.5, youngs2_gpa=208, poisson2=0.3)),
              ("hertz_contact", dict(load_n=80000, radius_mm=460, radius2_mm=300, youngs1_gpa=208, poisson1=0.3)),
              ("plate_check", dict(shape="circular", diameter_mm=300, thickness_mm=0.775, pressure_kpa=0.05, youngs_gpa=169)),
-             ("harmonic_response", dict(natural_frequency_hz=440, damping_ratio=1e-4, frequency_hz=440))))},
-         {f"t{i}": [1, 0] for i in range(12)}, "Each is within its theory", needs=(), fast=True),
+             ("harmonic_response", dict(natural_frequency_hz=440, damping_ratio=1e-4, frequency_hz=440)),
+             ("beam_modal", dict(length_mm=100, width_mm=20, height_mm=5, youngs_gpa=0.8, density_kg_m3=3900))))},
+         {f"t{i}": [1, 0] for i in range(13)}, "Each is within its theory", needs=(), fast=True),
     case("STR-CTL-12-squeezed-gasket", "A bonded rubber pad squeezed by 5 %", control(squeezed_gasket), {"trusted": [1, 0]},
          "Local strain at the bonded rim is about 15 %; rubber is linear to about 20"),
     case("STR-CTL-13-plastic-within-its-curve", "The bar drawn out by 2 % on the same curve", control(

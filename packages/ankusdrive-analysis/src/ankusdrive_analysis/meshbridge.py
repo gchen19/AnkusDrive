@@ -161,6 +161,12 @@ def input_doubts(physics: str, solids: list, conditions: list, t_initial_c: floa
     return list(dict.fromkeys(w for w in why if w))
 
 
+def unsettled(physics: str, solids: list) -> str | None:
+    """Why the answer can be vouched for neither way: a conductor as good as only a cold pure metal is. ``solids`` as in
+    :func:`input_doubts`."""
+    return next((w for name, m in solids if (w := _em.cold_metal(m["sigma"], name, "sigma"))), None) if physics == "current" else None
+
+
 def result_doubts(physics: str, result: dict, conditions: list, names: list, polarisable_m3: float = 0.0) -> list:
     """Why the solved numbers cannot be: a temperature no solid has, more current than a conductor carries,
     a field no insulator holds. ``conditions`` carry their ``area_m2``, ``names`` is each solid's material or

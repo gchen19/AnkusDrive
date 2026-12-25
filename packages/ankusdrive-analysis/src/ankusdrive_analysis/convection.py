@@ -108,12 +108,15 @@ def _fluid_film_properties(fluid: str, t_k: float) -> dict:
             "warnings": fp["warnings"], "state": fp}
 
 
-def _expansion_doubt(beta: float, heat_per_volume: float) -> str | None:
-    """Why no fluid that holds this much heat (J/m3K) expands by ``beta``."""
+def _expansion_doubt(beta: float, heat_per_volume: float, fluid: str) -> str | None:
+    """Why no fluid that holds this much heat (J/m3K) expands by ``beta``. Near its critical point or a few
+    kelvin a liquid passes 0.02 1/K, but that one has a name."""
     if why := _pl.outside("expansion_per_k", beta, "beta_per_k"):
         return why
-    if heat_per_volume > 1e5 and beta > 0.02 or 0.0 < abs(beta) < 1e-5:       # ammonia 2.5e-3; water passes 1e-5 at 4.6 C
-        return f"beta_per_k = {beta:.3g} 1/K is no fluid's: water is 2.1e-4, oils 7e-4, a gas 1/T, 3.4e-3 at 20 C"
+    slack = fluid in ("air", "water") and heat_per_volume > 1e5 and beta > 0.02
+    if slack or 0.0 < abs(beta) < 1e-5:              # ammonia 2.5e-3; water passes 1e-5 at 4.6 C
+        return (f"beta_per_k = {beta:.3g} 1/K is not that of a common fluid: water is 2.1e-4, oils 7e-4, a gas 1/T, 3.4e-3 at 20 C"
+                + (". If it is a liquid near its critical point, name it in `fluid`" if slack else ""))
     return None
 
 
@@ -134,10 +137,10 @@ def _wall_doubt(fluid: str, state: dict, t_wall_c: float) -> str | None:
             "pressure, give k_w_mk, nu_m2_s and pr there")
 
 
-def _named_state(fluid: str, t_k: float, pr: float) -> dict | None:
+def _named_state(fluid: str, t_k: float, k: float, pr: float, heat_per_volume: float) -> dict | None:
     """The named fluid at 1 atm, or None if it is not known. 'air', the default, beside a liquid's
-    Prandtl number is not a name."""
-    if fluid == "air" and not 0.5 < pr < 1.2:
+    Prandtl number is not a name, nor beside its conductivity and heat (J/m3K): water from 145 to 320 C has a gas's Pr."""
+    if fluid == "air" and (not 0.5 < pr < 1.2 or heat_per_volume > 1e5 and 0.05 < k < 2.0):
         return None
     from . import fluids
     try:
@@ -264,10 +267,10 @@ def h_estimate(
     warnings: list[str] = list(props.get("warnings", ()))
     warnings += [w for w in (
         _pl.outside("size_mm", characteristic_mm, "characteristic_mm"), _pl.outside("size_mm", length_mm, "length_mm"),
-        _expansion_doubt(beta_per_k, kf * pr_f / nu_f) if natural and beta_per_k is not None else None,
+        _expansion_doubt(beta_per_k, kf * pr_f / nu_f, fluid) if natural and beta_per_k is not None else None,
         _pl.outside("conductivity_w_mk", k_w_mk, "k_w_mk"),
         *(_pl.outside("temperature_c", t, name) for name, t in (("t_surface_c", t_surface_c), ("t_ambient_c", t_ambient_c)))) if w]
-    named = _named_state(fluid, t_props_k, pr_f) if any(v is not None for v in given) else None
+    named = _named_state(fluid, t_props_k, kf, pr_f, kf * pr_f / nu_f) if any(v is not None for v in given) else None
     if named:
         warnings += _contradictions(fluid, named, {"k_w_mk": k_w_mk, "nu_m2_s": nu_m2_s, "pr": pr, "beta_per_k": beta_per_k if natural else None})
     if (k_w_mk, nu_m2_s, pr) != (None, None, None):
@@ -280,12 +283,16 @@ def h_estimate(
     gas = kf * pr_f / nu_f < 1e4                     # J/m3K: gases near 1 atm hold about 1200, liquids above 1e6
     state = props.get("state")
     if gas and (fluid == "air" or state or named):
-        sound = 20.05 * math.sqrt(t_ambient_c + 273.15)
+        # only hydrogen and helium conduct 3 times as well as air; helium's sound is the slower
+        light = fluid == "air" and k_w_mk is not None and k_w_mk > 3.0 * _air_film_properties(t_props_k)["k_w_mk"]
+        sound = (58.9 if light else 20.05) * math.sqrt(t_ambient_c + 273.15)
         if fluid != "air" and (at := state or named):          # gamma R T, with R = P / (rho T) and gamma = cp / (cp - R)
             r = at["P_Pa"] / (at["density"] * at["T_K"])
             sound = math.sqrt(r * (t_ambient_c + 273.15) / (1.0 - r / at["cp"]))
         if why := _pl.compressible(velocity_m_s, 1.0, sound):
-            warnings.append(f"{why}. h then acts on the recovery temperature, not on t_ambient_c")
+            unnamed = f" (sound at {sound:.0f} m/s: name the gas in `fluid` if it is not {'helium' if light else 'air'})"
+            warnings.append(f"{why}{unnamed if fluid == 'air' and k_w_mk is not None else ''}. h then acts on the recovery temperature, "
+                            "not on t_ambient_c")
     if state and (why := _wall_doubt(fluid, state, t_surface_c)):
         warnings.append(why)
     reynolds = rayleigh = None

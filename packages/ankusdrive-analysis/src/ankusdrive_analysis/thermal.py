@@ -98,11 +98,22 @@ def temperature_doubts(temps: dict, cards=()) -> list:
         for i, (key, t) in enumerate(temps.items()):
             if t is not None and t > limit and not why[i]:
                 why.append(f"{key} = {t:.4g} C: {name} has melted or burnt by {limit:.0f} C, so its solid properties do not "
-                           "hold there. Check the units of the heat put in (W, or W/m2 of face)")
+                           "hold there. Check the temperature or the heat put in (W, or W/m2 of face)")
     return [w for w in why if w]
 
 
 _BIOT_MAX = 0.1      # up to here one temperature describes a body to about 5 % (Incropera, section 5.2)
+
+
+def slab_doubts(half_thickness_mm: float, duration_s: float, tau_s: float, t_initial_c: float, t_surface_c, card: dict) -> list:
+    """Why a plate cooled or warmed at its faces is not described by the answer: it melts, or is so thin (``tau_s``
+    is its rho cp L / h) that it reached the ambient long before the end. The surface goes steadily to the ambient,
+    so the hottest solid is at the start or there."""
+    why = temperature_doubts({"t_initial_c": t_initial_c, "t_surface_c": t_surface_c}, [card])
+    if half_thickness_mm > 0.1 or not duration_s > 100.0 * tau_s:
+        return why
+    return [*why, f"half_thickness_mm = {half_thickness_mm:.3g} is a foil that follows the ambient within {5.0 * tau_s:.2g} s, and "
+                  f"{duration_s:.4g} s were asked: it is in mm, so 10 mm is 10, not 0.01"]
 
 
 def _biot_doubt(h: float, areal_mass: float, k, rho, cp: float) -> tuple:
@@ -467,7 +478,8 @@ def thermal_transient_1d(
     coldest = min(t_initial_c, t_ambient_c)
     doubts = property_doubts(card, t_c=coldest, k=kk, rho=rr, cp=cc) + [
         _pl.outside("film_coefficient_w_m2k", h_conv, "h_conv"), _pl.outside("size_mm", half_thickness_mm, "half_thickness_mm"),
-        *(_pl.outside("temperature_c", t, name) for t, name in ((t_initial_c, "t_initial_c"), (t_ambient_c, "t_ambient_c")))]
+        _pl.outside("temperature_c", t_ambient_c, "t_ambient_c"),
+        *slab_doubts(half_thickness_mm, duration_s, tau, t_initial_c, t_surface, card)]
     if alpha_m2_s is not None and coldest >= _CRYOGENIC_C:
         parts = [_thermal_property(None, card, key) for key in ("thermal_conductivity", "Density", "specific_heat")]
         doubts.append(_pl.outside("thermal_diffusivity_m2_s", alpha, "alpha_m2_s"))

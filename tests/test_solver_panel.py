@@ -210,6 +210,10 @@ def test_bench_marks_distrust():
     """What must not be trusted passes only when the tool says no, or disowns its answer, for the right reason."""
     import contextlib
     import io
+    import types
+
+    sys.path.insert(0, str(HERE.parent))
+    from ankusdrive.analysis import _unknown_args
     b = _bench()
 
     def verdict(reply, **extra):
@@ -231,10 +235,24 @@ def test_bench_marks_distrust():
     for confident in ({"x": 1}, {"x": 1, "warnings": why}, {"gated": True, "warnings": why}, {"pass": False, "warnings": why},
                       {"valid_range_ok": False, "pass": True, "warnings": why},
                       {"gated": True, "trust": {"trusted": False, "reasons": why}},
-                      {"gated": False, "warnings": ["the mesh is coarse"]}, {"gated": False}):
+                      {"gated": False, "warnings": ["the mesh is coarse"]}, {"gated": False},
+                      {"ok": False, "gated": True, "reason": why[0]}, {"status": "failed", "error": why[0], "result": {"pass": True}}):
         assert verdict(confident) == "WRONG", confident
     for beside in ({"__error__": "no argument 'velocty'"}, KeyError("mach"), {"available": False, "reason": why[0]}):
         assert verdict(beside) == "no answer", beside
+        assert verdict(beside, known_gap="a reason") == "no answer", beside            # a gap is an answer, not a crash
+    # the real refusal of a misspelt argument lists every argument's name
+    tool = types.SimpleNamespace(parameters={"properties": {"n_spheres": {}, "friction_deg": {}, "steps": {}}})
+    try:
+        _unknown_args.refuse(tool, "dem_pack_submit", {"stepsx": 1})
+        raise AssertionError("took an unknown argument")
+    except _unknown_args.UnknownArgument as e:
+        misspelt = {"__error__": f"Error executing tool dem_pack_submit: {e}"}
+    schema = {"__error__": '{"code": "invalid_arguments", "message": "friction_deg: Input should be a valid number"}'}
+    for reply in (misspelt, schema):
+        assert b.judge_distrust(reply, "friction")[0] == "no answer", reply
+        assert b.run_case(None, {"id": "c", "family": "f", "run": lambda _, r=reply: r, "want": "refuse"})["verdict"] == "no answer", reply
+    assert b.judge_distrust({"__error__": "friction_deg = 80 is no friction"}, "friction")[0] == "right"
     with contextlib.redirect_stdout(io.StringIO()) as out:
         assert verdict({"gated": True}, known_gap="a reason") == "known gap" and not out.getvalue()
         assert verdict({"gated": False, "warnings": why}, known_gap="a reason") == "right" and "drop its known_gap" in out.getvalue()

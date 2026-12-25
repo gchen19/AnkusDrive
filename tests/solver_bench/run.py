@@ -12,13 +12,14 @@ its own oracle. Each FAMILY.py here holds CASES: {id, family, problem, needs, ru
 
 `want` is one of
     {name: [value, tolerance]}     run returns {name: value}: each must be within tolerance
-    "refuse"                       run returns the tool's reply: it must be an error
+    "refuse"                       run returns the tool's reply: it must be an error, of the tool's own
     {"not_trusted": REGEX}         run returns the tool's reply to a question the tool cannot answer.
                                    Either it refuses, or it answers and disowns the answer: a trust
                                    field (gated, trusted, valid_range_ok, in_band) is false, and none
                                    that an agent would read as a yes (those, or pass) is true.
                                    Either way its words must match REGEX (any case), which names what
-                                   is wrong: a refusal over a misspelt argument proves nothing.
+                                   is wrong.
+A call refused for its arguments' names or types ran nothing and proves nothing: "no answer".
 The third is for the adversarial cases, which also carry `kind`, one of KINDS.
 
 An answer is one of
@@ -26,8 +27,8 @@ An answer is one of
                disowned for the right reason
     WRONG      a value out of tolerance, or an answer where refusing is right, or one the tool
                stands behind on impossible input. The worst outcome: an agent reports it
-    no answer  the tool refused or crashed on a question it should answer
-    known gap  not right, and the case's `known_gap` says why it stays so for now
+    no answer  the tool refused or crashed on a question it should answer, or never ran
+    known gap  WRONG, and the case's `known_gap` says why it stays so for now
     skipped    a solver the case needs is not installed
 
 Exit 1 if any case is not right (known gaps and skipped ones aside).
@@ -155,6 +156,11 @@ def refused(reply):
     return False
 
 
+def not_run(reply):
+    """Was the call refused before the tool saw it? That refusal lists every argument the tool has, so any word may be in it."""
+    return refused(reply) and bool(re.search(r"has no argument '|\"code\": \"invalid_arguments\"", reasons(reply)))
+
+
 def replies(reply):
     """The reply and, for a job, the results inside it; each with its trust block beside it."""
     while isinstance(reply, dict):
@@ -179,11 +185,12 @@ def judge_distrust(reply, regex):
     said = reasons(reply)
     if any(r.get("available") is False for r in replies(reply)):
         return "no answer", f"the solver is not there: {said}"[:400]
-    if not refused(reply):
-        fields = [(k, r[k]) for r in replies(reply) for k in {*DISOWNS, *CLAIMS} if isinstance(r.get(k), bool)]
-        stands = sorted({k for k, v in fields if v and k in CLAIMS})
-        if stands or not any(k in DISOWNS and not v for k, v in fields):
-            return "WRONG", f"stands behind it ({', '.join(stands) or 'no trust field is false'}): {said or str(reply)}"[:400]
+    if not_run(reply):
+        return "no answer", f"nothing was run: {said}"[:400]
+    fields = [(k, r[k]) for r in replies(reply) for k in {*DISOWNS, *CLAIMS} if isinstance(r.get(k), bool)]
+    stands = sorted({k for k, v in fields if v and k in CLAIMS})
+    if stands or not refused(reply) and not any(k in DISOWNS and not v for k, v in fields):
+        return "WRONG", f"stands behind it ({', '.join(stands) or 'no trust field is false'}): {said or str(reply)}"[:400]
     if not re.search(regex, said, re.I):            # a crash or a refusal of something else, or a wrong reason
         return "no answer" if refused(reply) else "WRONG", f"does not say what is wrong: {said or str(reply)}"[:400]
     return "right", said[:200]
@@ -194,7 +201,7 @@ def run_case(m, case):
     if case.get("known_gap"):
         if r["verdict"] == "right":
             print(f"          {case['family']}/{case['id']} is right now: drop its known_gap", flush=True)
-        else:
+        elif r["verdict"] == "WRONG":
             r["verdict"] = "known gap"
     return r
 
@@ -212,7 +219,7 @@ def _run_case(m, case):
                     "wall_s": round(time.time() - t0, 1)}
         got = case["run"](m)
         if case["want"] == "refuse":
-            verdict, got = ("right", None) if refused(got) else ("WRONG", str(got)[:200])
+            verdict, got = ("no answer" if not_run(got) else "right", reasons(got)[:200]) if refused(got) else ("WRONG", str(got)[:200])
         elif refused(got) or any(got.get(k) is None for k in case["want"]):
             verdict = "no answer"
         else:

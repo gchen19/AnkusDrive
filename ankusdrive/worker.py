@@ -19644,7 +19644,7 @@ def _h_optics_solid_trace(p):
     if p.get("want_paths"):
         out["paths"] = [[[round(v, 5) for v in q] for q in r["path"]] for r in traced]
     # some 20 wavelengths of light: smaller, diffraction and not Snell's law says where it goes
-    return plausibility.disown(out, [size < 0.02 and f"the part is {size:.2g} mm across, a few wavelengths of light: rays do not hold there. "
+    return plausibility.disown(out, [out.get("reason"), size < 0.02 and f"the part is {size:.2g} mm across, a few wavelengths of light: rays do not hold there. "
                                      "Check its unit, it is read in mm"])
 
 
@@ -21307,7 +21307,8 @@ def _field_material(spec, physics, transient):
     if unknown:
         raise ValueError(f"materials: unknown {sorted(unknown)}; use material, k, rho, cp, sigma, eps_r")
     name = spec.get("material")
-    card = _materials.get(name) if name else {}
+    # a sea water or a soil has no card, and with its sigma needs none
+    card = _materials.get(name) if name and not (physics == "current" and spec.get("sigma")) else {}
     if physics == "current":
         out = {"sigma": spec.get("sigma") or (_em.conductor_conductivity(name) if name else None)}
     elif physics == "electrostatic":
@@ -21410,7 +21411,8 @@ def _body_field_submit(p, info, *, kind, physics, bodies, materials, conditions,
                          f"per {'body' if len(bodies) > 1 else 'solid'}")
     mats = [_field_material(m, physics, dt is not None) for m in specs]
     names = [m if isinstance(m, str) else m.get("material") for m in specs]
-    doubts = _mb.input_doubts(physics, list(zip(names, mats)), conditions, t_initial_c if dt else None)
+    solids = list(zip(names, mats))
+    doubts, unsettled = _mb.input_doubts(physics, solids, conditions, t_initial_c if dt else None), _mb.unsettled(physics, solids)
 
     polarisable = sum(m.get("eps_r", 0.0) * s.Volume for m, s in zip(mats, shape.Solids)) * 1e-9
     inner, joined = _shared_faces(shape)
@@ -21544,7 +21546,8 @@ def _body_field_submit(p, info, *, kind, physics, bodies, materials, conditions,
         if notes:
             out["warnings"] = notes
         if out["ok"]:
-            _elmer.seal(case_dir, "case.sif", _pl.disown(out, doubts + _mb.result_doubts(physics, out, built, names, polarisable)))
+            _elmer.seal(case_dir, "case.sif", _pl.undecided(
+                _pl.disown(out, doubts + _mb.result_doubts(physics, out, built, names, polarisable)), unsettled))
         out.update({"nodes": nodes, "tets": tets, "char_length_mm": round(char_length, 4),
                     "case_dir": case_dir, "stdout_tail": (proc.stdout or "")[-2000:]})
         if dt:
@@ -22213,8 +22216,10 @@ def _h_thermal_transient_submit(p):
         return _thermal_body_submit(p, info)
     from ankusdrive import jobs
     from ankusdrive.analysis import elmer as _elmer
+    from ankusdrive.analysis import materials as _materials
     from ankusdrive.analysis import meshbridge as _mb
     from ankusdrive.analysis import plausibility as _pl
+    from ankusdrive.analysis import thermal as _thermal
     elmer_bin = info["path"]
     case_dir = p.get("case_dir")
 
@@ -22262,6 +22267,7 @@ def _h_thermal_transient_submit(p):
     doubts = _mb.input_doubts("thermal", [(p.get("material"), {"k": k, "rho": rho, "cp": cp})], [
         {"h": slab["h_conv"], "t_ambient_c": slab["t_ambient_c"]}], slab["t_initial_c"])
     doubts += [w for w in [_pl.outside("size_mm", p["half_thickness_mm"], "half_thickness_mm")] if w]
+    card = _materials.get(p["material"]) if p.get("material") else {}
     key = _solve_key(p, "thermal_transient", {"slab": slab})
 
     def _work():
@@ -22281,7 +22287,9 @@ def _h_thermal_transient_submit(p):
         parsed = _elmer.parse_slab_scalars(cdir, built["scalars"])
         if parsed:
             out.update(parsed)                       # t_center_c, t_surface_c, ...
-        return _elmer.seal(cdir, built["sif"], _pl.disown(out, doubts)) if out["ok"] else out
+        why = dict.fromkeys(doubts + _thermal.slab_doubts(
+            float(p["half_thickness_mm"]), slab["duration_s"], rho * cp * half_thickness_m / slab["h_conv"], slab["t_initial_c"], out.get("t_surface_c"), card))
+        return _elmer.seal(cdir, built["sif"], _pl.disown(out, why)) if out["ok"] else out
 
     return jobs.submit("thermal_transient", _work, key=key,
                        meta={"mode": "slab", "duration_s": slab["duration_s"],
@@ -25312,7 +25320,7 @@ def _h_cfd_mesh_independence_submit(p):
                 out["grid_convergence"] = gci
                 out["band_pct"] = gci["gci_pct"]
                 out["extrapolated_value"] = gci["extrapolated_value"]
-                (why if _cfd.levels_wander(vals, gci) else out["warnings"]).extend(gci["warnings"])
+                (out["warnings"] if gci["valid_range_ok"] else why).extend(gci["warnings"])
             except ValueError as e:
                 out["ok"] = False
                 why.append(f"grid convergence could not be computed: {e}")
