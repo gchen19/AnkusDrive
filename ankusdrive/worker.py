@@ -23598,12 +23598,14 @@ def _h_molding_fill_submit(p):
         case_dir = p["case_dir"]
         if not os.path.isdir(case_dir):
             raise ValueError(f"molding_fill_submit case_dir not found: {case_dir}")
-        app = p.get("application", "interFoam")
+        steps = _deck_foam_steps(case_dir, [p.get("application", "interFoam")])[-1:]
+        app = steps[0][0]                                # a plain OpenFOAM program, nothing a shell reads
+        _refuse_case_code("openfoam", case_dir, steps=steps)   # and no case code unless run_script is on
         key = _solve_key(p, "molding_fill",
                                {"prepared": os.path.abspath(case_dir), "app": app})
 
         def _work_prepared():
-            rc, tail = _run_foam(case_dir, [[app]], env_bashrc)
+            rc, tail = _run_foam(case_dir, steps, env_bashrc, untrusted=True)
             return {"ok": rc == 0, "returncode": rc, "solver": "openfoam",
                     "backend": f"interFoam VOF (prepared case, {app})",
                     "application": app, "case_dir": case_dir, "stdout_tail": tail}
