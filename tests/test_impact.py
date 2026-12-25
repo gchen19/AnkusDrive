@@ -90,8 +90,67 @@ def test_pulse_duration_and_soft_landing_flag():
     assert soft["valid_range_ok"] is False, soft
 
 
+def test_a_fall_through_air_and_a_strike_past_small_strain():
+    r = im.drop_impact(99e3, crush_distance_mm=500)
+    assert r["valid_range_ok"] and not r["warnings"], r["warnings"]
+    r = im.drop_impact(101e3, crush_distance_mm=500)
+    assert r["valid_range_ok"] is False and "air drag" in r["warnings"][0], r["warnings"]
+    steel, rubber = (210e3, 7850), (10, 1100)               # 5172 and 95 m/s
+    past = im.past_small_strain
+    assert past(25, *steel) is None and "no yield_mpa" in past(27, *steel) and past(100, *steel, 2000) is None
+    assert past(9, *rubber) is None and "10 %" in past(10, *rubber) and "10 %" in past(600, *steel, 2000)
+
+
+def test_a_drop_given_in_metres_or_with_no_cushion():
+    for fair in (dict(drop_height_mm=25, crush_distance_mm=1), dict(drop_height_mm=1000, crush_distance_mm=0.2),
+                 dict(drop_height_mm=1500, deceleration_limit_g=2e4), dict(drop_height_mm=100, deceleration_limit_g=5000)):
+        r = im.drop_impact(**fair)
+        assert r["valid_range_ok"] and not r["warnings"], (fair, r["warnings"])
+    for odd, word in ((dict(drop_height_mm=1.5, deceleration_limit_g=50), "not metres"), (dict(drop_height_mm=1000, crush_distance_mm=0.025), "cushions nothing"),
+                      (dict(drop_height_mm=1000, deceleration_limit_g=9.81e5), "not m/s2")):
+        r = im.drop_impact(**odd)
+        assert r["valid_range_ok"] is False and word in r["warnings"][0], (odd, r["warnings"])
+
+
+def test_the_bar_takes_real_solids_only():
+    good = dict(velocity_m_s=5, length_mm=100, youngs_gpa=210, density_kg_m3=7850)
+    assert im.bar_impact(**good)["valid_range_ok"] and im.bar_impact(**good, yield_mpa=350)["valid_range_ok"]
+    r = im.bar_impact(**dict(good, velocity_m_s=2000))
+    assert r["valid_range_ok"] is False and "39 %" in r["warnings"][0], r["warnings"]
+    for bad in (dict(youngs_gpa=210e3), dict(density_kg_m3=7.85), dict(yield_mpa=3.5e8)):
+        try:
+            im.bar_impact(**{**good, **bad})
+        except ValueError as e:
+            assert "is not physical" in str(e), e
+        else:
+            raise AssertionError(f"accepted {bad}")
+
+
+def test_the_bar_hears_a_second_opinion():
+    """The named material, the density beside the modulus, the thickness beside the length."""
+    bar = dict(velocity_m_s=5, length_mm=100)
+    for fair in (dict(material="Steel-A36"), dict(material="Steel-A36", youngs_gpa=205, yield_mpa=355), dict(youngs_gpa=0.02, density_kg_m3=3700),
+                 dict(youngs_gpa=0.5, density_kg_m3=2200), dict(youngs_gpa=210, density_kg_m3=7850, area_mm2=1e4), dict(material="no such name", youngs_gpa=70, density_kg_m3=2700),
+                 dict(youngs_gpa=210, density_kg_m3=7850, velocity_m_s=40, yield_mpa=2000)):
+        r = im.bar_impact(**{**bar, **fair})
+        assert r["valid_range_ok"] and not r["warnings"], (fair, r["warnings"])
+    for odd, word in ((dict(material="Steel-A36", youngs_gpa=2.1), "of Steel-A36"), (dict(material="Steel-A36", yield_mpa=5000), "of Steel-A36"),
+                      (dict(youngs_gpa=0.21, density_kg_m3=7850), "nothing as dense"), (dict(youngs_gpa=210, density_kg_m3=7850, length_mm=0.1, area_mm2=100), "is no bar"),
+                      (dict(youngs_gpa=210, density_kg_m3=7850, area_mm2=1e-4), "is no bar"), (dict(youngs_gpa=210, density_kg_m3=7850, velocity_m_s=40), "no yield_mpa")):
+        r = im.bar_impact(**{**bar, **odd})
+        assert r["valid_range_ok"] is False and any(word in w for w in r["warnings"]), (odd, r["warnings"])
+
+
 def test_input_validation():
+    nan = float("nan")
     for bad in (
+        lambda: im.drop_impact(nan, crush_distance_mm=10),
+        lambda: im.drop_impact(1000, crush_distance_mm=nan),
+        lambda: im.drop_impact(1000, deceleration_limit_g=nan),
+        lambda: im.drop_impact(1000, crush_distance_mm=10, mass_g=math.inf),
+        lambda: im.bar_impact(nan, 100, material="Steel-A36"),
+        lambda: im.bar_impact(5, nan, material="Steel-A36"),
+        lambda: im.bar_impact(5, 100, material="Steel-A36", area_mm2=nan),
         lambda: im.drop_impact(0, crush_distance_mm=10),
         lambda: im.drop_impact(1000),                              # neither mode
         lambda: im.drop_impact(1000, crush_distance_mm=10,

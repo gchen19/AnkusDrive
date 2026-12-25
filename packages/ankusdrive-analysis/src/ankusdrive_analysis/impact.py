@@ -28,15 +28,52 @@ from __future__ import annotations
 
 import math
 
-from . import materials
+from . import materials, plausibility
 
 _G = 9.80665  # m/s^2
+
+_MAX_DROP_MM = 1e5         # 100 m: 44 m/s, and a 1 kg box 100 mm wide, held back by the air, lands at 34
+_MIN_DROP_MM = 2.0         # the lowest standard drop is 25 mm (IEC 60068-2-31), and 2 is a 2 m drop given in metres
+_MIN_CRUSH_MM = 0.1        # hard parts dent about this much at any strike; thin foam tape gives more
+_MAX_G_LIMIT = 1e5         # a gun launch is 1e4 g; no part is rated past this
 
 _PULSE_FACTORS = {
     "constant": 1.0,        # ideal crush / crumple: flat force over the stroke
     "linear_spring": 2.0,   # elastic cushion: force ramps, peak = 2x average
     "half_sine": math.pi / 2.0,
 }
+
+
+def odd_fall(drop_height_mm) -> str | None:
+    """Why this is no height to drop a part from, or None."""
+    if drop_height_mm is None or _MIN_DROP_MM < drop_height_mm <= _MAX_DROP_MM:
+        return None
+    if drop_height_mm <= _MIN_DROP_MM:
+        return (f"drop_height_mm = {float(drop_height_mm):.4g} is hardly a fall: the lowest standard drop test is 25 mm, and a desk is 750 mm high. "
+                "Check the unit: mm, not metres")
+    return (f"drop_height_mm = {float(drop_height_mm):.4g} is a fall of {drop_height_mm / 1e3:.4g} m: air drag, which is left out, holds a part back "
+            "past 100 m. Check the unit (mm), or give the strike speed to impact_dynamics_submit or bar_impact")
+
+
+def past_small_strain(velocity_m_s, youngs_mpa, density_kg_m3, yield_mpa=None) -> str | None:
+    """Why a small-strain model does not describe this strike, or None. The front strains the face by v / c0, whatever the
+    shape. Past 10 % nothing is at small strain. With no yield given, a stiff solid (40 GPa and up, as metals are) is held to
+    0.5 %, where a metal's yield is read (ISO 6892-1, Rt0.5)."""
+    c0 = math.sqrt(youngs_mpa * 1e6 / density_kg_m3)
+    strain, blind = velocity_m_s / c0, youngs_mpa >= 40e3 and yield_mpa is None
+    if not strain > (0.005 if blind else 0.1):
+        return None
+    return (f"a strike at {velocity_m_s:.4g} m/s strains the face by {100 * strain:.2g} % ({velocity_m_s:.4g} over the wave speed {c0:.4g} m/s), "
+            + ("where nearly every metal has yielded, and no yield_mpa was given: give it, or a material. " if blind else
+               "and past 10 % this small-strain model does not hold. ")
+            + "velocity_m_s is in m/s; a 1 m drop lands at 4.4")
+
+
+def contradictions(card: dict, material, **given) -> list:
+    """Why values given explicitly are not those of the ``material`` named beside them, whose card is ``card``."""
+    unit = {"youngs_mpa": "MPa", "youngs_gpa": "GPa", "density_kg_m3": "kg/m3", "yield_mpa": "MPa"}
+    return [w for k, v in given.items() if card
+            and (w := plausibility.far_from(k, v, materials.numeric(card, k), material, unit[k]))]
 
 
 def drop_impact(
@@ -65,8 +102,8 @@ def drop_impact(
     valid_range_ok, warnings, escalate_to}. Raises ValueError unless exactly one
     of crush_distance_mm / deceleration_limit_g is given (positive), or on an
     unknown pulse."""
-    if drop_height_mm <= 0:
-        raise ValueError("drop_height_mm must be > 0")
+    _positive(drop_height_mm=drop_height_mm, crush_distance_mm=crush_distance_mm,
+              deceleration_limit_g=deceleration_limit_g, mass_g=mass_g)
     if pulse not in _PULSE_FACTORS:
         raise ValueError(
             f"unknown pulse {pulse!r}; choose from {sorted(_PULSE_FACTORS)}")
@@ -81,8 +118,6 @@ def drop_impact(
     warnings: list[str] = []
     g_avg = g_peak = duration_ms = required_crush = None
     if crush_distance_mm is not None:
-        if crush_distance_mm <= 0:
-            raise ValueError("crush_distance_mm must be > 0")
         g_avg = 1.0 + h / crush_distance_mm      # it goes on falling while it crushes
         g_peak = factor * g_avg
         duration_ms = 2.0 * (crush_distance_mm / 1e3) / v * 1e3  # t = 2d/v
@@ -90,9 +125,11 @@ def drop_impact(
             warnings.append(
                 "crush stroke exceeds the drop height — a landing this soft is a spring "
                 "bounce; check the inputs")
+        if crush_distance_mm < _MIN_CRUSH_MM:
+            warnings.append(
+                f"crush_distance_mm = {crush_distance_mm:.4g} cushions nothing: hard parts dent by about 0.1 mm when they "
+                "strike. Check the unit (mm, not metres); for a bare strike use impact_dynamics_submit")
     else:
-        if deceleration_limit_g <= 0:
-            raise ValueError("deceleration_limit_g must be > 0")
         if deceleration_limit_g <= factor:
             raise ValueError(
                 f"deceleration_limit_g must be above {factor:.3g} for a {pulse} pulse: even a "
@@ -100,10 +137,14 @@ def drop_impact(
         required_crush = h / (deceleration_limit_g / factor - 1.0)
         g_avg = deceleration_limit_g / factor
         g_peak = deceleration_limit_g
+        if deceleration_limit_g > _MAX_G_LIMIT:
+            warnings.append(
+                f"deceleration_limit_g = {deceleration_limit_g:.3g} is past what any part is rated for (a gun launch is "
+                "10000 g): give it in g, not m/s2 or mm/s2")
 
+    if odd := odd_fall(h):
+        warnings.append(odd)
     mass_kg = mass_g / 1e3 if mass_g is not None else None
-    if mass_kg is not None and mass_kg <= 0:
-        raise ValueError("mass_g must be > 0")
     energy = mass_kg * _G * h / 1e3 if mass_kg is not None else None
     peak_force = mass_kg * _G * g_peak if mass_kg is not None else None
 
@@ -126,6 +167,12 @@ def drop_impact(
         "warnings": warnings,
         "escalate_to": "impact_dynamics_submit",
     }
+
+
+def _positive(**values) -> None:
+    for name, value in values.items():
+        if value is not None and not 0 < value < math.inf:
+            raise ValueError(f"{name} must be > 0, not {value}")
 
 
 def _prop(explicit, material, accessor, what):
@@ -179,19 +226,19 @@ def bar_impact(
     stress_mpa, elastic_stress_mpa, force_n, contact_duration_ms,
     rebound_velocity_m_s, yield_velocity_m_s, plastic, plastic_wave_speed_m_s,
     fidelity, band_pct, valid_range_ok, warnings, escalate_to}."""
-    if velocity_m_s <= 0 or length_mm <= 0:
-        raise ValueError("velocity_m_s and length_mm must be > 0")
-    if area_mm2 is not None and area_mm2 <= 0:
-        raise ValueError("area_mm2 must be > 0")
+    _positive(velocity_m_s=velocity_m_s, length_mm=length_mm, area_mm2=area_mm2, yield_mpa=yield_mpa)
     e_mpa = _prop(youngs_gpa, material, "youngs_gpa", "youngs_gpa") * 1e3
     rho = _prop(density_kg_m3, material, "density_kg_m3", "density_kg_m3")
-    if yield_mpa is None and material:
-        try:
-            yield_mpa = materials.numeric(materials.get(material), "yield_mpa")
-        except (materials.MaterialNotFound, KeyError):
-            yield_mpa = None
-    if yield_mpa is not None and yield_mpa <= 0:
-        raise ValueError("yield_mpa must be > 0")
+    try:
+        card = materials.get(material) if material else {}
+    except materials.MaterialNotFound:
+        card = {}
+    odd = contradictions(card, material, youngs_gpa=youngs_gpa, density_kg_m3=density_kg_m3, yield_mpa=yield_mpa)
+    if yield_mpa is None and card:
+        yield_mpa = materials.numeric(card, "yield_mpa")
+    plausibility.require("youngs_mpa", e_mpa, "youngs_gpa (in MPa)")
+    plausibility.require("density_kg_m3", rho)
+    plausibility.require("strength_mpa", yield_mpa, "yield_mpa")
     et = 0.0 if tangent_mpa is None else float(tangent_mpa)
     if not (0.0 <= et < e_mpa):
         raise ValueError("tangent_mpa must satisfy 0 <= tangent_mpa < E")
@@ -200,7 +247,13 @@ def bar_impact(
     elastic = rho * c0 * velocity_m_s / 1e6                 # MPa
     v_y = yield_mpa * 1e6 / (rho * c0) if yield_mpa else None
     plastic = v_y is not None and velocity_m_s > v_y
-    warnings: list[str] = []
+    warnings: list[str] = odd or plausibility.solid("the bar", e_mpa, rho, yield_mpa)
+    side = math.sqrt(area_mm2 or 0.0)
+    if not 0.01 <= length_mm <= 1e6 or side and not side <= length_mm <= 1000 * side:
+        warnings.append(
+            f"length_mm = {length_mm:.4g}" + (f" with area_mm2 = {area_mm2:.4g}" if area_mm2 is not None else "")
+            + " is no bar: one is 1 to 1000 times as long as thick. A wire would buckle, and a squat part is for "
+            "impact_dynamics_submit. Check the units (mm, mm2)")
     cp = None
     if plastic:
         cp = math.sqrt(et * 1e6 / rho)
@@ -210,6 +263,8 @@ def bar_impact(
             "yields; stress is the bilinear plastic-wave value, not ρ·c₀·v₀")
     else:
         stress = elastic
+    if too_hard := past_small_strain(velocity_m_s, e_mpa, rho, yield_mpa):
+        warnings.append(too_hard)
     return {
         "wave_speed_m_s": round(c0, 3),
         "stress_mpa": round(stress, 4),
@@ -223,7 +278,7 @@ def bar_impact(
         "plastic_wave_speed_m_s": round(cp, 3) if cp is not None else None,
         "fidelity": "exact",
         "band_pct": None,
-        "valid_range_ok": not plastic,
+        "valid_range_ok": not warnings,
         "warnings": warnings,
         "escalate_to": "impact_dynamics_submit",
     }

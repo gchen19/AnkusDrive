@@ -1,7 +1,8 @@
 """Mechanisms with flexible links (ankusdrive_analysis/mbd_exudyn.py) against beam theory,
 independent solves (tests/flex_reference.py), and MuJoCo where the links are too stiff to bend.
 
-Needs the ``exudyn`` wheel (the ``mbd_flex`` extra); without it the suite SKIPS (exit 0) and
+Needs the ``exudyn`` wheel (the ``mbd_flex`` extra); without it only the checks of the question
+(BY_HAND) run, or nothing without numpy, and
 the degradation contract is covered by tests/test_solve_degradation.py. The test of the tool's
 arguments needs FreeCAD, and the rigid limit needs ``mujoco``.
 
@@ -585,10 +586,87 @@ def test_the_tool_takes_the_links_of_the_rigid_one():
         refused("mechanism_simulate_submit", "mechanism_flex_submit", links=[half])
         refused("mechanism_flex_submit", "com_mm", links=[{k: v for k, v in links[0].items() if k != "com_mm"}])
         refused("mechanism_flex_submit", "yield", links=[dict(links[0], flexible={"yield_mpa": -5})])
+        refused("mechanism_flex_submit", "links[0]: youngs_mpa = 6.89e+10 MPa is not physical", links=[dict(links[0], flexible={"youngs_mpa": 6.89e10})])
+        refused("mechanism_flex_submit", "yield_mpa = 2.76e+08 MPa is not physical", links=[dict(links[0], flexible={"yield_mpa": 2.76e8})])
+        refused("mechanism_flex_submit", "g/cm3 is not physical", links=[dict(links[0], density_g_cm3=2700)])
+        still = dict(duration_s=0, drivers=[{"link": 0, "angle_deg": 0}])
+        for given, word in ((dict(flexible={"youngs_mpa": 68.9}), "youngs_mpa = 68.9 MPa is 0.001 times"), (dict(flexible={"yield_mpa": 0.276}), "yield_mpa = 0.276 MPa"),
+                            (dict(flexible={"youngs_mpa": 72000, "yield_mpa": 200}), None)):
+            r = ask("mechanism_flex_submit", links=[dict(links[0], **given)], **still)
+            assert r["gated"] is (word is None) and (not word or any(word in w for w in r["warnings"])), (given, r["warnings"])
         refused("mechanism_flex_submit", "solid bar", links=[dict(links[0], flexible={"area_mm2": 2000, "i_mm4": [1e6, 1e6], "j_mm4": 1e6})])
         refused("mechanism_flex_submit", "cannot be flexible yet", links=[{"handle": "Body", "material": "AL6061-T6", "flexible": True}])
         r = ask("mechanism_flex_submit", links=[dict(links[0], mass_g=1200)], duration_s=0, drivers=[{"link": 0, "angle_deg": 0}])
         assert any("joint_type 'fixed'" in w for w in r["warnings"]), r["warnings"]
+
+
+# --- questions no real bar answers ----------------------------------------------
+
+def _bar_why(e=210e9, rho=7850.0, sy=None):
+    b = [0.4, 0.01, 0.01]
+    return _fx()._bar_doubts(dict(links=[dict(name="b", flex=_fx().beam(b, rho * 4e-5, e, yield_pa=sy))]))
+
+
+def test_real_solids_raise_no_doubt():
+    for name, e, rho, sy in (("steel", 210e9, 7850, 350e6), ("music wire", 207e9, 7850, 2200e6), ("lead", 16e9, 11340, 12e6),
+                             ("tungsten", 400e9, 19300, 750e6), ("carbon fibre", 230e9, 1800, 4900e6), ("titanium", 114e9, 4430, 880e6),
+                             ("PTFE", 0.5e9, 2200, 23e6), ("rubber", 5e6, 1200, 20e6), ("balsa", 3e9, 150, 20e6), ("polyethylene", 0.2e9, 920, 10e6),
+                             ("ferrite rubber", 20e6, 3700, None), ("drawn nylon", 5e9, 1140, 900e6)):
+        assert not _bar_why(e, rho, sy), (name, _bar_why(e, rho, sy))
+
+
+def test_what_no_solid_is_is_named():
+    for (e, rho, sy), word in (((2.1e17, 7850, None), "youngs_mpa = 2.1e+11 MPa is not physical"), ((210e9, 7850, 3.5e14), "yield_mpa = 3.5e+08 MPa is not physical"),
+                               ((210e6, 7850, None), "nothing as dense"), ((210e9, 7.85, None), "7.85 kg/m3 is not physical"),
+                               ((69e6, 2000, 276e6), "half its modulus")):
+        assert any(word in w for w in _bar_why(e, rho, sy)), (word, _bar_why(e, rho, sy))
+
+
+def test_yield_is_judged():
+    fx, said = _fx(), []
+    b = fx.beam([0.4, 0.01, 0.01], 0.3, 210e9, yield_pa=350e6)
+    free = fx.beam([0.4, 0.01, 0.01], 0.3, 210e9)
+
+    def judge(f, stress, before=0.0):
+        said.clear()
+        return fx._judge(f, "b", {}, stress, stress / f["E"], 0.01, said, before)[2]
+    assert judge(b, 349e6) is True and not said and judge(b, 351e6) is False and "past its yield" in said[0]
+    assert judge(b, 200e6, 400e6) is False and "settle_s" in said[0]
+    # none given: a metal at 0.5 % strain has yielded; a plastic at 0.9 % has not
+    assert judge(free, 1.04e9) is None and not said and judge(free, 1.06e9) is False and "no yield_mpa" in said[0]
+    assert judge(fx.beam([0.4, 0.01, 0.01], 0.05, 2.3e9), 0.009 * 2.3e9) is None and not said
+    assert [fx._all(x) for x in ([True, True], [True, None], [None, False], [])] == [True, None, False, True]
+
+
+def test_a_bar_with_nothing_on_it_has_an_answer():
+    r = _fx().run(dict(links=[bar("bar", [0.4, 0.01, 0.01], joint_type="fixed")]), 0.02, gravity=(0, 0, 0))
+    assert r["gated"] and r["links"][0]["peak_stress_mpa"] < 1e-9, (r["links"], r["warnings"])
+
+
+def test_a_pulse_its_steps_jump_over_is_named():
+    pulse = dict(table=[[0, 0], [.013, 0], [.014, 2], [.015, 0], [.1, 0]])
+    s = dict(links=[bar("bar", [0.2, 0.02, 0.02])], drivers=[dict(link=0, mode="torque", law=pulse)])
+    r = _fx().run(s, 0.1, dt_s=0.01, gravity=(0, 0, 0))
+    assert r["gated"] is False and r["gates"]["time_step"] is False and any("jump over what drives bar" in w for w in r["warnings"]), r["warnings"]
+
+
+def test_past_its_yield_is_not_gated():
+    """At rest and for a moment in motion; just under it stays gated."""
+    def bent(newtons, seconds=0.0, sy=350e6, **k):
+        b = bar("bar", [0.4, 0.01, 0.01], joint_type="fixed")
+        b["flex"]["yield"] = sy
+        return _fx().run(dict(links=[b], loads=[dict(link=0, at_m=[0.4, 0, 0], force_n=[0, 0, -newtons], **k)]), seconds)
+    r = bent(500)
+    assert r["gates"]["within_yield"] is False and r["gates"]["small_strain"] and r["gated"] is False, r["gates"]
+    r = bent(139)
+    assert r["gated"] and r["gates"]["within_yield"] and not r["warnings"] and r["static"][0]["safety_factor"] < 1.05, (r["static"], r["warnings"])
+    r = bent(150, 0.1, t_start_s=0.02, t_end_s=0.03)
+    assert r["gates"]["within_yield"] is False and r["gated"] is False, (r["links"], r["gates"])
+    r = bent(150, 0.1, 900e6, t_start_s=0.02, t_end_s=0.03)
+    assert r["gates"]["within_yield"] and r["links"][0]["safety_factor"] > 1, r["links"]
+
+
+BY_HAND = (test_real_solids_raise_no_doubt, test_what_no_solid_is_is_named, test_yield_is_judged)
 
 
 # --- runner -------------------------------------------------------------------
@@ -601,11 +679,10 @@ def _discover():
 
 
 def main():
-    if not _has("exudyn"):
-        print("  SKIP test_mbd_flex — exudyn not installed (pip install 'ankusdrive[mbd_flex]')")
-        print("== 0 run, suite skipped ==")
-        return
     tests = _discover()
+    if not _has("exudyn"):
+        tests = [(fn.__name__, fn) for fn in BY_HAND if _has("numpy")]
+        print("  SKIP all but {} of test_mbd_flex: exudyn not installed (pip install 'ankusdrive[mbd_flex]')".format(len(tests)))
     failures = []
     t_suite = time.time()
     for name, fn in tests:

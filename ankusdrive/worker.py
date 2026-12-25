@@ -20228,9 +20228,9 @@ def _h_mechanism_kinematics(p):
     on `mechanism`: 'fourbar' (ground/crank/coupler/rocker) -> {mobility_dof, grashof,
     crank_range_deg, reachable, coupler_path, reachable_bbox_mm, n_reached}; 'slider_crank'
     (crank_mm/conrod_mm[/wrist_offset_mm]) -> {stroke_mm (=2R inline), x_tdc_mm,
-    x_bdc_mm, inline_stroke_exact}; 'gruebler' (n_links + joints) -> {mobility_dof}.
+    x_bdc_mm, inline_stroke_exact}, both with valid_range_ok and warnings; 'gruebler' (n_links + joints) -> {mobility_dof}.
     See ankusdrive.analysis.kinematics."""
-    from ankusdrive.analysis import kinematics as kin
+    from ankusdrive.analysis import kinematics as kin, plausibility
     mech = p.get("mechanism", "fourbar")
     needs = {"slider_crank": ("crank_mm", "conrod_mm"), "fourbar": ("ground", "crank", "coupler", "rocker"),
              "gruebler": ("n_links", "joints")}
@@ -20242,9 +20242,10 @@ def _h_mechanism_kinematics(p):
     if mech == "fourbar" and (int(p.get("n_steps", 72)) < 1 or len(p.get("coupler_point", (0, 0))) != 2):
         raise ValueError("n_steps must be at least 1, and coupler_point is [along, across]")
     if mech == "slider_crank":
-        return kin.slider_crank(
+        return plausibility.disown(kin.slider_crank(
             crank_mm=p["crank_mm"], conrod_mm=p["conrod_mm"],
-            wrist_offset_mm=float(p.get("wrist_offset_mm", 0.0)))
+            wrist_offset_mm=float(p.get("wrist_offset_mm", 0.0))),
+            [kin.mixed_units(1000, crank_mm=p["crank_mm"], conrod_mm=p["conrod_mm"])])
     if mech == "fourbar":
         grashof = kin.grashof_classify(crank=p["crank"], coupler=p["coupler"],
                                        rocker=p["rocker"], ground=p["ground"])
@@ -20253,9 +20254,10 @@ def _h_mechanism_kinematics(p):
             rocker=p["rocker"], config=p.get("config", "open"),
             n_steps=int(p.get("n_steps", 72)),
             coupler_point=tuple(p.get("coupler_point", (0.5, 0.0))))
-        return {"mobility_dof": kin.gruebler_dof(4, [{"type": "revolute"}] * 4),
+        return plausibility.disown({"mobility_dof": kin.gruebler_dof(4, [{"type": "revolute"}] * 4),
                 "grashof": grashof, "crank_range_deg": kin.crank_range(
-                    p["crank"], p["coupler"], p["rocker"], p["ground"]), **sweep}
+                    p["crank"], p["coupler"], p["rocker"], p["ground"]), **sweep},
+                [kin.mixed_units(500, **{k: p[k] for k in needs["fourbar"]})])
     if mech == "gruebler":
         return {"mobility_dof": kin.gruebler_dof(
             int(p["n_links"]), p.get("joints", []), planar=bool(p.get("planar", True)))}
@@ -20312,6 +20314,14 @@ def _mbd_check_keys(p):
             raise ValueError(f"links[{i}]: the handle already gives the shape and its centre; leave out {', '.join(both)}")
 
 
+def _mbd_finite(v, what=""):
+    """An infinity or a NaN anywhere among the arguments would run for ever, or come back as an answer."""
+    if isinstance(v, float) and not math.isfinite(v):
+        raise ValueError(f"{what} is {v}, not a number to calculate with")
+    for k, x in v.items() if isinstance(v, dict) else enumerate(v) if isinstance(v, (list, tuple)) else ():
+        _mbd_finite(x, f"{what}[{k}]" if isinstance(k, int) else f"{what}.{k}" if what else k)
+
+
 def _mbd_vec(v, what):
     try:
         out = [float(x) for x in v]
@@ -20343,21 +20353,37 @@ def _mbd_law(v, f, what):
     return {**v, **{k: float(v[k]) * f for k in ("amplitude", "offset") if k in v}}
 
 
-def _mbd_density(item, vol_mm3, what):
-    """g/mm^3, from whichever of mass, density and material was given."""
-    from ankusdrive.analysis import materials
+def _mbd_density(item, vol_mm3, what, doubts):
+    """g/mm^3, from whichever of mass, density and material was given. ``doubts`` gets why it
+    contradicts the material, where that is given too."""
+    from ankusdrive.analysis import materials, plausibility
+    try:
+        card = item.get("material") and materials.numeric(materials.get(item["material"]), "density_g_cc")
+    except materials.MaterialNotFound:
+        if item.get("mass_g") is None and item.get("density_g_cm3") is None:
+            raise
+        card = None
     if item.get("mass_g") is not None:
+        if card:                                # a cabinet of thin sheet is a hundredth of its box; kg for g is a thousandth
+            doubts.append(plausibility.far_from(f"{what}: mass_g", item["mass_g"], card * vol_mm3 / 1000.0,
+                                                f"that much solid {item['material']}", "g", 300.0))
         return float(item["mass_g"]) / vol_mm3
     if item.get("density_g_cm3") is not None:
-        return float(item["density_g_cm3"]) / 1000.0
-    if item.get("material"):
-        return materials.numeric(materials.get(item["material"]), "density_g_cc") / 1000.0
+        rho = float(item["density_g_cm3"])
+        if plausibility.outside("density_kg_m3", 1000 * rho):
+            low, high, _, ends, _ = plausibility.BANDS["density_kg_m3"]
+            raise ValueError(f"{what}: density_g_cm3 = {rho:.3g} g/cm3 is not physical: real values run from {low / 1000:g} to {high / 1000:g} "
+                             f"g/cm3 ({ends}). Check the unit: steel is 7.85 g/cm3, which is 7850 kg/m3")
+        doubts.append(plausibility.far_from(f"{what}: density_g_cm3", rho, card, item.get("material"), "g/cm3"))
+        return rho / 1000.0
+    if card:
+        return card / 1000.0
     raise ValueError(f"{what}: give mass_g, density_g_cm3 or material")
 
 
-def _mbd_beam(lk, what):
-    """A flexible link's (beam for mbd_exudyn, mass in kg, warnings)."""
-    from ankusdrive.analysis import materials, mbd_exudyn
+def _mbd_beam(lk, what, doubts):
+    """A flexible link's (beam for mbd_exudyn, mass in kg, warnings). ``doubts`` gets what contradicts its material."""
+    from ankusdrive.analysis import materials, mbd_exudyn, plausibility
     given = {} if lk["flexible"] is True else lk["flexible"]                 # {} too is a solid bar of the material
     known = {"shape", "wall_mm", "youngs_mpa", "poisson", "yield_mpa", "area_mm2", "i_mm4", "j_mm4"}
     if not isinstance(given, dict) or set(given) - known:
@@ -20378,6 +20404,9 @@ def _mbd_beam(lk, what):
     e, own = value("youngs_mpa"), given.get("i_mm4")
     if not e:
         raise ValueError(f"{what}: a flexible link needs a material, or flexible={{'youngs_mpa': ...}}")
+    why = [plausibility.outside("youngs_mpa", e), plausibility.outside("strength_mpa", value("yield_mpa"), "yield_mpa")]
+    if any(why):
+        raise ValueError(f"{what}: {'; '.join(w for w in why if w)}. To keep a link from bending, leave flexible out")
     if own is not None and (not isinstance(own, (list, tuple)) or len(own) != 2):
         raise ValueError(f"{what}: i_mm4 is two numbers, about each short side's direction in x, y, z order")
     yields, scaled = value("yield_mpa"), {k: None if given.get(k) is None else float(given[k]) for k in ("wall_mm", "area_mm2", "j_mm4")}
@@ -20391,7 +20420,10 @@ def _mbd_beam(lk, what):
     except ValueError as err:
         raise ValueError(f"{what}: {err}") from None
     vol = flex["A"] * flex["length"] * 1e9
-    mass = _mbd_density(lk, vol, what) * vol / 1000
+    mass = _mbd_density(lk, vol, what, doubts) * vol / 1000
+    for k in ("youngs_mpa", "yield_mpa"):
+        if card and given.get(k) is not None:
+            doubts.append(plausibility.far_from(f"{what}: {k}", given[k], materials.numeric(card, k), lk["material"], "MPa"))
     flex["rho_a"] = mass / flex["length"]
     notes, rho = [], card and materials.numeric(card, "density_g_cc")
     if lk.get("mass_g") is not None and rho and not 0.7 < mass * 1e6 / vol / rho < 1.4:
@@ -20400,14 +20432,19 @@ def _mbd_beam(lk, what):
     return flex, mass, notes
 
 
-def _mbd_cad_part(handle, item):
-    """Mass, centre, inertia (kg, m, about the centre) and contact hulls of a real part."""
+def _mbd_cad_part(handle, item, doubts=None):
+    """Mass, centre, inertia (kg, m, about the centre) and contact hulls of a real part. ``doubts``
+    gets why its mass cannot be."""
+    from ankusdrive.analysis import plausibility
+    doubts = [] if doubts is None else doubts
     _, shape = _shape_of(handle)
     solids = shape.Solids
     if not solids:
         raise ValueError(f"{handle} has no solid body")
     vol = sum(s.Volume for s in solids)
-    rho = _mbd_density(item, vol, handle)
+    rho = _mbd_density(item, vol, handle, doubts)
+    if item.get("mass_g") is not None and not 23000 < 1e6 * rho < 1e6:      # a thin stand-in may carry the real part's mass
+        doubts.append(plausibility.outside("density_kg_m3", 1e6 * rho, f"{handle}: the density its mass_g gives it"))
     com = App.Vector(0, 0, 0)
     for s in solids:
         com += s.CenterOfMass * (s.Volume / vol)
@@ -20444,6 +20481,7 @@ def _mbd_spec(p):
     ankusdrive_analysis.mbd_mujoco.run takes. Main thread (it reads FreeCAD shapes).
     Returns (spec, warnings)."""
     import math as _m
+    _mbd_finite(p)
     _mbd_check_keys(p)
     links = p["links"]
     has_cad = any(lk.get("handle") for lk in links)
@@ -20454,7 +20492,7 @@ def _mbd_spec(p):
         raise ValueError("a CAD handle is where it was modelled, so its joints are given in world "
                          "coordinates: leave out coordinates='parent'")
     world = frame == "world"
-    warnings = []
+    warnings, doubts = [], []
 
     def mm(v, what="a point or box in mm"):
         return [x / 1000.0 for x in _mbd_vec(v, what)]
@@ -20493,12 +20531,12 @@ def _mbd_spec(p):
         if lk.get(f"limits_{unit}") is not None:
             si["limits"] = [f * float(x) for x in lk[f"limits_{unit}"]]
         if lk.get("flexible") is not None and lk["flexible"] is not False:
-            si["flex"], si["mass_kg"], notes = _mbd_beam(lk, f"links[{i}]")
+            si["flex"], si["mass_kg"], notes = _mbd_beam(lk, f"links[{i}]", doubts)
             warnings += notes
             si.update(com_m=local(i, lk["com_mm"]) if lk.get("com_mm") is not None else [0.0, 0.0, 0.0],
                       half_extents_m=[x / 2 for x in mm(lk["box_mm"])])
         elif lk.get("handle"):
-            part = _mbd_cad_part(lk["handle"], lk)
+            part = _mbd_cad_part(lk["handle"], lk, doubts)
             si.update(mass_kg=part["mass_kg"], inertia_kg_m2=part["inertia_kg_m2"], com_m=local(i, part["com_mm"]),
                       hulls_m=[[local(i, q) for q in h] for h in part["hulls_mm"]])
             if (part["hull_excess"] or 0) > 0.05 and (p.get("self_collision") or p.get("obstacles")):
@@ -20511,7 +20549,7 @@ def _mbd_spec(p):
             vol = _m.prod(_mbd_vec(lk["box_mm"], f"links[{i}]: box_mm"))
             if not vol > 0:
                 raise ValueError(f"links[{i}]: the sides of box_mm must be > 0")
-            si.update(mass_kg=_mbd_density(lk, vol, f"links[{i}]") * vol / 1000.0,
+            si.update(mass_kg=_mbd_density(lk, vol, f"links[{i}]", doubts) * vol / 1000.0,
                       com_m=local(i, lk["com_mm"]) if lk.get("com_mm") is not None else [0.0, 0.0, 0.0],
                       half_extents_m=[x / 2 for x in mm(lk["box_mm"])])
         out.append(si)
@@ -20584,6 +20622,8 @@ def _mbd_spec(p):
             "gears": [{"link_a": int(g["link_a"]), "link_b": int(g["link_b"]),
                        "ratio": float(g["ratio"]) * per_m(g["link_b"]) / per_m(g["link_a"])}
                       for g in p.get("gears") or []]}
+    if any(doubts):
+        spec["doubts"] = [d for d in doubts if d]
     if p.get("base") is not None:
         b = p["base"]
         spec["base"] = {"half_extents_m": [x / 2 for x in mm(b.get("box_mm", [10, 10, 10]))],
@@ -21767,6 +21807,7 @@ def _resolve_impact_props(p):
     explicit params then the ``material`` card. No fallbacks: a drop result scales
     with √(E·ρ), so a guessed material is a guessed answer — raise instead."""
     from ankusdrive.analysis import materials as _materials
+    from ankusdrive.analysis import plausibility
     card = _materials.get(p["material"]) if p.get("material") else {}
 
     def _pick(key, accessor, what):
@@ -21785,12 +21826,35 @@ def _resolve_impact_props(p):
         sy = _materials.numeric(card, "yield_mpa")
     if not E > 0 or not 0 <= nu < 0.5:
         raise ValueError("youngs_mpa must be > 0 and poisson from 0 to below 0.5 (0.49 for rubber)")
-    if not rho >= 5:
-        raise ValueError(f"density_kg_m3 = {rho:g} is lighter than any solid: steel is 7850, a plastic about 1100")
     for k, v in (("yield_mpa", sy), *((k, p.get(k)) for k in ("duration_s", "deceleration_limit_g"))):
         if v is not None and not float(v) > 0:
             raise ValueError(f"{k} must be > 0")
+    plausibility.require("youngs_mpa", E)
+    plausibility.require("density_kg_m3", rho)
+    plausibility.require("strength_mpa", sy, "yield_mpa")
     return E, nu, rho, (float(sy) if sy is not None else None)
+
+
+def _impact_doubts(p, v, E, rho, sy):
+    """Why the impact solve's answer does not hold: a value that contradicts the named material, or
+    a strike past what the model describes."""
+    from ankusdrive.analysis import impact, materials, plausibility
+    card = materials.get(p["material"]) if p.get("material") else {}
+    odd = impact.contradictions(card, p.get("material"), **{k: p.get(k) for k in ("youngs_mpa", "density_kg_m3", "yield_mpa")})
+    fast = impact.past_small_strain(v, E, rho, sy)
+    v_y = sy and 1e6 * sy / math.sqrt(E * 1e6 * rho)
+    if not fast and v_y and v > v_y and not p.get("plastic"):
+        fast = (f"a strike at {v:.4g} m/s yields the face, which stays elastic up to {v_y:.3g} m/s at {sy:.4g} MPa: force and stress are upper "
+                "bounds. Use plastic=True")
+    return [*(odd or plausibility.solid("the part", E, rho, sy)), fast, impact.odd_fall(p.get("drop_height_mm"))]
+
+
+def _impact_disown(out, why):
+    """The verdict on the part fails with the answer."""
+    from ankusdrive.analysis import plausibility
+    if any(why) and "gate" in out:
+        out["gate"].update({"pass": False, "score": 0.0})
+    return plausibility.disown(out, why)
 
 
 # options that only mean something to the CalculiX deck; giving one selects it
@@ -21862,8 +21926,8 @@ def _impact_dynamics_submit(p):
             raise ValueError("drop_height_mm must be > 0")
         v = math.sqrt(2.0 * _imp.G0_MM_S2 * float(h_drop)) / 1e3
     v = float(v)
-    if v <= 0:
-        raise ValueError("velocity_m_s must be > 0")
+    if not 0 < v < math.inf:
+        raise ValueError("velocity_m_s and drop_height_mm must be > 0")
     E, nu, rho, sy = _resolve_impact_props(p)
     plastic = bool(p.get("plastic", False))
     if plastic and sy is None:
@@ -21904,7 +21968,7 @@ def _impact_dynamics_submit(p):
         time_step_s=p.get("time_step_s"), max_time_step_s=p.get("max_time_step_s"),
         gravity=bool(p.get("gravity", True)), samples=p.get("samples"),
         contact=p.get("contact", "auto"))
-    g_limit = p.get("deceleration_limit_g")
+    g_limit, why = p.get("deceleration_limit_g"), _impact_doubts(p, v, E, rho, sy)
     twin = _screen.bar_impact(v, built["extent_mm"], youngs_gpa=E / 1e3,
                               density_kg_m3=rho)
 
@@ -21976,7 +22040,7 @@ def _impact_dynamics_submit(p):
         out["gate"] = _imp.impact_gate(
             red, stress, yield_mpa=sy, deceleration_limit_g=g_limit, plastic=plastic,
             extent_mm=built["extent_mm"])
-        return out
+        return _impact_disown(out, why)
 
     return jobs.submit("impact_dynamics", _work, key=key,
                        meta={"velocity_m_s": round(v, 6), "method": method,
@@ -21993,6 +22057,7 @@ def _impact_elastic_job(p, case_dir, E, nu, rho, sy, v, nodes_n, tets):
         raise ValueError(f"the mesh has {nodes_n} nodes, more than {_IMPACT_MAX_NODES}: "
                          "raise char_length_mm (4000 nodes resolve most drops)")
     direction, g_limit = _imp.drop_direction(p.get("direction", "-z")), p.get("deceleration_limit_g")
+    why = _impact_doubts(p, v, E, rho, sy)
     twin = {"youngs_mpa": E, "poisson": nu, "density_kg_m3": rho}
 
     def _work():
@@ -22028,7 +22093,7 @@ def _impact_elastic_job(p, case_dir, E, nu, rho, sy, v, nodes_n, tets):
             warn.append(f"parts of it bend by {r['local_turn_rad']:.2f} rad relative to the "
                         "whole; the elastic method takes strains as small. Check with "
                         "method='implicit'")
-        return out
+        return _impact_disown(out, why)
 
     return jobs.submit("impact_dynamics", _work, key=_solve_key(p, "impact_dynamics", twin),
                        meta={"velocity_m_s": round(v, 6), "method": "elastic",
