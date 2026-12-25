@@ -23,6 +23,8 @@ BANDS = {
     "shear_modulus_mpa": (0.003, 5.5e5, "MPa", "soft gel to diamond", "steel is 79300 MPa"),
     "strength_mpa": (0.01, 7000.0, "MPa", "foam to carbon fibre", "mild steel yields at 250 MPa"),
     "pressure_mpa": (0.0, 7000.0, "MPa", "none to the strength of carbon fibre", "1 bar is 0.1 MPa, 1 atm 101325 Pa"),
+    "hardness_mpa": (1.0, 1.2e5, "MPa", "soft rubber to diamond", "mild steel is 1300 MPa, hardened steel 7000"),
+    "fracture_toughness_mpa_sqrt_m": (0.05, 600.0, "MPa.sqrt(m)", "foam to ductile stainless", "steel is 50 MPa.sqrt(m), glass 0.8"),
     "density_kg_m3": (10.0, 23000.0, "kg/m3", "foam to osmium", "steel is 7850 kg/m3"),
     "bulk_density_kg_m3": (10.0, 15000.0, "kg/m3", "foam beads to tungsten powder", "dry sand is 1600 kg/m3"),
     "fluid_density_kg_m3": (0.01, 14000.0, "kg/m3", "a thin gas to mercury", "water is 998 kg/m3, air 1.2"),
@@ -68,7 +70,8 @@ def positive(**values) -> None:
             raise ValueError(f"{name} must be > 0, not {value}")
 
 
-def far_from(name: str, value, reference, source: str, unit: str = "", factor: float = 10.0) -> str | None:
+def far_from(name: str, value, reference, source: str, unit: str = "", factor: float = 10.0,
+             fix: str = "check the unit, or name the material it belongs to") -> str | None:
     """Why ``value`` contradicts ``reference``, the figure of what the caller named (``source``,
     such as "Copper"): more than ``factor`` times above or below it. None when they agree."""
     if value is None or not reference:
@@ -77,8 +80,7 @@ def far_from(name: str, value, reference, source: str, unit: str = "", factor: f
     if 1.0 / factor <= ratio <= factor:
         return None
     unit = unit and f" {unit}"
-    return (f"{name} = {float(value):.3g}{unit} is {ratio:.2g} times the {float(reference):.3g}{unit} of {source}: "
-            "check the unit, or name the material it belongs to")
+    return (f"{name} = {float(value):.3g}{unit} is {ratio:.2g} times the {float(reference):.3g}{unit} of {source}: {fix}")
 
 
 def fluid(mu_pa_s, rho_kg_m3, mu_name: str = "mu_pa_s", rho_name: str = "rho_kg_m3") -> list:

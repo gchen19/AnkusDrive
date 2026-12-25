@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from ankusdrive.analysis import cost, dfx, machine_elements, slicing, tolerance  # noqa: E402
+from ankusdrive.analysis import cost, dfx, machine_elements, slicing, tolerance, tolerance_cost  # noqa: E402
 
 
 def test_dfm_box_no_draft_fails():
@@ -175,6 +175,61 @@ def test_billet_is_what_is_bought():
     # leaving it out is allowed and said
     assert any("stock_volume_mm3" in w for w in cost.cost_estimate(48992.0, **kw)["warnings"])
     _raises(cost.cost_estimate, 48992.0, stock_volume_mm3=40000.0, **kw)
+
+
+def test_units_a_screen_cannot_take():
+    # 1500 g in a box of 0.012 mm3: metres; a solid lead brick is 11340 kg/m3 and stands
+    slip = dfx.pack_check([0.4, 0.2, 0.15], [310, 210, 160], mass_g=1500)
+    assert slip["pass"] is False and slip["valid_range_ok"] is False and "denser" in slip["warnings"][0], slip
+    lead = dfx.pack_check([200, 100, 50], [310, 210, 160], mass_g=11340)
+    assert lead["pass"] is True and lead["valid_range_ok"] is True and lead["warnings"] == [], lead
+    inches = dfx.pack_check([200, 100, 50], [310, 210, 160], mass_g=500, dim_factor=139)
+    assert inches["valid_range_ok"] is False and "dim_factor" in inches["warnings"][0], inches
+    assert dfx.pack_check([200, 100, 50], [310, 210, 160], mass_g=500, dim_factor=7000)["valid_range_ok"] is True
+    huge = dfx.pack_check([200, 100, 50], [300000, 210000, 160000], mass_g=500)
+    assert huge["pass"] is False and "container" in huge["warnings"][0], huge
+    light = dfx.pack_check([250, 180, 140], [300, 200, 150], mass_g=30)
+    assert light["pass"] is True and "not kg" in light["warnings"][0], light
+    assert "mass_g" in _raises(dfx.pack_check, [200, 100, 50], [310, 210, 160], mass_g=float("nan"))
+    assert "dim_factor" in _raises(dfx.pack_check, [200, 100, 50], [310, 210, 160], mass_g=500, dim_factor=0)
+    assert "scrap_fraction" in _raises(cost.cost_estimate, 48992.0, "AL6061-T6", scrap_fraction=10)
+    assert "machine_rate_usd_hr" in _raises(cost.cost_estimate, 48992.0, "AL6061-T6", machine_rate_usd_hr=-60)
+    assert any("billet" in w for w in cost.cost_estimate(49.0, "AL6061-T6", stock_volume_mm3=458304.0)["warnings"])
+    # g/cm3 into kg/m3, and the reverse
+    assert "density_kg_m3" in _raises(cost.cost_estimate, 48992.0, "Ti-6Al-4V", density_kg_m3=4.43)
+    assert cost.cost_estimate(48992.0, "foam", density_kg_m3=30.0, price_usd_kg=5.0)["mass_kg"] > 0
+    assert "density_g_cc" in _raises(slicing.slice_estimate, 5400.0, [80, 10, 33], density_g_cc=1240)
+    assert slicing.slice_estimate(5400.0, [80, 10, 33], density_g_cc=4.0)["mass_g"] == 21.6
+
+
+def test_slice_inputs_of_one_print():
+    ok = {"volume_mm3": 9626.0, "bbox_mm": [60, 40, 30], "area_mm2": 16168.0, "infill_fraction": 0.2}
+    good = slicing.slice_estimate(**ok)
+    assert good["valid_range_ok"] is True and good["warnings"] == [], good
+    for bad, words in (({"volume_mm3": 9.626}, "not cm3"), ({"bbox_mm": [0.06, 0.04, 0.03]}, "bounding box"), ({"area_mm2": 161.68}, "enclose"),
+                       ({"print_speed_mm_s": 3000}, "mm/min"), ({"nozzle_mm": 400}, "nozzle"), ({"layer_height_mm": 0.6}, "do not touch"),
+                       ({"layer_height_mm": 2e-4}, "layers of")):
+        r = slicing.slice_estimate(**{**ok, **bad})
+        assert r["valid_range_ok"] is False and any(words in w for w in r["warnings"]), (bad, r)
+    # a solid cube, a ball, one-wall vase, a fast printer and a pellet extruder are prints
+    for real in ({"volume_mm3": 27000.0, "bbox_mm": [30, 30, 30], "area_mm2": 5400.0}, {"volume_mm3": 523.6, "bbox_mm": [10, 10, 10], "area_mm2": 314.16},
+                 {"volume_mm3": 3200.0, "area_mm2": 16168.0}, {"print_speed_mm_s": 600}, {"nozzle_mm": 5, "layer_height_mm": 2}):
+        r = slicing.slice_estimate(**{**ok, **real})
+        assert r["valid_range_ok"] is True, (real, r)
+
+
+def test_tolerance_in_micrometres():
+    slip = [{"name": "a", "nominal": 20, "tol": 50}]
+    for r in (tolerance.stackup(slip), tolerance.stackup(slip, method="montecarlo", samples=10), tolerance_cost.tolerance_cost_check(slip)):
+        assert r["valid_range_ok"] is False and "um" in r["warnings"][0], r
+    assert tolerance_cost.tolerance_cost_check(slip)["pass"] is False
+    assert "um" in _raises(tolerance_cost.suggest_loosening, slip)
+    assert "finite" in _raises(tolerance.stackup, [{"nominal": float("nan"), "tol": 0.1}])
+    # a sand casting, a coating, an offset and a big weldment
+    real = [{"nominal": 20, "tol": 5}, {"nominal": 0.02, "tol": 0.01}, {"nominal": 0, "tol": 6}, {"nominal": 4000, "tol": 16}]
+    assert tolerance.stackup(real)["valid_range_ok"] is True
+    assert tolerance.fit_class(0.02)["valid_range_ok"] is False
+    assert tolerance.fit_class(0.2, "H6/h6")["valid_range_ok"] is True
 
 
 def test_slice_estimate_against_a_slicer():

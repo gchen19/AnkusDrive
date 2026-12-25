@@ -9027,6 +9027,8 @@ def _gate_press_fit(by_name, links_by_inst, chk):
                              f"strength, so the {worst_stress['hub_hoop_stress_mpa']} "
                              "MPa hoop stress at max interference was compared "
                              "against nothing — this is NOT a pass"})
+    elif worst_stress["pass"] is False and not (worst_stress["hub_yield_sf"] or 1.0) < 1.0:
+        out.append({**chk, "error": "press_fit_stress: " + "; ".join(worst_stress["warnings"])})
     elif worst_stress["pass"] is False:
         out.append({**chk, "interference_band_mm": [band["min_mm"], band["max_mm"]],
                     "hub_hoop_stress_mpa": worst_stress["hub_hoop_stress_mpa"],
@@ -18282,7 +18284,7 @@ def _h_cnc_time_estimate(p):
     roughing_min, finishing_min, cutting_min, setup_min_total, removed_volume_mm3,
     stock_volume_mm3, removal_fraction, machined_area_mm2, setups, material_class,
     mrr_cm3_min, finish_cm2_min, utilisation, tolerance, fidelity, band_pct, basis,
-    warnings} plus {bbox_mm, part_volume_mm3, setups_basis, next}."""
+    warnings, valid_range_ok} plus {bbox_mm, part_volume_mm3, setups_basis, next}."""
     from ankusdrive.analysis import machining
     p = dict(p)
     handle = p.pop("model", None) or p.pop("handle", None)
