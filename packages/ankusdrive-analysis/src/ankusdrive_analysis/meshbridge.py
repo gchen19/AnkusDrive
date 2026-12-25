@@ -45,6 +45,10 @@ import math
 import os
 import re
 
+from . import em as _em
+from . import materials as _materials
+from . import plausibility as _pl
+from . import thermal as _thermal
 from .openfoam import _header, steady_laminar_common_files
 
 # SaveScalars column order fixed by body_field_sif: operator 1 = max, 2 = min.
@@ -134,6 +138,53 @@ def check_conditions(physics: str, conditions: list, *, steady: bool = True) -> 
     if not volts or (len(volts) == 1 and not drive):
         raise ValueError("give two different voltages" + (
             ", or one voltage and a current_a" if physics == "current" else ""))
+
+
+def input_doubts(physics: str, solids: list, conditions: list, t_initial_c: float | None = None) -> list:
+    """Why the answer is not to be relied on, seen from the request. ``solids``: (material name or
+    None, its properties as the deck gets them), one per solid; ``conditions`` as the caller wrote them."""
+    why = [_pl.outside("temperature_c", t_initial_c, "t_initial_c")]
+    coldest = min([20.0, *(t for t in (t_initial_c, *(c.get(k) for c in conditions for k in ("temperature_c", "t_ambient_c")))
+                           if t is not None)])
+    for name, m in solids:
+        if physics == "current":
+            why.append(_em.conductivity_doubt(m["sigma"], name, "sigma"))
+        elif physics == "electrostatic":
+            why.append(_pl.outside("relative_permittivity", m["eps_r"], "eps_r"))
+        else:
+            why += _thermal.property_doubts(name, t_c=coldest, **{k: v for k, v in m.items() if k in ("k", "rho", "cp")})
+    for n, c in enumerate(conditions, 1):
+        what = f"condition {n}: " if len(conditions) > 1 else ""
+        if film := _pl.outside("film_coefficient_w_m2k", c.get("h"), f"{what}h"):
+            why.append(f"{film}. To hold a face at a temperature, body_conduction_submit takes temperature_c")
+        why += [_pl.outside("temperature_c", c.get(k), f"{what}{k}") for k in ("temperature_c", "t_ambient_c")]
+    return list(dict.fromkeys(w for w in why if w))
+
+
+def result_doubts(physics: str, result: dict, conditions: list, names: list, polarisable_m3: float = 0.0) -> list:
+    """Why the solved numbers cannot be: a temperature no solid has, more current than a conductor carries,
+    a field no insulator holds. ``conditions`` carry their ``area_m2``, ``names`` is each solid's material or
+    None, ``polarisable_m3`` the sum of eps_r x volume. A voltage is often put across a part for its
+    resistance alone, so only a current the caller gave counts (``driven_note`` has the other)."""
+    if physics == "thermal":
+        cards = [_materials.get(n) if n else {} for n in names]
+        return _thermal.temperature_doubts({k: result.get(k) for k in ("t_max_c", "t_min_c")}, cards)
+    if physics == "electrostatic":
+        field = math.sqrt(2.0 * result["energy_j"] / (_EPS0 * polarisable_m3)) if result.get("energy_j") and polarisable_m3 else None
+        why = _pl.outside("electric_field_v_m", field, "the mean field")
+        return [f"{why}. voltage_v is in V, and the gap is as modelled, in mm"] if why else []
+    return [w for w in (_em.current_doubt(c["current_a"], 1e6 * c["area_m2"]) for c in conditions if c.get("current_a")) if w]
+
+
+def driven_note(result: dict, conditions: list) -> str | None:
+    """What a voltage put across a conductor would do to it, when no current was asked for."""
+    if result.get("current_a") is None or any(c.get("current_a") is not None for c in conditions):
+        return None
+    density = abs(result["current_a"]) / min(1e6 * c["area_m2"] for c in conditions)
+    if density <= _pl.BANDS["current_density_a_mm2"][1]:
+        return None
+    return (f"resistance_ohm holds, but {density:.3g} A/mm2 melts a conductor within milliseconds: current_a and joule_w are what this "
+            "voltage asks for, not what flows")
 
 
 def _schedule_integral(pts: list, t: float) -> float:

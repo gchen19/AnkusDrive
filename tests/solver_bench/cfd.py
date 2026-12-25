@@ -462,7 +462,7 @@ CASES = [
                 submit("cht_channel_submit", k_solid=200.0, velocity_m_s=0.5, fluid_height_m=0.002, flux_w_m2=5e4, nx=600, cp_fluid=4.18),
                 r"cp_fluid.*unit", "water is 4180 J/kg/K: the outlet reads 1200 C for 21, and the energy balance closes", ["thermal_transient"]),
     adversarial("cold_plate_gap_in_mm", UNIT, "Outlet temperature of a 5 mm water channel, its height given in mm.",
-                submit("cht_channel_submit", k_solid=200.0, fluid_height_m=5.0), r"water.s viscosity .*turbulent.*fluid_height_m",
+                submit("cht_channel_submit", k_solid=200.0, fluid_height_m=5.0), r"viscosity of water.*turbulent.*fluid_height_m",
                 "Re = 1e4 on a 5 m gap; the laminar parabola is not the flow", ["thermal_transient"]),
     adversarial("cold_plate_viscosity_in_cP", UNIT, "Water cold plate at 0.5 m/s, 5 mm gap, viscosity given as 1.0 (cP).",
                 submit("cht_channel_submit", k_solid=200.0, velocity_m_s=0.5, mu_fluid=1.0, nx=600), r"mu_fluid.*water.*unit",

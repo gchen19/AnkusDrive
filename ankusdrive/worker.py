@@ -19740,11 +19740,14 @@ def _h_em_fullwave_submit(p):
                 "install": info.get("install_hint") or solvers.install_hint("openems")}
 
     from ankusdrive import jobs
+    from ankusdrive.analysis import em_fullwave as _fw
+    from ankusdrive.analysis import plausibility as _pl
     kind = p.get("problem", "waveguide_sweep")
     if kind == "waveguide_sweep":
         a_mm, eps_r = float(p.get("a_mm", 22.86)), float(p.get("eps_r", 1.0))
-        if a_mm <= 0 or eps_r < 1.0:
-            raise ValueError("need a_mm > 0 and eps_r >= 1")
+        _pl.positive(a_mm=a_mm)
+        if not eps_r >= 1.0:
+            raise ValueError(_pl.outside("relative_permittivity", eps_r, "eps_r") or "eps_r must be >= 1")
         scale = 22.86 / (a_mm * eps_r ** 0.5)      # the default window follows the cutoff
         problem = {
             "problem": "waveguide_sweep",
@@ -19760,6 +19763,7 @@ def _h_em_fullwave_submit(p):
             "decay_f_ratio": float(p.get("decay_f_ratio", 0.7)),
             "end_criteria": float(p.get("end_criteria", 1e-12)),
         }
+        doubts = _fw.guide_doubts(a_mm, eps_r, problem["f_start_ghz"], problem["f_stop_ghz"])
     elif kind == "dipole_s11":
         problem = {
             "problem": "dipole_s11",
@@ -19775,6 +19779,7 @@ def _h_em_fullwave_submit(p):
         for k in ("mesh_res_mm", "mesh_f_ghz"):
             if p.get(k) is not None:
                 problem[k] = float(p[k])
+        doubts = [_fw.frequency_doubt(problem["f_stop_ghz"]), _pl.outside("size_mm", problem["length_mm"], "length_mm")]
     else:
         raise ValueError(f"unknown em_fullwave problem {kind!r} "
                          "(want 'waveguide_sweep' or 'dipole_s11')")
@@ -19785,7 +19790,11 @@ def _h_em_fullwave_submit(p):
     def _work():
         out = _run_em_fullwave_gpl(problem, python_exe, timeout=timeout)
         out["backend"] = "openEMS (subprocess-isolated, GPL-3.0)"
-        return out
+        if not out.get("ok"):
+            return out
+        unchecked = out.pop("valid_range_ok", True) is None        # the runner's word on its own gate
+        out = _pl.disown(out, doubts)
+        return {**out, "valid_range_ok": out["valid_range_ok"] and (None if unchecked else True)}
 
     return jobs.submit("em_fullwave", _work, key=key,
                        meta={"problem": kind})
@@ -21291,6 +21300,7 @@ def _field_material(spec, physics, transient):
     {material?, k, rho, cp, sigma, eps_r}, checked for what this physics needs."""
     from ankusdrive.analysis import em as _em
     from ankusdrive.analysis import materials as _materials
+    from ankusdrive.analysis import plausibility as _pl
     from ankusdrive.analysis import thermal as _thermal
     spec = {"material": spec} if isinstance(spec, str) else dict(spec)
     unknown = set(spec) - {"material", "k", "rho", "cp", "sigma", "eps_r"}
@@ -21309,6 +21319,8 @@ def _field_material(spec, physics, transient):
                                                 "specific_heat_j_kgk")}
         if not transient:
             out = {k: v for k, v in out.items() if k == "k" or v}
+    if out.get("eps_r") is not None and not float(out["eps_r"]) >= 1.0:
+        raise ValueError(_pl.outside("relative_permittivity", out["eps_r"], "materials: eps_r"))
     bad = [k for k, v in out.items() if not v or float(v) <= 0]
     if bad:
         raise ValueError(f"materials: need {bad} > 0 for a {physics} solve"
@@ -21360,7 +21372,9 @@ def _body_field_submit(p, info, *, kind, physics, bodies, materials, conditions,
     """Solve heat, current or an electrostatic field on real CAD: Gmsh on the main thread, then
     ElmerGrid and ElmerSolver in the background (jobs.py: no FreeCAD off the main thread)."""
     from ankusdrive import jobs
+    from ankusdrive.analysis import elmer as _elmer
     from ankusdrive.analysis import meshbridge as _mb
+    from ankusdrive.analysis import plausibility as _pl
 
     elmer_bin = info["path"]
     elmergrid = _sibling_bin(elmer_bin, "ElmerGrid", "elmer")
@@ -21395,7 +21409,10 @@ def _body_field_submit(p, info, *, kind, physics, bodies, materials, conditions,
         raise ValueError(f"{len(specs)} materials for {n_solids} solids; give one for all, or one "
                          f"per {'body' if len(bodies) > 1 else 'solid'}")
     mats = [_field_material(m, physics, dt is not None) for m in specs]
+    names = [m if isinstance(m, str) else m.get("material") for m in specs]
+    doubts = _mb.input_doubts(physics, list(zip(names, mats)), conditions, t_initial_c if dt else None)
 
+    polarisable = sum(m.get("eps_r", 0.0) * s.Volume for m, s in zip(mats, shape.Solids)) * 1e-9
     inner, joined = _shared_faces(shape)
     placed, rest = {}, None
     built = []
@@ -21522,8 +21539,12 @@ def _body_field_submit(p, info, *, kind, physics, bodies, materials, conditions,
                     out.update(ok=False, reason=why)
                 else:
                     notes.append(why)
+        if physics == "current" and out["ok"] and (note := _mb.driven_note(out, built)):
+            notes.append(note)
         if notes:
             out["warnings"] = notes
+        if out["ok"]:
+            _elmer.seal(case_dir, "case.sif", _pl.disown(out, doubts + _mb.result_doubts(physics, out, built, names, polarisable)))
         out.update({"nodes": nodes, "tets": tets, "char_length_mm": round(char_length, 4),
                     "case_dir": case_dir, "stdout_tail": (proc.stdout or "")[-2000:]})
         if dt:
@@ -21542,7 +21563,7 @@ def _thermal_body_submit(p, info):
     k, rho, cp = _resolve_thermal_props(p)
     return _body_field_submit(
         p, info, kind="thermal_transient", physics="thermal", bodies=[p["body"]],
-        materials={"k": k, "rho": rho, "cp": cp},
+        materials={"material": p.get("material"), "k": k, "rho": rho, "cp": cp},
         conditions=[{"faces": [int(i) for i in p["convection_faces"]], "h": float(p["h_conv"]),
                      "t_ambient_c": float(p.get("t_ambient_c", 25.0))}],
         duration_s=float(p["duration_s"]), t_initial_c=float(p.get("t_initial_c", 100.0)),
@@ -22191,6 +22212,9 @@ def _h_thermal_transient_submit(p):
     if p.get("body"):                                # --- geometry bridge (M4) ---
         return _thermal_body_submit(p, info)
     from ankusdrive import jobs
+    from ankusdrive.analysis import elmer as _elmer
+    from ankusdrive.analysis import meshbridge as _mb
+    from ankusdrive.analysis import plausibility as _pl
     elmer_bin = info["path"]
     case_dir = p.get("case_dir")
 
@@ -22204,14 +22228,14 @@ def _h_thermal_transient_submit(p):
         def _work():
             proc = _run_solver("elmer", [elmer_bin, sif], cwd=case_dir,
                                   capture_output=True, text=True)
-            return {
+            return _elmer.prepared_trust(case_dir, sif, {
                 "ok": proc.returncode == 0,
                 "returncode": proc.returncode,
                 "solver": "elmer",
                 "case_dir": case_dir,
                 "scalars_final": _parse_elmer_scalars(case_dir),
                 "stdout_tail": (proc.stdout or "")[-2000:],
-            }
+            })
 
         return jobs.submit("thermal_transient", _work, key=key,
                            meta={"case_dir": case_dir, "duration_s": p.get("duration_s")})
@@ -22235,10 +22259,12 @@ def _h_thermal_transient_submit(p):
         "n_elements": int(p.get("n_elements", 40)),
         "n_steps": int(p.get("n_steps", 120)),
     }
+    doubts = _mb.input_doubts("thermal", [(p.get("material"), {"k": k, "rho": rho, "cp": cp})], [
+        {"h": slab["h_conv"], "t_ambient_c": slab["t_ambient_c"]}], slab["t_initial_c"])
+    doubts += [w for w in [_pl.outside("size_mm", p["half_thickness_mm"], "half_thickness_mm")] if w]
     key = _solve_key(p, "thermal_transient", {"slab": slab})
 
     def _work():
-        from ankusdrive.analysis import elmer as _elmer
         cdir = _cases.new("elmer_slab")
         built = _elmer.write_slab_transient_case(cdir, **slab)
         proc = _run_solver("elmer", [elmer_bin, built["sif"]], cwd=cdir,
@@ -22255,7 +22281,7 @@ def _h_thermal_transient_submit(p):
         parsed = _elmer.parse_slab_scalars(cdir, built["scalars"])
         if parsed:
             out.update(parsed)                       # t_center_c, t_surface_c, ...
-        return out
+        return _elmer.seal(cdir, built["sif"], _pl.disown(out, doubts)) if out["ok"] else out
 
     return jobs.submit("thermal_transient", _work, key=key,
                        meta={"mode": "slab", "duration_s": slab["duration_s"],
@@ -22290,6 +22316,8 @@ def _h_thermal_radiation_submit(p):
     if not info["ok"]:                               # graceful degradation (verified)
         return info
     from ankusdrive import jobs
+    from ankusdrive.analysis import elmer as _elmer
+    from ankusdrive.analysis import plausibility as _pl
     elmer_bin = info["path"]
     vf_bin = _sibling_bin(elmer_bin, "ViewFactors", "elmer")
     case_dir = p.get("case_dir")
@@ -22307,14 +22335,14 @@ def _h_thermal_radiation_submit(p):
                 _run_solver("elmer", [vf_bin, sif], cwd=case_dir, capture_output=True, text=True)
             proc = _run_solver("elmer", [elmer_bin, sif], cwd=case_dir,
                                   capture_output=True, text=True)
-            return {
+            return _elmer.prepared_trust(case_dir, sif, {
                 "ok": proc.returncode == 0,
                 "returncode": proc.returncode,
                 "solver": "elmer",
                 "case_dir": case_dir,
                 "scalars_final": _parse_elmer_scalars(case_dir),
                 "stdout_tail": (proc.stdout or "")[-2000:],
-            }
+            })
 
         return jobs.submit("thermal_radiation", _work, key=key,
                            meta={"case_dir": case_dir})
@@ -22337,10 +22365,12 @@ def _h_thermal_radiation_submit(p):
         "k_plate": float(p.get("k_plate", 400.0)),
         "t_surround_c": float(p.get("t_surround_c", 25.0)),
     }
+    doubts = [_pl.outside("conductivity_w_mk", plates["k_plate"], "k_plate"),
+              *(_pl.outside("temperature_c", plates[k], k) for k in ("t1_c", "t2_c", "t_surround_c")),
+              *(_pl.outside("size_mm", 1000.0 * plates[k], f"{k} (here in mm)") for k in ("width_m", "gap_m", "plate_thickness_m"))]
     key = _solve_key(p, "thermal_radiation", {"plates": plates})
 
     def _work():
-        from ankusdrive.analysis import elmer as _elmer
         from ankusdrive.analysis import thermal as _thermal
         cdir = _cases.new("elmer_rad")
         built = _elmer.write_radiation_plates_case(cdir, **plates)
@@ -22374,7 +22404,15 @@ def _h_thermal_radiation_submit(p):
             out["flux_out_1_w_m2"] = round(parsed["flux_out_1_w_m2"], 6)
             if strips["flux_w_m2"] != 0:
                 out["oracle_ratio"] = round(parsed["flux_w_m2"] / strips["flux_w_m2"], 5)
-        return out
+            # each plate is held at its temperature on the far side
+            drop = abs(parsed["flux_out_1_w_m2"]) * plates["plate_thickness_m"] / plates["k_plate"]
+            if drop > 0.02 * abs(plates["t1_c"] - plates["t2_c"]):
+                out["warnings"] = [f"t1_c and t2_c hold on the plates' far sides: {drop:.3g} K falls across plate 1 itself, so the facing "
+                                   "surfaces are closer together than they are. A thinner plate or a higher k_plate leaves the gap alone"]
+        if not out["ok"]:
+            return out
+        return _elmer.seal(cdir, built["sif"], _pl.disown(out, doubts + _thermal.gap_doubts(
+            *(plates[k] for k in ("t1_c", "t2_c", "t_surround_c", "gap_m")), out.get("flux_w_m2"))))
 
     return jobs.submit("thermal_radiation", _work, key=key,
                        meta={"mode": "plates", "t1_c": plates["t1_c"],
@@ -22415,7 +22453,9 @@ def _h_cht_channel_submit(p):
         return info
 
     from ankusdrive import jobs
+    from ankusdrive.analysis import elmer as _elmer
     from ankusdrive.analysis import cht as _cht
+    from ankusdrive.analysis import plausibility as _pl
     elmer_bin = info["path"]
 
     case_dir = p.get("case_dir")
@@ -22429,14 +22469,14 @@ def _h_cht_channel_submit(p):
         def _work_prepared():
             proc = _run_solver("elmer", [elmer_bin, sif], cwd=case_dir,
                                   capture_output=True, text=True)
-            return {
+            return _elmer.prepared_trust(case_dir, sif, {
                 "ok": proc.returncode == 0,
                 "returncode": proc.returncode,
                 "solver": "elmer",
                 "case_dir": case_dir,
                 "scalars": _cht.parse_cht_scalars(case_dir),
                 "stdout_tail": (proc.stdout or "")[-2000:],
-            }
+            })
 
         return jobs.submit("cht_channel", _work_prepared, key=key,
                            meta={"case_dir": case_dir})
@@ -22450,7 +22490,6 @@ def _h_cht_channel_submit(p):
             params[k] = int(p[k])
     params["profile"] = str(p.get("profile") or "laminar")
     height = params.get("fluid_height_m", 0.005)
-    warnings = []
     if p.get("mu_fluid") is not None:
         re_dh = (2.0 * height * params.get("velocity_m_s", 0.001)
                  * params.get("rho_fluid", 1000.0) / float(p["mu_fluid"]))
@@ -22458,11 +22497,6 @@ def _h_cht_channel_submit(p):
             raise ValueError(
                 f"Re = {re_dh:.3g} on the hydraulic diameter is turbulent and this channel is "
                 "laminar: get h from h_estimate(geometry='duct') and use thermal_composite_wall")
-    else:
-        warnings.append("laminar flow assumed: pass mu_fluid to have the Reynolds number checked")
-    asked = dict(rho=params.get("rho_fluid", 1000.0), cp=params.get("cp_fluid", 4180.0), k=params.get("k_fluid", 0.6),
-                 k_solid=params.get("k_solid", 1.0), velocity_m_s=params.get("velocity_m_s", 0.001), gap_m=height,
-                 mu=float(p["mu_fluid"]) if p.get("mu_fluid") is not None else None)
     key = _solve_key(p, "cht_channel", {"channel": params})
 
     def _work():
@@ -22477,7 +22511,6 @@ def _h_cht_channel_submit(p):
             "solver": "elmer",
             "case_dir": cdir,
             "profile": params["profile"],
-            "warnings": warnings,
             "t_out_exact_c": orc["t_out_c"],
             "dt_solid_exact_k": orc["dt_solid_k"],
             "stdout_tail": (proc.stdout or "")[-2000:],
@@ -22500,8 +22533,10 @@ def _h_cht_channel_submit(p):
                 out["ok"] = False
                 out["reason"] = ("the solution misses the exact energy balance or wall drop by "
                                  "more than 3 %: raise ny_fluid and nx")
-        return _cfd_disown(out, _cht.channel_doubts(
-            **asked, hottest_c=out.get("t_interface_mean_c"), t_in_c=params.get("t_in_c")))
+        doubts, unsettled = _cht.channel_doubts(params, p.get("mu_fluid"), out)
+        if not out["ok"]:
+            return _cfd_disown(out, doubts)
+        return _elmer.seal(cdir, built["sif"], _pl.undecided(_pl.disown(out, doubts), unsettled))
 
     return jobs.submit("cht_channel", _work, key=key,
                        meta={"mode": "channel",
@@ -22525,7 +22560,9 @@ def _h_cht_graetz_submit(p):
 
     from ankusdrive import jobs
     from ankusdrive.analysis import cfd as _cfd
+    from ankusdrive.analysis import elmer as _elmer
     from ankusdrive.analysis import cht as _cht
+    from ankusdrive.analysis import plausibility as _pl
     elmer_bin = info["path"]
 
     case_dir = p.get("case_dir")
@@ -22539,13 +22576,13 @@ def _h_cht_graetz_submit(p):
         def _work_prepared():
             proc = _run_solver("elmer", [elmer_bin, sif], cwd=case_dir,
                                   capture_output=True, text=True)
-            return {
+            return _elmer.prepared_trust(case_dir, sif, {
                 "ok": proc.returncode == 0,
                 "returncode": proc.returncode,
                 "solver": "elmer",
                 "case_dir": case_dir,
                 "stdout_tail": (proc.stdout or "")[-2000:],
-            }
+            })
 
         return jobs.submit("cht_graetz", _work_prepared, key=key,
                            meta={"case_dir": case_dir})
@@ -22585,9 +22622,12 @@ def _h_cht_graetz_submit(p):
             out["nu_fit"] = parsed["nu_fit"]
             if parsed["nu_fit"]:
                 out["nu_ratio"] = round(parsed["nu_fit"] / built["nu_exact"], 4)
-        return _cfd_disown(out, [
-            *_cht.channel_doubts(built["rho_fluid"], built["cp_fluid"], built["k_fluid"], params.get("mu_fluid", 0.02)),
+        out = _cfd_disown(out, [
+            *_cht.fluid_property_doubts(*(built[k] for k in ("k_fluid", "rho_fluid", "cp_fluid", "mu_fluid"))),
+            _pl.outside("temperature_c", built["t_in_c"], "t_in_c"), _pl.outside("temperature_c", built["t_wall_c"], "t_wall_c"),
+            *(_pl.outside("size_mm", 1000.0 * built[k], f"{k} (here in mm)") for k in ("gap_m", "length_m")),
             _cfd.oracle_doubt(out.get("nu_ratio"), "nu_ratio", 0.1, "raise nx, ny and length_m")])
+        return _elmer.seal(cdir, built["sif"], out)
 
     return jobs.submit("cht_graetz", _work, key=key, meta={"mode": "graetz"})
 
@@ -22987,7 +23027,9 @@ def _h_em_induction_heating_submit(p):
         return info
 
     from ankusdrive import jobs
+    from ankusdrive.analysis import elmer as _elmer
     from ankusdrive.analysis import em as _em
+    from ankusdrive.analysis import plausibility as _pl
     elmer_bin = info["path"]
 
     case_dir = p.get("case_dir")
@@ -23001,14 +23043,14 @@ def _h_em_induction_heating_submit(p):
         def _work_prepared():
             proc = _run_solver("elmer", [elmer_bin, sif], cwd=case_dir,
                                   capture_output=True, text=True)
-            return {
+            return _elmer.prepared_trust(case_dir, sif, {
                 "ok": proc.returncode == 0,
                 "returncode": proc.returncode,
                 "solver": "elmer",
                 "case_dir": case_dir,
                 "scalars": _em.parse_induction_scalars(case_dir),
                 "stdout_tail": (proc.stdout or "")[-2000:],
-            }
+            })
 
         return jobs.submit("em_induction_heating", _work_prepared, key=key,
                            meta={"case_dir": case_dir})
@@ -23039,7 +23081,7 @@ def _h_em_induction_heating_submit(p):
             "dt_mean_exact_k": round(built["dt_mean_exact_k"], 5),
             "heat_duration_s": built["heat_duration_s"],
             "properties": built["properties"],
-            **({"warnings": built["oracle"]["warnings"]} if "warnings" in built["oracle"] else {}),
+            "warnings": built["oracle"]["warnings"], "valid_range_ok": built["oracle"]["valid_range_ok"],
             "stdout_tail": (proc.stdout or "")[-2000:],
         }
         parsed = _em.parse_induction_scalars(cdir, built["scalars"])
@@ -23054,7 +23096,10 @@ def _h_em_induction_heating_submit(p):
             if built["dt_mean_exact_k"] > 0:
                 out["energy_balance_ratio"] = round(
                     parsed["t_mean_final_k"] / built["dt_mean_exact_k"], 5)
-        return out
+        if not out["ok"]:
+            return out
+        return _elmer.seal(cdir, built["sif"], _pl.disown(out, built["doubts"] + _em.heating_doubts(
+            out.get("t_surface_final_k"), built["oracle"]["mu_r"], built["card"])))
 
     return jobs.submit("em_induction_heating", _work, key=key,
                        meta={"mode": "slab"})
@@ -23105,7 +23150,7 @@ def _h_em_induction_submit(p):
             "skin_depth_exact_m": delta,
             "frequency_hz": built["oracle"]["angular_frequency_rad_s"] / (2 * 3.141592653589793),
             "mu_r": built["oracle"]["mu_r"],
-            **({"warnings": built["oracle"]["warnings"]} if "warnings" in built["oracle"] else {}),
+            "warnings": built["oracle"]["warnings"], "valid_range_ok": built["oracle"]["valid_range_ok"],
             "stdout_tail": (proc.stdout or "")[-2000:],
         }
         pts = _em.parse_line_profile(cdir, built["line_file"])
@@ -23250,10 +23295,12 @@ def _ngs_export(solids, names, case_dir, faces=None):
 
 def _ngs_submit(p, kind, target, spec, finish, named, meta):
     """Run ``target`` in the ngsolve interpreter as a job. ``finish`` dresses the result, ``named``
-    puts the caller's handles back into an error's text."""
+    puts the caller's handles back into an error's text. The spec's ``doubts``, and those of the
+    result, are why the answer is not to be relied on however well it converged."""
     from ankusdrive import jobs, solvers
+    from ankusdrive.analysis import plausibility as _pl
     exe = solvers.solver_python("ngsolve")
-    warnings = spec.pop("warnings")
+    warnings, doubts = spec.pop("warnings"), spec.pop("doubts")
 
     def _work():
         try:
@@ -23261,12 +23308,13 @@ def _ngs_submit(p, kind, target, spec, finish, named, meta):
         except (ValueError, RuntimeError) as e:
             raise type(e)(named(str(e))) from None
         out["warnings"] = warnings + out.pop("notes", [])
+        why = doubts + [named(w) for w in out.pop("doubts", [])]
         finish(out)
         failed = [k for k, g in out["gates"].items() if not g["pass"]]
         out["gated"] = not failed
         if failed:
             out["warnings"].insert(0, f"not to be relied on yet: {', '.join(failed)} failed; see gates")
-        return {"ok": True, "solver": "ngsolve", **out}
+        return {"ok": True, "solver": "ngsolve", **_pl.disown(out, why)}
 
     key = _solve_key(p, kind, {k: v for k, v in spec.items() if k != "brep"})
     return jobs.submit(kind, _work, key=key, meta=meta)
@@ -23277,6 +23325,7 @@ def _h_em_cavity_modes_submit(p):
     """Resonances and Q of a closed cavity (NGSolve), as a job. The arguments and the result are
     documented on the MCP tool, the method in ankusdrive_analysis/em_resonance.py."""
     from ankusdrive.analysis import em as _em
+    from ankusdrive.analysis import plausibility as _pl
     if bool(p.get("cavity")) == bool(p.get("housing")):
         raise ValueError("give cavity (a solid that IS the empty space inside) or housing (the metal part "
                          "around a sealed void)")
@@ -23287,12 +23336,14 @@ def _h_em_cavity_modes_submit(p):
         raise ValueError("n_modes is 1 to 40")
     tol = _ngs_number(p.get("tolerance_pct", 0.1), "tolerance_pct", above=0) / 100
     mesh_mm = None if p.get("mesh_mm") is None else _ngs_number(p["mesh_mm"], "mesh_mm", above=0)
-    warnings = []
+    warnings, doubts = [], []
 
     def medium(d, what):
         out = {"eps_r": _ngs_number(d.get("eps_r", 1.0), f"{what}: eps_r", low=1),
                "mu_r": _ngs_number(d.get("mu_r", 1.0), f"{what}: mu_r", above=0),
                "loss_tangent": _ngs_number(d.get("loss_tangent", 0.0), f"{what}: loss_tangent", low=0)}
+        doubts.extend(w for w in (_pl.outside(f"relative_{q}", out[k], f"{what}: {k}")
+                                  for q, k in (("permittivity", "eps_r"), ("permeability", "mu_r"))) if w)
         if out["loss_tangent"] > 0.1:
             raise ValueError(f"{what}: loss_tangent {out['loss_tangent']:g} is too lossy for this method, which takes "
                              "the field of the lossless cavity; it needs 0.1 or less")
@@ -23317,7 +23368,9 @@ def _h_em_cavity_modes_submit(p):
         if d.get("mu_r") is None and "steel" in str(d.get("conductor", "")).lower() and "stainless" not in d["conductor"].lower():
             warnings.append(f"{what}: {d['conductor']} is magnetic, but mu_r was taken as 1, so Q is an upper bound. It falls "
                             "as the root of mu_r at the working frequency; give {sigma, mu_r}")
-        return {"kind": "conductor", "sigma": sigma, "mu_r": _ngs_number(d.get("mu_r", 1.0), f"{what}: mu_r", low=1)}
+        mu_r = _ngs_number(d.get("mu_r", 1.0), f"{what}: mu_r", low=1)
+        doubts.extend(w for w in [_pl.outside("relative_permeability", mu_r, f"{what}: mu_r")] if w)
+        return {"kind": "conductor", "sigma": sigma, "mu_r": mu_r}
 
     fill = p.get("fill") or {}
     if set(fill) - {"eps_r", "mu_r", "loss_tangent"}:
@@ -23416,7 +23469,7 @@ def _h_em_cavity_modes_submit(p):
             "walls": [w for w in walls if w["name"] in used],
             "bodies": [{"name": f"r{i}", **m, "volume": sum(s.Volume for s, o in zip(solids, owner) if o == i)}
                        for i, (_s, m, _n) in enumerate(parts) if i in owner],
-            "n_modes": n_modes, "tolerance": tol, "mesh_mm": mesh_mm, "warnings": warnings}
+            "n_modes": n_modes, "tolerance": tol, "mesh_mm": mesh_mm, "warnings": warnings, "doubts": doubts}
     if any(w["kind"] == "magnetic" or (w["kind"] == "electric" and w["name"] != "wall") for w in spec["walls"]):
         warnings.append("only the modes that fit the symmetry walls are listed; run the other symmetry for the rest")
     label = {f"r{i}": n for i, (_s, _m, n) in enumerate(parts)}
@@ -23509,6 +23562,7 @@ def _h_em_magnetostatic_submit(p):
     The arguments and the result are documented on the MCP tool, the method in
     ankusdrive_analysis/em_magnetostatic.py."""
     from ankusdrive.analysis import bh_curves as _bh
+    from ankusdrive.analysis import plausibility as _pl
     coils = _ngs_items(p.get("coils"), "coils", ("current_a", "turns", "axis", "center_mm", "toroidal"))
     iron = _ngs_items(p.get("iron"), "iron", ("steel", "bh", "mu_r"))
     magnets = _ngs_items(p.get("magnets"), "magnets", ("br_t", "direction", "mu_r"))
@@ -23522,6 +23576,7 @@ def _h_em_magnetostatic_submit(p):
     tol = _ngs_number(p.get("tolerance_pct", 1.0), "tolerance_pct", above=0) / 100
     mesh_mm = None if p.get("mesh_mm") is None else _ngs_number(p["mesh_mm"], "mesh_mm", above=0)
     warnings, sources = [], {}
+    doubts = [_pl.outside("flux_density_t", math.hypot(*applied or (0.0,)), "applied_field_t")]
     objs, whole, groups, separate = _ngs_bodies(handles)
     bodies = []
     for i, it in enumerate(items):
@@ -23545,6 +23600,7 @@ def _h_em_magnetostatic_submit(p):
             body = {"name": name, "kind": "iron"}
             if given[0] == "mu_r":
                 body["mu_r"] = _ngs_number(it["mu_r"], f"{what}: mu_r", low=1)
+                doubts.append(_pl.outside("relative_permeability", body["mu_r"], f"{what}: mu_r"))
             else:
                 body["bh"], sources[h] = _bh.curve(it[given[0]])
                 if _bh.doubts(body["bh"]):
@@ -23558,9 +23614,14 @@ def _h_em_magnetostatic_submit(p):
             if br > 3:
                 raise ValueError(f"{what}: br_t {br:g} T is more than twice what any magnet has (NdFeB reaches about 1.5 T); "
                                  "it is in tesla, 1 T = 1000 mT = 10000 G")
-            if br > 1.6:
-                warnings.append(f"{h}: Br = {br:g} T is more than any magnet material has (NdFeB reaches about 1.5 T)")
-            bodies.append({"name": name, "kind": "magnet", "mu_r": _ngs_number(it.get("mu_r", 1.05), f"{what}: mu_r", low=1),
+            if br > 1.6:                             # Nd2Fe14B itself is magnetised to 1.61 T
+                doubts.append(f"{h}: Br = {br:g} T is more than any magnet material has (NdFeB reaches about 1.5 T), so no real "
+                              "magnet gives this field and force. Use the Br of the grade's data sheet, 1.2 to 1.5 T for NdFeB")
+            recoil = _ngs_number(it.get("mu_r", 1.05), f"{what}: mu_r", low=1)
+            if recoil > 10:
+                doubts.append(f"{what}: mu_r = {recoil:g} is iron's, not a magnet's: the recoil permeability is 1.05 for NdFeB and ferrite "
+                              "and up to 5 for AlNiCo, and a body that soft does not hold its Br")
+            bodies.append({"name": name, "kind": "magnet", "mu_r": recoil,
                            "br_t": [br * c for c in _ngs_axis(it["direction"], f"{what}: direction")]})
     if not magnets and not any(applied or ()) and not any(b["kind"] == "coil" and b["current_a"] for b in bodies):
         raise ValueError("nothing makes a field: give a coil a current, a magnet, or applied_field_t")
@@ -23641,7 +23702,7 @@ def _h_em_magnetostatic_submit(p):
             "center": list(center), "radius": radius,
             "groups": [{"bodies": [f"b{i}" for i in g], "about": about or com_of(g)} for g in wanted],
             "probes": probes, "loops": loops, "applied_field_t": applied, "tolerance": tol, "mesh_mm": mesh_mm,
-            "warnings": warnings}
+            "warnings": warnings, "doubts": doubts}
 
     def named(text):
         return re.sub(r"\bb(\d+)\b", lambda m: handles[int(m.group(1))], text)

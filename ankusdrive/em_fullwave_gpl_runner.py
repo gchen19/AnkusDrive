@@ -210,6 +210,7 @@ def _waveguide_sweep(problem):
     off = [f"{k} {out[k]:.3f}" for k in ("alpha_ratio", "fc_ratio")
            if out.get(k) is not None and abs(out[k] - 1.0) > 0.05]
     if out.get("alpha_ratio") is None and out.get("fc_ratio") is None:
+        out["valid_range_ok"] = None
         out["warnings"] = [f"nothing here was checked against the exact guide: the window does not straddle "
                            f"the cutoff, {out['fc_analytic_ghz']:.4g} GHz"]
     if off:

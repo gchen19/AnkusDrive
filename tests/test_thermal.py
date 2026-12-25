@@ -7,6 +7,8 @@ docs/SIMULATION_EXAMPLES.md (family 4).
 
 Run:  python3 tests/test_thermal.py
 """
+import math
+import re
 import sys
 import time
 import traceback
@@ -14,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from ankusdrive.analysis import thermal as th  # noqa: E402
+from ankusdrive.analysis import materials, thermal as th  # noqa: E402
 
 
 def test_rc_warmup_matches_exact_exponential():
@@ -109,6 +111,107 @@ def test_transient_1d_agrees_with_lumped_at_small_biot():
     assert s["lumped_agrees"] is True, s
 
 
+def _trust(r, words=None):
+    assert (r["valid_range_ok"], bool(r["warnings"])) == ((True, False) if words is None else (False, True)), r
+    assert words is None or any(re.search(words, w) for w in r["warnings"]), (words, r["warnings"])
+
+
+def test_lumped_biot():
+    # 100 x 100 x 50 mm of 304: V/A = 12.5 mm, Bi = h x 0.0125 x (4 / 0.04 / 0.0125 / 8000 = 1) / 16.2
+    block = dict(mass_g=4000, power_w=200, area_mm2=4e4)
+    high = th.thermal_lumped(material="SS304", h_conv=500, **block)
+    _trust(high, r"Biot.*body_conduction_submit")
+    assert abs(high["biot"] / 0.39 - 1) < 0.05, high["biot"]
+    _trust(th.thermal_lumped(material="SS304", h_conv=100, **block))
+    _trust(th.thermal_lumped(c_p=500, k_w_mk=16, density_kg_m3=8000, h_conv=500, **block), "Biot")
+    _trust(th.thermal_lumped(c_p=385, k_w_mk=398, density_kg_m3=8960, h_conv=500, **block))
+    # no metal has a c_p of 1300, so even the best plastic decides it; 500 could be steel or copper
+    _trust(th.thermal_lumped(c_p=1300, h_conv=500, **block), "Biot.*at least")
+    unsaid = th.thermal_lumped(c_p=500, h_conv=500, **block)
+    assert unsaid["valid_range_ok"] is None and unsaid["biot"] is None and "not checked" in unsaid["warnings"][0], unsaid
+    # light enough to pass in any solid
+    _trust(th.thermal_lumped(c_p=900, mass_g=30, power_w=1, area_mm2=3e4, h_conv=3))
+    # a doubt that stands outranks a check that could not be made
+    assert th.thermal_lumped(c_p=0.5, h_conv=500, **block)["valid_range_ok"] is False
+
+
+def test_lumped_impossible_numbers():
+    box = dict(material="AL6061-T6", mass_g=120, area_mm2=2e4)
+    _trust(th.thermal_lumped(power_w=15, h_conv=12, **box))
+    _trust(th.thermal_lumped(power_w=15000, h_conv=12, **box), "not physical|melted")
+    _trust(th.thermal_lumped(power_w=-100, h_conv=12, **box), "absolute zero")
+    _trust(th.thermal_lumped(power_w=15, h_conv=1e6, **box), "h_conv = ")
+    _trust(th.thermal_lumped(power_w=15, h_conv=12, k_w_mk=1.67, **box), "k_w_mk = 1.67.*AL6061")
+    _trust(th.thermal_lumped(power_w=15, h_conv=12, **{**box, "mass_g": 1.2e-7}), "mean thickness")
+    # a short pulse of the same power does not get that far
+    _trust(th.thermal_lumped(power_w=15000, h_conv=12, duration_s=1, **box))
+
+
+def test_property_and_temperature_doubts():
+    doubts = th.property_doubts
+    assert doubts("Copper", k=350, rho=8900, cp=385) == [] == doubts(None, k=3.98) == doubts("Copper", k=None)
+    assert "Copper" in doubts("Copper", k=3.98)[0] and "kg/m3" in doubts(None, rho=7.9)[0]
+    al, abs_, steel = (materials.get(n) for n in ("AL6061-T6", "ABS", "SS304"))
+    assert th.temperature_doubts({"t": 600.0}, [al]) == [] and "melted" in th.temperature_doubts({"t": 700.0}, [al])[0]
+    assert "ABS" in th.temperature_doubts({"t": 600.0}, [abs_])[0]
+    # the hotter-melting of two decides, and an unnamed one is anything up to 4000 C
+    assert th.temperature_doubts({"t": 700.0}, [al, steel]) == [] == th.temperature_doubts({"t": 3000.0}, [al, {}])
+    assert th.temperature_doubts({"t": 4500.0}, [{}]) and th.temperature_doubts({"t": -300.0})
+
+
+def test_properties_together():
+    doubts = th.property_doubts
+    # each value alone is some material's
+    assert "rho x cp" in doubts(None, k=16, rho=7900, cp=4800)[0] and "a gas's" in doubts(None, k=16, rho=10, cp=400)[0]
+    for ok in (dict(k=28, rho=7600, cp=650), dict(k=0.026, rho=1.2, cp=1005), dict(k=0.035, rho=15, cp=1400), dict(k=0.6, rho=1000, cp=4180)):
+        assert doubts(None, **ok) == [], (ok, doubts(None, **ok))
+    assert doubts(None, k=0.045, rho=0.12, cp=840) and doubts(None, k=0.1, rho=0.4, cp=1000)      # a foam and a concrete in g/cm3 are no air
+    cold = dict(rho=8960, cp=7)
+    assert doubts("Copper", t_c=-269, k=2000, **cold) == [] and doubts("Copper", k=2000, **cold)
+    for slip in (dict(k=16200), dict(cp=0.48), dict(rho=7.9)):
+        assert doubts(None, t_c=-196, **{**dict(k=16.2, rho=7900, cp=480), **slip}), slip
+    fluid = lambda k, heat, pr: th.fluid_doubts(k, heat, pr, "rho x cp")
+    for ok in ((0.6, 4.2e6, 7.0), (0.026, 1200.0, 0.71), (71.0, 1.1e6, 0.005), (0.06, 2e3, 0.23), (0.48, 2.9e6, 1.4)):
+        assert fluid(*ok) == [], (ok, fluid(*ok))
+    for bad in ((600.0, 4.2e9, 7.0), (0.6, 4.2e3, 7.0), (0.6, 4.2e4, 0.007)):
+        assert fluid(*bad), bad
+
+
+def test_not_a_number_is_refused():
+    nan, inf = math.nan, math.inf
+    lump = dict(mass_g=120, power_w=15, h_conv=12, area_mm2=2e4, material="AL6061-T6")
+    plate = dict(half_thickness_mm=20, h_conv=500, duration_s=60, k=16, rho=7900, cp=480)
+    for run, args, names in ((th.thermal_lumped, lump, ("mass_g", "power_w", "h_conv", "area_mm2", "t_ambient_c", "duration_s")),
+                             (th.thermal_transient_1d, plate, ("half_thickness_mm", "duration_s", "k", "rho", "cp", "t_initial_c"))):
+        for name in names:
+            for value in (nan, inf) if name not in ("t_ambient_c", "t_initial_c") else (nan,):
+                try:
+                    run(**{**args, name: value})
+                except ValueError:
+                    continue
+                raise AssertionError((name, value))
+
+
+def test_transient_1d_trust():
+    plate = dict(half_thickness_mm=20, h_conv=500, duration_s=60)
+    _trust(th.thermal_transient_1d(material="SS304", **plate))
+    _trust(th.thermal_transient_1d(k=16, alpha_m2_s=4.1e-6, **plate))
+    _trust(th.thermal_transient_1d(k=16, alpha_m2_s=4.1, **plate), "alpha_m2_s")
+    _trust(th.thermal_transient_1d(material="SS304", alpha_m2_s=4.1e-4, **plate), "alpha_m2_s.*SS304")
+    _trust(th.thermal_transient_1d(material="SS304", rho=8.0, **plate), "rho")
+    _trust(th.thermal_transient_1d(material="SS304", **{**plate, "h_conv": 1e6}), "h_conv")
+    _trust(th.thermal_transient_1d(material="SS304", **{**plate, "half_thickness_mm": 1e8}), "half_thickness_mm")
+    _trust(th.thermal_transient_1d(material="SS304", **{**plate, "half_thickness_mm": 1e5}))         # 100 m of rock is a question
+    _trust(th.thermal_transient_1d(k=16, alpha_m2_s=4.1e-3, **plate), "k / alpha_m2_s")
+    for cold in ({"t_ambient_c": -400}, {"t_initial_c": -273.15}):
+        try:
+            th.thermal_transient_1d(material="SS304", **plate, **cold)
+        except ValueError as e:
+            assert "absolute zero" in str(e)
+        else:
+            raise AssertionError(cold)
+
+
 def test_transient_1d_errors():
     # no properties resolvable
     try:
@@ -156,7 +259,6 @@ def test_lumped_with_radiation_closes_the_energy_balance():
 def test_transient_1d_is_exact_at_early_times():
     # Fo = 0.002: the centre has not felt the surface, the surface follows the
     # semi-infinite solid: theta = exp(h^2 a t/k^2) erfc(h sqrt(a t)/k)
-    import math
     L, k, a, h = 0.05, 0.2, 1e-7, 100.0
     t = 0.002 * L * L / a
     r = th.thermal_transient_1d(half_thickness_mm=50, h_conv=h, duration_s=t, k=k,
@@ -181,6 +283,13 @@ def test_strip_exchange_limits():
 # --- radiation exchange (P3 M2 oracle) ----------------------------------------
 
 _SIGMA = 5.670374419e-8
+
+
+def test_gap_doubts():
+    # black bodies at 400 and 25 C exchange 11196 W/m2; at 400 C the waves are 4.3 um long
+    assert th.gap_doubts(400, 25, 25, 1e-5, 11100.0) == [] == th.gap_doubts(20, -196, 20, 2e-5)
+    assert "tunnels" in th.gap_doubts(400, 25, 25, 1e-6, 100.0)[0] and "tunnels" in th.gap_doubts(-100, -196, -196, 1e-5)[0]
+    assert "black bodies" in th.gap_doubts(400, 25, 25, 0.01, -2.8e6)[0]
 
 
 def test_radiation_two_plate_closed_form():

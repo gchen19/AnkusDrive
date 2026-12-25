@@ -17,6 +17,7 @@ Run:  python3 tests/test_em.py
 """
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -28,7 +29,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ankusdrive import solvers  # noqa: E402
-from ankusdrive.analysis import em  # noqa: E402
+from ankusdrive.analysis import bh_curves, em, materials  # noqa: E402
 from ankusdrive.analysis import meshbridge as mb  # noqa: E402
 from tests.heavy_solve import skip_heavy  # noqa: E402
 
@@ -110,6 +111,67 @@ def test_short_and_cored_solenoids():
         except ValueError:
             continue
         raise AssertionError("expected ValueError")
+
+
+def test_conductivity_doubt():
+    doubt = em.conductivity_doubt
+    for sigma, name in ((5.8e7, None), (1.2e5, None), (5.8e7, "copper"), (4.5e7, "copper"), (5.8, "ABS"), (1e-14, "ABS"), (6e4, "Graphite")):
+        assert doubt(sigma, name) is None, (sigma, name, doubt(sigma, name))
+    for sigma, name, words in ((58, None, "MS/m.*Sea water"), (5.8, None, "S/m"), (1.72e-8, None, "resistivity"), (5.8e12, None, "S/m"),
+                               (5.8e5, "copper", "Copper"), (5.8, "AL6061-T6", "S/m"), (5.8e12, "ABS", "S/m")):
+        assert re.search(words, doubt(sigma, name) or ""), (sigma, name, doubt(sigma, name))
+
+
+def test_impossible_fields_and_currents_are_disowned():
+    copper = dict(length_mm=100, area_mm2=10, conductor="copper")
+    n = 20000
+    for r in (em.dc_resistance(**copper), em.dc_resistance(**copper, voltage_v=0.01), em.skin_depth(1e4, conductor="steel-mild"),
+              em.wire_field(2000, 5), em.wire_field(-10, 1), em.solenoid_field(n, 100), em.solenoid_field(n, 2, mu_r=25)):
+        assert r["valid_range_ok"] is True, r
+    for words, r in (("A/mm2", em.dc_resistance(**copper, voltage_v=48)), ("Copper", em.dc_resistance(**copper, conductivity_s_m=5.8e5)),
+                     ("S/m", em.skin_depth(1e4, 58)), ("inside the wire", em.wire_field(-2000, 0.05)),
+                     ("knee", em.solenoid_field(n, -2, mu_r=28)), ("not physical", em.solenoid_field(n, 1e5))):
+        assert r["valid_range_ok"] is False and any(words in w for w in r["warnings"]), (words, r)
+
+
+def test_what_no_conductor_or_coil_is():
+    copper = dict(conductor="copper")
+    for r in (em.skin_depth(50, 1.7e6, 1e5), em.skin_depth(1e12, **copper), em.solenoid_field(50, 2, length_mm=25, radius_mm=5),
+              em.dc_resistance(1e9, 500, **copper), em.dc_resistance(1e-3, 1e-8, **copper)):
+        assert r["valid_range_ok"] is True, r
+    for words, r in (("mu_r", em.skin_depth(50, 1.7e6, 1.26e-4)), ("mu_r", em.skin_depth(50, 1.7e6, 1e9)), ("frequency_hz", em.skin_depth(1e19, **copper)),
+                     ("displacement", em.skin_depth(1e11, 5.0)), ("of one turn", em.solenoid_field(1, 2, length_mm=100, radius_mm=10)),
+                     ("length_mm", em.dc_resistance(1e-7, 1, **copper)), ("area_mm2", em.dc_resistance(1, 1e-12, **copper))):
+        assert r["valid_range_ok"] is False and any(words in w for w in r["warnings"]), (words, r)
+    nan = math.nan
+    for bad in (lambda: em.skin_depth(nan, **copper), lambda: em.skin_depth(50, 1e6, math.inf), lambda: em.dc_resistance(nan, 1, **copper),
+                lambda: em.wire_field(1, nan), lambda: em.solenoid_field(1000, 1, length_mm=nan, radius_mm=1)):
+        try:
+            bad()
+        except ValueError:
+            continue
+        raise AssertionError("accepted a number that is none")
+
+
+def test_heating_doubts():
+    steel, copper = (materials.get(n) for n in ("steel-mild", "copper"))
+    doubts = em.heating_doubts
+    assert doubts(None, 16, steel) == [] == doubts(700, 16, steel) == doubts(1000, 1, steel) == doubts(1050, 1, copper)
+    assert "770 C" in doubts(800, 16, steel)[0] and "melted" in doubts(1070, 1, copper)[0]
+
+
+def test_steel_saturates():
+    t = bh_curves.saturation_t
+    assert t(5000) < t(1000) < t(500) < t(100) and 1.3 < t(5000) < 1.5 and 1.9 < t(100) < 2.3, [t(m) for m in (5000, 1000, 500, 100)]
+    assert t(2) == math.inf
+    with tempfile.TemporaryDirectory() as d:
+        def doubts(**kw):
+            return em.write_induction_heating_case(d, heat_duration_s=0.01, **kw)["doubts"]
+        assert doubts(conductor="steel-mild", h_surface_a_m=1000) == [] == doubts(conductor="copper", h_surface_a_m=1e5)
+        assert doubts(conductor="steel-mild", h_surface_a_m=1e5, mu_r=12) == []       # the effective mu_r it is told to use
+        assert "saturates" in doubts(conductor="steel-mild", h_surface_a_m=1e5)[0]
+        # copper is only the default conductor: a sigma given beside it is taken at its word
+        assert em.write_skin_effect_case(d, frequency_hz=1e4, conductivity_s_m=1e6)["oracle"]["valid_range_ok"]
 
 
 def test_named_conductor_brings_its_whole_card():

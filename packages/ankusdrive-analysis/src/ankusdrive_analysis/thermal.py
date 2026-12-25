@@ -20,8 +20,112 @@ from __future__ import annotations
 import math
 
 from . import materials
+from . import plausibility as _pl
 
 _STEFAN_BOLTZMANN = 5.670374419e-8  # W/m^2/K^4
+
+
+# what a thermal model takes from a material: (band, accessor of the card, unit)
+_PROPERTIES = {"k": ("conductivity_w_mk", "thermal_conductivity_w_mk", "W/m/K"),
+               "rho": ("density_kg_m3", "density_kg_m3", "kg/m3"),
+               "cp": ("specific_heat_j_kgk", "specific_heat_j_kgk", "J/kg/K")}
+
+
+_CRYOGENIC_C = -150.0       # below, k and cp leave their bands and the cards' figures
+
+
+def property_doubts(material: str | dict | None = None, names: dict | None = None, t_c: float = 20.0, **given) -> list:
+    """Why these k, rho, cp cannot be a solid's or a still gas's, or not that of ``material`` (a name or a
+    card). ``names`` gives the caller's own word for each, ``t_c`` the coldest temperature around."""
+    card = material if isinstance(material, dict) else materials.get(material) if material else {}
+    k, rho, cp = (float(given.get(key) or 0.0) for key in ("k", "rho", "cp"))
+    if t_c < _CRYOGENIC_C:                           # pure copper at 20 K: k to 2e4 W/m/K, cp 7 J/kg/K; diamond at 77 K: cp 8
+        given = {"k": None if 0.0 < k <= (1e4 if t_c > -200.0 else 3e4) else k or None, "rho": given.get("rho"),
+                 "cp": None if (5.0 if t_c > -200.0 else 0.0) < cp <= 1.5e4 else cp or None}
+    elif 0.0 < k <= 0.06 and 900.0 <= cp <= 1100.0 and 400.0 <= rho * cp <= 3000.0:      # a layer of still air
+        given = {"k": k, "cp": cp}
+    why = []
+    for key, value in given.items():
+        band, accessor, unit = _PROPERTIES[key]
+        name = (names or {}).get(key, key)
+        why.append(_pl.outside(band, value, name))
+        if card and not why[-1]:
+            why.append(_pl.far_from(name, value, materials.numeric(card, accessor), card["name"], unit))
+    if given.get("rho") and given.get("cp") and not any(why):
+        names = names or {}
+        why.append(storage_doubt(given.get("k"), float(given["rho"]) * float(given["cp"]),
+                                 f"{names.get('rho', 'rho')} x {names.get('cp', 'cp')}"))
+    return [w for w in why if w]
+
+
+def storage_doubt(k, heat_per_volume: float, name: str) -> str | None:
+    """Why nothing holds this much heat (J/m3K), or nothing that holds it conducts ``k`` (W/m/K)."""
+    if why := _pl.outside("heat_per_volume_j_m3k", heat_per_volume, name):
+        return why
+    if k is not None and float(k) > 2.0 and heat_per_volume < 5e3:      # hydrogen at 2000 C conducts 0.9; foams hold 1e4
+        return (f"{name} = {heat_per_volume:.3g} J/m3K is a gas's, and k = {float(k):.3g} W/m/K a solid's: nothing has both. "
+                "Check the units: solids and liquids hold 1e6 to 5e6 J/m3K")
+    return None
+
+
+def fluid_doubts(k, heat_per_volume: float, prandtl: float, name: str) -> list:
+    """Why no fluid conducts ``k`` (W/m/K), holds ``heat_per_volume`` (J/m3K) and has this Prandtl number."""
+    if why := storage_doubt(None, heat_per_volume, name):
+        return [why]
+    if k > 200.0:                                                        # liquid copper, the best, 170
+        return [f"k = {k:.3g} W/m/K is no fluid's: water is 0.6, air 0.026, liquid sodium 80. Check the unit: is it in mW/m/K?"]
+    if 0.0 < prandtl < 0.1 and k < 2.0:                                  # helium with xenon, the lowest gas, has 0.2
+        return [f"Pr = {prandtl:.3g} is a liquid metal's and k = {k:.3g} W/m/K is not (mercury 8.5, sodium 80). Check the units: "
+                "water is k 0.6 W/m/K, nu 1e-6 m2/s, Pr 7"]
+    if prandtl > 2.0 and k / heat_per_volume > 1e-6:                     # water 1.4e-7 m2/s, ammonia 1.8e-7
+        return [f"{name} = {heat_per_volume:.3g} J/m3K with k = {k:.3g} W/m/K and Pr = {prandtl:.3g}: a fluid of Pr above 2 is a "
+                "liquid, and none of those spreads heat faster than 1e-6 m2/s. Check the units: water is k 0.6 W/m/K, "
+                "nu 1e-6 m2/s, Pr 7"]
+    return []
+
+
+# C: the purest metal of each family melts here, and no plastic survives 500 C (polyimide chars)
+_SOLID_TO_C = {"aluminum": 660.0, "magnesium": 650.0, "copper": 1085.0, "steel": 1540.0, "cast_iron": 1540.0,
+               "titanium": 1670.0, "polymer": 500.0}
+
+
+def temperature_doubts(temps: dict, cards=()) -> list:
+    """Why these results, {name: C}, cannot be a solid's temperature: below absolute zero, or above
+    where the last of ``cards`` (each a card, or {} for an unnamed material) has melted."""
+    why = [_pl.outside("temperature_c", t, name) for name, t in temps.items()]
+    if cards and all(c.get("category") in _SOLID_TO_C for c in cards):
+        limit, name = max((_SOLID_TO_C[c["category"]], c["name"]) for c in cards)
+        for i, (key, t) in enumerate(temps.items()):
+            if t is not None and t > limit and not why[i]:
+                why.append(f"{key} = {t:.4g} C: {name} has melted or burnt by {limit:.0f} C, so its solid properties do not "
+                           "hold there. Check the units of the heat put in (W, or W/m2 of face)")
+    return [w for w in why if w]
+
+
+_BIOT_MAX = 0.1      # up to here one temperature describes a body to about 5 % (Incropera, section 5.2)
+
+
+def _biot_doubt(h: float, areal_mass: float, k, rho, cp: float) -> tuple:
+    """(Biot number or None, True | False | None: does one temperature describe the body, why not).
+
+    Bi = h (V/A) / k with V/A = (m/A) / rho. What is not given is taken between a plain plastic
+    (0.15 W/m/K, 1000 kg/m3) and copper, or, with the c_p of no structural metal, between a foam and a
+    filled plastic; if both ends agree the answer is known anyway."""
+    low, high = ((0.03, 20.0), (1.0, 2000.0)) if k is None and 1100.0 < cp < 3000.0 else ((0.15, 1000.0), (400.0, 9000.0))
+    worst, best = (h * areal_mass / ((k or kk) * (rho or rr)) for kk, rr in (low, high))
+    known = worst if k and rho else None
+    if worst <= _BIOT_MAX:
+        return known, True, None
+    ask = ("Give " + " and ".join(["k_w_mk"] * (not k) + ["density_kg_m3"] * (not rho)) + ", or the material"
+           if known is None else "")
+    if best > _BIOT_MAX:
+        return known, False, (
+            f"Biot number {'' if known else 'at least '}{best:.2g}: above {_BIOT_MAX:g} the inside lags the surface, so one "
+            "temperature does not describe this body. Use body_conduction_submit, or thermal_transient_1d for a plate"
+            + (f". That holds for any solid with this c_p; a stirred liquid is the exception. {ask}" if ask else ""))
+    return known, None, (
+        f"Biot number not checked: it lies between {best:.2g} and {worst:.2g} depending on the material, and one temperature "
+        f"describes the body only up to {_BIOT_MAX:g}. {ask}")
 
 
 def _specific_heat(c_p, material: str | None) -> float:
@@ -49,6 +153,8 @@ def thermal_lumped(
     t_ambient_c: float = 25.0,
     duration_s: float | None = None,
     emissivity: float = 0.8,
+    k_w_mk=None,
+    density_kg_m3=None,
 ) -> dict:
     """Lumped first-order transient warm-up of a convectively-cooled body.
 
@@ -59,19 +165,30 @@ def thermal_lumped(
     ``*_with_radiation_c`` pair adds radiation at ``emissivity`` to the same ambient, and
     ``radiation_significant`` says it exceeds a tenth of the convection.
 
+    One temperature describes a body up to a Biot number of 0.1. ``biot`` = (h_conv + h_rad)·V/(A·k)
+    takes V = m/ρ, with k and ρ from ``k_w_mk`` and ``density_kg_m3`` or `material`. ``valid_range_ok``
+    is false above 0.1 or on impossible input, and None, with a warning, when what was given does not
+    settle Biot.
+
     Returns {t_ambient_c, delta_t_steady_k, t_steady_c, time_constant_s, t_final_c,
     reached_steady_pct, h_rad_w_m2k, t_steady_with_radiation_c, t_final_with_radiation_c,
-    radiation_significant}. Raises ValueError on unphysical inputs or missing c_p."""
-    if mass_g <= 0 or not 0.0 <= emissivity <= 1.0 or t_ambient_c <= -273.15:
-        raise ValueError("need mass_g > 0, emissivity in [0, 1] and t_ambient_c above -273.15")
-    if duration_s is not None and duration_s < 0:
-        raise ValueError("duration_s must be >= 0")
+    radiation_significant, biot, valid_range_ok, warnings}. Raises ValueError on unphysical inputs or
+    missing c_p."""
+    if not 0.0 <= emissivity <= 1.0 or not t_ambient_c > -273.15:
+        raise ValueError("need emissivity in [0, 1] and t_ambient_c above -273.15")
+    if not math.isfinite(power_w) or (duration_s is not None and not 0.0 <= duration_s < math.inf):
+        raise ValueError("power_w must be a finite number and duration_s >= 0")
     m = mass_g / 1000.0
     cp = _specific_heat(c_p, material)
+    try:
+        card = materials.get(material) if material else {}
+    except materials.MaterialNotFound:
+        card = {}
+    k = _thermal_property(k_w_mk, card, "thermal_conductivity")
+    rho = _thermal_property(density_kg_m3, card, "Density")
+    _pl.positive(mass_g=mass_g, h_conv=h_conv, area_mm2=area_mm2, c_p=cp, k_w_mk=k, density_kg_m3=rho)
     area_m2 = area_mm2 * 1e-6
     ha = h_conv * area_m2
-    if ha <= 0:
-        raise ValueError("h_conv and area_mm2 must be > 0")
 
     dt_ss = power_w / ha
     t_steady = t_ambient_c + dt_ss
@@ -113,7 +230,16 @@ def thermal_lumped(
             if abs(t_rad - ts_k) < 1e-6:
                 break
 
-    return {
+    biot, one_temperature, why = _biot_doubt(h_conv + h_rad, m / area_m2, k, rho, cp)
+    shown, shown_rad = (t_steady, ts_k - 273.15) if t_final is None else (t_final, t_rad - 273.15)
+    doubts = [
+        *property_doubts(card, {"k": "k_w_mk", "rho": "density_kg_m3", "cp": "c_p"}, t_ambient_c, k=k, rho=rho, cp=cp),
+        _pl.outside("film_coefficient_w_m2k", h_conv, "h_conv"),
+        rho and _pl.outside("size_mm", 1000.0 * m / (rho * area_m2), "the body's mean thickness, mass_g / (density x area_mm2),"),
+        *temperature_doubts({"the temperature by convection": min(shown, 0.0), "the temperature with radiation": shown_rad},
+                            [card]),
+        why if one_temperature is False else None]
+    return _pl.undecided(_pl.disown({
         "t_ambient_c": round(t_ambient_c, 2),
         "delta_t_steady_k": round(dt_ss, 2),
         "t_steady_c": round(t_steady, 2),
@@ -124,7 +250,8 @@ def thermal_lumped(
         "t_steady_with_radiation_c": round(ts_k - 273.15, 2),
         "t_final_with_radiation_c": (round(t_rad - 273.15, 2) if t_rad is not None else None),
         "radiation_significant": h_rad > 0.1 * h_conv,
-    }
+        "biot": None if biot is None else float(f"{biot:.4g}"),
+    }, doubts), why if one_temperature is None else None)
 
 
 def radiation_exchange(
@@ -223,6 +350,21 @@ def strip_exchange(t1_c: float, t2_c: float, emissivity_1: float, emissivity_2: 
             "flux_w_m2": f * j1 + (1.0 - f) * es - j2}
 
 
+def gap_doubts(t1_c: float, t2_c: float, t_surround_c: float, gap_m: float, flux_w_m2: float | None = None) -> list:
+    """Why the radiation solved across a gap is not what crosses it: a gap narrower than the waves, or a
+    flux past what black bodies at these temperatures exchange."""
+    hot, cold = (f(t1_c, t2_c, t_surround_c) + 273.15 for f in (max, min))
+    why, wave = [], 2.898e-3 / hot                   # Wien
+    if gap_m < wave:
+        why.append(f"gap_m = {gap_m:.3g} is narrower than the heat's own waves, {1e6 * wave:.2g} um at {hot - 273.15:.0f} C: heat then tunnels "
+                   "across, many times what view factors give. gap_m is in metres")
+    limit = _STEFAN_BOLTZMANN * (hot ** 4 - cold ** 4)
+    if flux_w_m2 is not None and abs(flux_w_m2) > 1.02 * limit:
+        why.append(f"flux_w_m2 = {flux_w_m2:.3g} is more than black bodies exchange between these temperatures, {limit:.3g}: the solve failed. "
+                   "Raise n_x or check the sizes, which are in metres")
+    return why
+
+
 def _thermal_property(explicit, card, *keys):
     """Resolve a thermal property (SI) from an explicit value/quantity-string, else
     the named Materials-DB card keys. Returns the number or None."""
@@ -273,13 +415,16 @@ def thermal_transient_1d(
     As Bi→0 the body is isothermal and this collapses to the lumped exponential
     exp(−Bi·Fo)=exp(−t/τ); ``t_center_lumped_c`` and ``lumped_agrees`` expose that
     cross-check. Returns {biot, fourier, eigenvalue_1, c1, t_center_c, t_surface_c,
-    t_center_lumped_c, time_constant_s, one_term_valid, lumped_agrees}. Raises
-    ValueError if the properties can't be resolved or inputs are non-positive."""
+    t_center_lumped_c, time_constant_s, one_term_valid, lumped_agrees, valid_range_ok,
+    warnings}. Raises ValueError if the properties can't be resolved, inputs are non-positive or a
+    temperature is below absolute zero."""
     card = materials.get(material) if material else {}
     L = half_thickness_mm / 1000.0
-    if L <= 0 or h_conv <= 0 or duration_s <= 0:
-        raise ValueError("half_thickness_mm, h_conv, duration_s must be > 0")
+    _pl.positive(half_thickness_mm=half_thickness_mm, h_conv=h_conv, duration_s=duration_s, alpha_m2_s=alpha_m2_s)
+    if not (t_initial_c > -273.15 and t_ambient_c > -273.15):
+        raise ValueError("t_initial_c and t_ambient_c must be above absolute zero (-273.15 C)")
 
+    rr = cc = None
     if alpha_m2_s is not None:
         alpha = float(alpha_m2_s)
         kk = _thermal_property(k, card, "thermal_conductivity")
@@ -294,6 +439,7 @@ def thermal_transient_1d(
         alpha = kk / (rr * cc)
     if not kk:
         raise ValueError("thermal conductivity k is required (explicit or material)")
+    _pl.positive(k=kk, rho=rr, cp=cc)
 
     bi = h_conv * L / kk
     fo = alpha * duration_s / (L * L)
@@ -318,7 +464,18 @@ def thermal_transient_1d(
     t_center_lumped = t_ambient_c + theta_lumped * dT
     tau = (bi * fo / duration_s) ** -1 if (bi * fo) > 0 else float("inf")  # = ρcpL/h
 
-    return {
+    coldest = min(t_initial_c, t_ambient_c)
+    doubts = property_doubts(card, t_c=coldest, k=kk, rho=rr, cp=cc) + [
+        _pl.outside("film_coefficient_w_m2k", h_conv, "h_conv"), _pl.outside("size_mm", half_thickness_mm, "half_thickness_mm"),
+        *(_pl.outside("temperature_c", t, name) for t, name in ((t_initial_c, "t_initial_c"), (t_ambient_c, "t_ambient_c")))]
+    if alpha_m2_s is not None and coldest >= _CRYOGENIC_C:
+        parts = [_thermal_property(None, card, key) for key in ("thermal_conductivity", "Density", "specific_heat")]
+        doubts.append(_pl.outside("thermal_diffusivity_m2_s", alpha, "alpha_m2_s"))
+        if all(parts) and not doubts[-1]:
+            doubts.append(_pl.far_from("alpha_m2_s", alpha, parts[0] / (parts[1] * parts[2]), card["name"], "m2/s"))
+        if not any(doubts):
+            doubts.append(storage_doubt(kk, kk / alpha, "k / alpha_m2_s"))
+    return _pl.disown({
         "biot": round(bi, 5),
         "fourier": round(fo, 5),
         "eigenvalue_1": round(zeta1, 5),
@@ -329,4 +486,4 @@ def thermal_transient_1d(
         "time_constant_s": round(tau, 3),
         "one_term_valid": fo >= 0.2,
         "lumped_agrees": abs(theta_center - theta_lumped) < 0.05,
-    }
+    }, doubts)

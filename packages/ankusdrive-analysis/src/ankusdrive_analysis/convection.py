@@ -21,9 +21,9 @@ from __future__ import annotations
 
 import math
 
-from . import plausibility
-from .cfd import sound_speed
+from . import plausibility as _pl
 from .thermal import _STEFAN_BOLTZMANN
+from .thermal import fluid_doubts as _fluid_doubts
 
 _GRAVITY = 9.80665  # m/s^2
 
@@ -105,29 +105,57 @@ def _fluid_film_properties(fluid: str, t_k: float) -> dict:
         return {}
     return {"k_w_mk": fp["conductivity"], "nu_m2_s": fp["kinematic_viscosity"],
             "pr": fp["prandtl"], "beta_per_k": fp.get("expansion_per_k"),
-            "warnings": fp["warnings"]}
+            "warnings": fp["warnings"], "state": fp}
 
 
-def _doubts(fluid: str, t_k: float, props: dict, velocity_m_s: float) -> list:
-    """Why these film properties contradict the named fluid, or the stream is too fast for a
-    low-speed correlation. ``fluid`` left at 'air' beside a liquid's Prandtl number is not a name."""
-    if fluid == "air" and not 0.5 < props["pr"] < 1.2:
-        return []
+def _expansion_doubt(beta: float, heat_per_volume: float) -> str | None:
+    """Why no fluid that holds this much heat (J/m3K) expands by ``beta``."""
+    if why := _pl.outside("expansion_per_k", beta, "beta_per_k"):
+        return why
+    if heat_per_volume > 1e5 and beta > 0.02 or 0.0 < abs(beta) < 1e-5:       # ammonia 2.5e-3; water passes 1e-5 at 4.6 C
+        return f"beta_per_k = {beta:.3g} 1/K is no fluid's: water is 2.1e-4, oils 7e-4, a gas 1/T, 3.4e-3 at 20 C"
+    return None
+
+
+def _wall_doubt(fluid: str, state: dict, t_wall_c: float) -> str | None:
+    """Why the fluid at the wall is not the one whose properties were used: it has boiled, condensed or frozen there."""
+    from . import fluids
+    try:
+        # bubbles need a wall some 5 K above the boiling point
+        wall = fluids.fluid_props(fluid, t_wall_c + 273.15 - (5.0 if t_wall_c + 273.15 > state["T_K"] else 0.0), state["P_Pa"])
+    except ValueError:
+        return None
+    # past its critical point a fluid at 1 atm is a gas under another name
+    liquid = [s.get("phase") == "liquid" for s in (state, wall)]
+    if wall.get("valid_range_ok") and liquid[0] == liquid[1]:
+        return None
+    return (f"{fluid} at the wall, {t_wall_c:.4g} C, " + ("boils" if liquid[0] and wall.get("valid_range_ok") else "condenses" if liquid[1]
+            else "is outside what is known of it, or solid") + " at 1 atm: h with a change of phase is many times another. If it is under "
+            "pressure, give k_w_mk, nu_m2_s and pr there")
+
+
+def _named_state(fluid: str, t_k: float, pr: float) -> dict | None:
+    """The named fluid at 1 atm, or None if it is not known. 'air', the default, beside a liquid's
+    Prandtl number is not a name."""
+    if fluid == "air" and not 0.5 < pr < 1.2:
+        return None
     from . import fluids
     try:
         fp = fluids.fluid_props(fluid, t_k, 101325.0)
     except ValueError:
-        return []
-    if not fp.get("ok"):
-        return []
-    sound = 20.05 * math.sqrt(t_k) if fluid == "air" else sound_speed(fluid, fp["viscosity"])
-    why = [plausibility.compressible(velocity_m_s, fp["density"], sound)]
-    # a gas's nu goes as 1 / pressure, so there it only shows a slip of over 100
+        return None
+    return fp if fp.get("ok") else None
+
+
+def _contradictions(fluid: str, state: dict, props: dict) -> list:
+    """Why these film properties are not the named fluid's."""
+    why = []
+    # a gas's nu goes as 1 / pressure, so there it only shows a slip of over 1000
     for name, there, unit, factor in (("k_w_mk", "conductivity", "W/m/K", 10.0), ("pr", "prandtl", "", 10.0),
-                                      ("nu_m2_s", "kinematic_viscosity", "m2/s", 10.0 if fp["density"] > 300.0 else 100.0),
+                                      ("nu_m2_s", "kinematic_viscosity", "m2/s", 10.0 if state["density"] > 300.0 else 1000.0),
                                       ("beta_per_k", "expansion_per_k", "1/K", 100.0)):
-        if props.get(name) and fp.get(there):         # beta is negative in water below 4 C
-            why.append(plausibility.far_from(name, abs(props[name]), abs(fp[there]), fluid, unit, factor=factor))
+        if props.get(name) and state.get(there):      # beta is negative in water below 4 C
+            why.append(_pl.far_from(name, abs(props[name]), abs(state[there]), fluid, unit, factor=factor))
     return [w for w in why if w]
 
 
@@ -195,12 +223,10 @@ def h_estimate(
     if geometry not in _NATURAL + _FORCED:
         raise ValueError(
             f"unknown geometry {geometry!r}; choose from {sorted(_NATURAL + _FORCED)}")
-    plausibility.positive(characteristic_mm=characteristic_mm, length_mm=length_mm, k_w_mk=k_w_mk, nu_m2_s=nu_m2_s, pr=pr)
-    if not all(map(math.isfinite, (t_surface_c, t_ambient_c, velocity_m_s, emissivity))):
-        raise ValueError("t_surface_c, t_ambient_c, velocity_m_s and emissivity must be numbers")
-    if velocity_m_s < 0:
+    _pl.positive(characteristic_mm=characteristic_mm, length_mm=length_mm, k_w_mk=k_w_mk, nu_m2_s=nu_m2_s, pr=pr)
+    if not 0.0 <= velocity_m_s < math.inf:
         raise ValueError("velocity_m_s must be >= 0")
-    if min(t_surface_c, t_ambient_c) <= -273.15:
+    if not (-273.15 < t_surface_c < math.inf and -273.15 < t_ambient_c < math.inf):
         raise ValueError("t_surface_c and t_ambient_c must be above absolute zero (-273.15 C)")
     if length_mm is not None and geometry not in ("fin_channel", "duct"):
         raise ValueError(f"{geometry!r} takes no length_mm: its length is characteristic_mm")
@@ -235,7 +261,33 @@ def h_estimate(
             f"fluid {fluid!r} needs explicit film properties: {', '.join(missing)}")
     kf, nu_f, pr_f = props["k_w_mk"], props["nu_m2_s"], props["pr"]
 
-    warnings: list[str] = [*props.get("warnings", ()), *_doubts(fluid, t_props_k, props, velocity_m_s)]
+    warnings: list[str] = list(props.get("warnings", ()))
+    warnings += [w for w in (
+        _pl.outside("size_mm", characteristic_mm, "characteristic_mm"), _pl.outside("size_mm", length_mm, "length_mm"),
+        _expansion_doubt(beta_per_k, kf * pr_f / nu_f) if natural and beta_per_k is not None else None,
+        _pl.outside("conductivity_w_mk", k_w_mk, "k_w_mk"),
+        *(_pl.outside("temperature_c", t, name) for name, t in (("t_surface_c", t_surface_c), ("t_ambient_c", t_ambient_c)))) if w]
+    named = _named_state(fluid, t_props_k, pr_f) if any(v is not None for v in given) else None
+    if named:
+        warnings += _contradictions(fluid, named, {"k_w_mk": k_w_mk, "nu_m2_s": nu_m2_s, "pr": pr, "beta_per_k": beta_per_k if natural else None})
+    if (k_w_mk, nu_m2_s, pr) != (None, None, None):
+        warnings += [f"{w}. nu_m2_s = {nu_f:.3g}: it is in m2/s, 1 cSt = 1e-6"
+                     for w in _fluid_doubts(kf, kf * pr_f / nu_f, pr_f, "k_w_mk x pr / nu_m2_s")]
+    if fluid == "air" and None in given:
+        if not 79.0 <= t_props_k <= 2000.0:
+            warnings.append(f"air at {t_props_k - 273.15:.0f} C is " + ("liquid (it boils at -194 C)" if t_props_k < 79.0 else
+                            "coming apart (past 1700 C)") + ": its gas properties do not hold, so h is not to be relied on")
+    gas = kf * pr_f / nu_f < 1e4                     # J/m3K: gases near 1 atm hold about 1200, liquids above 1e6
+    state = props.get("state")
+    if gas and (fluid == "air" or state or named):
+        sound = 20.05 * math.sqrt(t_ambient_c + 273.15)
+        if fluid != "air" and (at := state or named):          # gamma R T, with R = P / (rho T) and gamma = cp / (cp - R)
+            r = at["P_Pa"] / (at["density"] * at["T_K"])
+            sound = math.sqrt(r * (t_ambient_c + 273.15) / (1.0 - r / at["cp"]))
+        if why := _pl.compressible(velocity_m_s, 1.0, sound):
+            warnings.append(f"{why}. h then acts on the recovery temperature, not on t_ambient_c")
+    if state and (why := _wall_doubt(fluid, state, t_surface_c)):
+        warnings.append(why)
     reynolds = rayleigh = None
     if natural:
         dt, beta = abs(t_surface_c - t_ambient_c), props["beta_per_k"]
@@ -252,6 +304,9 @@ def h_estimate(
             correlation = "bar_cohen_rohsenow_channel"
             x = max(rayleigh * characteristic_mm / length_mm, 1e-12)
             nusselt = (576.0 / x ** 2 + 2.87 / math.sqrt(x)) ** -0.5
+            if 0 < dt and x < 1e-3:                  # Elenbaas measured from 0.2 up; below, h falls as the gap squared
+                warnings.append(f"Ra x gap / height = {x:.3g}: next to nothing flows through so narrow a gap, and the fins' ends and "
+                                "faces lose more than the channel. characteristic_mm, the gap, is in mm")
         elif geometry != "horizontal_cylinder":
             # a cold plate facing down sheds its plume as a hot one facing up does
             if (geometry == "horizontal_plate_up") == ((t_surface_c - t_ambient_c) * beta >= 0):
@@ -266,16 +321,29 @@ def h_estimate(
         else:
             correlation = "churchill_chu_horizontal_cylinder"
             nusselt = _churchill_chu(rayleigh, pr_f, 0.60, 0.559)
+        low = {"vertical_plate": 0.1, "horizontal_cylinder": 1e-5}.get(geometry, 0.0)
+        if 0 < rayleigh < low:                       # where Churchill and Chu's data start
+            warnings.append(f"Ra = {rayleigh:.3g} is below the correlation's {low:g}: the warm layer is far thicker than the "
+                            "part. characteristic_mm is in mm")
         if rayleigh > 1e12:
             warnings.append(f"Ra = {rayleigh:.3g} above the 1e12 correlation limit")
     else:
         reynolds = velocity_m_s * L / nu_f
+        if geometry != "duct" and props.get("beta_per_k"):
+            richardson = _GRAVITY * abs(props["beta_per_k"] * (t_surface_c - t_ambient_c)) * L / velocity_m_s ** 2
+            if richardson > 1.0:                     # Gr / Re^2: there buoyancy alone moves as much heat
+                warnings.append(f"Gr / Re^2 = {richardson:.3g}: above 1 buoyancy drives the flow more than {velocity_m_s:g} m/s does, and "
+                                "this h leaves it out. Compare the natural-convection geometry: its h is the larger soon above 1")
         if geometry == "duct":
-            if why := plausibility.outside("bore_mm", characteristic_mm, "characteristic_mm"):
-                warnings.append(why)
             if length_mm is not None and length_mm < characteristic_mm:
-                warnings.append(f"length_mm = {length_mm:.3g} is less than the bore of {characteristic_mm:.3g}: that is an "
-                                "orifice, not a duct. Check the units (mm)")
+                warnings.append(f"length_mm = {length_mm:g} is less than the bore, {characteristic_mm:g}: no duct, and the entry terms hold "
+                                "from one diameter up")
+            if length_mm is not None and reynolds < 2300.0 and (
+                    work := 32.0 * nu_f * velocity_m_s * length_mm / 1000.0 / (L * L)) > 1e5:
+                # J/kg: 1000 bar for water; for air more than the atmosphere
+                warnings.append(f"pushing this through the duct takes {work:.3g} J/kg, "
+                                + ("more than 1 bar, so the gas would expand on the way" if gas else f"about {work / 100.0:.3g} bar for a liquid like "
+                                   "water") + ". characteristic_mm, the hydraulic diameter, is in mm")
             if reynolds < 2300.0:
                 correlation, nusselt = "duct_laminar_hausen", 3.66
                 if length_mm is not None:
@@ -296,6 +364,9 @@ def h_estimate(
                 if reynolds > 5e6 or not 0.5 <= pr_f <= 2000.0:
                     warnings.append("outside Gnielinski's Re < 5e6, 0.5 < Pr < 2000")
         elif geometry == "flat_plate":
+            if reynolds < 100.0:                     # the boundary layer is as thick as the plate is long
+                warnings.append(f"Re = {reynolds:.3g} is below 100, too slow or short for a boundary layer. "
+                                "characteristic_mm is in mm")
             if reynolds <= 5e5:
                 correlation = "flat_plate_laminar"
                 nusselt = 0.664 * math.sqrt(reynolds) * pr_f ** (1.0 / 3.0)
