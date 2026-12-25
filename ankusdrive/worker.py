@@ -22130,7 +22130,8 @@ def _h_em_magnetostatic_submit(p):
         return info
     names = [f"b{of_solid[n]}" for n in range(1, len(whole.Solids) + 1)]
     case_dir = _cases.new("ngsolve_magnetic")
-    spec = {**_ngs_export(whole.Solids, names, case_dir), "forces_asked": p.get("forces_on") is not None, "bodies": bodies, "center": list(center), "radius": radius,
+    spec = {**_ngs_export(whole.Solids, names, case_dir), "forces_asked": p.get("forces_on") is not None, "bodies": bodies,
+            "center": list(center), "radius": radius,
             "groups": [{"bodies": [f"b{i}" for i in g], "about": about or com_of(g)} for g in wanted],
             "probes": probes, "loops": loops, "applied_field_t": applied, "tolerance": tol, "mesh_mm": mesh_mm,
             "warnings": warnings}
