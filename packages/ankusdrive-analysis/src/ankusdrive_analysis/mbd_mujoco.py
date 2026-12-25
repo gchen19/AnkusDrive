@@ -267,6 +267,8 @@ class _Sim:
                 a, b = m.body(_bname(lc["link_a"])).id, m.body(_bname(lc["link_b"])).id
                 self.points.append((m.equality(f"C{k}{s}").id, a, np.array(lc["at_a_m"], float) + off,
                                     b, np.array(lc["at_b_m"], float) + off, k))
+                # where the pin pushes on each part, for the bending moments of mj_rnePostConstraint
+                m.eq_data[self.points[-1][0], :3], m.eq_data[self.points[-1][0], 3:6] = self.points[-1][2], self.points[-1][4]
         self.drives = []
         for k, dr in enumerate(spec.get("drivers") or []):
             i = dr["link"]
