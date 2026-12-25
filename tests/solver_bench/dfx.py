@@ -684,7 +684,7 @@ CASES += [
            {"volume_mm3": 48992, "material": "AL6061-T6", "scrap_fraction": 10}, r"scrap_fraction.*0\.1", "Eleven times the material"),
     {**_wrong("cnc-removal-rate-in-mm3", "wrong-unit", "Milling time of a steel block at 12000 (mm3/min into cm3/min)", "", {},
               r"mrr_cm3_min.*unit", "A shop mill takes 12 cm3/min off steel, the largest spindles a few hundred"),
-     "run": lambda m: m.call("cnc_time_estimate", model=_box(m, 60, 40, 30), material="Steel-1045", mrr_cm3_min=12000), "fast": False},
+     "run": lambda m: (m.call("new_document"), m.call("cnc_time_estimate", model=_box(m, 60, 40, 30), material="Steel-1045", mrr_cm3_min=12000))[1], "fast": False},
     _wrong("spring-force-in-kN", "wrong-unit", "The steel spring under 0.05 (kN into N)", "spring_check", {**SPRING, "force_n": 0.05}, r"kN",
            "0.013 mm of deflection for 12.9", known_gap="a small load is a fair way to ask a spring for its rate; it warns past a "
            "safety factor of 500 and stands by the pass"),
