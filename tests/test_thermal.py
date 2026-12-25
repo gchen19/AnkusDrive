@@ -7,6 +7,7 @@ docs/SIMULATION_EXAMPLES.md (family 4).
 
 Run:  python3 tests/test_thermal.py
 """
+import re
 import sys
 import time
 import traceback
@@ -14,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from ankusdrive.analysis import thermal as th  # noqa: E402
+from ankusdrive.analysis import materials, thermal as th  # noqa: E402
 
 
 def test_rc_warmup_matches_exact_exponential():
@@ -107,6 +108,70 @@ def test_transient_1d_agrees_with_lumped_at_small_biot():
     assert s["biot"] < 0.01, s["biot"]
     assert abs(s["t_center_c"] - s["t_center_lumped_c"]) < 0.5, s
     assert s["lumped_agrees"] is True, s
+
+
+def _trust(r, words=None):
+    assert (r["valid_range_ok"], bool(r["warnings"])) == ((True, False) if words is None else (False, True)), r
+    assert words is None or any(re.search(words, w) for w in r["warnings"]), (words, r["warnings"])
+
+
+def test_lumped_biot():
+    # 100 x 100 x 50 mm of 304: V/A = 12.5 mm, Bi = h x 0.0125 x (4 / 0.04 / 0.0125 / 8000 = 1) / 16.2
+    block = dict(mass_g=4000, power_w=200, area_mm2=4e4)
+    high = th.thermal_lumped(material="SS304", h_conv=500, **block)
+    _trust(high, r"Biot.*body_conduction_submit")
+    assert abs(high["biot"] / 0.39 - 1) < 0.05, high["biot"]
+    _trust(th.thermal_lumped(material="SS304", h_conv=100, **block))
+    _trust(th.thermal_lumped(c_p=500, k_w_mk=16, density_kg_m3=8000, h_conv=500, **block), "Biot")
+    _trust(th.thermal_lumped(c_p=385, k_w_mk=398, density_kg_m3=8960, h_conv=500, **block))
+    # no metal has a c_p of 1300, so even the best plastic decides it; 500 could be steel or copper
+    _trust(th.thermal_lumped(c_p=1300, h_conv=500, **block), "Biot.*at least")
+    unsaid = th.thermal_lumped(c_p=500, h_conv=500, **block)
+    assert unsaid["valid_range_ok"] is None and unsaid["biot"] is None and "not checked" in unsaid["warnings"][0], unsaid
+    # light enough to pass in any solid
+    _trust(th.thermal_lumped(c_p=900, mass_g=30, power_w=1, area_mm2=3e4, h_conv=3))
+    # a doubt that stands outranks a check that could not be made
+    assert th.thermal_lumped(c_p=0.5, h_conv=500, **block)["valid_range_ok"] is False
+
+
+def test_lumped_impossible_numbers():
+    box = dict(material="AL6061-T6", mass_g=120, area_mm2=2e4)
+    _trust(th.thermal_lumped(power_w=15, h_conv=12, **box))
+    _trust(th.thermal_lumped(power_w=15000, h_conv=12, **box), "not physical|melted")
+    _trust(th.thermal_lumped(power_w=-100, h_conv=12, **box), "absolute zero")
+    _trust(th.thermal_lumped(power_w=15, h_conv=1e6, **box), "h_conv = ")
+    _trust(th.thermal_lumped(power_w=15, h_conv=12, k_w_mk=1.67, **box), "k_w_mk = 1.67.*AL6061")
+    # a short pulse of the same power does not get that far
+    _trust(th.thermal_lumped(power_w=15000, h_conv=12, duration_s=1, **box))
+
+
+def test_property_and_temperature_doubts():
+    doubts = th.property_doubts
+    assert doubts("Copper", k=350, rho=8900, cp=385) == [] == doubts(None, k=3.98) == doubts("Copper", k=None)
+    assert "Copper" in doubts("Copper", k=3.98)[0] and "kg/m3" in doubts(None, rho=7.9)[0]
+    al, abs_, steel = (materials.get(n) for n in ("AL6061-T6", "ABS", "SS304"))
+    assert th.temperature_doubts({"t": 600.0}, [al]) == [] and "melted" in th.temperature_doubts({"t": 700.0}, [al])[0]
+    assert "ABS" in th.temperature_doubts({"t": 600.0}, [abs_])[0]
+    # the hotter-melting of two decides, and an unnamed one is anything up to 4000 C
+    assert th.temperature_doubts({"t": 700.0}, [al, steel]) == [] == th.temperature_doubts({"t": 3000.0}, [al, {}])
+    assert th.temperature_doubts({"t": 4500.0}, [{}]) and th.temperature_doubts({"t": -300.0})
+
+
+def test_transient_1d_trust():
+    plate = dict(half_thickness_mm=20, h_conv=500, duration_s=60)
+    _trust(th.thermal_transient_1d(material="SS304", **plate))
+    _trust(th.thermal_transient_1d(k=16, alpha_m2_s=4.1e-6, **plate))
+    _trust(th.thermal_transient_1d(k=16, alpha_m2_s=4.1, **plate), "alpha_m2_s")
+    _trust(th.thermal_transient_1d(material="SS304", alpha_m2_s=4.1e-4, **plate), "alpha_m2_s.*SS304")
+    _trust(th.thermal_transient_1d(material="SS304", rho=8.0, **plate), "rho")
+    _trust(th.thermal_transient_1d(material="SS304", **{**plate, "h_conv": 1e6}), "h_conv")
+    for cold in ({"t_ambient_c": -400}, {"t_initial_c": -273.15}):
+        try:
+            th.thermal_transient_1d(material="SS304", **plate, **cold)
+        except ValueError as e:
+            assert "absolute zero" in str(e)
+        else:
+            raise AssertionError(cold)
 
 
 def test_transient_1d_errors():

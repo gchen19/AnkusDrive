@@ -46,7 +46,10 @@ def test_unit_slips_are_out_of_band():
                                      ("density_kg_m3", 7850, (1e-3, 1e3)), ("bulk_density_kg_m3", 1400, (1e-3, 1e3)),
                                      ("cte_per_k", 8e-5, (1e6,)), ("specific_heat_j_kgk", 480, (1e-3,)),
                                      ("metal_conductivity_s_m", 5.8e7, (1e-7, 1e-6, 1e2)), ("shear_modulus_mpa", 79.3e3, (1e6,)),
-                                     ("relative_permittivity", 1, (8.854e-12,)), ("refractive_index", 1.5, (1 / 3, 4))):
+                                     ("relative_permittivity", 1, (8.854e-12,)), ("refractive_index", 1.5, (1 / 3, 4)),
+                                     ("film_coefficient_w_m2k", 10, (1e6,)), ("film_coefficient_w_m2k", 1e5, (10,)),
+                                     ("thermal_diffusivity_m2_s", 1.3e-5, (1e6,)), ("current_density_a_mm2", 5, (1e4,)),
+                                     ("flux_density_t", 1.5, (1e3,)), ("temperature_c", 25, (-12, 1e3))):
         assert P.outside(quantity, right) is None, (quantity, right)
         for f in factors:
             why = P.outside(quantity, right * f, "arg")

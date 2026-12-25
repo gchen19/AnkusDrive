@@ -23,12 +23,14 @@ import numpy as np
 
 from . import bh_curves as _bh
 from . import ngs_geometry as _geo
+from . import plausibility as _pl
 
 NU_0 = 1.0 / (4.0e-7 * math.pi * 1e3)       # A/(mm T)
 _MAX_DOF = 600_000
 _FINE = 9000            # elements up to which third order is affordable; beyond, second
 _SHAPE = 0.05           # flattest element allowed; the poor ones get refined anyway
 _FEW = 1200             # a first mesh has more than this: it costs a second
+_SATURATED = 0.05       # share of an iron body that may be past saturation: a sharp corner is, a limb is not
 _SAFETY = 2.0           # error left over last move: between 0.4 and 2.3 on the problems with a known answer
 
 
@@ -372,6 +374,9 @@ def _solve(mesh, spec, radius, order, start=None):
         mags = np.sort(size(pts).flatten())
         out["bodies"][n] = {"b_mean_t": mean, "b_peak_t": float(mags[int(0.995 * (len(mags) - 1))]),
                             "b_mean_abs_t": ng.Integrate(size, mesh, definedon=where) / vol}
+        if b["kind"] == "iron" and not b.get("bh"):
+            over = ng.IfPos(size - min(_bh.saturation_t(b["mu_r"]), 1e6), 1.0, 0.0)
+            out["bodies"][n]["saturated_share"] = ng.Integrate(over, mesh, definedon=where, order=2 * order) / vol
         if b["kind"] == "magnet":
             br = math.sqrt(sum(t * t for t in b["br_t"]))
             d = ng.CF(tuple(t / br for t in b["br_t"]))
@@ -642,6 +647,7 @@ def _report(spec, now, last, history, radius):
                           "limit_pct": 50 * tol, "air_radius_mm": radius},
         "element_shape": {"pass": history[-1]["element_shape"] >= _SHAPE, "worst": history[-1]["element_shape"],
                           "limit": _SHAPE}}
+    material = _material_notes(spec, now)            # before what only it reads is dropped
     if "hb_j" in now:
         work = sum(b["current_a"] * now["coils"][b["name"]]["flux_linkage_wb"] for b in bodies if b["kind"] == "coil")
         scale = max(abs(work), abs(now["energy_j"]), abs(now["coenergy_j"]), 1e-300)
@@ -656,21 +662,24 @@ def _report(spec, now, last, history, radius):
             limit = max(2 * tol * top_f, 0.1 * tol * max(f["gross_n"] for f in now["forces"]),
                         math.hypot(*(f["uncertainty_n"] for f in forces)))
             gates["forces_balance"] = {"pass": math.hypot(*total) <= limit, "sum_n": total, "limit_n": limit}
-    coils = {}
+    coils, doubts = {}, _saturation_doubts(spec, now)
     for b in bodies:
         if b["kind"] == "coil":
             c = now["coils"][b["name"]]
             density = abs(b["turns"] * b["current_a"]) / c["copper_area_mm2"]
             coils[b["name"]] = {"ampere_turns": b["turns"] * b["current_a"], **c, "current_density_a_mm2": density,
                                 "inductance_h": now["inductance_h"][b["name"]]}
-            if density > 100:
+            why = _pl.outside("current_density_a_mm2", density, f"the current density in {b['name']}")
+            doubts += [f"{why}. current_a is the current of one turn, in A"] if why else []
+            if density > 100 and not why:
                 notes.append(f"{b['name']} carries {density:.3g} A/mm2, which copper stands for moments at most (about 5 for "
                              "long); check current_a, turns and the coil's size")
     for b in now["bodies"].values():
         b.pop("b_mean_abs_t", None)
+        b.pop("saturated_share", None)
     out = {"forces": forces, "coils": coils, "bodies": now["bodies"], "gates": gates, "meshes": list(history),
            "change_pct": share}
-    out["notes"] = _material_notes(spec, now) + notes
+    out["notes"], out["doubts"] = material + notes, doubts
     if "energy_j" in now:
         out.update(energy_j=now["energy_j"], coenergy_j=now["coenergy_j"])
     if probes:
@@ -681,6 +690,18 @@ def _report(spec, now, last, history, radius):
     return out
 
 
+def _saturation_doubts(spec: dict, result: dict) -> list:
+    """The linear iron bodies that carry more flux than iron does at that permeability."""
+    doubts = []
+    for b in spec["bodies"]:
+        got = result["bodies"][b["name"]]
+        if got.get("saturated_share", 0.0) > _SATURATED:
+            doubts.append(f"{b['name']} is saturated: {100 * got['saturated_share']:.3g} % of it is above {_bh.saturation_t(b['mu_r']):.3g} T "
+                          f"(peak {got['b_peak_t']:.3g} T), where no steel keeps a third of its constant mu_r of {b['mu_r']:g}. The field "
+                          f"and the forces are too high: give a steel ({', '.join(sorted(_bh.STEELS))}) or a bh table instead")
+    return doubts
+
+
 def _material_notes(spec: dict, result: dict) -> list:
     """What the material data could not cover."""
     notes = []
@@ -689,7 +710,7 @@ def _material_notes(spec: dict, result: dict) -> list:
         if b.get("bh") and got["b_peak_t"] > b["bh"][-1][1]:
             notes.append(f"{b['name']} reaches {got['b_peak_t']:.2f} T, past the last point of its B-H curve "
                          f"({b['bh'][-1][1]:g} T); beyond it B rises as in air")
-        if b["kind"] == "iron" and not b.get("bh") and got["b_peak_t"] > 1.2:
+        if b["kind"] == "iron" and not b.get("bh") and got["b_peak_t"] > 1.2 and got.get("saturated_share", 0.0) <= _SATURATED:
             notes.append(f"{b['name']} has a constant mu_r and reaches {got['b_peak_t']:.2f} T, where real iron "
                          f"saturates; give a steel ({', '.join(sorted(_bh.STEELS))}) or a bh table")
     return notes

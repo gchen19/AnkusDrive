@@ -16,6 +16,7 @@ Two tiers, both runnable on the no-FreeCAD lane:
 Run:  python3 tests/test_cht.py
 """
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -72,6 +73,33 @@ def test_composite_wall_refuses_a_layer_it_would_half_use():
             continue
         raise AssertionError(f"accepted {layer}")
     assert cht.composite_wall([{"name": "TIM", "r_m2k_w": 2e-5}], t_in_c=90, t_out_c=30)["q_w_m2"] == 3e6
+
+
+def test_composite_wall_trust():
+    films = [{"thickness_mm": 0.025, "k": 3}, {"thickness_mm": 0.035, "k": 398}, {"thickness_mm": 1.6, "k": 0.3}]
+    for r in (cht.composite_wall(t_in_c=80, t_out_c=40, layers=films), cht.composite_wall(t_in_c=81, t_out_c=80, layers=films[:1]),
+              cht.composite_wall(t_in_c=100, t_out_c=20, layers=[{"thickness_mm": 10, "material": "AL6061-T6", "k": 150}], h_in=8, h_out=5e4)):
+        assert r["valid_range_ok"] is True and r["warnings"] == [], r
+    metres = [{"thickness_mm": 0.002, "k": 2}, {"thickness_mm": 0.006, "k": 398}]
+    for words, r in (("thickness_mm.*metres", cht.composite_wall(t_in_c=500, t_out_c=25, layers=metres)),
+                     ("thickness_mm.*metres", cht.composite_wall(t_in_c=500, t_out_c=25, layers=metres, h_in=500, h_out=500)),
+                     ("Sun", cht.composite_wall(t_in_c=100, t_out_c=20, layers=[{"thickness_mm": 0.02, "k": 398}])),
+                     ("layer 1: k = 1.67.*AL6061", cht.composite_wall(t_in_c=100, t_out_c=20, layers=[{"thickness_mm": 9, "material": "AL6061-T6", "k": 1.67}])),
+                     ("layer 2: k = ", cht.composite_wall(t_in_c=100, t_out_c=20, layers=[films[2], {"thickness_mm": 9, "k": 4e5}])),
+                     ("h_in = ", cht.composite_wall(t_in_c=100, t_out_c=20, layers=films, h_in=1e6))):
+        assert r["valid_range_ok"] is False and re.search(words, " ".join(r["warnings"])), (words, r["warnings"])
+
+
+def test_channel_doubts():
+    water, air = {}, {"k_fluid": 0.026, "rho_fluid": 1.2, "cp_fluid": 1005}
+    for ok, mu in (({"velocity_m_s": 0.1}, None), ({"velocity_m_s": 0.4}, 1e-3), ({**air, "velocity_m_s": 3}, None),
+                   ({**air, "velocity_m_s": 1}, 1.8e-5), ({"velocity_m_s": 2, "rho_fluid": 870, "cp_fluid": 2000, "k_fluid": 0.14}, None)):
+        assert cht.channel_doubts(ok, mu) == [], (ok, cht.channel_doubts(ok, mu))
+    for bad, mu, words in (({**water, "velocity_m_s": 2}, None, "turbulent"), ({**air, "velocity_m_s": 50}, None, "turbulent"),
+                           ({**air, "rho_fluid": 1200}, 1.8e-5, "density"), ({"cp_fluid": 4.18}, None, "cp_fluid"),
+                           ({"k_solid": 4e5}, None, "k_solid")):
+        assert re.search(words, " ".join(cht.channel_doubts(bad, mu))), (bad, cht.channel_doubts(bad, mu))
+    assert "t_outlet_mean_c" in cht.channel_doubts({}, 1e-3, {"t_outlet_mean_c": 9000.0})[0]
 
 
 def test_composite_wall_validation():

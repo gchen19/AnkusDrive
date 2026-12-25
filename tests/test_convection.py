@@ -127,6 +127,23 @@ def test_fidelity_contract_fields():
         assert r["escalate_to"] == "cht_channel_submit", r
 
 
+def test_outside_the_data_is_disowned():
+    plate = dict(geometry="flat_plate", characteristic_mm=100, t_surface_c=60, t_ambient_c=20)
+    water = dict(fluid="water", k_w_mk=0.6, pr=7.0, velocity_m_s=1)
+    for ok in ({**plate, "velocity_m_s": 100}, {**plate, **water, "nu_m2_s": 1e-6},
+               dict(geometry="horizontal_cylinder", characteristic_mm=0.1, t_surface_c=65),
+               dict(geometry="vertical_plate", characteristic_mm=3, t_surface_c=65),
+               dict(geometry="vertical_plate", characteristic_mm=100, t_surface_c=-150, t_ambient_c=-160)):
+        r = cv.h_estimate(**ok)
+        assert r["valid_range_ok"] is True, (ok, r["warnings"])
+    for words, bad in (("nu_m2_s", {**plate, **water, "nu_m2_s": 1.0}), ("k_w_mk", {**plate, **water, "nu_m2_s": 1e-6, "k_w_mk": 6e3}),
+                       ("Mach 0.7", {**plate, "velocity_m_s": 250}), ("Re = ", {**plate, "characteristic_mm": 0.1, "velocity_m_s": 1}),
+                       ("Ra = ", dict(geometry="vertical_plate", characteristic_mm=0.1, t_surface_c=65)),
+                       ("liquid", dict(geometry="vertical_plate", characteristic_mm=100, t_surface_c=-220, t_ambient_c=-200))):
+        r = cv.h_estimate(**bad)
+        assert r["valid_range_ok"] is False and any(words in w for w in r["warnings"]), (words, r["warnings"])
+
+
 def test_non_air_fluid_never_gets_air_properties():
     # an unknown fluid needs its properties given...
     try:

@@ -30,6 +30,16 @@ BANDS = {
     "relative_permittivity": (1.0, 1e5, "", "vacuum to barium titanate", "it is relative to vacuum: FR4 is 4.4"),
     "refractive_index": (1.0, 4.2, "", "vacuum to germanium", "window glass is 1.52"),
     "cte_per_k": (-2e-5, 1e-3, "1/K", "shrinking ceramics to soft rubber", "steel is 1.2e-5 /K, nylon 8e-5"),
+    "temperature_c": (-273.15, 4000.0, "C", "absolute zero to the melting point of hafnium carbide, the last solid to go",
+                      "heat goes in as W, or W/m2 of face"),
+    "film_coefficient_w_m2k": (1e-3, 3e5, "W/m2K", "a near vacuum to steam condensing in drops",
+                               "still air gives 5 to 10 W/m2K, moving air 50, moving water 5000"),
+    "thermal_diffusivity_m2_s": (3e-8, 1e-2, "m2/s", "rubber to hot hydrogen",
+                                 "steel is 1.3e-5 m2/s (13 mm2/s), plastics 1e-7, water 1.4e-7, air 2.2e-5"),
+    "current_density_a_mm2": (0.0, 5000.0, "A/mm2", "none to superconducting strand",
+                              "copper carries about 5 A/mm2 for long and melts within 4 ms at 5000"),
+    "flux_density_t": (0.0, 50.0, "T", "none to the strongest steady magnet, 45 T",
+                       "a strong permanent magnet has 0.5 T at its face, iron saturates near 2 T"),
 }
 
 

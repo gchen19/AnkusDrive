@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import math
 
+from . import plausibility as _pl
 from .thermal import _STEFAN_BOLTZMANN
 
 _GRAVITY = 9.80665  # m/s^2
@@ -212,6 +213,18 @@ def h_estimate(
     kf, nu_f, pr_f = props["k_w_mk"], props["nu_m2_s"], props["pr"]
 
     warnings: list[str] = list(props.get("warnings", ()))
+    warnings += [w for w in (
+        _pl.outside("conductivity_w_mk", k_w_mk, "k_w_mk"),
+        *(_pl.outside("temperature_c", t, name) for name, t in (("t_surface_c", t_surface_c), ("t_ambient_c", t_ambient_c)))) if w]
+    if (nu_m2_s, pr) != (None, None) and (why := _pl.outside("thermal_diffusivity_m2_s", nu_f / pr_f)):
+        warnings.append(f"nu_m2_s = {nu_f:.3g} and pr = {pr_f:.3g} make a {why}; nu is in m2/s, 1 cSt = 1e-6")
+    if fluid == "air" and None in given:
+        if not 79.0 <= t_props_k <= 2000.0:
+            warnings.append(f"air at {t_props_k - 273.15:.0f} C is " + ("liquid (it boils at -194 C)" if t_props_k < 79.0 else
+                            "coming apart (past 1700 C)") + ": its gas properties do not hold, so h is not to be relied on")
+        if not natural and (why := _pl.compressible(velocity_m_s, 101325.0 / (287.05 * (t_ambient_c + 273.15)),
+                                                    20.05 * math.sqrt(t_ambient_c + 273.15))):
+            warnings.append(f"{why}. h then acts on the recovery temperature, not on t_ambient_c")
     reynolds = rayleigh = None
     if natural:
         dt, beta = abs(t_surface_c - t_ambient_c), props["beta_per_k"]
@@ -242,6 +255,10 @@ def h_estimate(
         else:
             correlation = "churchill_chu_horizontal_cylinder"
             nusselt = _churchill_chu(rayleigh, pr_f, 0.60, 0.559)
+        low = {"vertical_plate": 0.1, "horizontal_cylinder": 1e-5}.get(geometry, 0.0)
+        if 0 < rayleigh < low:                       # where Churchill and Chu's data start
+            warnings.append(f"Ra = {rayleigh:.3g} is below the correlation's {low:g}: the warm layer is far thicker than the "
+                            "part. characteristic_mm is in mm")
         if rayleigh > 1e12:
             warnings.append(f"Ra = {rayleigh:.3g} above the 1e12 correlation limit")
     else:
@@ -267,6 +284,9 @@ def h_estimate(
                 if reynolds > 5e6 or not 0.5 <= pr_f <= 2000.0:
                     warnings.append("outside Gnielinski's Re < 5e6, 0.5 < Pr < 2000")
         elif geometry == "flat_plate":
+            if reynolds < 100.0:                     # the boundary layer is as thick as the plate is long
+                warnings.append(f"Re = {reynolds:.3g} is below 100, too slow or short for a boundary layer. "
+                                "characteristic_mm is in mm")
             if reynolds <= 5e5:
                 correlation = "flat_plate_laminar"
                 nusselt = 0.664 * math.sqrt(reynolds) * pr_f ** (1.0 / 3.0)

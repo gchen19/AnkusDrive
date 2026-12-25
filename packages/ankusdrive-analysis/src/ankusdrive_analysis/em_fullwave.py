@@ -38,6 +38,8 @@ from __future__ import annotations
 
 import math
 
+from . import plausibility as _pl
+
 # Speed of light in vacuum (CODATA, exact by SI definition), m/s.
 C0 = 299_792_458.0
 
@@ -80,8 +82,8 @@ def waveguide_cutoff(
     b_mm = a_mm / 2.0 if b_mm is None else float(b_mm)
     if b_mm <= 0:
         raise ValueError("b_mm must be > 0")
-    if eps_r <= 0:
-        raise ValueError("eps_r must be > 0")
+    if not eps_r >= 1.0:
+        raise ValueError(_pl.outside("relative_permittivity", eps_r, "eps_r"))
 
     fam = mode[:2].upper()
     if fam not in ("TE", "TM"):
@@ -113,7 +115,7 @@ def waveguide_cutoff(
             others.append(f)
     next_cut = min(others) if others else None
 
-    warnings: list[str] = []
+    warnings: list[str] = [w for w in [_pl.outside("relative_permittivity", eps_r, "eps_r")] if w]
     if a_mm < b_mm:
         warnings.append(
             f"a_mm {a_mm:g} < b_mm {b_mm:g} — by convention a is the BROAD wall; "

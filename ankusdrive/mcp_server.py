@@ -3740,8 +3740,8 @@ def fem_thermal_results(
 ) -> dict:
     """Temperatures at the end of a completed thermal run.
     Pass `analysis`, or the `job_id` of a finished fem_run_submit.
-    Returns {temperatures_c: {min, max, mean}, top_n_hot_nodes: [...]}, plus {time_s,
-    history: [{t_s, min, max, mean}]} for a transient."""
+    Returns {temperatures_c: {min, max, mean}, top_n_hot_nodes: [...], valid_range_ok, warnings},
+    plus {time_s, history: [{t_s, min, max, mean}]} for a transient."""
     return _call("fem_thermal_results", top_n=top_n, **_fem_source(analysis, job_id))
 
 
@@ -4273,7 +4273,7 @@ def thermal_transient_submit(
 
     The first two need `h_conv` (W/m2K), `duration_s`, and `material` or `k`+`rho`+`cp` (SI).
     Returns {job_id, status, cache_hit}, or {ok:false, reason, install} without ElmerSolver;
-    poll job_result."""
+    poll job_result; the first two also give valid_range_ok and warnings."""
     params = {"sif": sif, "t_initial_c": t_initial_c, "t_ambient_c": t_ambient_c,
               "n_elements": n_elements, "n_steps": n_steps}
     for key, v in (("case_dir", case_dir), ("half_thickness_mm", half_thickness_mm),
@@ -4350,7 +4350,8 @@ def body_conduction_submit(
     Returns {job_id, ...}, or {ok:false, reason, install} without Elmer; poll job_result for
     {t_max_c, t_min_c, t_mean_c, conditions: [{condition (nth), area_mm2, t_mean_c, t_max_c}], history} |
     {resistance_ohm, current_a, joule_w} | {capacitance_f, energy_j}, plus nodes, tets,
-    warnings. Halve char_length_mm to check convergence."""
+    valid_range_ok (false on input or temperatures no solid has), warnings. Halve
+    char_length_mm to check convergence."""
     params = {"bodies": bodies, "conditions": conditions, "materials": materials,
               "physics": physics, "t_initial_c": t_initial_c, "n_steps": n_steps,
               "element_order": element_order}
@@ -4385,7 +4386,7 @@ def thermal_radiation_submit(
     Returns {job_id, status, cache_hit}, or {ok:false, reason, install} without Elmer; poll
     job_result for {flux_w_m2 (net, reaching plate 2), flux_out_1_w_m2 (leaving plate 1),
     q_net_w, view_factor, two_plate_flux_w_m2 (infinite plates), oracle_ratio (against the
-    crossed-strings network, near 1)}, or {scalars_final} for a case_dir."""
+    crossed-strings network, near 1), valid_range_ok, warnings}, or {scalars_final} for a case_dir."""
     params = {"emissivity_1": emissivity_1, "emissivity_2": emissivity_2, "sif": sif,
               "width_m": width_m, "gap_m": gap_m,
               "plate_thickness_m": plate_thickness_m, "n_x": n_x, "k_plate": k_plate,
@@ -4411,7 +4412,7 @@ def thermal_composite_wall(
     (W/m²K).
 
     Returns {u_w_m2k, r_total_m2k_w, q_w_m2, q_w, layer_resistances_m2k_w, interface_temps_c
-    (inner surface → outer), t_in_c, t_out_c, area_m2}."""
+    (inner surface → outer), t_in_c, t_out_c, area_m2, valid_range_ok, warnings}."""
     params = {"layers": layers, "t_in_c": t_in_c, "t_out_c": t_out_c,
               "area_m2": area_m2}
     for k, v in (("h_in", h_in), ("h_out", h_out)):
@@ -4452,8 +4453,8 @@ def cht_channel_submit(
 
     Returns the degradation dict or {job_id, status, cache_hit}; poll job_result for {ok,
     t_interface_mean_c, t_outer_mean_c, t_outlet_mean_c (flow-weighted), t_out_exact_c,
-    energy_balance_ratio, dt_solid_k, dt_solid_exact_k, solid_drop_ratio, warnings,
-    case_dir}."""
+    energy_balance_ratio, dt_solid_k, dt_solid_exact_k, solid_drop_ratio, valid_range_ok,
+    warnings, case_dir}."""
     params = {"flux_w_m2": flux_w_m2, "velocity_m_s": velocity_m_s,
               "t_in_c": t_in_c, "length_m": length_m,
               "fluid_height_m": fluid_height_m,
@@ -4500,7 +4501,7 @@ def cht_graetz_submit(
 
     Returns the degradation dict or {job_id, status, cache_hit}; poll job_result
     for {ok, u_max_over_mean (≈1.5), nu_fit, nu_exact, nu_ratio (≈1, ±10 %),
-    nu_slug, reynolds, prandtl, pe_cell, case_dir}."""
+    nu_slug, reynolds, prandtl, pe_cell, valid_range_ok, warnings, case_dir}."""
     params = {}
     if case_dir is not None:
         params.update({"case_dir": case_dir, "sif": sif})
@@ -4620,7 +4621,7 @@ def em_skin_depth(
     steel-mild, stainless-304), whose μ_r is used too unless `mu_r` is given.
 
     Returns {skin_depth_m, skin_depth_mm, surface_resistance_ohm, angular_frequency_rad_s,
-    conductivity_s_m, mu_r}, plus warnings for a ferromagnetic conductor."""
+    conductivity_s_m, mu_r, valid_range_ok, warnings}."""
     params = {"frequency_hz": frequency_hz}
     for k, v in (("conductivity_s_m", conductivity_s_m), ("conductor", conductor),
                  ("mu_r", mu_r)):
@@ -4641,7 +4642,8 @@ def em_dc_resistance(
     `voltage_v` is given. σ from `conductivity_s_m` or a `conductor` name. For holes, notches
     or bends use `body_conduction_submit` (physics='current').
 
-    Returns {resistance_ohm, conductivity_s_m, length_m, area_m2, current_a?, joule_w?}."""
+    Returns {resistance_ohm, conductivity_s_m, length_m, area_m2, current_a?, joule_w?,
+    valid_range_ok, warnings}."""
     params = {"length_mm": length_mm, "area_mm2": area_mm2}
     for k, v in (("conductivity_s_m", conductivity_s_m), ("conductor", conductor),
                  ("voltage_v", voltage_v)):
@@ -4664,9 +4666,9 @@ def em_field(
     wire at `distance_mm`; `kind='solenoid'`, the centre of a coil with `turns_per_m`, its
     `length_mm` and `radius_mm` (without them an infinitely long coil). `mu_r` > 1 fills the
     bore with a linear core, an estimate when the rod is short; refused above 1.6 T, where
-    iron saturates.
+    iron saturates, and valid_range_ok false from 1.3.
 
-    Returns {b_t, b_mt, …}."""
+    Returns {b_t, b_mt, …, valid_range_ok, warnings}."""
     params = {"kind": kind, "current_a": current_a, "mu_r": mu_r}
     for k, v in (("distance_mm", distance_mm), ("turns_per_m", turns_per_m),
                  ("length_mm", length_mm), ("radius_mm", radius_mm)):
@@ -4740,7 +4742,7 @@ def em_magnetostatic_submit(
       axis passes through the hole at the solid's centre, or at center_mm. toroidal true: a hollow
       ring wound round a ring core; current runs along the axis through the hole.
     - iron [{handle, steel | bh | mu_r}]: steel 'ss400' (structural), 'm400-50a', 'm19'
-      (electrical sheet); bh [[H A/m, B T], ...] rising; mu_r never saturates.
+      (electrical sheet); bh [[H A/m, B T], ...] rising; mu_r never saturates (gated false past 1.5 to 2 T).
     - magnets [{handle, br_t, direction (S to N), mu_r (1.05)}].
     - forces_on: handles, or lists of handles moving as one; name those that matter, or [] for none.
       Default: each group of touching bodies. A touching pair cannot be split: leave the real gap.
@@ -4785,7 +4787,7 @@ def em_induction_submit(
 
     Returns {job_id, status, cache_hit}, or {ok:false, reason, install} without Elmer; poll
     job_result for {ok, skin_depth_exact_m, mu_r, decay_length_m, phase_length_m, decay_ratio,
-    phase_ratio (both near 1), case_dir}."""
+    phase_ratio (both near 1), valid_range_ok, warnings, case_dir}."""
     params = {"frequency_hz": frequency_hz, "conductor": conductor,
               "depths": depths, "nx": nx, "ny": ny}
     for k, v in (("conductivity_s_m", conductivity_s_m), ("mu_r", mu_r)):
@@ -4822,7 +4824,8 @@ def em_induction_heating_submit(
     Returns {job_id, status, cache_hit}, or {ok:false, reason, install} without Elmer; poll
     job_result for {ok, t_mean_final_k and t_surface_final_k (rises above the start),
     eddy_power_w_m, joule_power_ratio and energy_balance_ratio (against closed forms, near 1),
-    skin_depth_m, properties, case_dir}."""
+    skin_depth_m, properties, valid_range_ok (false where mu_r would saturate), warnings,
+    case_dir}."""
     params = {}
     if case_dir is not None:
         params.update({"case_dir": case_dir, "sif": sif})

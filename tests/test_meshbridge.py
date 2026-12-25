@@ -26,6 +26,7 @@ import tempfile
 import time
 import traceback
 from pathlib import Path
+from re import search
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -140,6 +141,24 @@ def test_body_conditions_are_checked():
         except ValueError:
             continue
         raise AssertionError(f"accepted {physics} {bad}")
+
+
+def test_what_no_solid_has_is_doubted():
+    film, held = {"h": 500, "t_ambient_c": 25}, {"temperature_c": 100}
+    al = {"k": 167, "rho": 2700, "cp": 896}
+    assert mb.input_doubts("thermal", [("AL6061-T6", al), (None, {"k": 25})], [film, held]) == []
+    assert mb.input_doubts("current", [("ABS", {"sigma": 100}), (None, {"sigma": 1e6})], []) == []
+    assert mb.input_doubts("electrostatic", [(None, {"eps_r": 3.9})], []) == []
+    for words, args in (("Copper", ("thermal", [("Copper", {"k": 3.98})], [])), ("rho", ("thermal", [(None, {**al, "rho": 2.7})], [])),
+                        ("condition 2: h = .*temperature_c", ("thermal", [(None, al)], [held, {**film, "h": 1e6}])),
+                        ("sigma", ("current", [(None, {"sigma": 5.8})], [])), ("eps_r", ("electrostatic", [(None, {"eps_r": 1e6})], []))):
+        why = mb.input_doubts(*args)
+        assert len(why) == 1 and search(words, why[0]), (words, why)
+    assert mb.result_doubts("thermal", {"t_max_c": 90.0, "t_min_c": 25.0}, [], ["AL6061-T6"]) == []
+    assert "t_max_c" in mb.result_doubts("thermal", {"t_max_c": 5e5, "t_min_c": 25.0}, [], [None])[0]
+    bar = {"current_a": 100, "area_m2": 1e-5}
+    assert mb.result_doubts("current", {}, [bar, {"voltage_v": 48, "area_m2": 1e-5}], [None]) == []
+    assert "A/mm2" in mb.result_doubts("current", {}, [{**bar, "current_a": 1e5}], [None])[0]
 
 
 def test_overshoot_is_measured_against_the_possible_range():

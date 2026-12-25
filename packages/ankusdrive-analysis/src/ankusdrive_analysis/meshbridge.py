@@ -45,6 +45,10 @@ import math
 import os
 import re
 
+from . import em as _em
+from . import materials as _materials
+from . import plausibility as _pl
+from . import thermal as _thermal
 from .openfoam import _header, steady_laminar_common_files
 
 # SaveScalars column order fixed by body_field_sif: operator 1 = max, 2 = min.
@@ -134,6 +138,37 @@ def check_conditions(physics: str, conditions: list, *, steady: bool = True) -> 
     if not volts or (len(volts) == 1 and not drive):
         raise ValueError("give two different voltages" + (
             ", or one voltage and a current_a" if physics == "current" else ""))
+
+
+def input_doubts(physics: str, solids: list, conditions: list) -> list:
+    """Why the answer is not to be relied on, seen from the request. ``solids``: (material name or
+    None, its properties as the deck gets them), one per solid; ``conditions`` as the caller wrote them."""
+    why = []
+    for name, m in solids:
+        if physics == "current":
+            why.append(_em.conductivity_doubt(m["sigma"], name, "sigma"))
+        elif physics == "electrostatic":
+            why.append(_pl.outside("relative_permittivity", m["eps_r"], "eps_r"))
+        else:
+            why += _thermal.property_doubts(name, **{k: v for k, v in m.items() if k in ("k", "rho", "cp")})
+    for n, c in enumerate(conditions, 1):
+        what = f"condition {n}: " if len(conditions) > 1 else ""
+        if film := _pl.outside("film_coefficient_w_m2k", c.get("h"), f"{what}h"):
+            why.append(f"{film}. To hold a face at a temperature, body_conduction_submit takes temperature_c")
+        why += [_pl.outside("temperature_c", c.get(k), f"{what}{k}") for k in ("temperature_c", "t_ambient_c")]
+    return list(dict.fromkeys(w for w in why if w))
+
+
+def result_doubts(physics: str, result: dict, conditions: list, names: list) -> list:
+    """Why the solved numbers cannot be: a temperature no solid has, or more current than a conductor
+    carries. ``conditions`` carry their ``area_m2``, ``names`` is each solid's material or None. A voltage
+    is often put across a part for its resistance alone, so only a current the caller gave counts."""
+    if physics == "thermal":
+        cards = [_materials.get(n) if n else {} for n in names]
+        return _thermal.temperature_doubts({k: result.get(k) for k in ("t_max_c", "t_min_c")}, cards)
+    if physics != "current":
+        return []
+    return [w for w in (_em.current_doubt(c["current_a"], 1e6 * c["area_m2"]) for c in conditions if c.get("current_a")) if w]
 
 
 def _schedule_integral(pts: list, t: float) -> float:

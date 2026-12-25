@@ -763,6 +763,8 @@ def thermal_lumped(
     t_ambient_c: float = 25.0,
     duration_s: float | None = None,
     emissivity: float = 0.8,
+    k_w_mk: str | float | None = None,
+    density_kg_m3: str | float | None = None,
 ) -> dict:
     """Lumped first-order transient warm-up (no mesh). ΔT_ss = P/(h·A),
     τ = m·c_p/(h·A), T(t) = T_amb + ΔT_ss·(1−e^(−t/τ)). c_p is an explicit
@@ -770,13 +772,17 @@ def thermal_lumped(
     the `h_estimate` correlation screen rather than guessing. With duration_s
     the temperature + fraction-of-steady reached are returned. Those are convection
     alone; use the *_with_radiation_c pair when radiation_significant (it exceeds a
-    tenth of h_conv). Returns {t_ambient_c, delta_t_steady_k, t_steady_c,
+    tenth of h_conv). One temperature holds up to a Biot number of 0.1: name the
+    `material`, or give k_w_mk and density_kg_m3, to have it checked (valid_range_ok
+    false above, null unchecked). Returns {t_ambient_c, delta_t_steady_k, t_steady_c,
     time_constant_s, t_final_c, reached_steady_pct, h_rad_w_m2k,
-    t_steady_with_radiation_c, t_final_with_radiation_c, radiation_significant}."""
+    t_steady_with_radiation_c, t_final_with_radiation_c, radiation_significant, biot,
+    valid_range_ok, warnings}."""
     params = {"mass_g": mass_g, "power_w": power_w, "h_conv": h_conv,
               "area_mm2": area_mm2, "t_ambient_c": t_ambient_c,
               "emissivity": emissivity}
-    for k, v in (("c_p", c_p), ("material", material), ("duration_s", duration_s)):
+    for k, v in (("c_p", c_p), ("material", material), ("duration_s", duration_s),
+                 ("k_w_mk", k_w_mk), ("density_kg_m3", density_kg_m3)):
         if v is not None:
             params[k] = v
     return _run("thermal_lumped", **params)
@@ -803,7 +809,7 @@ def thermal_transient_1d(
     As Bi→0 the body is isothermal and this collapses to the lumped exponential
     exp(−t/τ) (cross-checked via t_center_lumped_c / lumped_agrees). Returns {biot,
     fourier, eigenvalue_1, c1, t_center_c, t_surface_c, t_center_lumped_c,
-    time_constant_s, one_term_valid, lumped_agrees}."""
+    time_constant_s, one_term_valid, lumped_agrees, valid_range_ok, warnings}."""
     params = {"half_thickness_mm": half_thickness_mm, "h_conv": h_conv,
               "duration_s": duration_s, "t_initial_c": t_initial_c,
               "t_ambient_c": t_ambient_c}

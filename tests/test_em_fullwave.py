@@ -111,7 +111,9 @@ def test_waveguide_cutoff_oracle():
     expect = C0 / 2.0 * math.sqrt((1 / (a * 1e-3)) ** 2 + (1 / (a / 2 * 1e-3)) ** 2)
     assert abs(te11["cutoff_hz"] - expect) / expect < 1e-9
 
+    assert ew.waveguide_cutoff(a_mm=a, eps_r=1e6)["valid_range_ok"] is False      # no dielectric
     for bad in (lambda: ew.waveguide_cutoff(a_mm=-1),
+                lambda: ew.waveguide_cutoff(a_mm=a, eps_r=8.854e-12),             # absolute, not relative
                 lambda: ew.waveguide_cutoff(a_mm=a, mode="TM00"),
                 lambda: ew.waveguide_cutoff(a_mm=a, mode="XY10"),
                 lambda: ew.waveguide_cutoff(a_mm=a, freq_ghz=-2)):
