@@ -21762,9 +21762,12 @@ def _run_foam(case_dir, argv_list, env_bashrc, unset_sigfpe=False, timeout=None,
     if unset_sigfpe:
         script += "unset FOAM_SIGFPE\n"
     if untrusted:
-        # the case and its commands came from the caller: OpenFOAM's own programs only
+        # the case and its commands came from the caller: OpenFOAM's own programs only. PATH puts
+        # $FOAM_USER_APPBIN and the site bin ahead of the installation's $FOAM_APPBIN, and a caller
+        # can plant a program there (foam_code._foreign_libdirs treats those dirs as its own), so the
+        # name must RESOLVE to $FOAM_APPBIN — not merely exist there while PATH runs another.
         script += "".join(
-            f'[ -x "$FOAM_APPBIN/{app}" ] || [ -x "$FOAM_USER_APPBIN/{app}" ] || '
+            f'[ "$(command -v "{app}" 2>/dev/null)" = "$FOAM_APPBIN/{app}" ] || '
             f'{{ echo "{app} is not an OpenFOAM program"; exit 126; }}\n'
             for app in dict.fromkeys(str(a[0]) for a in argv_list))
         script += "" if _case_code_allowed() else _FOAM_NO_CODE
@@ -21926,6 +21929,13 @@ def _openfoam_submit(p, kind):
         su2_argv = shlex.split(str(p["application"]), posix=(os.name == "posix"))
         if not su2_argv or not re.fullmatch(r"SU2_\w+(\.exe)?", su2_argv[0]):
             raise ValueError("application must be one of SU2's own programs, such as 'SU2_CFD flow.cfg'")
+    if not is_openfoam:                              # SU2: its config stays in the case and names no file outside it
+        from ankusdrive.foam_code import _inside
+        cfg = su2_argv[1] if su2_argv and len(su2_argv) > 1 else solvers.su2_case_config(case_dir)
+        if cfg:
+            if not _inside(os.path.join(case_dir, cfg), case_dir):
+                raise ValueError(f"the SU2 config {cfg!r} is outside case_dir")
+            _refuse_case_code("su2", case_dir, cfg)
     key = _solve_key(p, f"cfd_{kind}_flow",
                            {"case_dir": os.path.abspath(case_dir), "app": app})
 
