@@ -176,10 +176,11 @@ def cht_channel_oracle(
 
 
 def channel_doubts(rho: float, cp: float, k: float, mu: float | None = None, k_solid: float | None = None,
-                   velocity_m_s: float | None = None, gap_m: float | None = None, hottest_c: float | None = None) -> list:
+                   velocity_m_s: float | None = None, gap_m: float | None = None, hottest_c: float | None = None,
+                   t_in_c: float | None = None) -> list:
     """Why a laminar, single-phase answer for a channel of this fluid does not hold: a property no
-    fluid has, water that would be turbulent at this speed (with ``mu`` not given), or water that
-    would boil at ``hottest_c``. An empty list if it does."""
+    fluid has, water that would be turbulent at this speed (with ``mu`` not given) or that a given
+    ``mu`` contradicts, or water that would boil at ``hottest_c`` or enters as ice. An empty list if it does."""
     why = plausibility.fluid(mu, rho, "mu_fluid", "rho_fluid") if mu is not None else [
         plausibility.outside("fluid_density_kg_m3", rho, "rho_fluid")]
     why += [plausibility.outside("specific_heat_j_kgk", cp, "cp_fluid"),
@@ -188,11 +189,18 @@ def channel_doubts(rho: float, cp: float, k: float, mu: float | None = None, k_s
     if not any(why) and rho < 50.0 and k > 0.5:       # hydrogen, the best of the gases, has 0.18
         why.append(f"rho_fluid = {rho:.3g} kg/m3 is a gas's density and k_fluid = {k:.3g} W/m/K a liquid's conductivity: "
                    "no fluid has both. Check the unit: water is 998 kg/m3")
-    if abs(rho / 998.0 - 1.0) < 0.05 and abs(cp / 4180.0 - 1.0) < 0.05:
+    water = abs(rho / 998.0 - 1.0) < 0.05 and abs(cp / 4180.0 - 1.0) < 0.05
+    if water:
         re = 2.0 * (gap_m or 0.0) * (velocity_m_s or 0.0) * rho / 1.0e-3
         if mu is None and re > 2300.0:
             why.append(f"Re = {re:.3g} with water's viscosity (20 C) is turbulent and this channel is laminar. Check "
                        "fluid_height_m (metres), or pass mu_fluid if it is not water")
+        if mu is not None and mu > 0.1:               # as in cfd.fluid_doubts, 100 times water's
+            why.append(f"mu_fluid = {mu:.3g} Pa.s is {mu / 1e-3:.2g} times water's, whose density and heat these are. Check the "
+                       "unit: 1 cP is 1.0e-3 Pa.s")
+        if t_in_c is not None and t_in_c < 0.0:
+            why.append(f"t_in_c = {t_in_c:.3g}: water freezes at 0 C and 1 atm. Give the brine's or glycol's own rho_fluid, "
+                       "cp_fluid and k_fluid")
         if hottest_c is not None and hottest_c > 100.0:
             why.append(f"the water reaches {hottest_c:.0f} C at the wall and boils at 100 C and 1 atm: there is no boiling "
                        "here, so the answer holds only under enough pressure")

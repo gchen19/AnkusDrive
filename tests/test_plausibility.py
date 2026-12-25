@@ -64,8 +64,9 @@ def test_unit_slips_are_out_of_band():
 def test_fluids():
     for mu, rho in ((1.002e-3, 998.2), (1.81e-5, 1.204), (1.41, 1261), (0.29, 891), (1.55e-3, 13550), (3.4e-5, .3),
                     (8.8e-6, .084), (1.9e-5, .166), (6.7e-5, 700), (1.3e-4, 1200), (5e4, 1400),
-                    (1.3e-5, 71), (3e-6, 125), (3e-5, 299)):
-        assert P.fluid(mu, rho) == [], (mu, rho)     # water, air, glycerin, oil, mercury, hot gas, H2, He, CO2, R134a, a melt; liquid H2, liquid He, dense CO2
+                    (1.3e-5, 71), (3e-6, 125), (3e-5, 299), (2.7e-5, 344)):
+        assert P.fluid(mu, rho) == [], (mu, rho)     # water, air, glycerin, oil, mercury, hot gas, H2, He, CO2, R134a, a melt; liquid H2, liquid He, CO2 at 90 bar, argon at 200
+    assert P.fluid(0.05, 100, mixture=True) == [] and P.fluid(0.05, 1.2, mixture=True) and P.fluid(0.05, 100)   # a foam
     for mu, rho in ((1.002e-3, 1.0), (1.002e-3, 62.4), (1.0e-6, 998), (1.8e-5, 998), (1.0e-3, 9.98e5), (1.002e-9, 998), (float("nan"), 998)):
         assert len(P.fluid(mu, rho)) == 1, (mu, rho)
 
@@ -73,6 +74,7 @@ def test_fluids():
 def test_mach_and_contradictions():
     assert P.compressible(200, 1.2).startswith("Mach 0.58") and P.compressible(-200, 1.2)
     assert P.compressible(100, 1.2) is None and P.compressible(200, 998) is None
+    assert P.compressible(200, 115) and P.compressible(200, 300) is None              # nitrogen at 100 bar
     assert P.far_from("k", 3.98, 398, "Copper") and P.far_from("k", 350, 398, "Copper") is None
     assert P.far_from("k", None, 398, "Copper") is None and P.far_from("k", 5, None, "Copper") is None
 

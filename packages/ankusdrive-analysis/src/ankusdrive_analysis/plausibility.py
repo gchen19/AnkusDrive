@@ -15,6 +15,8 @@ those the caller gave a second opinion on: a named material, or a named fluid.
 """
 from __future__ import annotations
 
+import math
+
 # quantity: (lowest, highest, unit, what sits at the ends, an everyday value)
 BANDS = {
     "youngs_mpa": (0.01, 1.3e6, "MPa", "soft gel to diamond", "steel is 210000 MPa"),
@@ -55,6 +57,14 @@ def require(quantity: str, value, name: str | None = None) -> None:
         raise ValueError(why)
 
 
+def positive(**values) -> None:
+    """Raise ``ValueError`` for the first of these arguments that is zero, negative or not finite.
+    None passes: it was not given."""
+    for name, value in values.items():
+        if value is not None and not 0.0 < float(value) < math.inf:
+            raise ValueError(f"{name} must be > 0, not {value}")
+
+
 def far_from(name: str, value, reference, source: str, unit: str = "", factor: float = 10.0) -> str | None:
     """Why ``value`` contradicts ``reference``, the figure of what the caller named (``source``,
     such as "Copper"): more than ``factor`` times above or below it. None when they agree."""
@@ -68,18 +78,20 @@ def far_from(name: str, value, reference, source: str, unit: str = "", factor: f
             "check the unit, or name the material it belongs to")
 
 
-def fluid(mu_pa_s, rho_kg_m3, mu_name: str = "mu_pa_s", rho_name: str = "rho_kg_m3") -> list:
+def fluid(mu_pa_s, rho_kg_m3, mu_name: str = "mu_pa_s", rho_name: str = "rho_kg_m3",
+          mixture: bool = False) -> list:
     """Why this viscosity and density cannot belong to one fluid: each out of its band, or a
-    gas's density with a liquid's viscosity, or the reverse. An empty list if they can."""
+    gas's density with a liquid's viscosity, or the reverse. An empty list if they can. A foam or a
+    bubbly ``mixture`` has 50 to 300 kg/m3 and any viscosity."""
     why = [w for w in (outside("viscosity_pa_s", mu_pa_s, mu_name),
                        outside("fluid_density_kg_m3", rho_kg_m3, rho_name)) if w]
     if why:
         return why
     mu, rho = float(mu_pa_s), float(rho_kg_m3)
-    if rho < 300.0 and mu > 2e-4:                    # hot gases, liquid hydrogen (71 kg/m3) and dense CO2 stay under 1e-4
+    if rho < (50.0 if mixture else 300.0) and mu > 2e-4:   # hot gases, liquid hydrogen (71 kg/m3) and dense CO2 stay under 1e-4
         return [f"{rho_name} = {rho:.3g} kg/m3 is a gas's density and {mu_name} = {mu:.3g} Pa.s a liquid's viscosity: "
-                "no fluid has both. Check the unit: water is 998 kg/m3 (0.998 g/cm3) and 1.0e-3 Pa.s"]
-    if rho > 300.0 and mu < 3e-5:                    # dense supercritical CO2 is 4e-5 Pa.s
+                "only a foam has both. Check the unit: water is 998 kg/m3 (0.998 g/cm3) and 1.0e-3 Pa.s"]
+    if rho > 600.0 and mu < 3e-5:                    # argon and CO2 pressed to 350 kg/m3 have 2.7e-5 Pa.s, CO2 at 600 has 4.5e-5
         return [f"{rho_name} = {rho:.3g} kg/m3 is a liquid's density and {mu_name} = {mu:.3g} Pa.s a gas's viscosity: "
                 "no fluid has both. Check the unit: water is 998 kg/m3 and 1.0e-3 Pa.s, air 1.2 and 1.8e-5"]
     return []
@@ -87,9 +99,9 @@ def fluid(mu_pa_s, rho_kg_m3, mu_name: str = "mu_pa_s", rho_name: str = "rho_kg_
 
 def compressible(velocity_m_s, rho_kg_m3, sound_speed_m_s: float = 343.2) -> str | None:
     """Why an incompressible answer does not hold: a gas past Mach 0.3, where its density changes
-    by 5 %. None for a liquid. The default speed of sound is air's at 20 C."""
+    by 5 %. None for a liquid. Gases reach 300 kg/m3 at 200 to 300 bar. The default speed of sound is air's at 20 C."""
     mach = abs(float(velocity_m_s)) / sound_speed_m_s
-    if float(rho_kg_m3) >= 50.0 or not mach > 0.3:
+    if float(rho_kg_m3) >= 300.0 or not mach > 0.3:
         return None
     return (f"Mach {mach:.2f}: the flow is compressible above Mach 0.3 and this model is incompressible, "
             "so pressure and drag are not to be relied on")

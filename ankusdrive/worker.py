@@ -22226,7 +22226,8 @@ def _h_cht_channel_submit(p):
                 out["ok"] = False
                 out["reason"] = ("the solution misses the exact energy balance or wall drop by "
                                  "more than 3 %: raise ny_fluid and nx")
-        return _cfd_disown(out, _cht.channel_doubts(**asked, hottest_c=out.get("t_interface_mean_c")))
+        return _cfd_disown(out, _cht.channel_doubts(
+            **asked, hottest_c=out.get("t_interface_mean_c"), t_in_c=params.get("t_in_c")))
 
     return jobs.submit("cht_channel", _work, key=key,
                        meta={"mode": "channel",
@@ -22249,6 +22250,7 @@ def _h_cht_graetz_submit(p):
         return info
 
     from ankusdrive import jobs
+    from ankusdrive.analysis import cfd as _cfd
     from ankusdrive.analysis import cht as _cht
     elmer_bin = info["path"]
 
@@ -22309,8 +22311,9 @@ def _h_cht_graetz_submit(p):
             out["nu_fit"] = parsed["nu_fit"]
             if parsed["nu_fit"]:
                 out["nu_ratio"] = round(parsed["nu_fit"] / built["nu_exact"], 4)
-        return _cfd_disown(out, _cht.channel_doubts(params.get("rho_fluid", 1000.0), params.get("cp_fluid", 4000.0),
-                                                    params.get("k_fluid", 80.0), params.get("mu_fluid", 0.02)))
+        return _cfd_disown(out, [
+            *_cht.channel_doubts(built["rho_fluid"], built["cp_fluid"], built["k_fluid"], params.get("mu_fluid", 0.02)),
+            _cfd.oracle_doubt(out.get("nu_ratio"), "nu_ratio", 0.1, "raise nx, ny and length_m")])
 
     return jobs.submit("cht_graetz", _work, key=key, meta={"mode": "graetz"})
 
@@ -23547,6 +23550,9 @@ def _regime_reason(reynolds, turbulence):
                 "a pipe's pressure drop several times over: pass turbulence='kOmegaSST'")
     if turbulence != "laminar" and reynolds < 2300:
         return f"Re = {reynolds:.3g} is laminar but the solve is kOmegaSST: use 'laminar'"
+    if turbulence != "laminar" and reynolds < 4000:
+        return (f"Re = {reynolds:.3g} is transitional: the flow is neither laminar nor what kOmegaSST models. Solve both and "
+                "design for the larger drop")
     return None
 
 
@@ -23871,13 +23877,7 @@ def _cfd_pipe_rans_submit(p):
     mu, rho = _cfd._fluid_props(p.get("fluid", "water-20c"),
                                 p.get("mu_pa_s"), p.get("rho_kg_m3"))
     nu = mu / rho
-    area = math.pi * D * D / 4.0
-    velocity = p.get("velocity_m_s")
-    if velocity is None:
-        if p.get("flow_rate_lpm") is None:
-            raise ValueError("provide velocity_m_s or flow_rate_lpm")
-        velocity = (float(p["flow_rate_lpm"]) / 1000.0 / 60.0) / area
-    velocity = float(velocity)
+    velocity = _cfd.mean_velocity(math.pi * D * D / 4.0, p.get("velocity_m_s"), p.get("flow_rate_lpm"))
     n_axial = int(p.get("n_axial", 100))
     n_radial = int(p.get("n_radial") or _of0.pipe_rans_radial_cells(
         diameter_m=D, velocity_m_s=velocity, nu_m2_s=nu))
@@ -23924,7 +23924,9 @@ def _cfd_pipe_rans_submit(p):
             out["pressure_drop_pa"] = round(parsed["dpdx_pa_m"] * L, 4)
             out["n_cells"] = parsed["n_cells"]
             out["colebrook_ratio"] = round(parsed["dpdx_pa_m"] / dpdx_cole, 4)
-        return _cfd_disown(out, _cfd.pipe_doubts(diameter_mm, velocity, mu, rho, fluid, out.get("pressure_drop_pa")))
+        return _cfd_disown(out, [
+            *_cfd.pipe_doubts(diameter_mm, velocity, mu, rho, fluid, out.get("pressure_drop_pa"), length_mm=length_mm),
+            _cfd.oracle_doubt(out.get("colebrook_ratio"), "colebrook_ratio", 0.2, "raise end_time, and check y+")])
 
     return jobs.submit("cfd_internal_flow", _work, key=key,
                        meta={"mode": "pipe_rans", "diameter_mm": diameter_mm,
@@ -23956,13 +23958,7 @@ def _cfd_pipe_submit(p):
     mu, rho = _cfd._fluid_props(p.get("fluid", "water-20c"),
                                 p.get("mu_pa_s"), p.get("rho_kg_m3"))
     nu = mu / rho
-    area = math.pi * D * D / 4.0
-    velocity = p.get("velocity_m_s")
-    if velocity is None:
-        if p.get("flow_rate_lpm") is None:
-            raise ValueError("provide velocity_m_s or flow_rate_lpm")
-        velocity = (float(p["flow_rate_lpm"]) / 1000.0 / 60.0) / area
-    velocity = float(velocity)
+    velocity = _cfd.mean_velocity(math.pi * D * D / 4.0, p.get("velocity_m_s"), p.get("flow_rate_lpm"))
     n_axial = int(p.get("n_axial", 120))
     n_radial = int(p.get("n_radial", 15))
     end_time = int(p.get("end_time", 4000))
@@ -24004,7 +24000,11 @@ def _cfd_pipe_submit(p):
             if hp["hagen_poiseuille_pa"] > 0:
                 out["hp_ratio"] = round(parsed["dp_developed_pa"]
                                         / hp["hagen_poiseuille_pa"], 4)
-        return _cfd_disown(out, _cfd.pipe_doubts(diameter_mm, velocity, mu, rho, fluid, out.get("pressure_drop_pa")))
+        return _cfd_disown(out, [
+            *_cfd.pipe_doubts(diameter_mm, velocity, mu, rho, fluid, out.get("pressure_drop_pa"), length_mm=length_mm),
+            _cfd.oracle_doubt(out.get("hp_ratio"), "hp_ratio", 0.1,
+                              "the flow is still developing along the pipe (pressure_drop_inlet_pa is the whole drop), or "
+                              "the mesh is too coarse")])
 
     return jobs.submit("cfd_internal_flow", _work, key=key,
                        meta={"mode": "pipe", "diameter_mm": diameter_mm,
@@ -24066,14 +24066,7 @@ def _cfd_body_submit(p):
         raise ValueError(f"inlet/outlet must be distinct face indices in 1..{len(faces)}")
     outlet_names = {i: "outlet" if len(outlets) == 1 else f"outlet_{i}" for i in outlets}
     area = faces[inlet_i - 1].Area * 1e-6
-    if p.get("velocity_m_s") is not None:
-        velocity = float(p["velocity_m_s"])
-    elif p.get("flow_rate_lpm") is not None:
-        velocity = float(p["flow_rate_lpm"]) / 6e4 / area
-    else:
-        raise ValueError("velocity_m_s or flow_rate_lpm is required")
-    if velocity <= 0:
-        raise ValueError("the inlet velocity must be > 0 (it points into the body)")
+    velocity = _cfd.mean_velocity(area, p.get("velocity_m_s"), p.get("flow_rate_lpm"))   # it points into the body
     mu, rho = _cfd._fluid_props(p.get("fluid", "water-20c"),
                                 p.get("mu_pa_s"), p.get("rho_kg_m3"))
     nu = mu / rho
@@ -24338,6 +24331,8 @@ def _cfd_channel_su2_submit(p):
         if not out["converged"]:
             why.append(f"the solve stopped at its {hist['iterations']} iterations with the pressure drop still "
                        "moving: it has not converged, raise max_iterations")
+        if out["laminar"] and out["converged"]:
+            why.append(_cfd.oracle_doubt(out["poiseuille_ratio"], "poiseuille_ratio", 0.05, "raise ny and nx"))
         return _cfd_disown(out, why)
 
     return jobs.submit("cfd_channel_su2", _work, key=key,
@@ -24422,11 +24417,7 @@ def _cfd_flat_plate_rans_submit(p):
             if oracle["cf_mixed"] > 0:
                 out["cf_mixed_ratio"] = round(
                     parsed["cf_momentum"] / oracle["cf_mixed"], 4)
-        why = _cfd.body_doubts(plate_length_mm, velocity, mu, rho, p.get("fluid", "air-20c"))
-        if built["reynolds_l"] < 5e5:
-            why.append(f"Re_L = {built['reynolds_l']:.3g} is below transition (5e5): the plate is laminar but the solve "
-                       "is kOmegaSST: use 'laminar'")
-        return _cfd_disown(out, why)
+        return _cfd_disown(out, _cfd.body_doubts(plate_length_mm, velocity, mu, rho, p.get("fluid", "air-20c")))
 
     return jobs.submit("cfd_external_flow", _work, key=key,
                        meta={"mode": "flat_plate_rans",
@@ -24531,6 +24522,7 @@ def _tunnel_inputs(p):
 
     from ankusdrive.analysis import cfd as _cfd
     from ankusdrive.analysis import meshbridge as _mb
+    from ankusdrive.analysis import plausibility
 
     obj = _shape_handle_to_obj(p.get("body") or p.get("model"))
     faces = obj.Shape.Faces
@@ -24539,8 +24531,7 @@ def _tunnel_inputs(p):
     if p.get("velocity_m_s") is None:
         raise ValueError("velocity_m_s is required for the external-flow body mode")
     velocity = float(p["velocity_m_s"])
-    if velocity <= 0:
-        raise ValueError("velocity_m_s must be > 0")
+    plausibility.positive(velocity_m_s=velocity)
     direction = p.get("flow_direction") or (1.0, 0.0, 0.0)
     direction = tuple(float(v) for v in direction)
     dmag = math.sqrt(sum(v * v for v in direction))
@@ -24878,13 +24869,7 @@ def _h_cfd_mesh_independence_submit(p):
         mu, rho = _cfd._fluid_props(p.get("fluid", "water-20c"),
                                     p.get("mu_pa_s"), p.get("rho_kg_m3"))
         nu = mu / rho
-        velocity = p.get("velocity_m_s")
-        if velocity is None:
-            if p.get("flow_rate_lpm") is None:
-                raise ValueError("provide velocity_m_s or flow_rate_lpm")
-            velocity = (float(p["flow_rate_lpm"]) / 1000.0 / 60.0) / (
-                _math.pi * D * D / 4.0)
-        velocity = float(velocity)
+        velocity = _cfd.mean_velocity(_math.pi * D * D / 4.0, p.get("velocity_m_s"), p.get("flow_rate_lpm"))
         end_time = int(p.get("end_time", 4000))
         metric = p.get("metric", "pressure_drop_pa")
         if metric != "pressure_drop_pa":
@@ -24981,12 +24966,12 @@ def _h_cfd_mesh_independence_submit(p):
                 out["grid_convergence"] = gci
                 out["band_pct"] = gci["gci_pct"]
                 out["extrapolated_value"] = gci["extrapolated_value"]
-                out["warnings"].extend(gci["warnings"])
+                (why if _cfd.levels_wander(vals, gci) else out["warnings"]).extend(gci["warnings"])
             except ValueError as e:
                 out["ok"] = False
                 why.append(f"grid convergence could not be computed: {e}")
         if family == "internal_pipe":
-            why += _cfd.pipe_doubts(diameter_mm, velocity, mu, rho, fluid, vals[0])
+            why += _cfd.pipe_doubts(diameter_mm, velocity, mu, rho, fluid, vals[0], length_mm=length_mm)
             out["hagen_poiseuille_pa"] = hp["hagen_poiseuille_pa"]
             out["correlation_pa"] = hp["pressure_drop_pa"]
         return _cfd_disown(out, why)

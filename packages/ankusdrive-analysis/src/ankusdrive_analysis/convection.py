@@ -108,13 +108,11 @@ def _fluid_film_properties(fluid: str, t_k: float) -> dict:
             "warnings": fp["warnings"]}
 
 
-def _doubts(fluid: str, t_k: float, nu_m2_s: float, pr: float, velocity_m_s: float) -> list:
+def _doubts(fluid: str, t_k: float, props: dict, velocity_m_s: float) -> list:
     """Why these film properties contradict the named fluid, or the stream is too fast for a
     low-speed correlation. ``fluid`` left at 'air' beside a liquid's Prandtl number is not a name."""
-    if fluid == "air":
-        fast = (plausibility.compressible(velocity_m_s, 1.2, 20.05 * math.sqrt(t_k))
-                if 0.5 < pr < 1.2 else None)
-        return [fast] if fast else []
+    if fluid == "air" and not 0.5 < props["pr"] < 1.2:
+        return []
     from . import fluids
     try:
         fp = fluids.fluid_props(fluid, t_k, 101325.0)
@@ -122,8 +120,14 @@ def _doubts(fluid: str, t_k: float, nu_m2_s: float, pr: float, velocity_m_s: flo
         return []
     if not fp.get("ok"):
         return []
-    why = (plausibility.compressible(velocity_m_s, fp["density"], sound_speed(fluid, fp["viscosity"])),
-           plausibility.far_from("nu_m2_s", nu_m2_s, fp["kinematic_viscosity"], fluid, "m2/s", factor=100.0))
+    sound = 20.05 * math.sqrt(t_k) if fluid == "air" else sound_speed(fluid, fp["viscosity"])
+    why = [plausibility.compressible(velocity_m_s, fp["density"], sound)]
+    # a gas's nu goes as 1 / pressure, so there it only shows a slip of over 100
+    for name, there, unit, factor in (("k_w_mk", "conductivity", "W/m/K", 10.0), ("pr", "prandtl", "", 10.0),
+                                      ("nu_m2_s", "kinematic_viscosity", "m2/s", 10.0 if fp["density"] > 300.0 else 100.0),
+                                      ("beta_per_k", "expansion_per_k", "1/K", 100.0)):
+        if props.get(name) and fp.get(there):         # beta is negative in water below 4 C
+            why.append(plausibility.far_from(name, abs(props[name]), abs(fp[there]), fluid, unit, factor=factor))
     return [w for w in why if w]
 
 
@@ -191,14 +195,13 @@ def h_estimate(
     if geometry not in _NATURAL + _FORCED:
         raise ValueError(
             f"unknown geometry {geometry!r}; choose from {sorted(_NATURAL + _FORCED)}")
-    if characteristic_mm <= 0:
-        raise ValueError("characteristic_mm must be > 0")
+    plausibility.positive(characteristic_mm=characteristic_mm, length_mm=length_mm, k_w_mk=k_w_mk, nu_m2_s=nu_m2_s, pr=pr)
+    if not all(map(math.isfinite, (t_surface_c, t_ambient_c, velocity_m_s, emissivity))):
+        raise ValueError("t_surface_c, t_ambient_c, velocity_m_s and emissivity must be numbers")
     if velocity_m_s < 0:
         raise ValueError("velocity_m_s must be >= 0")
     if min(t_surface_c, t_ambient_c) <= -273.15:
         raise ValueError("t_surface_c and t_ambient_c must be above absolute zero (-273.15 C)")
-    if length_mm is not None and length_mm <= 0:
-        raise ValueError("length_mm must be > 0")
     if length_mm is not None and geometry not in ("fin_channel", "duct"):
         raise ValueError(f"{geometry!r} takes no length_mm: its length is characteristic_mm")
     if geometry == "fin_channel" and length_mm is None:
@@ -232,7 +235,7 @@ def h_estimate(
             f"fluid {fluid!r} needs explicit film properties: {', '.join(missing)}")
     kf, nu_f, pr_f = props["k_w_mk"], props["nu_m2_s"], props["pr"]
 
-    warnings: list[str] = [*props.get("warnings", ()), *_doubts(fluid, t_props_k, nu_f, pr_f, velocity_m_s)]
+    warnings: list[str] = [*props.get("warnings", ()), *_doubts(fluid, t_props_k, props, velocity_m_s)]
     reynolds = rayleigh = None
     if natural:
         dt, beta = abs(t_surface_c - t_ambient_c), props["beta_per_k"]
@@ -268,6 +271,11 @@ def h_estimate(
     else:
         reynolds = velocity_m_s * L / nu_f
         if geometry == "duct":
+            if why := plausibility.outside("bore_mm", characteristic_mm, "characteristic_mm"):
+                warnings.append(why)
+            if length_mm is not None and length_mm < characteristic_mm:
+                warnings.append(f"length_mm = {length_mm:.3g} is less than the bore of {characteristic_mm:.3g}: that is an "
+                                "orifice, not a duct. Check the units (mm)")
             if reynolds < 2300.0:
                 correlation, nusselt = "duct_laminar_hausen", 3.66
                 if length_mm is not None:

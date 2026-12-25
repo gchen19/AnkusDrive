@@ -331,10 +331,11 @@ def test_graetz_solve_matches_eigenvalue():
 def test_channel_doubts():
     ok = dict(rho=998.0, cp=4180.0, k=0.6, k_solid=200.0, velocity_m_s=0.5, gap_m=0.002)
     for more in ({}, dict(mu=1e-3, hottest_c=99.0), dict(rho=1.2, cp=1006.0, k=0.026, mu=1.8e-5), dict(rho=870.0, cp=1900.0, k=0.13, hottest_c=200.0),
-                 dict(rho=9200.0, cp=145.0, k=16.0, mu=1.5e-3), dict(rho=1000.0, cp=4000.0, k=80.0, mu=0.02)):
+                 dict(rho=9200.0, cp=145.0, k=16.0, mu=1.5e-3, velocity_m_s=0.05), dict(mu=0.05, t_in_c=1.0), dict(rho=1000.0, cp=4000.0, k=80.0, mu=0.02)):
         assert cht.channel_doubts(**{**ok, **more}) == [], more
     for more, word in ((dict(cp=4.18), "cp_fluid"), (dict(k=600e3), "k_fluid"), (dict(rho=1.0), "k_fluid"), (dict(rho=1.0, mu=1e-3), "rho_fluid"),
-                       (dict(k_solid=2e5), "k_solid"), (dict(gap_m=0.005), "turbulent"), (dict(hottest_c=170.0), "boils")):
+                       (dict(k_solid=2e5), "k_solid"), (dict(gap_m=0.005), "turbulent"), (dict(hottest_c=170.0), "boils"), (dict(t_in_c=-20.0), "freezes"),
+                       (dict(mu=1.0), "mu_fluid")):
         why = cht.channel_doubts(**{**ok, **more})
         assert len(why) == 1 and word in why[0], (more, why)
 

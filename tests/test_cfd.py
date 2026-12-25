@@ -313,8 +313,10 @@ def _stands(r, *words):
 def test_fluid_that_contradicts_its_name():
     pipe = dict(diameter_mm=25, length_mm=1200, velocity_m_s=2.0)
     for given in (dict(mu_pa_s=1.0, rho_kg_m3=998.2), dict(mu_pa_s=1.0), dict(mu_pa_s=1.0, rho_kg_m3=1000.0),
-                  dict(mu_pa_s=1.41e-3, fluid="glycerin-20c"), dict(mu_pa_s=290.0, rho_kg_m3=880.0, fluid="oil-sae30-20c")):
+                  dict(mu_pa_s=1.0, rho_kg_m3=998.2, fluid="water"), dict(mu_pa_s=0.354, rho_kg_m3=971.8, fluid="Water 80C"),
+                  dict(mu_pa_s=1.41e-3, fluid="glycerin-20c"), dict(mu_pa_s=1410.0, rho_kg_m3=1261.0, fluid="glycerol"), dict(mu_pa_s=290.0, rho_kg_m3=880.0, fluid="oil-sae30-20c")):
         _stands(cfd.pipe_pressure_drop(**pipe, **given), "mu_pa_s", "unit", "fluid")
+    _stands(cfd.pipe_pressure_drop(**pipe, fluid="glycerin-20c", mu_pa_s=1.41, rho_kg_m3=12610.0), "rho_kg_m3", "unit")
     for given in (dict(rho_kg_m3=1.0), dict(mu_pa_s=1.002e-3, rho_kg_m3=62.4), dict(mu_pa_s=1.002e-3, rho_kg_m3=998200.0)):
         _stands(cfd.pipe_pressure_drop(**pipe, **given), "rho_kg_m3", "unit")
     for shape in (lambda **a: cfd.sphere_drag(50, 1.0, **a), lambda **a: cfd.cylinder_crossflow_drag(50, 1.0, **a),
@@ -322,11 +324,14 @@ def test_fluid_that_contradicts_its_name():
                   lambda **a: cfd.flat_plate_drag(50, 1.0, **a), lambda **a: cfd.stokes_sphere_drag(0.1, 1e-3, **a)):
         _stands(shape(mu_pa_s=1.0, rho_kg_m3=998.2), "mu_pa_s", "unit")
         _stands(shape(mu_pa_s=1.002e-3, rho_kg_m3=998.2))
+    _stands(cfd.pipe_pressure_drop(**pipe, mu_pa_s=1.08e-3, rho_kg_m3=1025.0, fluid="sea water"))
     slow = dict(pipe, velocity_m_s=0.1)
     # thick on purpose: another density, another name, or under 100 times water
     for given in (dict(mu_pa_s=2.9, rho_kg_m3=890.0), dict(mu_pa_s=0.97, rho_kg_m3=970.0), dict(mu_pa_s=0.09, rho_kg_m3=998.2),
                   dict(mu_pa_s=1.0, rho_kg_m3=998.2, fluid="xanthan solution"), dict(fluid="glycerin-20c", mu_pa_s=12.0),
-                  dict(mu_pa_s=3e-6, rho_kg_m3=125.0, fluid="liquid helium"), dict(mu_pa_s=1.3e-5, rho_kg_m3=71.0)):
+                  dict(mu_pa_s=3e-6, rho_kg_m3=125.0, fluid="liquid helium"), dict(mu_pa_s=1.3e-5, rho_kg_m3=71.0),
+                  dict(mu_pa_s=2.7e-5, rho_kg_m3=344.0, fluid="argon"),
+                  dict(mu_pa_s=0.05, rho_kg_m3=100.0, fluid="fire-fighting foam")):
         _stands(cfd.pipe_pressure_drop(**slow, **given))
 
 
@@ -344,6 +349,11 @@ def test_gas_speed_and_pressure_drop():
     _stands(pipe(200, fluid="hydrogen", mu_pa_s=8.8e-6, rho_kg_m3=0.084))
     _stands(pipe(45, fluid="SF6", mu_pa_s=1.5e-5, rho_kg_m3=6.1), "Mach 0.34")
     _stands(pipe(150, mu_pa_s=3.9e-5, rho_kg_m3=0.40))
+    _stands(pipe(250, fluid="H2", mu_pa_s=8.8e-6, rho_kg_m3=0.084))
+    _stands(pipe(100, fluid="ammonia", mu_pa_s=1.0e-5, rho_kg_m3=0.73))
+    # a gas at 100 bar is as heavy as a foam and still a gas
+    _stands(pipe(20, fluid="nitrogen", mu_pa_s=2.0e-5, rho_kg_m3=115.0))
+    _stands(pipe(150, fluid="nitrogen", mu_pa_s=2.0e-5, rho_kg_m3=115.0), "Mach 0.43")
     assert abs(cfd.sound_speed("air-20c", 1.81e-5) - 343) < 3 and abs(cfd.sound_speed("", 1.46e-5) - 300) < 5
     _stands(cfd.pipe_pressure_drop(10, 1000, velocity_m_s=200))                                     # a liquid
 
@@ -367,11 +377,54 @@ def test_no_pipe_has_that_bore_or_pressure():
     _stands(cfd.pipe_pressure_drop(10, 1000, velocity_m_s=0.3), "transitional")
 
 
+def test_flow_given_twice_too_slow_or_in_a_short_pipe():
+    for bad in (dict(velocity_m_s=2.0, flow_rate_lpm=1.0), {}, dict(velocity_m_s=-1.0), dict(flow_rate_lpm=0.0)):
+        try:
+            cfd.pipe_pressure_drop(25, 1200, **bad)
+        except ValueError as e:
+            assert "velocity_m_s" in str(e) or "flow_rate_lpm" in str(e), e
+        else:
+            raise AssertionError(bad)
+    both = cfd.pipe_pressure_drop(25, 1200, velocity_m_s=2.0, flow_rate_lpm=58.9)
+    assert abs(both["velocity_m_s"] - 2.0) < 1e-3
+    _stands(cfd.pipe_pressure_drop(25, 1200, flow_rate_lpm=59 / 6e4), "flow_rate_lpm", "unit")       # m3/s
+    _stands(cfd.pipe_pressure_drop(25, 1200, flow_rate_lpm=0.01))                                  # a dosing pump
+    _stands(cfd.pipe_pressure_drop(0.1, 20, velocity_m_s=2e-6))                                    # 1 nL/min on a chip
+    _stands(cfd.pipe_pressure_drop(25, 200, velocity_m_s=1e-6, fluid="glycerin-20c"))
+    short = cfd.pipe_pressure_drop(25, 1200, velocity_m_s=0.08)
+    _stands(short)
+    assert "at the entry" in short["warnings"][0], short
+    assert not cfd.pipe_pressure_drop(25, 1200, velocity_m_s=2.0)["warnings"]
+
+
+def test_what_is_no_number_is_refused():
+    calls = ((cfd.pipe_pressure_drop, dict(diameter_mm=25, length_mm=1200, velocity_m_s=2.0, roughness_mm=0.1, mu_pa_s=1e-3, rho_kg_m3=998.0)),
+             (cfd.sphere_drag, dict(diameter_mm=5, velocity_m_s=1.0, mu_pa_s=1e-3, rho_kg_m3=998.0)),
+             (cfd.stokes_sphere_drag, dict(diameter_mm=0.01, velocity_m_s=1e-3)),
+             (cfd.cylinder_crossflow_drag, dict(diameter_mm=5, velocity_m_s=1.0, length_mm=500)),
+             (cfd.bluff_body_drag, dict(shape="car_modern", frontal_area_mm2=2.2e6, velocity_m_s=30.0, cd=0.3)),
+             (cfd.flat_plate_drag, dict(length_mm=100, velocity_m_s=0.5, width_mm=50)),
+             (cfd.flat_plate_drag_turbulent, dict(length_mm=1000, velocity_m_s=2.0, width_mm=50)))
+    for fn, args in calls:
+        _stands(fn(**args))
+        for name in (k for k in args if k != "shape"):
+            for bad in (float("nan"), float("inf"), -1.0) + ((0.0,) if name != "roughness_mm" else ()):
+                try:
+                    fn(**{**args, name: bad})
+                except ValueError as e:
+                    assert name in str(e), (fn.__name__, name, bad, e)
+                else:
+                    raise AssertionError((fn.__name__, name, bad))
+
+
 def test_body_out_of_the_drag_curves_reach():
     _stands(cfd.sphere_drag(0.05, 0.2))                                                            # dust, settling
     _stands(cfd.sphere_drag(0.05, 30.0))                                                           # a spray droplet
     _stands(cfd.sphere_drag(0.004, 1e-3))
     _stands(cfd.sphere_drag(0.0005, 1e-3), "mean free path", "unit")
+    _stands(cfd.sphere_drag(1e-4, 1e-4, fluid="water-20c"))                                        # a 100 nm colloid
+    _stands(cfd.sphere_drag(5e-8, 1e-3, fluid="water-20c"), "molecule", "unit")
+    _stands(cfd.cylinder_crossflow_drag(50, 1e-9), "Sucker-Brauer", "unit")
     _stands(cfd.sphere_drag(5, 102.0))
     _stands(cfd.sphere_drag(5, 110.0), "compressible")
     _stands(cfd.sphere_drag(1, 40.0, fluid="water-20c"))
@@ -379,12 +432,31 @@ def test_body_out_of_the_drag_curves_reach():
     car = dict(shape="car_modern", frontal_area_mm2=2.2e6, velocity_m_s=30.0)
     _stands(cfd.bluff_body_drag(**car, cd=300), "cd = 300", "counts")
     _stands(cfd.bluff_body_drag(**car, cd=0.02))
+    _stands(cfd.bluff_body_drag(**car, cd=3e-5), "cd = 3e-05", "unit")
+    for area in (2.2, 2.2e12):                                                                     # m2, um2
+        _stands(cfd.bluff_body_drag("car_modern", area, 30.0, cd=0.3), "frontal_area_mm2", "unit")
+    _stands(cfd.bluff_body_drag("car_modern", 540.0, 25.0, cd=0.35))                               # 1:64
+    _stands(cfd.bluff_body_drag("tower", 5e9, 30.0, cd=1.3))
+    _stands(cfd.bluff_body_drag("tower", 5e15, 30.0, cd=1.3), "frontal_area_mm2", "unit")
+    _stands(cfd.bluff_body_drag("wing", 1.6e7, 50.0, cd=0.006))                                    # on its planform
     _stands(cfd.bluff_body_drag("parachute", 5e6, 6.0, cd=2.3))
     _stands(cfd.bluff_body_drag("bead", 1e-4, 1.0, cd=0.47), "creeping")                            # 100 mm2 in m2
     _stands(cfd.flat_plate_drag(1000, 7.0, fluid="air-20c"))
+    _stands(cfd.flat_plate_drag(1, 3.0, fluid="air-20c"))
+    _stands(cfd.flat_plate_drag(1e-3, 3.0, fluid="air-20c"), "Blasius", "unit")
     _stands(cfd.flat_plate_drag(1000, 30.0, fluid="air-20c"), "turbulent")
     _stands(cfd.flat_plate_drag_turbulent(1000, 30.0, fluid="air-20c"))
     _stands(cfd.flat_plate_drag_turbulent(500, 200.0, fluid="air-20c"), "compressible")
+
+
+def test_a_solve_that_misses_its_law():
+    assert cfd.oracle_doubt(1.09, "hp_ratio", 0.1, "") is None and cfd.oracle_doubt(None, "hp_ratio", 0.1, "") is None
+    for off in (0.8, 1.2, float("nan")):
+        assert "hp_ratio" in cfd.oracle_doubt(off, "hp_ratio", 0.1, "raise n_radial")
+    from ankusdrive.analysis import verification
+    for values, wanders in (((1.0, 1.01, 1.05), False), ((1.0, 1.001, 1.0005), False), ((1.0, 1.3, 1.1), True), ((1.0, 1.4, 1.6), True)):
+        assert cfd.levels_wander(values, verification.grid_convergence(values, cell_sizes=[1.0, 1.5, 2.25])) is wanders, values
+    assert not cfd.levels_wander((1.0, 1.2), verification.grid_convergence((1.0, 1.2), cell_sizes=[1.0, 1.5]))
 
 
 def test_reference_sizes_belong_to_the_body():

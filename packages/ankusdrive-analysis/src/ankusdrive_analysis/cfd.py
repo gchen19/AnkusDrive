@@ -19,6 +19,7 @@ small built-in table or explicit values.
 from __future__ import annotations
 
 import math
+import re
 
 from . import plausibility
 
@@ -66,27 +67,57 @@ def _fluid_props(fluid, mu_pa_s, rho_kg_m3):
         raise ValueError(
             f"unknown fluid {fluid!r}; known: {sorted(_FLUIDS)} "
             "(or pass mu_pa_s + rho_kg_m3)")
+    plausibility.positive(mu_pa_s=m, rho_kg_m3=r)
     return m, r
+
+
+def mean_velocity(area_m2: float, velocity_m_s=None, flow_rate_lpm=None) -> float:
+    """The mean speed [m/s] through an opening from whichever of the two was given. Raises
+    ValueError on neither, on one that is not > 0, and on two that contradict each other."""
+    plausibility.positive(velocity_m_s=velocity_m_s, flow_rate_lpm=flow_rate_lpm)
+    if velocity_m_s is None and flow_rate_lpm is None:
+        raise ValueError("provide flow_rate_lpm or velocity_m_s")
+    if flow_rate_lpm is None:
+        return float(velocity_m_s)
+    v = float(flow_rate_lpm) / 6e4 / area_m2          # L/min -> m3/s
+    if velocity_m_s is not None and abs(v / float(velocity_m_s) - 1.0) > 0.01:
+        raise ValueError(f"flow_rate_lpm = {flow_rate_lpm:.4g} is {v:.3g} m/s in this opening and velocity_m_s = "
+                         f"{velocity_m_s:.4g}: give one of them")
+    return v
 
 
 # Speed of sound at 20 C [m/s] (steam: 100 C) of the gases a caller may name in ``fluid``.
 _SOUND = {"hydrogen": 1310.0, "helium": 1008.0, "methane": 446.0, "natural gas": 430.0, "steam": 473.0,
-          "co2": 267.0, "carbon dioxide": 267.0, "argon": 319.0, "sf6": 134.0}
-_GAS_RHO = 50.0                                       # kg/m3: under it, a gas
+          "ammonia": 430.0, "nitrogen": 349.0, "oxygen": 326.0, "propane": 250.0, "co2": 267.0,
+          "carbon dioxide": 267.0, "argon": 319.0, "r134a": 160.0, "sf6": 134.0}
+
+# How callers spell the fluids of the table: "water", "hot water", "Water 80 C", "glycerol".
+_SPELLED = (("water-20c", r"((hot|cold|warm|tap|fresh|sea|salt|cooling|chilled|drinking)[ _-]?)?water([ _-]*\d+ *(deg)? *[ck]?)?"),
+            ("glycerin-20c", r"glycer(in|ine|ol)([ _-]*\d+ *(deg)? *[ck]?)?"))
+
+
+def _is_gas(mu: float, rho: float) -> bool:
+    """A gas, up to 300 kg/m3 if it is as thin as one."""
+    return 0.0 < rho < 50.0 or 50.0 <= rho < 300.0 and mu < 5e-5
 
 
 def fluid_doubts(fluid, mu_pa_s, rho_kg_m3) -> list:
     """Why this viscosity and density are not to be believed: no fluid has them, or they
     contradict the fluid the caller named. An unnamed one is judged against water when its density
-    is water's within 1 %. A liquid's viscosity moves up to 100 times between 0 and 100 C
-    (glycerin's does) and a dissolved polymer moves it more, which is what naming it is for."""
-    why = plausibility.fluid(mu_pa_s, rho_kg_m3)
-    if why or fluid not in _FLUIDS:
-        return why
+    is water's within 1 %, water by name within 10 % (0 to 150 C, and brine). A liquid's viscosity
+    moves up to 100 times between 0 and 100 C (glycerin's does) and a dissolved polymer moves it
+    more, which is what naming it is for."""
     default = fluid in ("water-20c", "air-20c")       # what an agent leaves in place beside its own numbers
-    name = "water-20c" if default else fluid
+    spelled = str(fluid).strip().lower()
+    name = "water-20c" if default else fluid if fluid in _FLUIDS else next(
+        (known for known, spelling in _SPELLED if re.fullmatch(spelling, spelled)), None)
+    why = plausibility.fluid(mu_pa_s, rho_kg_m3, mixture=name is None)
+    if why or name is None:
+        return why
     mu, rho = _FLUIDS[name]
-    if abs(rho_kg_m3 / rho - 1.0) > (0.01 if default else 0.2):
+    if name != "water-20c" and (doubt := plausibility.far_from("rho_kg_m3", rho_kg_m3, rho, name, "kg/m3", factor=1.5)):
+        return [doubt]
+    if abs(rho_kg_m3 / rho - 1.0) > (0.01 if default else 0.1 if name == "water-20c" else 0.2):
         return []
     doubt = plausibility.far_from("mu_pa_s", mu_pa_s, mu, name, "Pa.s", factor=100.0)
     return [f"{doubt}, by any other `fluid` name with both mu_pa_s and rho_kg_m3"] if doubt else []
@@ -95,7 +126,8 @@ def fluid_doubts(fluid, mu_pa_s, rho_kg_m3) -> list:
 def sound_speed(fluid, mu_pa_s: float) -> float:
     """Speed of sound [m/s] of a gas: the named one's, else air's at the temperature where air has
     this viscosity (Sutherland), which holds for hot and for thin air alike."""
-    named = str(fluid).lower().replace("-", " ").replace("_", " ")
+    from . import fluids
+    named = f"{fluid} {fluids._canonical(fluid)}".lower().replace("-", " ").replace("_", " ")   # "H2" is hydrogen
     for gas, c in _SOUND.items():
         if gas in named:
             return c
@@ -110,7 +142,7 @@ def sound_speed(fluid, mu_pa_s: float) -> float:
 def _gas_doubts(velocity_m_s, mu, rho, fluid, size_m, slip_gain) -> list:
     """Compressibility, and slip at the wall: with a mean free path l the answer is off by
     ``slip_gain`` l / size (8 for the flow through a bore, 2.5 for the drag of a ball), judged at 5 %."""
-    if not 0.0 < rho < _GAS_RHO:
+    if not _is_gas(mu, rho):
         return []
     c = sound_speed(fluid, mu)
     why = []
@@ -126,15 +158,31 @@ def _gas_doubts(velocity_m_s, mu, rho, fluid, size_m, slip_gain) -> list:
 
 
 def pipe_doubts(bore_mm: float, velocity_m_s: float, mu: float, rho: float, fluid="",
-                pressure_drop_pa: float | None = None, name: str = "diameter_mm") -> list:
+                pressure_drop_pa: float | None = None, name: str = "diameter_mm", length_mm: float | None = None) -> list:
     """Why an incompressible, continuum answer for a passage of this bore and mean speed does not
-    hold, for the closed form and the solvers alike. An empty list if it does."""
+    hold, for the closed form and the solvers alike; with ``length_mm``, also why developed flow
+    does not. An empty list if it does."""
     why = fluid_doubts(fluid, mu, rho)
+    # what a hundredth of a degree across the bore drives, g beta dT D^2 / (125 nu), with water's beta of 2e-4
+    draught = min(1e-4, 2e-5 * (bore_mm / 1000.0) ** 2 * rho / (125.0 * mu))
+    if velocity_m_s < draught:
+        why.append(f"a mean speed of {velocity_m_s:.2g} m/s is slower than the draughts a hundredth of a degree sets up in "
+                   f"{name} = {bore_mm:.3g}: they are the flow, not this. Check the unit: velocity_m_s is in m/s, "
+                   "flow_rate_lpm in L/min (1 m3/s is 60000)")
+    if length_mm is not None:
+        re = rho * velocity_m_s * bore_mm / 1000.0 / mu
+        if length_mm < bore_mm:
+            why.append(f"length_mm = {length_mm:.4g} is less than diameter_mm = {bore_mm:.4g}: that is an orifice, where "
+                       "entry and exit losses are everything and this friction law nothing. Are the two exchanged?")
+        elif re < 2300.0 and length_mm < 0.02 * re * bore_mm:   # 1.25 velocity heads of entry loss = the friction
+            why.append(f"the flow never develops: at Re = {re:.0f} that takes {0.05 * re:.0f} bores and the pipe is "
+                       f"{length_mm / bore_mm:.3g} long. Fed from a tank it loses over twice this; the figure holds only for "
+                       "a stretch of a longer pipe")
     if size := plausibility.outside("bore_mm", bore_mm, name):
         why.append(size)
     why += _gas_doubts(velocity_m_s, mu, rho, fluid, bore_mm / 1000.0, 8.0)
     drop = abs(pressure_drop_pa or 0.0)
-    if 0.0 < rho < _GAS_RHO:
+    if _is_gas(mu, rho):
         absolute = rho * sound_speed(fluid, mu) ** 2 / 1.4
         if drop > 0.1 * absolute:                     # Crane TP-410
             why.append(f"the gas loses {drop:.3g} Pa, over a tenth of its absolute pressure of about {absolute:.3g} Pa: "
@@ -149,11 +197,29 @@ def body_doubts(size_mm: float, velocity_m_s: float, mu: float, rho: float, flui
     """Why an incompressible, continuum, single-phase answer for the drag of a body of this size
     does not hold. An empty list if it does."""
     why = fluid_doubts(fluid, mu, rho) + _gas_doubts(velocity_m_s, mu, rho, fluid, size_mm / 1000.0, 2.5)
+    if rho >= 300.0 and size_mm < 1e-6:
+        why.append(f"a body {size_mm * 1e6:.2g} nm across is no larger than a molecule of the liquid, which is no continuum to it. "
+                   "Check the unit: sizes are in mm")
     if rho >= 300.0 and velocity_m_s > 50.0:          # the fastest torpedoes make 40 m/s, deep down
         why.append(f"{velocity_m_s:.3g} m/s in a liquid cavitates: its velocity head is {0.5 * rho * velocity_m_s ** 2 / 1e5:.3g} "
                    "bar, so the flow tears off the body unless the ambient pressure is higher. Check velocity_m_s, or use a "
                    "cavitating-flow model")
     return why
+
+
+def oracle_doubt(ratio, name: str, band: float, remedy: str) -> str | None:
+    """Why a solve that misses the law it is checked against by more than ``band`` is not to be
+    relied on. None if it does not, or there is no ``ratio``."""
+    if ratio is None or abs(ratio - 1.0) <= band:
+        return None
+    return f"{name} = {ratio:.3g}, and this case should give 1 within {100 * band:.0f} %: {remedy}"
+
+
+def levels_wander(values, study: dict) -> bool:
+    """Do a mesh study's levels go back and forth, or apart, by over 5 %? Then they converge on
+    nothing and its error band is void. ``study`` is ``verification.grid_convergence``'s answer."""
+    return (not study["monotonic"] or study["extrapolated_value"] is None) and (
+        max(values) - min(values) > 0.05 * abs(values[0]))
 
 
 def reference_doubts(frontal_m2: float, projected_m2: float, length_m: float, size_m) -> list:
@@ -234,29 +300,18 @@ def pipe_pressure_drop(
 
     Returns {reynolds, regime ('laminar'|'transitional'|'turbulent'), velocity_m_s,
     flow_rate_m3_s, friction_factor, colebrook_friction_factor, relative_roughness,
-    pressure_drop_pa, pressure_drop_turbulent_pa, valid_range_ok, warnings, wall_shear_pa, hagen_poiseuille_pa (the exact laminar
-    reference, always reported), laminar, fidelity, band_pct, escalate_to}.
+    pressure_drop_pa, pressure_drop_turbulent_pa, valid_range_ok, warnings, wall_shear_pa,
+    hagen_poiseuille_pa (the exact laminar reference, always reported), laminar, fidelity, band_pct, escalate_to}.
     Raises ValueError on non-positive geometry, negative roughness, or no flow."""
     mu, rho = _fluid_props(fluid, mu_pa_s, rho_kg_m3)
+    plausibility.positive(diameter_mm=diameter_mm, length_mm=length_mm, roughness_mm=roughness_mm or None)
     D = diameter_mm / 1000.0
     L = length_mm / 1000.0
-    if D <= 0 or L <= 0:
-        raise ValueError("diameter_mm and length_mm must be > 0")
-    if roughness_mm < 0:
-        raise ValueError("roughness_mm must be >= 0")
     rel_rough = (roughness_mm / 1000.0) / D
     area = math.pi * D * D / 4.0
 
-    if flow_rate_lpm is not None:
-        Q = float(flow_rate_lpm) / 1000.0 / 60.0      # L/min -> m³/s
-        V = Q / area
-    elif velocity_m_s is not None:
-        V = float(velocity_m_s)
-        Q = V * area
-    else:
-        raise ValueError("provide flow_rate_lpm or velocity_m_s")
-    if not (V > 0 and mu > 0 and rho > 0):
-        raise ValueError("velocity (or flow rate), viscosity and density must be > 0")
+    V = mean_velocity(area, velocity_m_s, flow_rate_lpm)
+    Q = V * area
 
     Re = rho * V * D / mu
     f_colebrook = None
@@ -281,23 +336,19 @@ def pipe_pressure_drop(
         f_turbulent = max(0.316 * Re ** -0.25,
                           colebrook_friction_factor(4000.0, rel_rough) if rel_rough else 0.0)
         dp_turbulent = f_turbulent * (L / D) * (rho * V * V / 2.0)
-    why = pipe_doubts(diameter_mm, V, mu, rho, fluid, dp)
+    why = pipe_doubts(diameter_mm, V, mu, rho, fluid, dp, length_mm=length_mm)
     if regime == "transitional":
         why.append(
             f"Re = {Re:.0f} is transitional: the drop lies between {dp:.4g} Pa (laminar) and "
             f"{dp_turbulent:.4g} Pa (turbulent); design for the larger")
-    if L < D:
-        why.append(f"length_mm = {length_mm:.4g} is less than diameter_mm = {diameter_mm:.4g}: that is an orifice, where "
-                   "entry and exit losses are everything and this friction law nothing. Are the two exchanged?")
-    elif regime == "laminar" and L < 0.02 * Re * D:   # 1.25 velocity heads of entry loss = the friction
-        why.append(f"the flow never develops: at Re = {Re:.0f} that takes {0.05 * Re:.0f} bores and the pipe is {L / D:.3g} long. "
-                   "Fed from a tank it loses over twice this; the figure holds only for a stretch of a longer pipe")
     if rel_rough > 0.05:                              # the Moody chart's last curve
         why.append(f"roughness_mm = {roughness_mm:.3g} is {rel_rough:.2g} of the bore and the friction law ends at 0.05. "
                    "Check the unit: commercial steel is 0.045 mm")
     if Re > 1e8:
         why.append(f"Re = {Re:.3g} is past the 1e8 where the friction law ends: check the units")
 
+    entry = (1.25 if regime == "laminar" else 0.5) * rho * V * V / 2.0   # from a tank through a square edge
+    short = entry > (0.25 if regime == "laminar" else 1.0) * dp
     return _judged({
         "reynolds": round(Re, 3),
         "regime": regime,
@@ -310,7 +361,8 @@ def pipe_pressure_drop(
         "pressure_drop_pa": round(dp, 4),
         "pressure_drop_turbulent_pa": (round(dp_turbulent, 4)
                                        if dp_turbulent is not None else None),
-        "warnings": _tiny("diameter_mm", diameter_mm),
+        "warnings": _tiny("diameter_mm", diameter_mm) + (
+            [f"a short pipe: fed from a tank it loses about {entry:.3g} Pa more at the entry"] if short else []),
         "wall_shear_pa": round(tau_w, 5),
         "hagen_poiseuille_pa": round(dp_hp, 4),
         "laminar": regime == "laminar",
@@ -339,19 +391,18 @@ def stokes_sphere_drag(
     Returns {reynolds, cd, cd_stokes (=24/Re), drag_force_n, frontal_area_m2,
     velocity_m_s, stokes_valid, valid_range_ok, warnings}. Raises ValueError on non-positive geometry/velocity."""
     mu, rho = _fluid_props(fluid, mu_pa_s, rho_kg_m3)
+    plausibility.positive(diameter_mm=diameter_mm, velocity_m_s=velocity_m_s)
     D = diameter_mm / 1000.0
-    if D <= 0 or velocity_m_s <= 0:
-        raise ValueError("diameter_mm and velocity_m_s must be > 0")
     R = D / 2.0
     U = float(velocity_m_s)
-    Re = rho * U * D / mu if mu > 0 else float("inf")
+    Re = rho * U * D / mu
     drag = 6.0 * math.pi * mu * U * R                 # = 3·π·μ·U·D, exact Stokes
     area = math.pi * R * R
     cd = drag / (0.5 * rho * U * U * area)            # identically 24/Re
     return _judged({
         "reynolds": round(Re, 6),
         "cd": round(cd, 6),
-        "cd_stokes": round(24.0 / Re, 6) if Re > 0 else float("inf"),
+        "cd_stokes": round(24.0 / Re, 6),
         "drag_force_n": drag,
         "frontal_area_m2": area,
         "velocity_m_s": U,
@@ -393,13 +444,10 @@ def sphere_drag(
     velocity_m_s, regime, stokes_valid, fidelity, band_pct, valid_range_ok, warnings,
     escalate_to}. Raises ValueError on non-positive geometry/velocity."""
     mu, rho = _fluid_props(fluid, mu_pa_s, rho_kg_m3)
+    plausibility.positive(diameter_mm=diameter_mm, velocity_m_s=velocity_m_s)
     D = diameter_mm / 1000.0
-    if D <= 0 or velocity_m_s <= 0:
-        raise ValueError("diameter_mm and velocity_m_s must be > 0")
     U = float(velocity_m_s)
-    Re = rho * U * D / mu if mu > 0 else float("inf")
-    if Re <= 0:
-        raise ValueError("Reynolds number must be > 0")
+    Re = rho * U * D / mu
 
     cd = (24.0 / Re) * (1.0 + 0.15 * Re ** 0.687) \
         + 0.42 / (1.0 + 4.25e4 * Re ** -1.16)
@@ -467,16 +515,11 @@ def cylinder_crossflow_drag(
     valid_range_ok, warnings, escalate_to}. Raises ValueError on non-positive
     geometry/velocity."""
     mu, rho = _fluid_props(fluid, mu_pa_s, rho_kg_m3)
+    plausibility.positive(diameter_mm=diameter_mm, velocity_m_s=velocity_m_s, length_mm=length_mm)
     D = diameter_mm / 1000.0
-    if D <= 0 or velocity_m_s <= 0:
-        raise ValueError("diameter_mm and velocity_m_s must be > 0")
-    L = (length_mm / 1000.0) if length_mm else 1.0
-    if L <= 0:
-        raise ValueError("length_mm must be > 0")
+    L = length_mm / 1000.0 if length_mm is not None else 1.0
     U = float(velocity_m_s)
-    Re = rho * U * D / mu if mu > 0 else float("inf")
-    if Re <= 0:
-        raise ValueError("Reynolds number must be > 0")
+    Re = rho * U * D / mu
 
     cd = (1.18 + 6.8 / Re ** 0.89 + 1.96 / math.sqrt(Re)
           - 4.0e-4 * Re / (1.0 + 3.64e-7 * Re * Re))
@@ -485,6 +528,8 @@ def cylinder_crossflow_drag(
         why.append(
             f"Re = {Re:.3g} is past the 2e5 envelope — the drag crisis is NOT "
             "modelled by Sucker-Brauer")
+    if Re < 1e-4:
+        why.append(f"Re = {Re:.3g} is below the 1e-4 where Sucker-Brauer starts. Check the units of diameter_mm and velocity_m_s")
     l_over_d = L / D
     if l_over_d < 10.0:
         why.append(
@@ -570,12 +615,9 @@ def bluff_body_drag(
         cd_value, source = _BLUFF_CD[shape], "table"
     else:
         cd_value, source = float(cd), "override"
-        if cd_value <= 0:
-            raise ValueError("cd must be > 0")
+    plausibility.positive(cd=cd, frontal_area_mm2=frontal_area_mm2, velocity_m_s=velocity_m_s)
     mu, rho = _fluid_props(fluid, mu_pa_s, rho_kg_m3)
     area = float(frontal_area_mm2) / 1e6
-    if area <= 0 or velocity_m_s <= 0:
-        raise ValueError("frontal_area_mm2 and velocity_m_s must be > 0")
     U = float(velocity_m_s)
     q = 0.5 * rho * U * U
     Re = rho * U * math.sqrt(area) / mu
@@ -588,9 +630,17 @@ def bluff_body_drag(
     if source == "override" and cd_value > 5.0 and Re > 1e3:
         why.append(f"cd = {cd_value:.3g}: the largest measured on any shape at this Re is about 2.3. Is it in counts "
                    "(1 count is 0.0001)?")
+    elif source == "override" and cd_value < 1e-3:    # less than the friction of a flat plate at Re 1e9, 1.5e-3
+        why.append(f"cd = {cd_value:.3g} is less than the friction of a bare plate: the best streamlined bodies have 0.04 on "
+                   "their frontal area. Is it in another unit?")
     elif source == "override" and cd_value < 10.0 / Re:   # no flow is less than creeping flow's
         why.append(f"cd = {cd_value:.3g} at Re = {Re:.3g} is below creeping flow's, about 20/Re, which is the least any "
                    "body has: the cd was measured at a higher Re, or a size or speed is in the wrong unit")
+    # a car is 2 m2, its N-gauge model (1:160) 86 mm2; the largest hangars and ships show 3e4 m2
+    if shape == "car_modern" and not 5e-5 <= area <= 50.0:
+        why.append(f"frontal_area_mm2 = {frontal_area_mm2:.3g} is no car's, which has about 2.2e6 mm2: check the unit")
+    elif area > 1e5:
+        why.append(f"frontal_area_mm2 = {frontal_area_mm2:.3g} is {area / 1e6:.3g} km2, more than anything built: check the unit")
     return _judged({
         "shape": shape,
         "cd": round(cd_value, 6),
@@ -602,7 +652,9 @@ def bluff_body_drag(
         "reynolds": round(Re, 3),
         "fidelity": "correlation",
         "band_pct": 20.0,
-        "warnings": [],
+        "warnings": [] if area >= 1e-8 else [
+            f"frontal_area_mm2 = {frontal_area_mm2:.3g} is a body {1e6 * math.sqrt(area):.3g} um across: if m2 were meant, "
+            f"pass {1e6 * frontal_area_mm2:.3g}"],
         "escalate_to": "cfd_external_flow_submit",
     }, why)
 
@@ -627,17 +679,19 @@ def flat_plate_drag(
     wetted_area_m2, velocity_m_s, laminar}. Raises ValueError on non-positive
     geometry/velocity."""
     mu, rho = _fluid_props(fluid, mu_pa_s, rho_kg_m3)
+    plausibility.positive(length_mm=length_mm, velocity_m_s=velocity_m_s, width_mm=width_mm)
     L = length_mm / 1000.0
-    if L <= 0 or velocity_m_s <= 0:
-        raise ValueError("length_mm and velocity_m_s must be > 0")
-    b = (width_mm / 1000.0) if width_mm else 1.0
+    b = width_mm / 1000.0 if width_mm is not None else 1.0
     U = float(velocity_m_s)
-    Re_L = rho * U * L / mu if mu > 0 else float("inf")
-    cf_avg = 1.328 / math.sqrt(Re_L) if Re_L > 0 else float("inf")
+    Re_L = rho * U * L / mu
+    cf_avg = 1.328 / math.sqrt(Re_L)
     q = 0.5 * rho * U * U
     drag_per_width = cf_avg * q * L                   # N per metre of span
     drag = drag_per_width * b
     why = body_doubts(length_mm, U, mu, rho, fluid)
+    if Re_L < 100.0:                                  # the next term of the series, 2.67 Re^(-7/8), adds 36 %
+        why.append(f"Re_L = {Re_L:.3g} is below 100: the boundary layer is as thick as the plate is long and Blasius reads far "
+                   "too low. Check the units of the length (mm) and velocity_m_s")
     if Re_L >= 5e5:
         why.append(f"Re_L = {Re_L:.3g} is past transition (5e5): the plate is turbulent and its friction several times this. "
                    "Use the turbulent plate (turbulence='kOmegaSST')")
@@ -684,14 +738,13 @@ def flat_plate_drag_turbulent(
     band_pct, valid_range_ok, warnings, escalate_to}. Raises ValueError on
     non-positive geometry/velocity or a transition_re below 1e5."""
     mu, rho = _fluid_props(fluid, mu_pa_s, rho_kg_m3)
+    plausibility.positive(length_mm=length_mm, velocity_m_s=velocity_m_s, width_mm=width_mm)
     L = length_mm / 1000.0
-    if L <= 0 or velocity_m_s <= 0:
-        raise ValueError("length_mm and velocity_m_s must be > 0")
     if transition_re < 1e5:
         raise ValueError("transition_re below 1e5 is not a flat-plate transition")
-    b = (width_mm / 1000.0) if width_mm else 1.0
+    b = width_mm / 1000.0 if width_mm is not None else 1.0
     U = float(velocity_m_s)
-    Re_L = rho * U * L / mu if mu > 0 else float("inf")
+    Re_L = rho * U * L / mu
 
     why = body_doubts(length_mm, U, mu, rho, fluid)
     if Re_L <= transition_re:

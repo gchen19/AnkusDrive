@@ -174,8 +174,9 @@ def test_the_channel_solve_reproduces_plane_poiseuille():
 
 
 def test_the_gate_drops_on_a_question_it_cannot_answer():
-    """The handler around a stand-in SU2, which writes the drop it is told after at most 90
-    iterations: gated only for a believable fluid, a slow gas, laminar flow and a drop that settled."""
+    """The handler around a stand-in SU2, which writes the exact drop (1.2 times it for a density of
+    901) after at most 90 iterations: gated only for a believable fluid, a slow gas, laminar flow, and
+    a drop that settled where the closed form has it."""
     if os.name == "nt":
         print("    SKIP — the stand-in is a POSIX script")
         return
@@ -186,9 +187,13 @@ def test_the_gate_drops_on_a_question_it_cannot_answer():
     with tempfile.TemporaryDirectory() as tmp:
         fake = Path(tmp) / "SU2_CFD"
         fake.write_text(f"""#!{sys.executable}
-import re
-n = min(90, int(re.search(r"^ITER= (.*)", open("flow.cfg").read(), re.M).group(1)))
-open("history.csv", "w").write('"rms[P]","Pressure_Drop"\\n' + "-5,-100.0\\n" * n)
+import glob, re
+cfg = open("flow.cfg").read()
+n, rho, mu, u = (float(re.search(rf"^{{k}}= [( ]*([^,\\s]+)", cfg, re.M).group(1))
+                 for k in ("ITER", "INC_DENSITY_INIT", "MU_CONSTANT", "INC_VELOCITY_INIT"))
+length, h = map(float, open(glob.glob("*.su2")[0]).read().split("NMARK")[0].split("\\n")[-2].split()[:2])
+drop = 12 * mu * u * length / h ** 2 * (1.2 if rho == 901 else 1)
+open("history.csv", "w").write('"rms[P]","Pressure_Drop"\\n' + f"-5,{{-drop}}\\n" * int(min(90, n)))
 """, encoding="utf-8")
         fake.chmod(0o755)
         os.environ["ANKUSDRIVE_SU2_PATH"] = str(fake)
@@ -199,11 +204,12 @@ open("history.csv", "w").write('"rms[P]","Pressure_Drop"\\n' + "-5,-100.0\\n" * 
                     while w.call("job_status", job_id=job)["status"] == "running":
                         time.sleep(0.05)
                     got = w.call("job_result", job_id=job)["result"]
-                    assert got["ok"] and got["pressure_drop_pa"] == 100.0, got
+                    assert got["ok"] and got["pressure_drop_pa"] > 0, got
                     return got["gated"], " ".join(got.get("warnings", []))
                 for ok in ({}, dict(mu_pa_s=1.0, rho_kg_m3=998.2, fluid="syrup"), dict(velocity_m_s=0.05, fluid="water-20c")):
                     assert solve(**ok) == (True, ""), ok
                 for bad, word in ((dict(mu_pa_s=1.0, rho_kg_m3=998.2), "mu_pa_s"), (dict(max_iterations=60), "converged"),
+                                  (dict(mu_pa_s=0.1, rho_kg_m3=901.0), "poiseuille_ratio"),
                                   (dict(velocity_m_s=0.5, fluid="water-20c"), "transition"),
                                   (dict(velocity_m_s=150.0, fluid="air-20c", channel_height_mm=0.02), "compressible")):
                     gated, said = solve(**bad)

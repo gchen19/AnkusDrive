@@ -228,6 +228,23 @@ def test_fast_air_and_a_viscosity_not_the_fluids():
     assert cv.h_estimate(**duct, nu_m2_s=1e-6)["valid_range_ok"] is True
     slip = cv.h_estimate(**duct, nu_m2_s=1.0)
     assert slip["valid_range_ok"] is False and "nu_m2_s" in " ".join(slip["warnings"]), slip
+    for more, word in ((dict(k_w_mk=600.0), "k_w_mk"), (dict(pr=0.007), "pr ="), (dict(length_mm=1.0), "orifice"),
+                       (dict(characteristic_mm=1e-4, length_mm=100.0), "characteristic_mm")):
+        r = cv.h_estimate(**{**duct, "nu_m2_s": 1e-6, **more})
+        assert r["valid_range_ok"] is False and word in " ".join(r["warnings"]), (more, r["warnings"])
+    plate = dict(geometry="vertical_plate", characteristic_mm=300, t_surface_c=80, k_w_mk=0.027, nu_m2_s=1.7e-5, pr=0.71, beta_per_k=3e-3)
+    assert cv.h_estimate(**plate)["valid_range_ok"] and cv.h_estimate(**{**plate, "nu_m2_s": 1.7e-6})["valid_range_ok"]   # and at 10 bar
+    for more, word in ((dict(k_w_mk=27.0), "k_w_mk"), (dict(nu_m2_s=17.0), "nu_m2_s"), (dict(beta_per_k=5.0), "beta_per_k")):
+        r = cv.h_estimate(**{**plate, **more})
+        assert r["valid_range_ok"] is False and word in " ".join(r["warnings"]), (more, r["warnings"])
+    for name in ("characteristic_mm", "t_surface_c", "t_ambient_c", "velocity_m_s", "length_mm", "k_w_mk", "nu_m2_s", "pr"):
+        for bad in (float("nan"), float("inf"), -300.0):
+            try:
+                cv.h_estimate(**{**duct, "nu_m2_s": 1e-6, name: bad})
+            except ValueError as e:
+                assert name in str(e), (name, bad, e)
+            else:
+                raise AssertionError((name, bad))
 
 
 def _discover():

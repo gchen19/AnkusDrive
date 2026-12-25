@@ -26,6 +26,8 @@ Return conventions mirror the rest of the corpus (``fidelity``, ``valid_range_ok
 """
 from __future__ import annotations
 
+import math
+
 from . import _hints
 
 # The plain-venv form; _install_hint() rewrites it for pipx / uv / the Claude
@@ -146,9 +148,9 @@ def fluid_props(name: str, T_K: float, P_Pa: float = 101325.0) -> dict:
 
     Raises ValueError on a non-positive temperature/pressure or an unknown fluid
     (when CoolProp is present)."""
-    if T_K <= 0:
+    if not 0 < T_K < float("inf"):
         raise ValueError("T_K must be > 0 (absolute temperature)")
-    if P_Pa <= 0:
+    if not 0 < P_Pa < float("inf"):
         raise ValueError("P_Pa must be > 0")
     cp_name = _canonical(name)
 
@@ -243,6 +245,11 @@ def fluid_props(name: str, T_K: float, P_Pa: float = 101325.0) -> dict:
                 "coolprop_available": True,
             }
 
+    free = mu * math.sqrt(math.pi / (2.0 * rho * float(P_Pa)))     # mean free path of an ideal gas
+    if free > 1e-4:                                   # air under 65 Pa: slips in any passage under 1 cm
+        valid_range_ok = False
+        warnings.append(f"P_Pa = {P_Pa:g} is a near vacuum: molecules fly {free * 1000:.2g} mm between collisions, so these "
+                        "hold only in a space 100 times wider. Check the unit: 1 bar is 1e5 Pa")
     prandtl = mu * cp / k if k > 0 else float("inf")
     phase = expansion = None
     if valid_range_ok:
