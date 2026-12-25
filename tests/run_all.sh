@@ -345,6 +345,10 @@ echo "== Async job-registry toys (pure-Python; no FreeCAD) =="
 python3 tests/test_jobs.py
 python3 tests/test_solve_cache.py
 python3 tests/test_solve_deck.py
+# Pure-parser corpus + mutation-fuzz regression for the four deck/case code scanners
+# (foam/elmer/ccx/su2); no heavy solvers. Opt-in full upstream Elmer suite via
+# ANKUSDRIVE_SOLVE_DECK_CORPUS_FULL=1 (needs network; SKIPs otherwise).
+python3 tests/test_solve_deck_corpus.py
 
 echo
 echo "== SU2 plane-channel case (#237 item 3; live gate when SU2 resolves) =="
