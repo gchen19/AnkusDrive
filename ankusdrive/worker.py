@@ -21690,9 +21690,11 @@ def _refuse_case_code(solver, case_dir, deck=None, steps=()):
     """ValueError when a caller's case would run code of its own and the install does not allow it."""
     if _case_code_allowed():
         return
-    from ankusdrive import elmer_code, foam_code
+    from ankusdrive import ccx_code, elmer_code, foam_code, su2_code
     code = elmer_code.in_deck(case_dir, deck) if solver == "elmer" else \
-        foam_code.in_commands(case_dir, steps) or foam_code.in_case(case_dir, _foam_env(case_dir)) if solver == "openfoam" else None
+        foam_code.in_commands(case_dir, steps) or foam_code.in_case(case_dir, _foam_env(case_dir)) if solver == "openfoam" else \
+        ccx_code.in_deck(case_dir, deck) if solver == "calculix" and deck else \
+        su2_code.in_deck(case_dir, deck) if solver == "su2" and deck else None
     if code:
         from ankusdrive import script_policy
         raise ValueError(f"the case holds code: {code}. This install does not run code an agent supplies. "

@@ -46,7 +46,8 @@ refusals changed; read the "Changed" list before upgrading.
 - `impact_dynamics_submit` solves an elastic drop itself, in seconds rather than
   minutes, and follows the part until it leaves the floor.
 - `solve_deck_submit` runs a CalculiX, Elmer or OpenFOAM deck the caller wrote. It starts
-  only the solver's own programs, and refuses code inside a deck unless
+  only the solver's own programs, refuses code inside an OpenFOAM or Elmer deck, and holds a
+  CalculiX `*INCLUDE` to the case (CalculiX loads no deck-supplied code of its own), unless
   `ANKUSDRIVE_ALLOW_RUN_SCRIPT` is on.
 - `body_conduction_submit`: heat, DC current and electrostatics on one or more CAD
   solids, each with its own material, steady or transient.
@@ -87,7 +88,9 @@ refusals changed; read the "Changed" list before upgrading.
   names them: another `-case`, an include, a linked folder, or a plain library name the linker
   would resolve from a user library directory) are off unless `ANKUSDRIVE_ALLOW_RUN_SCRIPT`
   is on. The same for Elmer (MATC file calls, Lua, a library a deck names, a shell command a deck
-  reaches through `Mesh Command` or `Solver Input File`). `application` used to run any program.
+  reaches through `Mesh Command` or `Solver Input File`). An SU2 config may name files — a mesh, a
+  restart, results, `CONFIG_LIST` sub-configs — only inside the case; like CalculiX, SU2 loads no
+  deck-supplied code of its own. `application` used to run any program.
 - PyBullet is gone; the `mbd` extra installs MuJoCo, which has wheels for every platform.
 - `drop_impact` counts the part's own weight: G = 1 + h/d.
 - `em_conduction_submit` is replaced by `body_conduction_submit physics='current'`.

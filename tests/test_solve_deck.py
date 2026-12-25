@@ -140,6 +140,9 @@ def test_calculix():
         Path(d, "a.inp").write_text(CUBE.replace("*ELASTIC\n210000,0.\n", ""), encoding="utf-8")
         r = solve(w, solver="calculix", case_dir=d)
         assert r["ok"] is False and any("ERROR" in e for e in r["errors"]), r
+        # a deck that *INCLUDEs a file outside its case is refused before ccx runs
+        Path(d, "a.inp").write_text(CUBE + "*INCLUDE,INPUT=/etc/hostname\n", encoding="utf-8")
+        refused(w, "holds code", solver="calculix", case_dir=d, read=["a.dat"])
 
 
 def test_elmer():
@@ -327,6 +330,70 @@ def test_elmer_decks_run_nothing_of_their_own():
         assert elmer_code.in_deck(str(case), "c.sif"), "a library in the case"
 
 
+def test_calculix_decks_read_nothing_outside_their_case():
+    """CalculiX runs no caller code; the one reach outside a deck is *INCLUDE, which ccx opens
+    relative to the case. These point it out of the case; the honest ones stay in. Needs no ccx."""
+    from ankusdrive import ccx_code
+    with tempfile.TemporaryDirectory() as t:
+        case = Path(t, "case")
+        (case / "sub").mkdir(parents=True)
+        Path(t, "secret.inp").write_text("*NODE\n", encoding="utf-8")          # a sibling, outside the case
+        for name, text in (("mesh.msh", "*NODE,NSET=N\n1,0,0,0\n"), ("part.inp", "*INCLUDE,INPUT=mesh.msh\n"),
+                           ("sub/inner.inp", "*INCLUDE,INPUT=mesh.msh\n")):     # ccx opens relative to the case, not sub/
+            Path(case, name).write_text(text, encoding="utf-8")
+        for bad in ("*INCLUDE,INPUT=/etc/hostname", "*INCLUDE, INPUT=../secret.inp", "*include,input=../secret.inp",
+                    "*INCLUDE,INPUT=sub/../../secret.inp", "*INCLUDE,INPUT=mesh.msh\n*INCLUDE,INPUT=/etc/hostname"):
+            Path(case, "c.inp").write_text(CUBE + bad + "\n", encoding="utf-8")
+            assert ccx_code.in_deck(str(case), "c.inp"), bad
+        Path(case, "chain.inp").write_text("*INCLUDE,INPUT=step2.inp\n", encoding="utf-8")   # an in-case include
+        Path(case, "step2.inp").write_text("*INCLUDE,INPUT=../secret.inp\n", encoding="utf-8")  # that reaches out
+        assert ccx_code.in_deck(str(case), "chain.inp"), "a nested include that leaves the case"
+        try:
+            os.symlink(Path(t, "secret.inp"), Path(case, "link.inp"))           # a link out of the case
+            Path(case, "c.inp").write_text(CUBE + "*INCLUDE,INPUT=link.inp\n", encoding="utf-8")
+            assert ccx_code.in_deck(str(case), "c.inp"), "a link that leaves the case"
+        except OSError:
+            pass
+        for fine in ("", "*INCLUDE,INPUT=mesh.msh", "*INCLUDE, INPUT=part.inp", "*INCLUDE,INPUT=sub/inner.inp",
+                     "*INCLUDE,INPUT=mesh.msh\n*INCLUDE,INPUT=part.inp"):
+            Path(case, "c.inp").write_text(CUBE + fine + "\n", encoding="utf-8")
+            assert ccx_code.in_deck(str(case), "c.inp") is None, (fine, ccx_code.in_deck(str(case), "c.inp"))
+
+
+def test_su2_configs_read_nothing_outside_their_case():
+    """SU2 runs no caller code; a config only names files. These name one outside the case
+    (CONFIG_LIST is followed in); the honest ones stay in. Needs no SU2."""
+    from ankusdrive import su2_code
+    with tempfile.TemporaryDirectory() as t:
+        case = Path(t, "case")
+        case.mkdir()
+        Path(t, "secret.su2").write_text("NDIME= 2\n", encoding="utf-8")       # outside the case
+        Path(case, "mesh.su2").write_text("NDIME= 2\n", encoding="utf-8")
+        Path(case, "zone0.cfg").write_text("MESH_FILENAME= mesh.su2\n", encoding="utf-8")
+        base = "SOLVER= EULER\nMESH_FILENAME= mesh.su2\n"
+        for bad in ("MESH_FILENAME= /etc/hostname", "RESTART_FILENAME= ../out.dat", "SOLUTION_FILENAME= ../../x",
+                    "SURFACE_FILENAME= ../surf", "mesh_filename= /etc/hostname", "CANTERA_MECHANISM_FILE= ../gas.yaml",
+                    "MULTIPOINT_MESH_FILENAME= ( mesh.su2, /etc/hostname )", "CONFIG_LIST= ( zone0.cfg, ../z.cfg )",
+                    "MESH_FILENAME= $HOME/x"):
+            Path(case, "c.cfg").write_text(base + bad + "\n", encoding="utf-8")
+            assert su2_code.in_deck(str(case), "c.cfg"), bad
+        Path(case, "bad_zone.cfg").write_text("MESH_FILENAME= /etc/hostname\n", encoding="utf-8")   # an in-case sub-config
+        Path(case, "multi.cfg").write_text("CONFIG_LIST= ( bad_zone.cfg )\n", encoding="utf-8")      # that reaches out
+        assert su2_code.in_deck(str(case), "multi.cfg"), "a sub-config that leaves the case"
+        try:
+            os.symlink(Path(t, "secret.su2"), Path(case, "link.su2"))
+            Path(case, "c.cfg").write_text("MESH_FILENAME= link.su2\n", encoding="utf-8")
+            assert su2_code.in_deck(str(case), "c.cfg"), "a link that leaves the case"
+        except OSError:
+            pass
+        for fine in ("", "MESH_FILENAME= mesh.su2", "RESTART_FILENAME= restart.dat\nCONV_FILENAME= history",
+                     "OUTPUT_FILES= ( RESTART, PARAVIEW )", "CUSTOM_OUTPUTS= avg : AreaAvg(PRESSURE)",
+                     "% MESH_FILENAME= /etc/hostname", "CONFIG_LIST= ( zone0.cfg )",
+                     "MULTIPOINT_MESH_FILENAME= ( mesh.su2, zone0.cfg )"):
+            Path(case, "c.cfg").write_text(base + fine + "\n", encoding="utf-8")
+            assert su2_code.in_deck(str(case), "c.cfg") is None, (fine, su2_code.in_deck(str(case), "c.cfg"))
+
+
 def refused(w, why, **p):
     try:
         r = w.call("solve_deck_submit", **p)
@@ -349,6 +416,20 @@ def test_su2_stops_at_the_timeout():
         with changed_env(ANKUSDRIVE_SU2_PATH=str(fake)), Worker() as w:
             r = solve(w, solver="su2", case_dir=d, timeout_s=1.5)
         assert r["ok"] is False and r["wall_s"] < 10 and "timeout_s=1.5" in r["stdout_tail"], r
+
+
+def test_su2_config_that_reads_outside_its_case_is_refused():
+    """The refusal happens before SU2 runs, so a stand-in binary is enough."""
+    if sys.platform == "win32":
+        print("SKIP su2 refusal: the stand-in is a shell script")
+        return
+    with tempfile.TemporaryDirectory() as d:
+        fake = Path(d, "SU2_CFD")
+        fake.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake.chmod(0o755)
+        Path(d, "flow.cfg").write_text("MESH_FILENAME= /etc/hostname\n", encoding="utf-8")
+        with changed_env(ANKUSDRIVE_SU2_PATH=str(fake)), Worker() as w:
+            refused(w, "holds code", solver="su2", case_dir=d)
 
 
 def test_refusals():
