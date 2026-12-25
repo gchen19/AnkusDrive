@@ -149,6 +149,7 @@ def test_what_no_solid_has_is_doubted():
     assert mb.input_doubts("thermal", [("AL6061-T6", al), (None, {"k": 25})], [film, held]) == []
     assert mb.input_doubts("current", [("ABS", {"sigma": 100}), (None, {"sigma": 1e6}), ("sea water", {"sigma": 4}), (None, {"sigma": 6e9})], []) == []
     assert "sigma = 6e+09" in mb.unsettled("current", [(None, {"sigma": 1e6}), (None, {"sigma": 6e9})])
+    assert "'rail'" in mb.unsettled("current", [("rail", {"sigma": 5.8})])
     assert mb.unsettled("current", [("copper", {"sigma": 5.8e7})]) is None is mb.unsettled("thermal", [(None, {"k": 6e9})])
     assert mb.input_doubts("electrostatic", [(None, {"eps_r": 3.9})], []) == []
     for words, args in (("Copper", ("thermal", [("Copper", {"k": 3.98})], [])), ("rho", ("thermal", [(None, {**al, "rho": 2.7})], [])),

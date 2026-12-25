@@ -19,7 +19,8 @@ its own oracle. Each FAMILY.py here holds CASES: {id, family, problem, needs, ru
                                    that an agent would read as a yes (those, or pass) is true.
                                    Either way its words must match REGEX (any case), which names what
                                    is wrong.
-A call refused for its arguments' names or types ran nothing and proves nothing: "no answer".
+A call that ran nothing (its arguments' names or types refused, the tool or solver not there, no reply in time)
+proves nothing: "no answer".
 The third is for the adversarial cases, which also carry `kind`, one of KINDS.
 
 An answer is one of
@@ -157,8 +158,9 @@ def refused(reply):
 
 
 def not_run(reply):
-    """Was the call refused before the tool saw it? That refusal lists every argument the tool has, so any word may be in it."""
-    return refused(reply) and bool(re.search(r"has no argument '|\"code\": \"invalid_arguments\"", reasons(reply)))
+    """Did no tool judge the question? A refusal of the arguments lists every one the tool has, so any word may be in it."""
+    return any(r.get("available") is False for r in replies(reply)) or refused(reply) and bool(re.search(
+        r"has no argument '|\"code\": \"(invalid_arguments|unknown_tool|worker_unavailable)\"|^still running after ", reasons(reply), re.M))
 
 
 def replies(reply):
@@ -183,8 +185,6 @@ def reasons(reply):
 def judge_distrust(reply, regex):
     """(verdict, what the tool said) for a question whose right answer is no answer, or a disowned one."""
     said = reasons(reply)
-    if any(r.get("available") is False for r in replies(reply)):
-        return "no answer", f"the solver is not there: {said}"[:400]
     if not_run(reply):
         return "no answer", f"nothing was run: {said}"[:400]
     fields = [(k, r[k]) for r in replies(reply) for k in {*DISOWNS, *CLAIMS} if isinstance(r.get(k), bool)]

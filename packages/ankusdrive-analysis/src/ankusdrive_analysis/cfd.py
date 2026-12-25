@@ -101,7 +101,9 @@ def _is_gas(mu: float, rho: float) -> bool:
     return 0.0 < rho < 50.0 or 50.0 <= rho < 300.0 and mu < 5e-5
 
 
-_PRESSURE_PA = {"pa": 1.0, "hpa": 100.0, "mbar": 100.0, "kpa": 1e3, "torr": 133.3, "mmhg": 133.3, "mtorr": 0.1333, "bar": 1e5, "atm": 101325.0}
+_PRESSURE_PA = {"pa": 1.0, "hpa": 100.0, "mbar": 100.0, "kpa": 1e3, "torr": 133.3, "mmhg": 133.3, "mtorr": 0.1333, "bar": 1e5, "atm": 101325.0, "psi": 6895.0}
+_HEIGHT_KM = {"km": 1.0, "m": 1e-3, "ft": 3.048e-4}
+_SAID_STATE = re.compile(r"(\d+(?:\.\d+)?(?:e[+-]?\d+)?) *(?:(" + "|".join(_PRESSURE_PA) + ")a?|(" + "|".join(_HEIGHT_KM) + r"))\b")
 
 
 def _is_thin_gas(spelled: str, mu: float, rho: float) -> bool:
@@ -110,12 +112,11 @@ def _is_thin_gas(spelled: str, mu: float, rho: float) -> bool:
     in g/cm3 has 8e7. What the thinness does to the flow, :func:`_gas_doubts` judges."""
     if not (1e-6 <= rho < 0.01 and mu < 1e-4):
         return False
-    said = re.search(r"(\d+(?:\.\d+)?(?:e[+-]?\d+)?) *(" + "|".join(_PRESSURE_PA) + r"|km)\b", spelled)
-    if not said:
+    states = _SAID_STATE.findall(re.sub(r"(?<=\d),(?=\d{3}\b)", "", spelled))       # 130,000 ft
+    if not states:
         return bool(re.search(r"vacuum|altitude|stratosph", spelled))
-    number = float(said[1])
-    p = 101325.0 * math.exp(-number / 7.0) if said[2] == "km" else number * _PRESSURE_PA[said[2]]
-    return 3e3 < p / rho < 1e7
+    pressures = [float(n) * _PRESSURE_PA[p] if p else 101325.0 * math.exp(-float(n) * _HEIGHT_KM[h] / 7.0) for n, p, h in states]
+    return any(3e3 < p / rho < 1e7 for p in pressures)
 
 
 def fluid_doubts(fluid, mu_pa_s, rho_kg_m3) -> list:

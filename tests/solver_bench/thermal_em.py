@@ -794,6 +794,9 @@ CASES += [
     bad("dc-resistance-ms-m", UNIT, "Resistance of 1 m of 10 mm2 copper with sigma = 58 (MS/m)", said(
         "em_dc_resistance", length_mm=1000, area_mm2=10, conductivity_s_m=58), r"conductivity_s_m.*S/m",
         "1.7 mohm, and came out 1.7 kohm"),
+    bad("dc-resistance-ms-m-by-grade", UNIT, "The same in busbar aluminium EN AW-6101 with sigma = 32 (MS/m)", said(
+        "em_dc_resistance", length_mm=1000, area_mm2=10, conductor="EN AW-6101", conductivity_s_m=32), r"conductivity_s_m.*MS/m",
+        "3.1 mohm, and came out 3.1 kohm; a grade is a metal's name though no card has it"),
     bad("dc-resistance-against-its-name", UNIT, "The same with conductor copper and sigma = 5.8e5 (S/cm)", said(
         "em_dc_resistance", length_mm=1000, area_mm2=10, conductor="copper", conductivity_s_m=5.8e5), r"conductivity_s_m.*Copper",
         "the card says 5.8e7 S/m"),
@@ -848,6 +851,9 @@ CASES += [
     bad("h-estimate-beta-scaled", UNIT, "Natural convection in water with beta = 207 (1e-6 /K)", said(
         "h_estimate", geometry="vertical_plate", characteristic_mm=100, t_surface_c=40, t_ambient_c=20, fluid="water",
         k_w_mk=0.6, nu_m2_s=1e-6, pr=7, beta_per_k=207), r"beta_per_k.*1/K", "water is 2.07e-4 /K"),
+    bad("h-estimate-beta-per-mille", UNIT, "Natural convection in sea water with beta = 0.21 (1e-3 /K)", said(
+        "h_estimate", geometry="vertical_plate", characteristic_mm=100, t_surface_c=40, t_ambient_c=20, fluid="sea water",
+        k_w_mk=0.6, nu_m2_s=1e-6, pr=7, beta_per_k=0.21), r"beta_per_k.*critical point", "sea water is 2.6e-4 /K; only a fluid at its critical point has 0.2"),
     bad("h-estimate-bore-in-metres", UNIT, "h of water at 1 m/s in 1 m of 10 mm bore, typed as 0.01 mm", said(
         "h_estimate", geometry="duct", characteristic_mm=0.01, length_mm=1000, t_surface_c=60, t_ambient_c=20, velocity_m_s=1, fluid="water",
         k_w_mk=0.6, nu_m2_s=1e-6, pr=7), r"J/kg.*characteristic_mm", "it would take 3200 bar"),
@@ -880,6 +886,9 @@ CASES += [
     bad("slab-melted", REGIME, "The same plate solved (thermal_transient_submit, plane wall)", said(
         "thermal_transient_submit", half_thickness_mm=10, h_conv=100, duration_s=10, material="ABS", t_initial_c=1500),
         r"t_initial_c.*ABS has melted", "as above", ELMER),
+    bad("skin-depth-of-muscle-at-2-ghz", REGIME, "Skin depth of muscle, 1.74 S/m, at 2.45 GHz", said(
+        "em_skin_depth", frequency_hz=2.45e9, conductivity_s_m=1.74, conductor="muscle"), r"displacement current.*eps_r",
+        "eps_r is 53, so sigma is a third of omega eps: 22 mm by the exact law of a lossy medium, not 7.7"),
     bad("skin-depth-anomalous", REGIME, "Skin depth at 1 GHz of copper of residual resistance ratio 100 at 4 K", said(
         "em_skin_depth", frequency_hz=1e9, conductivity_s_m=5.8e9), r"electrons fly .*anomalous",
         "0.2 um by the formula; its electrons fly 4 um between collisions"),
@@ -983,6 +992,14 @@ CASES += [
         "says_cold": int(r["valid_range_ok"] is None and "few kelvin" in str(r["warnings"])), "resistance_ohm": r["resistance_ohm"]})(m.call(
             "em_dc_resistance", length_mm=1e6, area_mm2=1.0, conductivity_s_m=6e9)), {"says_cold": [1, 0], "resistance_ohm": [1 / 6, "0.1%"]},
          "L / (sigma A); nobody said it is cold, so the tool cannot vouch for it", fast=True),
+    case("ok-induction-heating-at-4-k", "Induction heating of that copper at 50 Hz and 1000 A/m", lambda m: (lambda r: {
+        "says_cold": int(r["valid_range_ok"] is None and "few kelvin" in str(r["warnings"])), "energy_balance_ratio": r["energy_balance_ratio"]})(said(
+            "em_induction_heating_submit", conductor="copper", conductivity_s_m=6e9, frequency_hz=50, h_surface_a_m=1000, heat_duration_s=0.01)(m)["result"]),
+         {"says_cold": [1, 0], "energy_balance_ratio": [1, "1%"]}, "as above; the heat goes with 1 / (sigma delta)", ELMER),
+    case("ok-dc-resistance-of-who-knows-what", "Resistance of a PCB trace with sigma 58", lambda m: (lambda r: {
+        "undecided": int(r["valid_range_ok"] is None and "MS/m" in str(r["warnings"]))})(m.call(
+            "em_dc_resistance", length_mm=100, area_mm2=0.035, conductor="PCB trace", conductivity_s_m=58)), {"undecided": [1, 0]},
+         "a printed carbon track has 58 S/m, a copper one 58 MS/m, and the name does not say which", fast=True),
     good("ok-dc-resistance-on-a-chip", "0.017 V along 0.1 mm of a 0.02 um2 copper line", stands(
         "em_dc_resistance", "current_a", length_mm=0.1, area_mm2=2e-8, conductor="copper", voltage_v=0.017), {"current_a": [1.972e-4, "0.1%"]},
         "1 MA/cm2, the usual design limit of electromigration"),

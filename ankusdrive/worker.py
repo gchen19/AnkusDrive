@@ -23369,7 +23369,8 @@ def _h_em_cavity_modes_submit(p):
         sigma = _em.conductor_conductivity(d["conductor"]) if d.get("conductor") else d["sigma"]
         sigma = _ngs_number(sigma, f"{what}: sigma", above=0)
         if not 1e4 <= sigma <= 1e9:
-            raise ValueError(f"{what}: {sigma:g} S/m is not a metal's conductivity. sigma is in S/m: copper is 5.8e7 "
+            raise ValueError(f"{what}: {sigma:g} S/m is not a metal's conductivity" + (sigma > 1e9) * (
+                             " but within some 20 K of absolute zero, where this loss model does not hold (the anomalous skin effect)") + ". sigma is in S/m: copper is 5.8e7 "
                              "(58 MS/m), stainless steel 1.4e6; use 'perfect' for a superconductor")
         if sigma > 7e7:
             warnings.append(f"{what}: {sigma:g} S/m is more than any metal has at room temperature (silver 6.1e7)")

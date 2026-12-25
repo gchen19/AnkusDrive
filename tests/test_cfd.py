@@ -451,7 +451,8 @@ def test_body_out_of_the_drag_curves_reach():
 
 def test_a_gas_near_vacuum_is_named():
     line = dict(length_mm=1000, mu_pa_s=1.82e-5)
-    for fluid, bore, v, rho in (("air at 1 mbar", 100, 1.0, 1.19e-3), ("air, 5 mbar", 50, 5.0, 5.9e-3), ("nitrogen 0.75 torr", 100, 1.0, 1.15e-3)):
+    for fluid, bore, v, rho in (("air at 1 mbar", 100, 1.0, 1.19e-3), ("air, 5 mbar", 50, 5.0, 5.9e-3), ("nitrogen 0.75 torr", 100, 1.0, 1.15e-3),
+                                ("air in a 5 m vessel, 0.017 psia", 100, 1.0, 1.19e-3), ("air at 130,000 ft", 100, 1.0, 3.5e-3)):
         _stands(cfd.pipe_pressure_drop(bore, velocity_m_s=v, fluid=fluid, rho_kg_m3=rho, **line))
     _stands(cfd.sphere_drag(1e5, 5.0, fluid="air 40 km", mu_pa_s=1.6e-5, rho_kg_m3=0.004))         # a balloon
     # air in g/cm3, with nothing or the wrong thing said of its state; and one so thin that it slips

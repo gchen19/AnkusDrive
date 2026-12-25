@@ -178,7 +178,7 @@ def test_an_untouched_default_is_no_name():
     still = dict(geometry="vertical_plate", characteristic_mm=50)
     h(True, t_surface_c=-268.9, t_ambient_c=-268.95, beta_per_k=0.1, fluid="helium-liquid", k_w_mk=0.0187, nu_m2_s=2.6e-8, pr=0.85, **still)
     h(True, t_surface_c=40, t_ambient_c=32, beta_per_k=0.08, fluid="scCO2", k_w_mk=0.06, nu_m2_s=6.5e-8, pr=5, **still)
-    for fluid in ("air", "water"):
+    for fluid in ("air", "water", "sea water", "ethanol"):
         h(False, "beta_per_k.*critical", t_surface_c=40, t_ambient_c=20, beta_per_k=0.21, fluid=fluid, k_w_mk=0.6, nu_m2_s=1e-6, pr=7, **still)
 
 

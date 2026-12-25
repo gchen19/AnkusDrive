@@ -131,7 +131,7 @@ def available() -> bool:
 
 def _near_vacuum(viscosity: float, density: float, p_pa: float) -> str | None:
     """Why properties at this pressure say little of a flow: an ideal gas so thin that it slips in any passage under 1 cm (air under 65 Pa)."""
-    free = viscosity * math.sqrt(math.pi / (2.0 * density * p_pa))     # mean free path
+    free = viscosity / p_pa * math.sqrt(math.pi * p_pa / (2.0 * density))     # mean free path
     return (f"P_Pa = {p_pa:g} is a near vacuum: molecules fly {free * 1000:.2g} mm between collisions, so these "
             "hold only in a space 100 times wider. Check the unit: 1 bar is 1e5 Pa") if free > 1e-4 else None
 

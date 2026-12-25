@@ -20,6 +20,7 @@ band. Lengths mm, temperatures °C, velocity m/s — matching ``analysis/``.
 from __future__ import annotations
 
 import math
+import re
 
 from . import plausibility as _pl
 from .thermal import _STEFAN_BOLTZMANN
@@ -108,15 +109,19 @@ def _fluid_film_properties(fluid: str, t_k: float) -> dict:
             "warnings": fp["warnings"], "state": fp}
 
 
+# the fluids used near their critical point, by name: water's 2.1e-4 slipped by 1000 is in the band too
+_NEAR_CRITICAL = re.compile(r"(?i)critical|\bsc|helium|hydrogen|neon|xenon|carbon dioxide|co2|\br-?\d|sf6|ethane|ethylene")
+
+
 def _expansion_doubt(beta: float, heat_per_volume: float, fluid: str) -> str | None:
     """Why no fluid that holds this much heat (J/m3K) expands by ``beta``. Near its critical point or a few
-    kelvin a liquid passes 0.02 1/K, but that one has a name."""
+    kelvin a liquid passes 0.02 1/K, but that one is named for it."""
     if why := _pl.outside("expansion_per_k", beta, "beta_per_k"):
         return why
-    slack = fluid in ("air", "water") and heat_per_volume > 1e5 and beta > 0.02
+    slack = heat_per_volume > 1e5 and beta > 0.02 and not _NEAR_CRITICAL.search(fluid)
     if slack or 0.0 < abs(beta) < 1e-5:              # ammonia 2.5e-3; water passes 1e-5 at 4.6 C
         return (f"beta_per_k = {beta:.3g} 1/K is not that of a common fluid: water is 2.1e-4, oils 7e-4, a gas 1/T, 3.4e-3 at 20 C"
-                + (". If it is a liquid near its critical point, name it in `fluid`" if slack else ""))
+                + (". If it is a liquid near its critical point, say so in `fluid`: \"supercritical CO2\"" if slack else ""))
     return None
 
 

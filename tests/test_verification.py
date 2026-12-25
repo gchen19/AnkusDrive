@@ -150,6 +150,8 @@ def test_a_study_that_goes_nowhere_is_disowned():
                  [1.0, 1.1, 1.4], [0, 0, 0]):
         r = ver.grid_convergence(vals, cell_sizes=sizes)
         assert r["valid_range_ok"] is True, (vals, r)
+    for vals in ([0, 0, 0], [0, 0]):                  # a force that is nil by symmetry: no error, not an infinite one
+        assert ver.grid_convergence(vals, cell_sizes=sizes[:len(vals)])["gci_pct"] == 0.0
     assert ver.grid_convergence([1.0, 1.2], cell_sizes=[1.0, 1.5])["valid_range_ok"] is True      # an honest, wide band
 
 

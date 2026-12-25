@@ -162,9 +162,9 @@ def input_doubts(physics: str, solids: list, conditions: list, t_initial_c: floa
 
 
 def unsettled(physics: str, solids: list) -> str | None:
-    """Why the answer can be vouched for neither way: a conductor as good as only a cold pure metal is. ``solids`` as in
-    :func:`input_doubts`."""
-    return next((w for name, m in solids if (w := _em.cold_metal(m["sigma"], name, "sigma"))), None) if physics == "current" else None
+    """Why the answer can be vouched for neither way: a conductivity that may be this conductor's or a slip. ``solids``
+    as in :func:`input_doubts`."""
+    return next((w for name, m in solids if (w := _em.conductivity_unsettled(m["sigma"], name, "sigma"))), None) if physics == "current" else None
 
 
 def result_doubts(physics: str, result: dict, conditions: list, names: list, polarisable_m3: float = 0.0) -> list:

@@ -249,7 +249,8 @@ def test_bench_marks_distrust():
     except _unknown_args.UnknownArgument as e:
         misspelt = {"__error__": f"Error executing tool dem_pack_submit: {e}"}
     schema = {"__error__": '{"code": "invalid_arguments", "message": "friction_deg: Input should be a valid number"}'}
-    for reply in (misspelt, schema):
+    gone = {"__error__": 'Unknown tool: friction\n{"error": {"code": "unknown_tool", "message": "Unknown tool: friction"}}'}
+    for reply in (misspelt, schema, gone, {"__error__": "still running after 600 s: friction"}, {"ok": False, "available": False, "reason": "no friction"}):
         assert b.judge_distrust(reply, "friction")[0] == "no answer", reply
         assert b.run_case(None, {"id": "c", "family": "f", "run": lambda _, r=reply: r, "want": "refuse"})["verdict"] == "no answer", reply
     assert b.judge_distrust({"__error__": "friction_deg = 80 is no friction"}, "friction")[0] == "right"

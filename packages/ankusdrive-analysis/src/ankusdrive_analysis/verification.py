@@ -216,7 +216,7 @@ def grid_convergence(
     if denom <= 0:
         raise ValueError("refinement ratio and order give a degenerate extrapolation")
     extrapolated = (r21 ** order_used * f1 - f2) / denom
-    e_a21 = abs((f1 - f2) / f1) if f1 != 0 else float("inf")
+    e_a21 = 0.0 if f1 == f2 else abs((f1 - f2) / f1) if f1 != 0 else math.inf
     gci21 = fs * e_a21 / denom
 
     if f1 == 0 != f2:
@@ -225,7 +225,7 @@ def grid_convergence(
     gci32 = asym = None
     if len(vals) == 3:
         f3, r32 = vals[2], ratios[1]
-        e_a32 = abs((f2 - f3) / f2) if f2 != 0 else float("inf")
+        e_a32 = 0.0 if f2 == f3 else abs((f2 - f3) / f2) if f2 != 0 else math.inf
         gci32 = fs * e_a32 / (r32 ** order_used - 1.0)
         if gci21 > 0:
             asym = gci32 / (r21 ** order_used * gci21)
