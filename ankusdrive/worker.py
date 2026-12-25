@@ -22086,18 +22086,19 @@ def _h_solve_deck_submit(p):
                     text[name] = fh.read(20_000)
             except OSError as e:
                 text[name] = f"unreadable: {e.strerror}"
-        made = {}
+        made, seen = {}, 0
         for root, _dirs, names in os.walk(case_dir):
             for n in names:
-                if len(made) >= 60:                  # stop; do not stat a whole home directory
-                    break
+                if len(made) >= 60 or seen >= 5000:  # bound the matches AND the walk: case_dir may be a
+                    break                            # home directory or project root, which we do not stat whole
+                seen += 1
                 f = os.path.join(root, n)
                 try:                                 # a dangling symlink must not crash the finished job
                     if os.path.getmtime(f) >= t0 - 1:
                         made[os.path.relpath(f, case_dir)] = os.path.getsize(f)
                 except OSError:
                     continue
-            if len(made) >= 60:
+            if len(made) >= 60 or seen >= 5000:
                 break
         # a fixed-form solver can stop on an error and still exit 0
         return {"ok": rc == 0 and not any("*ERROR" in e or "FOAM FATAL" in e for e in errors),
