@@ -84,6 +84,19 @@ refusals changed; read the "Changed" list before upgrading.
 - `dfm_check` screens a part for FDM, SLA and SLS: overhangs, bridges, supports, sealed
   voids and the best way up.
 - `mechanism_kinematics` returns how far a four-bar's crank can turn.
+- The solver bench asks questions no tool should answer: a model used outside its physics, a
+  value in the wrong unit, a magnitude no part has. A case passes when the tool refuses, or
+  returns its number marked not trusted with a warning that names the reason. Slips that also
+  make a sensible question are listed as known gaps, each with its reason. `run.py --fast` runs
+  the hand calculations without FreeCAD or any solver, and does so on every pull request.
+- One table of plausible magnitudes (`plausibility.py`) for the solver tools: moduli, densities,
+  viscosities, conductivities and so on, each from the least to the greatest any material has.
+- FEM results carry `trust: {trusted, reasons, not_checked?}`. A linear stress is not trusted once
+  a whole section is past the material's yield, a buckling factor once its critical stress is over
+  half of yield, a deflection once the part turns by over 0.15 rad, a temperature past melting.
+- New arguments: `gear_rating` takes `dynamic_factor`, `belt_drive` takes `belt_mass_kg_m`,
+  `thermal_lumped` takes `k_w_mk` and `density_kg_m3`, and `topology_optimize_submit` on a body
+  takes `yield_mpa` or `material` and returns the peak stress and a safety factor.
 
 ### Changed
 
@@ -122,6 +135,24 @@ refusals changed; read the "Changed" list before upgrading.
 - `molding_fill_submit` answers from a lubrication-front equation in under a second. The
   two-phase solve runs on request.
 - A performance contract refuses keys it does not know.
+- Nearly every tool that calculates now says whether it stands behind its answer:
+  `valid_range_ok` (or `trust`, or `gated`) with the reasons in `warnings`. Out of regime or with a
+  value that looks like a unit slip, the number still comes back, marked false, and a `pass` beside
+  it is false too. Null means that something needed to judge was not given.
+- NaN, infinite and negative sizes, speeds and properties are refused by name. Several tools
+  returned them as a valid answer, and a few ran without end.
+- `verify_performance` and `optimize_submit` no longer count a number as proof when the tool that
+  gave it does not stand behind it.
+- CFD: a gas above Mach 0.3 or losing over a tenth of its pressure, a laminar solve of a turbulent
+  flow, and a viscosity far from the named fluid's are not trusted. `cfd_pipe_flow` refuses a
+  velocity and a flow rate that contradict each other; it used to ignore one.
+- Machine elements: `gear_rating` above 10 m/s needs `dynamic_factor`, `belt_drive` above 30 m/s
+  needs `belt_mass_kg_m`, and `bearing_life` past half the static rating is not a rating. A
+  material name that is not in the list no longer borrows steel's strength unsaid.
+- `mechanism_flex_submit` is not gated once a link passes its yield, and `mechanism_simulate_submit`
+  with `check_dt=false` judges its time step instead of skipping that gate.
+- `monopole_sphere` and `acoustic_radiation_submit` doubt a skin that swings further than the body's
+  radius. The default `u_amp` of 1 m/s does that to small or slow bodies: give the real one.
 
 ### Fixed
 
@@ -155,6 +186,16 @@ refusals changed; read the "Changed" list before upgrading.
   its wall.
 - Pip-installed solvers were not found by the FreeCAD worker, so the tools that need them
   refused on machines that had them.
+- **Units of material cards.** A property given in GPa, µm/m/K or kJ/kg/K was read as if it were in
+  MPa, m/m/K or J/kg/K by the tools that take a material's name, a factor of 1000 to a million.
+  FreeCAD's own Graphite card has its modulus a thousand times too low, and is corrected.
+- **Roller chains.** `chain_drive` rated drives that the rollers limit, at high speed, 1.7 times too
+  high, and No. 41 chain up to 5 times. The constants are now those of the American Chain
+  Association's rating.
+- **Warpage by resin.** `molding_warpage_submit` with a `material` used the same modulus, Poisson's
+  ratio and expansion for every resin. It now uses the card's.
+- **A negative force** in `fem_add_constraint` lost its sign. It now pushes the other way, so a saved
+  script that relied on the old behaviour changes its answer.
 
 ## [0.7.0] — 2026-12-22
 

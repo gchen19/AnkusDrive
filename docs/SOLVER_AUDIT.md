@@ -57,6 +57,23 @@ of 700 identical runs on a busy machine gave a wrong stress field, with exit cod
 thread, 0 of 700 did. The new check that supports balance the load is what found it.
 AnkusDrive now runs the equation solver on one thread.
 
+## Questions no tool should answer
+
+Right answers to fair questions are half of it. The other half is a question the model cannot
+answer: turbulent flow in a laminar solve, stress past yield in a linear one, a viscosity in cP
+where Pa.s is asked. The tools used to return a confident number for most of these.
+
+The bench now asks each family such questions: a model outside its physics, a value in the wrong
+unit, a magnitude no part has. A tool must refuse, or return its number marked not trusted, for the
+right reason. Beside them stand controls, real work just inside each limit, which must stay
+trusted. Some slips make another sensible question (a 25 um pipe is a capillary). Those are listed
+as known gaps, with the reason.
+
+The limits come from three places: published ranges of the correlations, material strengths and
+properties, and one table of plausible magnitudes
+([`plausibility.py`](../packages/ankusdrive-analysis/src/ankusdrive_analysis/plausibility.py)).
+A few rest on engineering judgement, such as 500 times too strong for a gear.
+
 ## Family by family
 
 | Family | Verdict on the solver | Main repairs | Still weak |
