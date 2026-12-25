@@ -298,6 +298,11 @@ def wear_estimate(
 
     if hardness_mpa is not None:
         h, h_basis = hardness_mpa, "explicit"
+        # case hardening makes a mild steel ten times harder than its yield says
+        yields = [y for y in (_mat_value(m, "yield_mpa") for m in material_pair or []) if y]
+        if yields:
+            why.append(P.far_from("hardness_mpa", hardness_mpa, 3.0 * min(yields),
+                                  "3 x yield for the softer of the pair", "MPa", 20.0))
     elif material_pair:
         yields = [_mat_value(m, "yield_mpa") for m in material_pair]
         yields = [y for y in yields if y]

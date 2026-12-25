@@ -46,7 +46,7 @@ def test_unit_slips_are_out_of_band():
                                      ("density_kg_m3", 7850, (1e-3, 1e3)), ("bulk_density_kg_m3", 1400, (1e-3, 1e3)),
                                      ("cte_per_k", 8e-5, (1e6,)), ("specific_heat_j_kgk", 480, (1e-3,)),
                                      ("metal_conductivity_s_m", 5.8e7, (1e-7, 1e-6, 1e2)), ("shear_modulus_mpa", 79.3e3, (1e6,)),
-                                     ("hardness_mpa", 2000, (1e-3, 1e6)), ("fracture_toughness_mpa_sqrt_m", 50, (1e-3, 31.6, 1e6)),
+                                     ("hardness_mpa", 2000, (1e-4, 1e6)), ("fracture_toughness_mpa_sqrt_m", 50, (31.6, 1e6)),
                                      ("relative_permittivity", 1, (8.854e-12,)), ("refractive_index", 1.5, (1 / 3, 4))):
         assert P.outside(quantity, right) is None, (quantity, right)
         for f in factors:

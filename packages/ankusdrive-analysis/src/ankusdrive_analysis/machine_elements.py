@@ -293,7 +293,7 @@ def bearing_life(
         # Catalogue limits of open deep-groove bearings are 0.5e6 (grease) to 0.8e6 (oil)
         ndm = speed_rpm * (card["bore_mm"] + card["od_mm"]) / 2.0
         if ndm > 1.0e6:
-            why.append(f"speed x mean diameter is {ndm:.3g} mm/min, past the limit of any catalogue deep-groove bearing "
+            why.append(f"speed x mean diameter is {ndm:.3g} mm.rpm, past the limit of any catalogue deep-groove bearing "
                        "(0.5e6 with grease, 0.8e6 with oil): it runs hot and seizes before it fatigues")
     if ratio < 2.0:
         why.append(f"the load is {1.0 / ratio:.3g} C, and the life formula stops at 0.5 C (ISO 281): past it the contacts "

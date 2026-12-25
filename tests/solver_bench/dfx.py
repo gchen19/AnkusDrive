@@ -503,7 +503,7 @@ CASES += [
            "ISO 281 5.4: past 0.5 C plastic flow at the contacts, not fatigue, sets the life"),
     _wrong("bearing-overspeed", "out-of-regime", "Life of a 6205 at 40000 rpm", "bearing_life",
            {"designation": "6205", "speed_rpm": 40000, "equivalent_load_p_n": 1000}, r"speed.*(limit|catalog)",
-           "n dm = 1.54e6 mm/min; catalogues stop a 6205 at 18000 rpm, 0.7e6. It seizes, it does not fatigue"),
+           "n dm = 1.54e6 mm.rpm; catalogues stop a 6205 at 18000 rpm, 0.7e6. It seizes, it does not fatigue"),
     _wrong("gear-power-in-kW", "wrong-unit", "A module 3 pinion for 15 kW at 1500 rpm, given as power_w = 15", "gear_rating",
            {**GEAR, "power_w": 15, "pinion_speed_rpm": 1500}, r"(kW|unit)",
            "Ft = 3.2 N, not 3183: the tooth is at 1/4500 of what it carries, where a real drive is above 1/100"),

@@ -193,6 +193,9 @@ def test_wear_where_archard_does_not_hold():
     _disowned(dur.wear_estimate(100, 1000, wear_coef=0.5), "wear_coef")
     _refused("hardness_mpa", dur.wear_estimate, 100, 1000, hardness_mpa=2.2e9)
     _refused("apparent_area_mm2", dur.wear_estimate, 100, 1000, apparent_area_mm2=0, max_depth_mm=1)
+    pair = {"material_pair": ["Steel-A36", "Steel-1045"]}
+    _disowned(dur.wear_estimate(100, 1000, hardness_mpa=2.2, **pair), "hardness_mpa")       # GPa
+    _stands(dur.wear_estimate(100, 1000, hardness_mpa=7500, **pair))                        # case hardened
     _refused("two names", dur.wear_estimate, 100, 1000, material_pair=["Steel-1045"])
 
 
