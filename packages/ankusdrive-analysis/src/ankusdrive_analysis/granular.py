@@ -96,7 +96,8 @@ def contact_overlap(young_pa: float, radius_m: float, density: float, n_spheres:
 
     A YADE contact of two equal spheres has stiffness E·d/2, and one under a pressure p carries
     about p·d², so the overlap is 2p/E of a diameter. p is the bed's weight, less what friction
-    hangs on the walls (Janssen, stress ratio 0.5)."""
+    hangs on the walls (Janssen, stress ratio 0.5). In five settled YADE beds of 2e4 to 1e6 Pa the
+    mean pair overlapped by 0.2 to 0.9 of this and the deepest by 1.5 to 5 times it."""
     area = float(box_m[0]) * float(box_m[1])
     weight = density * 9.81 * n_spheres * 4.0 / 3.0 * math.pi * radius_m ** 3 / area
     hung = density * 0.6 * 9.81 * area / (2 * (box_m[0] + box_m[1]) * friction_coeff * 0.5) if friction_coeff else math.inf
