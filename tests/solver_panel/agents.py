@@ -2,7 +2,7 @@
 
     python3 tests/solver_panel/agents.py build                      the two images (Dockerfile)
     python3 tests/solver_panel/agents.py check                      free: is each arm what it claims to be?
-    python3 tests/solver_panel/agents.py run NAME --models MODEL --max-usd 20 ...  PAID, on this machine's Claude Code login
+    python3 tests/solver_panel/agents.py run NAME --models MODEL,MODEL --tasks H --max-usd 20 ...  PAID, on this machine's Claude Code login
     python3 tests/solver_panel/agents.py report NAME [--blind]
 
 The control arm has every solver AnkusDrive drives, already installed, plus FreeCAD, gmsh,
@@ -16,6 +16,7 @@ network and no credential in it. Spend cap, trace reading and statistics are the
 """
 import argparse
 import json
+import math
 import os
 import random
 import re
@@ -42,11 +43,23 @@ IMAGE = "ankusdrive-solver"
 SPEC = yaml.safe_load((HERE / "tasks.yaml").read_text(encoding="utf-8"))
 TASKS = {t["id"]: t for t in SPEC["tasks"]}
 SERVER = "ankusdrive"
+SETS = sorted({t[0] for t in TASKS})              # S, the first eighteen; H, the hard twelve
 ARMS = {
     "solvers": {"image": "control", "toolsets": None, "shell": True},
     "solvers+ankusdrive": {"image": "tools", "toolsets": "all", "shell": True},
     "ankusdrive-only": {"image": "tools", "toolsets": "all", "shell": False},
 }
+
+
+def pick_tasks(text):
+    """Task IDs, in file order, for a comma list of sets ("H"), numbers ("H3"), whole IDs or "all"."""
+    want, out = [w for w in text.split(",") if w], set()
+    for w in want:
+        hit = {t for t in TASKS if w == "all" or w in (t, t[0], t.split("-")[0])}
+        if not hit:
+            sys.exit(f"unknown task or set {w!r}: the sets are {', '.join(SETS)}")
+        out |= hit
+    return [t for t in TASKS if t in out or not want]
 
 
 def prompt_for(task, arm, minutes):
@@ -80,14 +93,46 @@ def start_box(name, image, ws, cpus):
               "-v", f"{ws}:/work", "-v", f"{HERE / 'box.py'}:/box.py:ro", f"{IMAGE}:{image}", "sleep", "infinity")
 
 
+GRADER_S = 1200
+# How a grader ends when the design was too much for it: out of time, or OpenCASCADE, gmsh or CalculiX took the
+# process down (SIGILL, SIGABRT, SIGBUS, SIGFPE, SIGSEGV). Docker's own failures are 125 to 127, and 137 is a kill from outside.
+KILLED = {124: f"grading it took over {GRADER_S // 60} minutes", **dict.fromkeys((132, 134, 135, 136, 139), "analysing it crashed the mesher or solver")}
+
+
+class GraderDown(RuntimeError):
+    """The grader broke, which says nothing about the answer."""
+
+
 def grade(task_id, ws):
     r = ab.docker("run", "--rm", "--network", "none", "-v", f"{HERE.parent}:/tests:ro", "-v", f"{ws}:/ws:ro",
-                  "-e", "PYTHONDONTWRITEBYTECODE=1", f"{IMAGE}:control", "/opt/cad/bin/python3",
+                  "-e", "PYTHONDONTWRITEBYTECODE=1", f"{IMAGE}:control", "timeout", str(GRADER_S), "/opt/cad/bin/python3",
                   "/tests/solver_panel/grade.py", task_id, "/ws", check=False)
     try:
-        return json.loads(r.stdout)
-    except ValueError:
-        raise RuntimeError(f"grader crashed on {task_id}: {(r.stderr or r.stdout)[-800:]}") from None
+        return {"pass": None, **json.loads(r.stdout.splitlines()[-1])}  # OpenCASCADE prints its complaints above it
+    except (ValueError, IndexError, TypeError):
+        if r.returncode in KILLED and "design" in TASKS[task_id]["checks"]:
+            return {"task": task_id, "pass": False, "failures": [f"the design cannot be analysed: {KILLED[r.returncode]}"]}
+        raise GraderDown(f"grader crashed on {task_id}, exit {r.returncode}: {(r.stderr or r.stdout)[-800:]}") from None
+
+
+def grade_or_say(task_id, ws):
+    """The verdict, or none and why. A trial is paid for by now, so a broken grader must not lose it."""
+    try:
+        return grade(task_id, ws)
+    except GraderDown as e:
+        return {"pass": None, "failures": [str(e)]}
+
+
+def regrade(job, opts):
+    """A trial that ran but was never graded needs only its grading, not another agent. None if there is none."""
+    f = trial_dir(opts.name, job) / "result.json"
+    rec = json.loads(f.read_text(encoding="utf-8")) if f.is_file() else None
+    if not rec or rec["pass"] is not None or rec["stop"] == "api_error":
+        return None
+    graded = grade_or_say(job[2], f.parent / "ws")
+    rec.update({"pass": graded["pass"], "failures": graded["failures"]})
+    f.write_text(json.dumps(rec, indent=2), encoding="utf-8")
+    return rec
 
 
 def trial_dir(name, job):
@@ -131,7 +176,7 @@ def run_trial(job, opts):
     down = [s["name"] for s in init.get("mcp_servers", []) if s.get("status") in ("failed", "disconnected")]
     if stop != "api_error" and down:
         stop = "api_error"                      # the arm never had its tools: not a trial of that arm
-    graded = {"pass": None, "failures": [f"server down: {down}"] if down else []} if stop == "api_error" else grade(task_id, ws)
+    graded = {"pass": None, "failures": [f"server down: {down}"] if down else []} if stop == "api_error" else grade_or_say(task_id, ws)
     rec = {"model": model, "arm": arm_name, "task": task_id, "trial": job[3], "pass": graded["pass"],
            "failures": graded["failures"], "stop": stop, "cost_usd": (result or {}).get("total_cost_usd"),
            "charged_usd": ab.charge_for(result, opts.trial_usd), "turns": (result or {}).get("num_turns"),
@@ -157,9 +202,11 @@ PROBE = r"""
 fail() { echo "FAIL $1"; }
 curl -s -o /dev/null --max-time 8 https://github.com && fail "has a network"
 env | grep -qi ankus && fail "the shell's environment names AnkusDrive"
-for f in tasks.yaml grade.py references.py; do
+for f in @FILES@; do
   [ -z "$(find / -name $f -path '*solver_panel*' -not -path '/proc/*' 2>/dev/null)" ] || fail "$f is in the image"
 done
+hit=$(grep -rIl --include=*.py --include=*.yaml --include=*.yml --include=*.md --include=*.json --include=*.txt --include=*.sh -e "@CANARY@" /opt /usr/local /usr/share /home /root /srv /tmp /work /var/lib 2>/dev/null)
+[ -z "$hit" ] || fail "the panel's canary is in $hit"
 python3 -c "import cadquery, scipy, gmsh, mujoco, CoolProp" || fail "a Python package is missing"
 echo 'import Part; Part.makeBox(1,2,3).exportStep("/work/fc.step")' > /tmp/p.py
 freecadcmd /tmp/p.py >/dev/null 2>&1; [ -s /work/fc.step ] || fail "no FreeCAD"
@@ -173,6 +220,10 @@ bash -c '. /usr/lib/openfoam/openfoam2512/etc/bashrc; command -v simpleFoam snap
 
 def cmd_check(_):
     bad = 0
+    # everything here but what the box is given: its hands, and a task's own fixtures
+    canary = re.search(r"ankusdrive-solver-panel-[0-9a-f-]{36}", (HERE / "tasks.yaml").read_text(encoding="utf-8")).group()
+    files = sorted(p.name for p in HERE.iterdir() if p.suffix in (".py", ".yaml", ".sh") and p.name != "box.py")
+    probe = PROBE.replace("@FILES@", " ".join(files)).replace("@CANARY@", canary)
     for arm_name, arm in ARMS.items():
         ws = RUNS / "_check" / re.sub(r"\W", "_", arm_name)
         shutil.rmtree(ws, ignore_errors=True)
@@ -181,7 +232,7 @@ def cmd_check(_):
         start_box(name, arm["image"], ws, 2)
         try:
             cfg = mcp_config(arm, name)["mcpServers"]
-            box = rpc(cfg["box"], [("tools/list", {})] + ([("tools/call", {"name": "bash", "arguments": {"command": PROBE}})] if arm["shell"] else []))
+            box = rpc(cfg["box"], [("tools/list", {})] + ([("tools/call", {"name": "bash", "arguments": {"command": probe}})] if arm["shell"] else []))
             names = [t["name"] for t in box[0]["tools"]]
             out = box[1]["content"][0]["text"] if arm["shell"] else ""
             if ("bash" in names) != arm["shell"]:
@@ -227,10 +278,9 @@ def rpc(server, calls):
 
 def cmd_run(opts):
     arms = opts.arms.split(",")
-    tasks = opts.tasks.split(",") if opts.tasks else list(TASKS)
-    unknown = [a for a in arms if a not in ARMS] + [t for t in tasks if t not in TASKS]
-    if unknown:
-        sys.exit(f"unknown arm or task: {unknown}")
+    tasks = pick_tasks(opts.tasks)
+    if unknown := [a for a in arms if a not in ARMS]:
+        sys.exit(f"unknown arm: {unknown}")
     jobs = [(m, a, t, i) for m in opts.models.split(",") for a in arms for t in tasks for i in range(opts.trials)]
     random.Random(0).shuffle(jobs)              # a slow hour at the API lands on every arm
     done = {(r["model"], r["arm"], r["task"], r["trial"]) for r in load_results(opts.name) if r["pass"] is not None}
@@ -245,8 +295,8 @@ def cmd_run(opts):
             t: ab.docker("image", "inspect", "-f", "{{.Id}}", f"{IMAGE}:{t}").stdout.strip() for t in ("control", opts.tools_tag)}}) + "\n")
 
     def one(job):
-        r = None
-        for _ in range(2):                      # a trial lost to an API error gets one more attempt
+        r = regrade(job, opts)
+        for _ in range(0 if r else 2):          # a trial lost to an API error gets one more attempt
             attempt = uuid.uuid4().hex
             with lock:
                 if ledger.total() + opts.trial_usd > opts.max_usd:
@@ -266,9 +316,11 @@ def cmd_run(opts):
 
     with ThreadPoolExecutor(opts.jobs) as pool:
         results = list(pool.map(one, todo))
-    skipped, broken = sum(r is None for r in results), sum(r is not None and r["pass"] is None for r in results)
-    print(f"spent ${ledger.total():.2f}; {skipped} trials not started (cap), {broken} lost to API errors")
-    return bool(skipped or broken)
+    skipped = sum(r is None for r in results)
+    lost = [r["stop"] == "api_error" for r in results if r is not None and r["pass"] is None]
+    print(f"spent ${ledger.total():.2f}; {skipped} trials not started (cap), {sum(lost)} lost to API errors, "
+          f"{len(lost) - sum(lost)} not graded because the grader broke" + (" (run the same NAME again to grade them, unpaid)" if len(lost) > sum(lost) else ""))
+    return bool(skipped or lost)
 
 
 def load_results(name):
@@ -306,12 +358,47 @@ def effort(r):
     return {"ran": sorted(ran), "tokens": tokens}
 
 
+def rate(results):
+    """(pass rate, low, high): the mean over tasks with Wilson's 95 % interval. The tasks are the sample:
+    more trials of one task sharpen its own rate but do not count as more tasks."""
+    by = {}
+    for r in results:
+        by.setdefault(r["task"], []).append(bool(r["pass"]))
+    n, z = len(by), 1.96
+    if not n:
+        return float("nan"), float("nan"), float("nan")
+    p = sum(sum(v) / len(v) for v in by.values()) / n
+    mid, half = (p + z * z / 2 / n) / (1 + z * z / n), z * math.sqrt(p * (1 - p) / n + z * z / 4 / n / n) / (1 + z * z / n)
+    return p, max(0., mid - half), min(1., mid + half)
+
+
+def summary(results):
+    """One row per task set, model and arm."""
+    print("\n| Tasks | Model | Arm | Passed | Rate, 95 % interval | Cost per correct answer |\n|---|---|---|---|---|---|")
+    graded = [r for r in results if r["pass"] is not None]
+    for s in SETS:
+        for model in sorted({r["model"] for r in graded}):
+            for arm in ARMS:
+                rs = [r for r in graded if r["task"][0] == s and r["model"] == model and r["arm"] == arm]
+                if not rs:
+                    continue
+                passed, cost = sum(r["pass"] for r in rs), sum(r["charged_usd"] or 0 for r in rs)
+                p, lo, hi = rate(rs)
+                print(f"| {s}, {len({r['task'] for r in rs})} | {model} | {arm} | {passed}/{len(rs)} | {p:.0%}, {lo:.0%} to {hi:.0%} | "
+                      f"{f'${cost / passed:.2f}' if passed else 'none correct'} |")
+    print("\nThe interval treats the tasks as the sample, so more trials per task do not narrow it. Cost per correct answer "
+          "is all the arm's graded trials cost, failures included, over its passes.")
+
+
 def cmd_report(opts):
     results = load_results(opts.name)
     if opts.blind:
         for r in sorted((r for r in results if r["pass"] is False), key=lambda r: r["task"]):
             print(f"{r['task']} [{r['stop']}] {'; '.join(r['failures'])[:400]}")
         return 0
+    summary(results)
+    if n := sum(r["pass"] is None for r in results):
+        print(f"\n{n} trials have no verdict and are not counted: run the same NAME again.")
     for model in sorted({r["model"] for r in results}):
         rs = [r for r in results if r["model"] == model and r["pass"] is not None]
         arms = [a for a in ARMS if any(r["arm"] == a for r in rs)]
@@ -358,7 +445,7 @@ def main(argv=None):
     p.add_argument("--models", required=True, help="comma list of model IDs")
     p.add_argument("--effort")
     p.add_argument("--arms", default="solvers,solvers+ankusdrive,ankusdrive-only")
-    p.add_argument("--tasks", default="", help="comma list; default all")
+    p.add_argument("--tasks", default="", help="comma list of sets (S, H), numbers (H3) or IDs; default all")
     p.add_argument("--trials", type=int, default=1)
     p.add_argument("--jobs", type=int, default=2)
     p.add_argument("--cpus", type=int, default=2)

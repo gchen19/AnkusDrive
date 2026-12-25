@@ -39,6 +39,9 @@ refusals changed; read the "Changed" list before upgrading.
 - `tests/solver_panel/`: 18 analysis tasks for the same agent with the solvers and a
   shell, with those plus AnkusDrive, and with AnkusDrive alone. Reports pass rate, cost,
   time, tokens and which solvers each run used.
+- Solver panel: twelve harder tasks (`--tasks H`), five graded by analysing the submitted design again
+  and two that cannot be met as asked. Several models in one run; the report gives a pass rate with an
+  interval, and the cost per correct answer, per task set, model and arm. Not yet run on paid agents.
 - `mechanism_simulate_submit` runs on MuJoCo: closed loops, real CAD masses and
   inertias, springs, stops, friction, time-varying and saturating drives, gears, contact
   between links, joint and pin reactions. Its gates check loop closure, energy and the
