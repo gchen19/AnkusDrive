@@ -417,7 +417,7 @@ def stands(tool, /, *keys, **a):
 
 
 def trusted(r):
-    held = [r[k] for k in ("gated", "valid_range_ok") if k in r]
+    held = [q[k] for q in (r, r.get("trust") or {}) for k in ("gated", "valid_range_ok", "trusted") if k in q]
     return int(all(held)) if held else None
 
 
@@ -677,7 +677,7 @@ CASES += [
         "thermal", "AL6061-T6", {"flux_w": -200}, {"h": 500, "t_ambient_c": 25}), r"absolute zero",
         "at h = 500 over 1 cm2 the film would need 4000 K; from 25 C there are 298", ELMER),
     bad("fem-heat-flux-per-mm2", UNIT, "10 W into the aluminium block with the flux typed per mm2 (CalculiX)", block_fem(4e6, 25),
-        r"max = .*not physical", "4e6 W/m2 for 4e3: a rise of 60 000 K", ["warpage"]),
+        r"temperature = .*not physical", "4e6 W/m2 for 4e3: a rise of 60 000 K", ["warpage"]),
     bad("conduction-density-g-cm3", UNIT, "Warm-up of a copper bar with rho = 8.96", cooled_bar(
         {"k": 398, "rho": 8.96, "cp": 385}, duration_s=20), r"rho.*kg/m3", "copper is 8960 kg/m3: it warms 1000 times too fast", ELMER),
     bad("quench-cp-in-kj", UNIT, "Quench of a steel cube with cp = 0.48 (thermal_transient_submit, CAD body)",
@@ -810,7 +810,7 @@ CASES += [
     bad("prepared-case-of-a-disowned-one", UNIT, "The slab of rho 7.9 again, by the case_dir its first run left", slab_again(rho=7.9),
         r"rho.*kg/m3", "the deck is the same, so is what is wrong with it", ELMER),
     bad("cht-water-boils", REGIME, "A water cold plate at 20 W/cm2 and 5 mm/s: how hot is the wall?", said(
-        "cht_channel_submit", velocity_m_s=0.005, flux_w_m2=2e5, nx=40), r"water at .* C is steam", "the outlet alone would be 210 C", ELMER),
+        "cht_channel_submit", velocity_m_s=0.005, flux_w_m2=2e5, nx=40), r"water at .* C boils", "the outlet alone would be 210 C", ELMER),
     bad("cht-k-in-mw", UNIT, "The water cold plate with k = 600 (mW/m/K)", said(
         "cht_channel_submit", velocity_m_s=0.05, flux_w_m2=5e3, k_fluid=600, nx=40), r"k_fluid = 600 W/m/K", "water is 0.6", ELMER),
     bad("radiation-near-field", REGIME, "Radiation from 400 C across a gap of 1 um", said(

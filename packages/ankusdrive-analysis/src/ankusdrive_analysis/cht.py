@@ -217,10 +217,13 @@ def channel_doubts(params: dict, mu_fluid=None, result: dict | None = None) -> t
     why += _thermal.temperature_doubts(got)
     if water:
         wet = [p["t_in_c"], *(got[k] for k in keys[::2] if k in got)]
-        if min(wet) < 0.0 or max(wet) > 150.0:       # 150 C takes 4.8 bar, more than a cooling circuit holds
+        if min(wet) < 0.0 or max(wet) > 120.0:       # 120 C takes 2 bar, what a sealed cooling circuit holds
             why.append(f"water at {min(wet) if min(wet) < 0.0 else max(wet):.4g} C "
-                       f"{'freezes (a brine needs its own properties)' if min(wet) < 0.0 else 'boils below 4.8 bar'}: the solve "
+                       f"{'freezes (a brine needs its own properties)' if min(wet) < 0.0 else 'boils below 2 bar'}: the solve "
                        "knows no change of phase. Check flux_w_m2 (W/m2), the velocity and t_in_c")
+        elif max(wet) > 100.0:
+            unsettled = unsettled or (f"water at {max(wet):.4g} C boils at 1 atm, and the solve knows no change of phase: it holds only in a "
+                                      "circuit kept under pressure")
     return [w for w in why if w], unsettled
 
 

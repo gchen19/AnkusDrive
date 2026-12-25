@@ -112,7 +112,9 @@ def test_channel_doubts():
     doubts, unsettled = cht.channel_doubts({**oil, "velocity_m_s": 2})
     assert doubts == [] and "mu_fluid" in unsettled, (doubts, unsettled)
     assert "boils" in cht.channel_doubts({}, 1e-3, {"t_interface_mean_c": 180.0})[0][0]
-    assert cht.channel_doubts({}, 1e-3, {"t_interface_mean_c": 120.0, "t_outer_mean_c": 180.0}) == ([], None)       # the wall's outside is dry
+    assert cht.channel_doubts({}, 1e-3, {"t_interface_mean_c": 95.0, "t_outer_mean_c": 180.0}) == ([], None)       # the wall's outside is dry
+    doubts, unsettled = cht.channel_doubts({}, 1e-3, {"t_interface_mean_c": 110.0})        # a sealed circuit may hold it
+    assert doubts == [] and "pressure" in unsettled
 
 
 def test_composite_wall_validation():
