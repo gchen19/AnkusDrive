@@ -91,8 +91,13 @@ jobs:
           $mm = "$env:RUNNER_TEMP\micromamba.exe"
           Invoke-WebRequest -Uri 'https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-win-64' -OutFile $mm
           $root = "$env:RUNNER_TEMP\ccxenv"
-          & $mm create -y -r $root -n ccx -c conda-forge calculix 2>&1 | Select-Object -Last 3
-          if ($LASTEXITCODE -ne 0) { throw "micromamba create (conda-forge calculix) failed: $LASTEXITCODE" }
+          # calculix is PINNED to 2.24 — the version the contact behaviour was validated on
+          # (the Linux lane's conda-forge build); an unpinned install could silently swap in
+          # a 2.23/2.25 build with different contact behaviour. micromamba is left at latest:
+          # it is only the launcher, the tested artifact (calculix) is pinned, and a bad
+          # launcher release would fail this step loudly rather than change results silently.
+          & $mm create -y -r $root -n ccx -c conda-forge "calculix=2.24" 2>&1 | Select-Object -Last 3
+          if ($LASTEXITCODE -ne 0) { throw "micromamba create (conda-forge calculix=2.24) failed: $LASTEXITCODE" }
           $ccx = Get-ChildItem "$root\envs\ccx" -Recurse -Filter ccx.exe | Select-Object -First 1
           if (-not $ccx) { throw 'conda-forge calculix ccx.exe not found in the env' }
           # ccx.exe's runtime DLLs live in the env's Library\bin — put it on PATH so ccx loads.
