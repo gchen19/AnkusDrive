@@ -164,8 +164,9 @@ def stackup(
     if method == "rss":
         return out
 
+    plausibility.positive(samples=samples)
     if samples < 1000:                          # a 3 sigma band loses 3 parts in 1000
-        plausibility.disown(out, [f"samples = {samples}: too few for a cpk, which they give to +/-{150 / math.sqrt(max(samples, 1) / 2):.0f} % "
+        plausibility.disown(out, [f"samples = {samples}: too few for a cpk, which they give to +/-{150 / math.sqrt(samples / 2):.0f} % "
                                   "at best, or to see one reject. Take 10000"])
     lsl = spec_min if spec_min is not None else wc_min
     usl = spec_max if spec_max is not None else wc_max
@@ -525,7 +526,7 @@ def gdt_check(
     Returns {control, zone, effective_zone, actual, margin, pass, datum_refs, warnings,
     valid_range_ok}; the last and pass are false for a zone that reads as um. Raises
     ValueError on an unknown control, a missing measurement, an offset with other keys
-    than x and y, or a negative or non-finite number."""
+    than x and y or that contradicts ``actual``, or a negative or non-finite number."""
     if control not in _FORM_CONTROLS:
         raise ValueError(
             f"unknown control {control!r}; supported: {sorted(_FORM_CONTROLS)}"
@@ -535,6 +536,10 @@ def gdt_check(
             actual = position_deviation(offset)
         else:
             raise ValueError("provide actual (or offset={x,y} for position)")
+    elif control == "position" and offset is not None:
+        across = position_deviation(offset)
+        if not abs(across - actual) <= max(0.02 * across, 0.001):       # a radial figure is half the diametral one
+            raise ValueError(f"actual = {actual:g} is not the {across:.4g} mm across that this offset makes, 2 hypot(x, y): give one of them")
     for name, value in (("zone", zone), ("actual", actual), ("mmc_bonus", mmc_bonus)):
         if not 0.0 <= value < math.inf:
             raise ValueError(f"{name} = {value:g} must be >= 0 and finite")

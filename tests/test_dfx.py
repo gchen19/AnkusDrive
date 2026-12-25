@@ -175,7 +175,10 @@ def test_a_limit_that_is_no_number_passes_nothing():
                        ({"faces": [{"name": "a", "draft_deg": nan, "wall_mm": 2.0}]}, "a: draft_deg"),
                        ({"faces": [{"name": "a", "draft_deg": 2.0, "wall_mm": nan}]}, "a: wall_mm")):
         assert words in _raises(dfx.dfm_check, **{"faces": thin, **bad})
-    assert dfx.dfm_check([{"name": "a", "draft_deg": 2.0, "wall_mm": 0.3}], min_wall_mm=0)["pass"] is True      # 0 is no limit
+    ok = [{"name": "a", "draft_deg": 2.0, "wall_mm": 0.3}]
+    assert dfx.dfm_check(ok, min_wall_mm=0)["pass"] is True             # 0 is no limit
+    assert "0.0008" in _raises(dfx.dfm_check, ok, min_wall_mm=0.0008)   # 0.8 mm in metres
+    assert dfx.dfm_check(ok, min_wall_mm=0.01)["pass"] is True
 
     def sheet(bend=(), **kw):
         return dfx.dfm_check([], process="sheet", sheet={"thickness_mm": 2, "material": "Steel-A36", "bends": [
@@ -185,6 +188,8 @@ def test_a_limit_that_is_no_number_passes_nothing():
         r = sheet(thickness_mm=t)
         assert r["pass"] is False and r["sheet"]["findings"][0]["code"] == "thickness_unit", r
     assert sheet(thickness_mm=0.1)["pass"] is True
+    short = {"bend": {"outer_length_mm": 5}}
+    assert sheet(**short)["pass"] is False and sheet(**short, min_flange_t=0, hole_to_bend_t=0)["pass"] is True     # rule off
     for bad in ({"thickness_mm": nan}, {"thickness_mm": 0}, {"min_flange_t": nan}, {"bend": {"inner_radius_mm": nan}},
                 {"bend": {"outer_length_mm": nan}}, {"bend": {"angle_deg": -90}}):
         _raises(sheet, **bad)

@@ -218,6 +218,9 @@ def test_gdt_takes_only_what_was_measured():
         _refused("x and y", tol.gdt_check, "position", 0.2, offset=offset)
     for bad in ({"zone": -0.2, "mmc_bonus": 50}, {"zone": nan}, {"mmc_bonus": inf}, {"mmc_bonus": -0.1}, {"actual": nan}, {"actual": -0.1}):
         _refused("finite", tol.gdt_check, **{"control": "position", "zone": 0.2, "actual": 0.0, **bad})
+    # the radial distance typed beside the offset it came from: 0.15 fits the zone, 0.3 across does not
+    _refused("0.3 mm across", tol.gdt_check, "position", 0.2, actual=0.15, offset={"x": 0.09, "y": 0.12})
+    assert tol.gdt_check("position", 0.4, actual=0.3, offset={"x": 0.09, "y": 0.12})["pass"] is True
     um = tol.gdt_check("position", zone=200, actual=0.5)
     assert um["pass"] is False and um["valid_range_ok"] is False and "um" in um["warnings"][0], um
     # both in um; a weldment out by millimetres; zero tolerance at MMC
@@ -252,6 +255,7 @@ def test_cpk_needs_limits_and_samples():
     few = tol.stackup(chain, method="montecarlo", samples=999)
     assert few["valid_range_ok"] is False and "samples" in few["warnings"][0], few
     assert tol.stackup(chain, method="montecarlo", samples=1000)["valid_range_ok"] is True
+    _refused("samples", tol.stackup, chain, method="montecarlo", samples=0)
 
 
 def test_gdt_form_and_bad_control():

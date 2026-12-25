@@ -401,8 +401,9 @@ def new_part(thickness_mm, profile, material=None, origin=(0.0, 0.0, 0.0),
     own profile.
 
     Returns the model dict — plain JSON, since it crosses the worker pipe."""
-    if thickness_mm <= 0:
-        raise ValueError("thickness_mm must be > 0")
+    plausibility.positive(thickness_mm=thickness_mm)
+    if not all(math.isfinite(float(c)) for point in profile for c in point):
+        raise ValueError("profile must be [x, y] points in mm, every one finite")
     poly = _ccw(_dedupe([(float(x), float(y)) for x, y in profile]))
     if len(poly) < 3:
         raise ValueError("profile must have at least 3 distinct points")
@@ -543,16 +544,16 @@ def attach(model, region_id, a, b, *, kind=FLANGE, length_mm=10.0, angle_deg=90.
         angle = 0.0
         radius = 0.0
         leg = float(length_mm)
-        if leg <= 0:
-            raise ValueError("tab length_mm must be > 0")
+        if not 0.0 < leg < math.inf:
+            raise ValueError(f"tab length_mm must be > 0, not {length_mm}")
     else:
         angle = float(angle_deg)
         if not (0.0 < angle <= 180.0):
             raise ValueError("angle_deg must be in (0, 180]; a teardrop hem that "
                              "wraps past 180 degrees is out of scope")
         radius = float(inner_radius_mm) if inner_radius_mm is not None else t
-        if radius < 0:
-            raise ValueError("inner_radius_mm must be >= 0")
+        if not 0.0 <= radius < math.inf:
+            raise ValueError(f"inner_radius_mm must be >= 0, not {inner_radius_mm}")
         ref = length_from
         if angle > 179.999 and ref != "tangent":
             raise ValueError(
@@ -568,6 +569,8 @@ def attach(model, region_id, a, b, *, kind=FLANGE, length_mm=10.0, angle_deg=90.
         else:
             raise ValueError("length_from must be 'outer', 'inner' or 'tangent'")
         leg = float(length_mm) - setback
+        if not math.isfinite(leg):
+            raise ValueError(f"length_mm must be finite, not {length_mm}")
         if leg <= 0:
             raise ValueError(
                 f"length_mm={length_mm:g} leaves no straight leg: the {ref} setback "
@@ -1261,9 +1264,12 @@ def check_bends(bends, thickness_mm, material=None, holes=None, interferences=No
     thresholds, not measurements, so no scatter band applies and ``band_pct`` is
     None — rank and gate with them, do not read them as predictions. Returns
     ``{ok, findings, rules, thickness_mm, material, min_bend_radius_mm, fidelity,
-    band_pct}``; never raises on a thin corpus, only on a size that is not a number."""
+    band_pct}``; never raises on a thin corpus, only on a size that is not a number or an angle
+    outside 0 to 180."""
     t = float(thickness_mm)
-    plausibility.positive(thickness_mm=t, min_flange_t=min_flange_t, hole_to_bend_t=hole_to_bend_t)
+    plausibility.positive(thickness_mm=t)
+    plausibility.limit("min_flange_t", min_flange_t)
+    plausibility.limit("hole_to_bend_t", hole_to_bend_t)
     for item in (*bends, *(holes or [])):
         for key in ("inner_radius_mm", "angle_deg", "outer_length_mm", "leg_tangent_mm", "distance_to_bend_mm"):
             if item.get(key) is not None and not math.isfinite(float(item[key])):

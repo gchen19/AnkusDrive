@@ -394,6 +394,9 @@ def test_loosening_needs_a_target_and_limits():
             got = None
         _check(f"{bad} is refused", got, None)
     _check("and the plain question is answered", tc.suggest_loosening(chain, 29.8, 30.2)["ok"], True)
+    for limits, ok in ((29.8, 30.2), True), ((31, 32), False):
+        res = tc.suggest_loosening([{"nominal": 30, "tol": 0}], *limits)
+        _check(f"an exact 30 in {limits}", (res["ok"], res["cpk_after"]), (ok, None))
 
 
 def test_the_loop_is_reproducible():

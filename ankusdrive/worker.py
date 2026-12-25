@@ -21022,6 +21022,9 @@ def _h_topology_to_solid(p):
         raise ValueError(f"keep_fraction is a share of the cells, 0 to 1, got {keep}")
     if threshold is None and keep is None:
         threshold = 0.5
+    if threshold is not None and float(threshold) <= 1.0 < 0.999 * field.max():
+        raise ValueError(f"density runs to {field.max():g}: it is the share of each cell that is solid, 0 to 1 and not percent, "
+                         "and threshold cuts on that scale")
     vox = topo.solid_voxels(
         field, threshold=None if threshold is None else float(threshold),
         cells=None if threshold is not None else round(float(keep) * total),
@@ -26979,7 +26982,7 @@ def _sheet_locate(handle, ref, width_mm=None, offset_mm=0.0):
     span = math.hypot(b[0] - a[0], b[1] - a[1])
     off = float(offset_mm or 0.0)
     width = span - off if width_mm is None else float(width_mm)
-    if off < -1e-9 or width <= 0 or off + width > span + 1e-9:
+    if not (off >= -1e-9 and width > 0 and off + width <= span + 1e-9):      # NaN fits none
         raise ValueError(
             f"offset_mm={off:g} + width_mm={width:g} does not fit the picked edge "
             f"(usable length {span:.4g} mm)")

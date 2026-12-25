@@ -230,6 +230,16 @@ def test_k_lies_in_the_sheet():
     _ok("over 0.5 the source asks about DIN", "DIN 6935" in sm.k_factor(T, R, k=0.88)["source"])
 
 
+def test_a_size_that_is_no_number_is_refused():
+    print("test_a_size_that_is_no_number_is_refused")
+    square = [[0, 0], [80, 0], [80, 50], [0, 50]]
+    for bad in (float("nan"), float("inf")):
+        _refused(f"a sheet {bad} thick", "thickness_mm", sm.new_part, bad, square)
+        _refused(f"a profile with {bad}", "finite", sm.new_part, T, [*square[:3], [0, bad]])
+        for kw in ({"length_mm": bad}, {"inner_radius_mm": bad}, {"kind": sm.TAB, "length_mm": bad}):
+            _refused(f"a flange with {kw}", list(kw)[-1], sm.attach, _l_bracket(), 0, (0.0, 0.0), (0.0, 40.0), **{"length_mm": 20.0, **kw})
+
+
 def test_a_bend_row_lies_in_the_sheet():
     print("test_a_bend_row_lies_in_the_sheet")
     def blank(**row):
@@ -782,6 +792,7 @@ def main():
         test_k_factor_tracks_r_over_t_and_material,
         test_k_provenance_is_never_invisible,
         test_k_lies_in_the_sheet,
+        test_a_size_that_is_no_number_is_refused,
         test_a_bend_row_lies_in_the_sheet,
         test_min_bend_radius_does_not_track_the_k_class,
         test_u_channel_flat_matches_the_handbook,

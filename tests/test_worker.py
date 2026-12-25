@@ -4724,7 +4724,8 @@ def test_topology_to_solid_refuses_inputs_it_would_not_use():
         w.call("new_document", name="topo_args")
         for bad, word in (({"threshold": 0.5, "keep_fraction": 0.3}, "not both"),
                           ({"keep_fraction": 30}, "share"), ({"thickness_mm": 3}, "2-D"),
-                          ({"density": [[1, float("nan")], [1, 1]]}, "finite")):
+                          ({"density": [[1, float("nan")], [1, 1]]}, "finite"),
+                          ({"density": [[100, 30], [100, 100]]}, "percent")):
             try:
                 w.call("topology_to_solid", **{"density": field, **bad})
             except WorkerError as e:

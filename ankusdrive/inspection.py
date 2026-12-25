@@ -463,7 +463,7 @@ def evaluate(chars, results=None):
                      else float(measured))
             if not math.isfinite(value):
                 raise ValueError(f"the measurement {value} is not a number")
-        except ValueError as exc:
+        except (TypeError, ValueError) as exc:
             row["reason"] = str(exc)
             rows.append(row)
             continue

@@ -75,8 +75,7 @@ def min_wall(process: str, override: float | None = None) -> float:
     if limit is None:
         raise ValueError("casting has no default minimum wall; pass min_wall_mm (about "
                          "1 for die or investment casting, 3 to 5 for sand)")
-    if not 0.0 <= limit < math.inf:
-        raise ValueError(f"min_wall_mm must be >= 0 and finite, not {limit}")
+    P.limit("min_wall_mm", limit, 0.01)          # micro-milled walls reach 0.01 mm
     return float(limit)
 
 

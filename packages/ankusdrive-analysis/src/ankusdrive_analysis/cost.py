@@ -166,10 +166,9 @@ def cost_estimate(
     machining_cost, tooling_usd, density_basis, price_basis}}. Raises ValueError on
     a non-positive volume/quantity/machine time, an unknown process or tolerance
     class, or a material with no usable density/price."""
-    plausibility.positive(volume_mm3=volume_mm3, stock_volume_mm3=stock_volume_mm3, machine_time_hr=machine_time_hr,
-                          machine_time_band_pct=machine_time_band_pct)
+    plausibility.positive(volume_mm3=volume_mm3, stock_volume_mm3=stock_volume_mm3, machine_time_hr=machine_time_hr)
     for name, given in (("tooling_usd", tooling_usd), ("machine_rate_usd_hr", machine_rate_usd_hr), ("setup_min", setup_min),
-                        ("price_usd_kg", price_usd_kg or 0.0)):
+                        ("price_usd_kg", price_usd_kg or 0.0), ("machine_time_band_pct", machine_time_band_pct or 0.0)):
         if not 0.0 <= given < math.inf:
             raise ValueError(f"{name} must be >= 0, not {given}")
     if not 0.0 <= scrap_fraction <= 1.0:

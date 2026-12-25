@@ -96,6 +96,15 @@ def positive(**values) -> None:
             raise ValueError(f"{name} must be > 0, not {value}")
 
 
+def limit(name: str, value, smallest: float = 0.0) -> None:
+    """Raise ``ValueError`` unless ``value`` can be the limit a screen holds a part to: finite, and 0 for no
+    limit or at least ``smallest`` mm, under which nothing is made and it was typed in metres."""
+    if not 0.0 <= float(value) < math.inf:
+        raise ValueError(f"{name} must be >= 0 and finite, not {value}")
+    if 0.0 < float(value) < smallest:
+        raise ValueError(f"{name} = {value:g} holds nothing back, for nothing that fine is made: it is in mm (0.8, not 0.0008)")
+
+
 def far_from(name: str, value, reference, source: str, unit: str = "", factor: float = 10.0,
              fix: str = "check the unit, or name the material it belongs to") -> str | None:
     """Why ``value`` contradicts ``reference``, the figure of what the caller named (``source``,

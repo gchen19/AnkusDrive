@@ -295,7 +295,7 @@ def test_a_measurement_that_is_none_is_not_evaluated():
     pos = next(c for c in chars if c["id"] == "Fcf_Pos")["balloon"]
     size = next(c for c in chars if c["kind"] == insp.DIMENSIONAL)["balloon"]
     for balloon, bad, words in ((pos, {"dx": 0.5, "dy": 0.5}, "x and y"), (pos, float("nan"), "not a number"),
-                                (pos, {"x": float("nan")}, "not a number"), (size, float("nan"), "not a number")):
+                                (pos, {"x": float("nan")}, "not a number"), (size, float("nan"), "not a number"), (size, {"x": 0.1}, "dict"), (pos, {"x": None}, "None")):
         row = next(r for r in insp.evaluate(chars, {balloon: bad}) if r["balloon"] == balloon)
         _check(f"{bad} is not evaluated", row["status"], "not_evaluated")
         _ok("and says why", words in row["reason"], row["reason"])

@@ -733,7 +733,9 @@ def test_stress_past_any_solid():
     assert r["valid_range_ok"] is True and r["pass"] is False, r
     m10 = {"bolt_size": "M10", "property_class": "8.8", "torque_nm": 50}
     _disowned(me.bolted_joint_check(**m10, external_load_n=5e6), "bolt stress")
-    assert me.bolted_joint_check(**m10, external_load_n=50000)["valid_range_ok"] is True
+    _disowned(me.bolted_joint_check(**m10, external_load_n=-5e6), "bolt stress")
+    for load in (50000, -5000):
+        assert me.bolted_joint_check(**m10, external_load_n=load)["valid_range_ok"] is True
     _disowned(me.spring_check(2, 16, 10, force_n=5000), "shear stress")
 
 

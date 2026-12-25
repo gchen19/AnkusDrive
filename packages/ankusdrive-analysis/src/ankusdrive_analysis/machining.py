@@ -274,9 +274,9 @@ def machinability_screen(
     machined_area_mm2, min_internal_radius_mm, max_l_over_d_seen, findings,
     undercut_faces, score, pass, fidelity, band_pct, basis, escalate_to,
     limitations}``."""
-    for name, value in (("max_l_over_d", max_l_over_d), ("min_tool_radius_mm", min_tool_radius_mm), ("min_wall_mm", min_wall_mm)):
-        if not 0.0 <= value < math.inf:
-            raise ValueError(f"{name} must be >= 0 and finite, not {value}")
+    plausibility.limit("max_l_over_d", max_l_over_d)
+    plausibility.limit("min_tool_radius_mm", min_tool_radius_mm, 0.004)     # the finest end mills are 0.01 mm across
+    plausibility.limit("min_wall_mm", min_wall_mm, 0.01)
     cover = setup_cover(faces)
     machined = [f for f in faces if not f.get("on_stock")]
     machined_area = sum(float(f.get("area_mm2") or 0.0) for f in machined)
@@ -536,13 +536,16 @@ def machining_time(
             cls = dict(cls, finish_cm2_min=float(finish_cm2_min))
 
     roughing_min = (removed / 1000.0) / cls["mrr_cm3_min"]
+    # a 0.3 mm cutter takes 0.02 cm3/min off a small part
+    micro = mrr_cm3_min is not None and mrr_cm3_min < 1.0 and roughing_min < 1e4
     try:                                            # aerospace aluminium at 100 kW is 200 times the shop rate
         why = plausibility.far_from("mrr_cm3_min", mrr_cm3_min, material_class(material)["mrr_cm3_min"],
                                     f"{material} on a shop mill", "cm3/min", 300.0,
-                                    "check the unit, mm3/min is 1000 times more")
+                                    "taken as a micro cutter's. It is cm3/min, not l/min" if micro
+                                    else "check the unit, mm3/min is 1000 times more")
     except ValueError:                              # no rate known for it, so nothing to compare with
         why = None
-    if why and mrr_cm3_min < 1.0 and roughing_min < 1e4:    # a 0.3 mm cutter takes 0.02 cm3/min off a small part
+    if why and micro:
         warnings.append(why)
         why = None
 

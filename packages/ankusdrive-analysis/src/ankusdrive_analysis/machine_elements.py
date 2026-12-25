@@ -50,8 +50,8 @@ def _misread(factor: float | None, what: str, check: str) -> str | None:
 
 
 def _past_solids(stress: float, name: str) -> str | None:
-    """Why no solid carries this stress, or None: 5 GPa of it is a load in the wrong unit."""
-    return P.outside("strength_mpa", max(stress, 0.01), name)
+    """Why no solid carries this stress, pulled or pushed, or None."""
+    return P.outside("strength_mpa", max(abs(stress), 0.01), name)
 
 
 def _unlisted(material: str | None, assumed: str) -> str | None:
@@ -154,7 +154,7 @@ def bolted_joint_check(
     # form their own thread reach 0.45 of it and end near 6.3 mm. An inch bolt under 7 mm has 20 threads per inch or more.
     if pitch_mm is not None and pitch_mm > (0.5 if bolt_dia_mm <= 7.0 else 0.3) * bolt_dia_mm:
         raise ValueError(f"pitch_mm = {pitch_mm:g} is no thread for a {bolt_dia_mm:g} mm bolt: it is the distance "
-                         f"between threads, at most a quarter of the diameter ({25.4 / pitch_mm:.3g} mm if it is threads per inch)")
+                         f"between threads, a quarter of the diameter in the coarsest bolts and half in small tapping screws ({25.4 / pitch_mm:.3g} mm if it is threads per inch)")
     if pitch_mm is not None and pitch_mm > 0.3 * bolt_dia_mm:
         soft.append(f"a pitch of {pitch_mm:g} mm on {bolt_dia_mm:g} mm is a tapping screw's: the stress area is the ISO metric "
                     "thread's formula, so check it against the screw's own core diameter")
