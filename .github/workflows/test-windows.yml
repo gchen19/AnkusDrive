@@ -87,6 +87,12 @@ jobs:
         # it and point ANKUSDRIVE_CALCULIX_PATH at it; worker.py prefers that over
         # FreeCAD's bundle (and solvers.ccx_bin resolves it for the preflight too).
         run: |
+          # micromamba prints a "executing package scripts" Security Warning to stderr;
+          # GitHub Actions runs powershell with $ErrorActionPreference='stop', which turns
+          # that stderr line into a terminating NativeCommandError. Drop to 'Continue' so a
+          # native command's stderr does not kill the step — real failures are caught by the
+          # explicit $LASTEXITCODE / path checks below.
+          $ErrorActionPreference = 'Continue'
           $ProgressPreference = 'SilentlyContinue'
           $mm = "$env:RUNNER_TEMP\micromamba.exe"
           Invoke-WebRequest -Uri 'https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-win-64' -OutFile $mm
@@ -96,7 +102,7 @@ jobs:
           # a 2.23/2.25 build with different contact behaviour. micromamba is left at latest:
           # it is only the launcher, the tested artifact (calculix) is pinned, and a bad
           # launcher release would fail this step loudly rather than change results silently.
-          & $mm create -y -r $root -n ccx -c conda-forge "calculix=2.24" 2>&1 | Select-Object -Last 3
+          & $mm create -y -r $root -n ccx -c conda-forge "calculix=2.24"
           if ($LASTEXITCODE -ne 0) { throw "micromamba create (conda-forge calculix=2.24) failed: $LASTEXITCODE" }
           $ccx = Get-ChildItem "$root\envs\ccx" -Recurse -Filter ccx.exe | Select-Object -First 1
           if (-not $ccx) { throw 'conda-forge calculix ccx.exe not found in the env' }
