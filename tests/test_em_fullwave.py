@@ -200,7 +200,7 @@ def _live_python(label="openEMS FDTD"):
 # clear of the far MUR. Every knob the result depends on is spelled out here.
 WR90 = {"problem": "waveguide_sweep", "a_mm": 22.86, "b_mm": 10.16, "length_mm": 120.0,
         "f_start_ghz": 4.0, "f_stop_ghz": 10.0, "n_freq": 121, "nrts": 60000,
-        "cells_per_wl": 20, "end_criteria": 1e-6, "decay_f_ratio": 0.7}
+        "cells_per_wl": 20, "end_criteria": 1e-12, "decay_f_ratio": 0.7}
 
 
 def test_em_waveguide_port_setup_check():
@@ -243,8 +243,10 @@ def test_em_waveguide_evanescent_decay_gate():
         return
     fine, coarse, trunc = _run_many(
         [WR90, dict(WR90, cells_per_wl=10), dict(WR90, nrts=3000)], py)
-    for res in (fine, coarse, trunc):
+    for res in (fine, coarse):
         assert res.get("ok"), res
+    # a field this far from the exact guide used to come back ok:true
+    assert trunc["ok"] is False and "alpha_ratio" in trunc["error"], trunc
 
     orc = ew.waveguide_cutoff(a_mm=WR90["a_mm"], b_mm=WR90["b_mm"],
                               freq_ghz=fine["decay_freq_ghz"])
@@ -270,6 +272,31 @@ def test_em_waveguide_evanescent_decay_gate():
           f"{trunc['fc_ratio']:.4f} still passes the setup band)")
 
 
+def test_em_waveguide_fill_is_in_the_model():
+    """eps_r = 2.2 lowers the cutoff to c/(2a sqrt(2.2)) = 4.421 GHz and leaves the decay at
+    0.7 f_c that of the air guide; the fill used to set only the mesh and the comparison."""
+    py = _live_python()
+    if py is None:
+        return
+    missed = _run(dict(WR90, eps_r=4.0, f_start_ghz=8.0, nrts=2000), py)      # cutoff 3.28 GHz
+    assert "straddle" in missed["warnings"][0], missed
+    r = _run(dict(WR90, eps_r=2.2, f_start_ghz=2.5, f_stop_ghz=7.0), py)
+    fc = C0 / (2 * 22.86e-3 * 2.2 ** 0.5) / 1e9
+    alpha = 3.141592653589793 / 22.86e-3 * (1 - 0.7 ** 2) ** 0.5
+    assert r["ok"] and abs(r["fc_crossing_ghz"] / fc - 1) < 0.015, (r["fc_crossing_ghz"], fc)
+    assert abs(r["alpha_fdtd"] / alpha - 1) < 0.05, (r["alpha_fdtd"], alpha)
+
+
+def test_em_dipole_window_without_a_resonance():
+    """A sweep that misses the resonance says so instead of naming its lowest sample."""
+    py = _live_python()
+    if py is None:
+        return
+    r = _run({"problem": "dipole_s11", "length_mm": 57.0, "radius_mm": 1.0, "gap_mm": 2.0,
+              "f_start_ghz": 3.2, "f_stop_ghz": 4.2}, py)
+    assert r["ok"] and r["resonance_ghz"] is None and "no resonance" in r["warnings"][0], r
+
+
 def test_em_waveguide_degenerate_ports_rejected():
     """A mesh so coarse that the 15-cell port blocks at each end meet returns
     {ok: false} naming the constraint (#403) — it used to return ok:true with null
@@ -280,7 +307,7 @@ def test_em_waveguide_degenerate_ports_rejected():
         return
     # 12 cells/λ → 2.5 mm cells → 37.5 mm port blocks: too deep for 60 mm, fine for 120
     bad, good = _run_many([dict(WR90, length_mm=60.0, cells_per_wl=12, nrts=3000),
-                           dict(WR90, length_mm=120.0, cells_per_wl=12, nrts=3000)], py)
+                           dict(WR90, length_mm=120.0, cells_per_wl=12)], py)
     assert bad.get("ok") is False, bad
     assert "port placement" in bad["error"] and "cells_per_wl" in bad["error"], bad
     assert good.get("ok") is True and good["fc_ratio"] is not None, good

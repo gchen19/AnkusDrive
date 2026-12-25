@@ -14,7 +14,7 @@ Verified on Ubuntu 24.04.4 LTS, x86_64, kernel 7.0.0-30, Python 3.12.3, 2026-08-
 
 ```
 available: bempp, calculix, elmer, kraken, openfoam, optiland,
-           precice, prusaslicer, pybullet, rayoptics, topopt, yade
+           precice, prusaslicer, mujoco, rayoptics, topopt, yade
 unwired:   openems
 ```
 
@@ -24,13 +24,13 @@ unwired:   openems
 | `thermal_transient` | ✅ | Elmer 9.0 | `apt install elmerfem-csc` (CSC PPA) |
 | `slicing` | ✅ | prusa-slicer | `apt install prusa-slicer` |
 | `cfd` | ✅ | OpenFOAM v2512 + v2606 | apt, openfoam.com repo |
-| `mbd` | ✅ | pybullet | pip |
+| `mbd` | ✅ | mujoco | pip |
 | `topology` | ✅ | solidspy | pip |
 | `optics` | ✅ | rayoptics + optiland | pip |
 | `optics_nonseq` | ✅ | KrakenOS | pip |
 | `dem` | ✅ | YADE → `~/opt/yade/bin/yade` | cmake source build |
 | `fsi` | ✅ | preCICE → `~/calculix-adapter/bin/ccx_preCICE` | source build |
-| `acoustics_bem` | ⚠️ reports ok, **will fail at runtime** | bempp-cl | pip, into the *shared* venv |
+| `acoustics_bem` | ⚠️ reports ok, **will fail at runtime** (optional: only the tests use it) | bempp-cl | pip, into the *shared* venv |
 | `em_fullwave` | ⚠️ works, reports "unwired" | openEMS → `~/.venv-openems` | source build |
 
 ## Which interpreter
@@ -156,6 +156,8 @@ still says unwired. Treat it as cosmetic.
 
 ## 4. bempp — the meshio trap
 
+Optional: `acoustic_radiation_submit` has its own elements; only the test cross-checks use bempp.
+
 bempp-cl needs `meshio>=4` for `cells_dict`; solidspy pins `meshio==3`. The design puts
 bempp in a **dedicated** `.venv-bempp` for exactly this reason.
 
@@ -191,8 +193,7 @@ PY=<worker interpreter> bash scripts/install-solvers.sh mbd topology optics
 PY=<worker interpreter> bash scripts/install-solvers.sh optics_gpl   # KrakenOS, GPL-3.0
 ```
 
-Unlike macOS, **pybullet has Linux wheels**, so `mbd` resolves through pybullet rather
-than mujoco. Also unlike macOS, `rayoptics` is safe here — there is no bundled-Qt app to
+Unlike macOS, `rayoptics` is safe here — there is no bundled-Qt app to
 conflict with, which is why the reference machine shows both rayoptics and optiland.
 
 `topopt` still is not needed: the entry accepts `("topopt", "solidspy")` and the
@@ -205,7 +206,7 @@ implementation uses solidspy.
 | `warpage` | ✅ apt | ✅ bundled | ✅ bundled |
 | `thermal_transient` | ✅ apt | ⚠️ source build ([recipe](SOLVERS_MACOS.md#appendix-building-elmer-on-apple-silicon)) | ✅ portable zip |
 | `cfd` | ✅ native | ✅ Multipass VM | ⚠️ WSL2 / SU2 only |
-| `mbd` | ✅ pybullet | ✅ mujoco | ✅ pybullet |
+| `mbd` | ✅ mujoco | ✅ mujoco | ✅ mujoco |
 | `topology` / `optics` | ✅ | ✅ | ✅ |
 | `optics_nonseq` | ✅ | ✅ | ❌ |
 | `slicing` | ✅ apt | ✅ brew | ❌ |

@@ -361,6 +361,124 @@ functions
 """
 
 
+def port_function_objects(ports) -> str:
+    """The ``functions { … }`` block that measures an internal flow at its openings: per
+    patch in ``ports`` and per iteration, the area-mean static p, the volume flow, and the
+    flow-weighted total pressure (kinematic). Read it with :func:`parse_ports`."""
+    def port(tag, op, field, weight=""):
+        return "".join(f"""
+    {tag}_{name}
+    {{
+        type            surfaceFieldValue;
+        libs            (fieldFunctionObjects);
+        writeControl    timeStep;
+        writeInterval   1;
+        writeFields     no;
+        log             no;
+        regionType      patch;
+        name            {name};
+        operation       {op};{weight}
+        fields          ({field});
+    }}""" for name in ports)
+    return f"""
+functions
+{{
+    pTotal
+    {{
+        type            pressure;
+        libs            (fieldFunctionObjects);
+        mode            total;
+        rho             rhoInf;
+        rhoInf          1;
+        pRef            0;
+        result          pTotal;
+        writeControl    none;
+        log             no;
+    }}{port("p", "areaAverage", "p")}{port("phi", "sum", "phi")}{port(
+        "pt", "weightedAverage", "pTotal", " weightField phi;")}
+}}
+"""
+
+
+def _function_object_rows(case_dir: str, name: str, filename: str = "surfaceFieldValue.dat"):
+    """Every numeric row of a function object's latest output file, [] when there is none."""
+    root = os.path.join(case_dir, "postProcessing", name)
+    try:
+        start = max(os.listdir(root), key=float)
+        text = open(os.path.join(root, start, filename), encoding="utf-8").read()
+    except (OSError, ValueError):
+        return []
+    rows = []
+    for line in text.splitlines():
+        if line.strip() and not line.lstrip().startswith("#"):
+            try:
+                rows.append([float(v) for v in re.sub(r"[()]", " ", line).split()])
+            except ValueError:
+                continue
+    return rows
+
+
+def settled_pct(values, tail: float = 0.2, least: int = 20) -> float | None:
+    """How far a monitored quantity still moves: (max - min) over the last ``tail`` of its
+    history, in % of its mean magnitude there. None when under ``least`` samples cover it."""
+    n = int(len(values) * tail)
+    if n < least:
+        return None
+    last = values[-n:]
+    mean = sum(abs(v) for v in last) / n
+    return (max(last) - min(last)) / mean * 100.0 if mean > 0 else None
+
+
+def parse_ports(case_dir: str, *, rho_kg_m3: float, inlet: str, outlets) -> dict | None:
+    """Pressure drop and flows from :func:`port_function_objects`, or None if it never wrote.
+
+    ``static_drop_pa`` is the area-mean static p at the inlet minus the flow-weighted mean
+    over the outlets; ``total_loss_pa`` the same in flow-weighted total pressure, the loss a
+    pump must supply. ``outlets`` {name: {flow_m3_s, flow_fraction, p_static_pa}}: a negative
+    flow is fluid drawn in. ``imbalance_pct`` compares inflow with outflow, ``peak_speed_m_s``
+    is the fastest cell's (None without a written U)."""
+    last, history = {}, _function_object_rows(case_dir, f"p_{inlet}")
+    for name in (inlet, *outlets):
+        rows = [_function_object_rows(case_dir, f"{tag}_{name}") for tag in ("p", "phi", "pt")]
+        if not all(rows):
+            return None
+        last[name] = [r[-1][1] for r in rows]
+    q_in = -last[inlet][1]
+    q_out = sum(last[o][1] for o in outlets)
+    if q_in <= 0 or q_out <= 0:
+        return None
+
+    latest = _latest_time_dir(case_dir)
+    field = os.path.join(case_dir, latest or "", "U")
+    cells = _read_internal_vector_field(field) if os.path.isfile(field) else None
+
+    def drop(col):
+        return rho_kg_m3 * (last[inlet][col]
+                            - sum(last[o][1] * last[o][col] for o in outlets) / q_out)
+    return {
+        "static_drop_pa": drop(0),
+        "total_loss_pa": drop(2),
+        "flow_m3_s": q_in,
+        "imbalance_pct": (q_out - q_in) / q_in * 100.0,
+        "outlets": {o: {"flow_m3_s": last[o][1], "flow_fraction": last[o][1] / q_out,
+                        "p_static_pa": rho_kg_m3 * last[o][0]} for o in outlets},
+        "peak_speed_m_s": max(math.hypot(*u) for u in cells) if cells else None,
+        "settled_pct": settled_pct([r[1] for r in history]),
+        "iterations": len(history),
+    }
+
+
+def patch_faces(case_dir: str) -> dict:
+    """{patch: number of faces} of the mesh in ``constant/polyMesh``, {} when there is none."""
+    try:
+        text = open(os.path.join(case_dir, "constant", "polyMesh", "boundary"),
+                    encoding="utf-8").read()
+    except OSError:
+        return {}
+    return {m.group(1): int(m.group(2)) for m in
+            re.finditer(r"(\w+)\s*\{[^}]*?nFaces\s+(\d+);", text)}
+
+
 def _last_force_row(path: str):
     """Last non-comment row of a forces ``*.dat`` as a list of floats, or None."""
     try:
@@ -400,9 +518,8 @@ def parse_forces(case_dir: str, *, name: str = "forces",
     force vectors come back and the coefficient keys are None.
 
     Also returns ``n_samples`` and ``force_drift_pct`` — |ΔD| over the last two written
-    samples as a percentage of the final drag. A converged steady solve drifts ≲0.1 %
-    per iteration; a large drift means the force has not settled and the number should
-    not be quoted. Returns None when the function object wrote nothing (the solve
+    samples as a percentage of the final drag, and ``force_settled_pct``, its spread over the
+    last fifth of the run (:func:`settled_pct`). Returns None when the function object wrote nothing (the solve
     failed, or the FO never ran)."""
     root = os.path.join(case_dir, "postProcessing", name)
     if not os.path.isdir(root):
@@ -447,11 +564,9 @@ def parse_forces(case_dir: str, *, name: str = "forces",
     rows = [r for r in open(fpath, encoding="utf-8").read().splitlines()
             if r.strip() and not r.lstrip().startswith("#")]
     drift = None
-    if len(rows) >= 2:
-        prev = [float(v) for v in
-                rows[-2].replace("(", " ").replace(")", " ").split()]
-        if len(prev) >= 4 and drag != 0:
-            drift = abs(dot(tuple(prev[1:4]), d) - drag) / abs(drag) * 100.0
+    history = [dot(r[1:4], d) for r in _function_object_rows(case_dir, name, "force.dat")]
+    if len(history) >= 2 and drag != 0:
+        drift = abs(history[-2] - drag) / abs(drag) * 100.0
 
     out = {
         "time": max(times)[1],
@@ -466,6 +581,7 @@ def parse_forces(case_dir: str, *, name: str = "forces",
         "lift_direction": lhat,
         "n_samples": len(rows),
         "force_drift_pct": drift,
+        "force_settled_pct": settled_pct(history),
         "cd": None,
         "cl": None,
         "cm": None,
@@ -607,6 +723,7 @@ def parse_checkmesh(case_dir: str, log_text: str | None = None) -> dict | None:
         "n_cells": _num(r"^\s*cells:\s*(\d+)", int),
         "n_faces": _num(r"^\s*faces:\s*(\d+)", int),
         "n_points": _num(r"^\s*points:\s*(\d+)", int),
+        "volume_m3": _num(r"Total volume = ([\d.eE+-]+\d)"),
     }
     out["severe_warnings"] = [
         line.strip() for line in text.splitlines()
@@ -1119,6 +1236,16 @@ def pipe_rans_case_files(
                  "outlet": "type calculated; value uniform 0;",
                  "wall": "type nutkWallFunction; value uniform 0;",
                  **wedges})
+
+
+def pipe_rans_radial_cells(*, diameter_m: float, velocity_m_s: float, nu_m2_s: float,
+                           y_plus: float = 32.0, most: int = 24) -> int:
+    """Radial cells that put the first cell centre at ``y_plus``, where the wall functions
+    hold, and no more than ``most``."""
+    from . import cfd as _cfd
+    re_d = max(4000.0, velocity_m_s * diameter_m / nu_m2_s)
+    u_star = velocity_m_s * math.sqrt(_cfd.colebrook_friction_factor(re_d) / 8.0)
+    return max(4, min(most, int(diameter_m * u_star / (4.0 * y_plus * nu_m2_s))))
 
 
 def write_pipe_rans_case(

@@ -219,6 +219,17 @@ def test_uniaxial_pressure_equals_stress():
 
 # --- runner (mirrors tests/test_materials.py) --------------------------------
 
+def test_temperatures_are_celsius_unless_they_say():
+    for given, kelvin in ((25, 298.15), ("25 °C", 298.15), ("298.15 K", 298.15), ("77 °F", 298.15), (0, 273.15)):
+        assert abs(units.kelvin(given) - kelvin) < 1e-9, given
+    for bad in (-300, "-1 K", "5 W"):
+        try:
+            units.kelvin(bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {bad}")
+
+
 def _discover():
     return [
         (name, fn) for name, fn in sorted(globals().items())

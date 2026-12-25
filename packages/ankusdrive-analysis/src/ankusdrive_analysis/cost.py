@@ -103,12 +103,17 @@ def cost_estimate(
     tolerance_class=None,
     machine_time_hr: float | None = None,
     machine_time_band_pct: float | None = None,
+    stock_volume_mm3: float | None = None,
 ) -> dict:
     """Roll up the per-unit cost of one machined/molded part (Design for Cost).
 
     Material cost is the exact anchor:
         mass_kg       = volume_mm3 · 1e-9 · density        (density kg/m³)
-        material_cost = mass_kg · price · (1 + scrap_fraction)
+        material_cost = bought_kg · price · (1 + scrap_fraction)
+    where bought_kg is ``mass_kg``, or the billet's mass when ``stock_volume_mm3`` is
+    given (cnc: ``cnc_time_estimate`` returns it). A machined part is paid for as the
+    billet, so for cnc without it the result warns that only the net part is priced,
+    and the table time, which knows neither the chips nor the alloy, warns too.
     Density and price come from the Materials DB (``density_kg_m3`` / ``cost_usd_kg``
     accessors) unless overridden by the ``density_kg_m3`` / ``price_usd_kg`` params.
     A material that is unknown *or* lacks density/price, with no override, raises
@@ -137,7 +142,8 @@ def cost_estimate(
 
     **A real machine time (issue #231, optional).** ``machine_time_hr`` replaces
     the ``_PROCESS_HR_PER_CM3`` table with a time an actual model computed —
-    ``cnc_time_estimate`` / :func:`ankusdrive_analysis.machining.machining_time` — and
+    ``cycle_time_hr`` from ``cnc_time_estimate``, NOT its ``machine_time_hr``, which
+    already holds the setup this rollup spreads over the lot — and
     the rollup's ``band_pct`` drops from 100 to that model's band (``50`` by
     default, or ``machine_time_band_pct``). The tolerance factor is then NOT applied
     on top: ``cnc_time_estimate`` takes its own ``tolerance_class`` and applies the
@@ -151,7 +157,7 @@ def cost_estimate(
     the absolute dollars. Supply ``machine_time_hr`` and the band tightens as above.
 
     Returns {material_cost, process_cost, tooling_amortized, unit_cost, mass_kg,
-    fidelity, band_pct, breakdown:{volume_mm3, mass_kg, density_kg_m3,
+    fidelity, band_pct, warnings, breakdown:{volume_mm3, stock_volume_mm3, mass_kg, density_kg_m3,
     price_usd_kg, scrap_fraction, process, machine_time_hr, machine_time_basis,
     base_machine_time_hr, tolerance_class, tolerance_factor, tolerance_applied,
     tolerance_basis, machine_rate_usd_hr, setup_min, quantity, setup_amortized,
@@ -162,6 +168,9 @@ def cost_estimate(
         raise ValueError("volume_mm3 must be > 0")
     if quantity < 1:
         raise ValueError("quantity must be >= 1")
+    if stock_volume_mm3 is not None and stock_volume_mm3 < volume_mm3:
+        raise ValueError(f"stock_volume_mm3 ({stock_volume_mm3:g}) is smaller than the "
+                         f"part it is cut to ({volume_mm3:g})")
 
     proc = process or _PROCESS_DEFAULT
     if proc not in _PROCESS_HR_PER_CM3:
@@ -195,7 +204,12 @@ def cost_estimate(
 
     # --- material cost (the exact anchor) ---
     mass_kg = volume_mm3 * 1e-9 * density
-    material_cost = mass_kg * price * (1.0 + scrap_fraction)
+    bought = stock_volume_mm3 if stock_volume_mm3 is not None else volume_mm3
+    material_cost = bought * 1e-9 * density * price * (1.0 + scrap_fraction)
+    warnings = []
+    if proc == "cnc" and stock_volume_mm3 is None:
+        warnings.append("material_cost prices the net part, not the billet it is cut "
+                        "from; pass stock_volume_mm3 (cnc_time_estimate returns it)")
 
     # --- process cost: machining time + amortized setup ---
     # The tolerance factor is computed either way so the breakdown always says what
@@ -219,12 +233,22 @@ def cost_estimate(
         time_basis = "table"
         tolerance_applied = tolerance_class is not None
         band_pct = _TABLE_BAND_PCT
+        if proc == "cnc":
+            warnings.append(
+                "the table time scales with the part's own volume and ignores the "
+                "material and the metal removed: a part hogged from a hard billet can "
+                "take 50 times longer. Use cnc_time_estimate and pass its cycle_time_hr "
+                "as machine_time_hr")
     machining_cost = machine_time_hr * machine_rate_usd_hr
     setup_amortized = (setup_min / 60.0) / quantity * machine_rate_usd_hr
     process_cost = setup_amortized + machining_cost
 
     # --- tooling amortized over the lot ---
     tooling_amortized = tooling_usd / quantity
+    if proc in ("injection", "casting") and tooling_usd <= 0:
+        warnings.append(
+            f"tooling_usd is 0: the {proc} mould is not in unit_cost. Every $1000 of "
+            f"tooling adds ${1000.0 / quantity:.4g} per part at quantity {quantity}")
 
     unit_cost = material_cost + process_cost + tooling_amortized
 
@@ -240,8 +264,11 @@ def cost_estimate(
         # inputs. A supplied machine_time_hr tightens the band (see docstring).
         "fidelity": "correlation",
         "band_pct": band_pct,
+        "warnings": warnings,
         "breakdown": {
             "volume_mm3": round(volume_mm3, 3),
+            "stock_volume_mm3": (round(stock_volume_mm3, 3)
+                                 if stock_volume_mm3 is not None else None),
             "mass_kg": round(mass_kg, 6),
             "density_kg_m3": round(density, 2),
             "price_usd_kg": round(price, 4),

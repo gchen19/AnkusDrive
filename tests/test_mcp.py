@@ -78,8 +78,8 @@ def _text_payload(result):
     return "".join(parts)
 
 
-async def _with_session(fn):
-    async with stdio_client(SERVER_PARAMS) as (read, write):
+async def _with_session(fn, params=SERVER_PARAMS):
+    async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
             return await fn(session)
@@ -251,11 +251,30 @@ async def _test_setup_surface(session):
     assert "Solver families:" in body and "platform:" in body, body[:400]
 
 
+async def _test_a_study_checks_the_conditions_of_a_disabled_tool(_):
+    """A study may measure with a tool whose family is off; it is not registered then, and
+    a misspelled condition went through unread."""
+    params = SERVER_PARAMS.model_copy(update={
+        "env": {**SERVER_PARAMS.env, "ANKUSDRIVE_TOOLSETS": "core,simulation"}})
+
+    async def study(session):
+        assert "beam_buckling" not in {t.name for t in (await session.list_tools()).tools}
+        return await session.call_tool("study_submit", {
+            "variables": [{"name": "b", "values": [10, 20]}],
+            "responses": [{"name": "a", "tool": "beam_buckling", "metric": "area_mm2", "conditions": {
+                "length_mm": 500, "width_mm": "$b", "height_mm": 80, "youngs_gpa": 210,
+                "lod_n": 3000}}]})
+
+    r = await _with_session(study, params)
+    assert _is_error(r) and "lod_n" in str(r), r
+
+
 # --- runner -------------------------------------------------------------------
 
 ASYNC_TESTS = [
     ("test_list_tools", _test_list_tools),
     ("test_setup_surface", _test_setup_surface),
+    ("test_study_checks_disabled_tools", _test_a_study_checks_the_conditions_of_a_disabled_tool),
     ("test_ping", _test_ping),
     ("test_version", _test_version),
     ("test_session_state_persists", _test_session_state_persists),

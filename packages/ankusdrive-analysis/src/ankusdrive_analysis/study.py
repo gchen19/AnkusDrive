@@ -30,8 +30,13 @@ only. The worker drives it. See ``tests/test_study.py``.
 """
 from __future__ import annotations
 
+import ast
 import itertools
+import math
+import operator
 import random
+
+from .optimize import refuse_keys, relative_violation, validate_limit
 
 _METHODS = ("grid", "lhs")
 _SENSES = ("min", "max")
@@ -45,6 +50,65 @@ def _linspace(lo: float, hi: float, n: int) -> list:
         return [(lo + hi) / 2.0]
     step = (hi - lo) / float(n - 1)
     return [lo + step * i for i in range(n)]
+
+
+_OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+        ast.Div: operator.truediv, ast.Pow: operator.pow, ast.USub: operator.neg,
+        ast.UAdd: operator.pos}
+_FUNCS = {f: getattr(math, f) for f in ("sqrt", "sin", "cos", "tan", "atan", "exp", "log")}
+_FUNCS.update(min=min, max=max, abs=abs, round=round)
+
+
+def evaluate_expression(text: str, params: dict):
+    """The value of a condition written ``"=w*h*1500"``: arithmetic over the variables, pi
+    and a few functions. Anything else is a ValueError, never evaluated as code."""
+    def ev(n):
+        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)):
+            return n.value
+        if isinstance(n, ast.Name) and (n.id in params or n.id == "pi"):
+            return params.get(n.id, math.pi)
+        if isinstance(n, ast.BinOp) and type(n.op) in _OPS:
+            return _OPS[type(n.op)](ev(n.left), ev(n.right))
+        if isinstance(n, ast.UnaryOp) and type(n.op) in _OPS:
+            return _OPS[type(n.op)](ev(n.operand))
+        if (isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in _FUNCS
+                and not n.keywords):
+            return _FUNCS[n.func.id](*map(ev, n.args))
+        what = f"name {n.id!r}" if isinstance(n, ast.Name) else type(n).__name__
+        raise ValueError(f"cannot evaluate {text!r}: {what} is not allowed. Use the variables "
+                         f"{sorted(params)}, + - * / ** and {', '.join(_FUNCS)}, pi")
+    try:
+        return ev(ast.parse(text.lstrip("= "), mode="eval").body)
+    except SyntaxError:
+        raise ValueError(f"cannot read the expression {text!r}") from None
+
+
+def names_used(conditions, names) -> set:
+    """Which of ``names`` a conditions tree refers to, as "$name" or inside "=expression"."""
+    if isinstance(conditions, dict):
+        return set().union(*(names_used(v, names) for v in conditions.values()))
+    if isinstance(conditions, (list, tuple)):
+        return set().union(*(names_used(v, names) for v in conditions))
+    if isinstance(conditions, str) and conditions[:1] == "$":
+        return {conditions[1:]} & set(names)
+    if isinstance(conditions, str) and conditions[:1] == "=":
+        try:
+            tree = ast.parse(conditions.lstrip("= "), mode="eval")
+        except SyntaxError:
+            return set()
+        return {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)} & set(names)
+    return set()
+
+
+def refuse_unused(variables, blocks) -> None:
+    """Refuse a variable no condition refers to: the table would be flat, and look right."""
+    names = [v["name"] for v in variables]
+    unused = set(names) - names_used(blocks, names)
+    if unused:
+        raise ValueError(
+            f"no condition uses {', '.join(map(repr, sorted(unused)))}, so varying it changes "
+            "nothing. Refer to it as \"$name\" (or in \"=2*name\"), or pass a 'recipe' it is "
+            "an input of; the dimensions of a fixed 'handle' cannot be varied")
 
 
 def validate_variables(variables) -> list:
@@ -78,6 +142,7 @@ def validate_variables(variables) -> list:
         if name in seen:
             raise ValueError(f"variable {name!r} is declared twice")
         seen.add(name)
+        refuse_keys(f"variable {name!r}", var, ("name", "values", "min", "max", "levels"))
         values = var.get("values")
         if values is not None:
             if not isinstance(values, (list, tuple)) or not values:
@@ -145,6 +210,7 @@ def validate_responses(responses) -> list:
         if not resp.get("tool"):
             raise ValueError(f"response {name!r} needs a 'tool' — the AnkusDrive tool that "
                              "measures it; the study layer only orchestrates")
+        refuse_keys(f"response {name!r}", resp, ("name", "tool", "metric", "conditions", "args"))
         conditions = resp.get("conditions", resp.get("args"))
         if conditions is not None and not isinstance(conditions, dict):
             raise ValueError(f"response {name!r}: 'conditions' must be a dict")
@@ -244,7 +310,8 @@ def summarize_responses(rows, response_names) -> dict:
 
 
 def best_point(rows, objective) -> dict | None:
-    """The row that best satisfies ``objective`` — ``{"response": "dp", "sense": "min"}``.
+    """The row that best satisfies ``objective`` — ``{"response": "dp", "sense": "min"}``,
+    among the rows that meet its ``limits`` — ``{"sf": {"min": 1.5}}`` — if it has any.
 
     Returns ``{index, params, value, sense, response}``, or None when no point produced a
     value for that response (a study where every solve degraded has no best point, and
@@ -259,9 +326,16 @@ def best_point(rows, objective) -> dict | None:
     if not name:
         raise ValueError("'objective' needs a 'response' naming one of the study's "
                          "responses")
+    refuse_keys("the objective", objective, ("response", "name", "sense", "limits"))
     sense = objective.get("sense", "min")
     if sense not in _SENSES:
         raise ValueError(f"objective sense must be one of {_SENSES}, got {sense!r}")
+    limits = objective.get("limits") or {}
+    for k, lim in limits.items():
+        validate_limit(f"the objective's limit on {k!r}", lim)
+    rows = [row for row in rows
+            if all(relative_violation(_value_of(row, k), lim) == 0
+                   for k, lim in limits.items())]
     good = [(row, _value_of(row, name)) for row in rows]
     good = [(r, v) for r, v in good if v is not None]
     if not good:

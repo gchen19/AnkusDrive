@@ -28,6 +28,8 @@ worker collects. See ``tests/test_performance.py``.
 """
 from __future__ import annotations
 
+from .optimize import refuse_keys
+
 _TIERS = ("screen", "solver")
 _STATES = ("pass", "fail", "indeterminate")
 
@@ -51,6 +53,10 @@ def _get_path(payload, path: str):
         if cur is None:
             return None
     return cur
+
+
+_KEYS = ("name", "metric", "tool", "conditions", "args", "limit", "band_pct", "screen", "trust", "fidelity_floor",
+         "description")
 
 
 def validate_requirement(req: dict) -> dict:
@@ -82,6 +88,7 @@ def validate_requirement(req: dict) -> dict:
     name = req.get("name")
     if not name or not isinstance(name, str):
         raise ValueError("every requirement needs a non-empty string 'name'")
+    refuse_keys(f"requirement {name!r}", req, _KEYS)
     if not req.get("metric"):
         raise ValueError(f"requirement {name!r} needs a 'metric' (a dotted path into "
                          "the measuring tool's result, e.g. 'cd')")
@@ -91,6 +98,7 @@ def validate_requirement(req: dict) -> dict:
     limit = req.get("limit")
     if not isinstance(limit, dict) or not ({"max", "min"} & set(limit)):
         raise ValueError(f"requirement {name!r} needs a 'limit' with 'max' and/or 'min'")
+    refuse_keys(f"requirement {name!r}: limit", limit, ("max", "min"))
     for key in ("max", "min"):
         if key in limit and not isinstance(limit[key], (int, float)):
             raise ValueError(f"requirement {name!r}: limit.{key} must be a number")
@@ -103,6 +111,7 @@ def validate_requirement(req: dict) -> dict:
     if screen is not None:
         if not isinstance(screen, dict) or not screen.get("tool"):
             raise ValueError(f"requirement {name!r}: 'screen' needs at least a 'tool'")
+        refuse_keys(f"requirement {name!r}: screen", screen, ("tool", "metric", "conditions", "args", "band_pct"))
     if floor == "screen" and screen is None:
         raise ValueError(
             f"requirement {name!r} declares fidelity_floor='screen' but gives no "
@@ -110,8 +119,14 @@ def validate_requirement(req: dict) -> dict:
     trust = req.get("trust")
     if trust is not None and not isinstance(trust, dict):
         raise ValueError(f"requirement {name!r}: 'trust' must be a dict")
+    refuse_keys(f"requirement {name!r}: trust", trust or {}, ("converged", "mesh_ok", "gated", "band_max_pct"))
     out = dict(req)
     out["fidelity_floor"] = floor
+    if screen is not None:
+        out["screen"] = dict(screen)
+    for block in (out, out.get("screen")):               # the optimiser's spelling, read here too
+        if block and "args" in block:
+            block.setdefault("conditions", block.pop("args"))
     return out
 
 
@@ -172,6 +187,8 @@ def evaluate_limit(measured, limit: dict, band_pct=None) -> dict:
     detail = " and ".join(details)
     if band:
         detail += f" (band ±{band:g} % spans {lo:.6g}..{hi:.6g})"
+    elif band_pct in (None, ""):
+        detail += " (no error band was reported, so this is the bare number)"
     if state == "indeterminate":
         detail += " — the band straddles the limit, so this measurement cannot decide it"
     return {

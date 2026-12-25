@@ -721,7 +721,7 @@ def impact_gate(
         warnings.append(
             "contact was still active at the end of the window — a later peak "
             "(secondary hit, rebound) may be missed; raise duration_s to see it leave")
-    if checks["arrested"] and (metrics.get("contact_samples") or 0) < 10:
+    if checks["arrested"] and metrics.get("contact_samples") is not None and metrics["contact_samples"] < 10:
         warnings.append(
             f"the contact pulse spans only {metrics.get('contact_samples')} output "
             "samples — the peak is under-resolved; shorten duration_s or raise samples")

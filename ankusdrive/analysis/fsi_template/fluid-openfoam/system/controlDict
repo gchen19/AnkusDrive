@@ -43,4 +43,15 @@ functions
         type preciceAdapterFunctionObject;
         errors strict; // Available since OpenFOAM v2012
     }
+    flapForce
+    {
+        type            forces;
+        libs            (forces);
+        patches         (flap);
+        rho             rhoInf;
+        rhoInf          1;
+        CofR            (0 0 0);
+        writeControl    timeStep;
+        writeInterval   1;
+    }
 }

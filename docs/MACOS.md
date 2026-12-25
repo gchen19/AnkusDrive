@@ -139,9 +139,8 @@ scripts/install-solvers.sh --list             # what resolves right now (≈ ank
 ```
 
 - **pip-wheel families** install into the `.venv` that runs `ankusdrive mcp`, best-effort
-  and independently — one missing wheel doesn't abort the rest. On macOS the `mbd` extra
-  resolves to **mujoco**: PyBullet ships no macOS wheels and its sdist fails to compile
-  under clang (verified on arm64 / Python 3.14); the registry accepts either engine.
+  and independently — one missing wheel doesn't abort the rest. They run in that
+  venv's Python, which need not match FreeCAD's.
 - **SU2** downloads the official `macos64` release into
   `~/Library/Application Support/AnkusDrive/solvers` — the Darwin analog of the Windows
   `%LOCALAPPDATA%\AnkusDrive\solvers` layout, which `ankusdrive/solvers.py` globs so the
@@ -158,7 +157,7 @@ scripts/install-solvers.sh --list             # what resolves right now (≈ ank
 | Family | Solver | macOS status |
 |---|---|---|
 | Core FEM / warpage / impact dynamics | CalculiX `ccx` | ✅ **bundled** in FreeCAD.app's `Contents/Resources/bin` — nothing to install. A **conda** FreeCAD does not pull it: `conda install -c conda-forge calculix` (native osx-arm64) |
-| MBD | MuJoCo | ✅ `pip install 'ankusdrive[mbd]'` (arm64 wheels; PyBullet has none and won't compile — the extra selects mujoco on Darwin) |
+| MBD | MuJoCo | ✅ `pip install 'ankusdrive[mbd]'` (arm64 wheels) |
 | Topology | topopt / solidspy | ✅ `pip install 'ankusdrive[topology]'` |
 | Optics (sequential) | optiland / rayoptics | ✅ `pip install 'ankusdrive[optics]'` |
 | Optics (non-seq) | KrakenOS (GPL) | ✅ `pip install 'ankusdrive[optics_gpl]'`, run out-of-process |

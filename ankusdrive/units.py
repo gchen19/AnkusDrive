@@ -34,6 +34,7 @@ __all__ = [
     "freecad_force",
     "freecad_pressure",
     "freecad_length",
+    "kelvin",
     "CANONICAL",
     "FREECAD_BASE",
 ]
@@ -285,3 +286,21 @@ def freecad_pressure(value) -> str:
 def freecad_length(value) -> str:
     """FreeCAD length string in base mm. Bare float assumed mm."""
     return to_freecad(value, "App::PropertyLength")
+
+
+def kelvin(value) -> float:
+    """A temperature in kelvin, what FreeCAD's temperature properties hold. A bare number is
+    °C; a string may name °C, K or °F. An offset scale, so it is not one of the factor tables."""
+    number, unit = parse(value)
+    unit = unit.replace("°", "").strip()
+    if unit in ("", "C", "degC"):
+        k = number + 273.15
+    elif unit == "K":
+        k = number
+    elif unit in ("F", "degF"):
+        k = (number - 32.0) / 1.8 + 273.15
+    else:
+        raise UnitError(f"{unit!r} is not a temperature unit; use °C, K or °F")
+    if k < 0:
+        raise UnitError(f"{value!r} is below absolute zero")
+    return k

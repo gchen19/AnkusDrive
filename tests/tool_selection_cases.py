@@ -92,7 +92,7 @@ CLUSTERS = {
     },
     "thermal": {
         "members": ["thermal_lumped", "thermal_transient_1d", "thermal_transient_submit",
-                    "h_estimate", "thermal_composite_wall", "fem_thermal_results"],
+                    "body_conduction_submit", "h_estimate", "thermal_composite_wall", "fem_thermal_results"],
         "why": "lumped vs 1-D analytic vs Elmer transient vs convection coefficient vs U-value",
     },
     "molding": {
@@ -111,11 +111,11 @@ CLUSTERS = {
     },
     "mechanism": {
         "members": ["mechanism_kinematics", "mechanism_simulate_submit"],
-        "why": "closed-form four-bar/slider gates vs PyBullet dynamics",
+        "why": "closed-form four-bar/slider gates vs rigid-body dynamics",
     },
     "em": {
         "members": ["em_skin_depth", "em_induction_submit", "em_induction_heating_submit",
-                    "em_dc_resistance", "em_conduction_submit"],
+                    "em_dc_resistance", "body_conduction_submit"],
         "why": "closed-form skin depth / resistance vs Elmer harmonic and conduction solves",
     },
     "controls": {

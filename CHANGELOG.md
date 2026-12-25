@@ -21,6 +21,114 @@ Only the latest release is patched; there are no maintenance branches. See
 GitHub release notes are generated from the sections below rather than written
 separately, so this file is the source and the release page is the copy.
 
+## [Unreleased]
+
+This release is about whether the solver tools give the right answer. An audit put
+off-design engineering questions to every solver family through the MCP server and
+checked the replies against independent references. Many tools with green tests gave
+confident wrong answers: they had only ever been asked the textbook case their deck was
+written for. The faults are fixed, mechanism dynamics has a new engine, and two
+evaluations now guard the result ([the audit](docs/SOLVER_AUDIT.md)). Some defaults and
+refusals changed; read the "Changed" list before upgrading.
+
+### Added
+
+- `tests/solver_bench/`: engineering questions with independent references, asked
+  through the real MCP server. Free. Runs on the heavy CI lane, where a missing solver
+  fails it.
+- `tests/solver_panel/`: 18 analysis tasks for the same agent with the solvers and a
+  shell, with those plus AnkusDrive, and with AnkusDrive alone. Reports pass rate, cost,
+  time, tokens and which solvers each run used.
+- `mechanism_simulate_submit` runs on MuJoCo: closed loops, real CAD masses and
+  inertias, springs, stops, friction, time-varying and saturating drives, gears, contact
+  between links, joint and pin reactions. Its gates check loop closure, energy and the
+  time step.
+- `impact_dynamics_submit` solves an elastic drop itself, in seconds rather than
+  minutes, and follows the part until it leaves the floor.
+- `solve_deck_submit` runs a CalculiX, Elmer, OpenFOAM or SU2 deck the caller wrote. It starts
+  only the solver's own programs, refuses code inside an OpenFOAM or Elmer deck, and holds a
+  CalculiX `*INCLUDE` or an SU2 config's file names to the case (neither loads deck-supplied code
+  of its own), unless `ANKUSDRIVE_ALLOW_RUN_SCRIPT` is on.
+- `body_conduction_submit`: heat, DC current and electrostatics on one or more CAD
+  solids, each with its own material, steady or transient.
+- `acoustic_fem_submit kind='body'`: eigenfrequencies of a CAD air volume.
+- `fem_solve`: a static, modal or buckling study of a part in one call, solved on two
+  meshes, with how much the answer moved between them.
+- FEM: several bodies and materials in one mesh, bonded or in contact; gravity,
+  centrifugal and remote loads; reactions; principal and component stresses;
+  prestressed modes.
+- Topology optimisation of a real part (`body`, `fixed_faces`, loads in newtons, load
+  cases). Integer, step and list variables in `optimize_submit`.
+- `dfm_check` screens a part for FDM, SLA and SLS: overhangs, bridges, supports, sealed
+  voids and the best way up.
+- `mechanism_kinematics` returns how far a four-bar's crank can turn.
+
+### Changed
+
+- An argument a tool does not take is an error that names the nearest one. It used to be
+  dropped, and the answer looked complete.
+- FEM meshes use quadratic tetrahedra by default. Linear ones made a column buckle at
+  2.7 times its real load.
+- FEM meshes are optimised after they are made. As FreeCAD leaves Gmsh, a plain
+  100 x 20 x 2 mm strip and most blocks with a small bore stopped CalculiX with
+  "nonpositive jacobian".
+- `fem_add_constraint` refuses a value its kind ignores, a missing one, and a displacement
+  that holds nothing. A moment on a `force` was dropped.
+- A part its supports do not hold fully solves with a warning: its displacement is drift.
+- `job_status` and `job_result` wait for the job, up to `wait_s` (45 s unless told
+  otherwise, 55 at most; 0 answers at once). An agent used to spend 40 to 60 calls on one solve.
+- A CalculiX deck with several materials is written in seconds. FreeCAD took 100 s for
+  60,000 nodes, and past 120 s the client gave up and the open document was lost.
+- `fem_mesh` called again replaces the mesh and keeps its refinements. It used to add a
+  second one, which `fem_run` then refused.
+- `fem_cantilever_demo` moved from the `fem` toolset to `simulation`.
+- FEM temperatures are in Celsius. A bare number used to be read as kelvin.
+- `cfd_*_flow_submit` with a `case_dir` runs only OpenFOAM's or SU2's own programs, and
+  OpenFOAM's `#calc`, `coded`, `systemCall` and libraries of the case's own (however it
+  names them: another `-case`, an include, a linked folder, or a plain library name the linker
+  would resolve from a user library directory) are off unless `ANKUSDRIVE_ALLOW_RUN_SCRIPT`
+  is on. The same for Elmer (MATC file calls, Lua, a library a deck names, a shell command a deck
+  reaches through `Mesh Command` or `Solver Input File`, and a mesh, restart, results directory or
+  output file it points outside the case). An SU2 config may name files — a mesh, a
+  restart, results, `CONFIG_LIST` sub-configs — only inside the case; like CalculiX, SU2 loads no
+  deck-supplied code of its own. `application` used to run any program.
+- PyBullet is gone; the `mbd` extra installs MuJoCo, which has wheels for every platform.
+- `drop_impact` counts the part's own weight: G = 1 + h/d.
+- `em_conduction_submit` is replaced by `body_conduction_submit physics='current'`.
+- `molding_warpage_submit` refuses a part with walls in several directions unless told
+  which faces are hot.
+- `molding_fill_submit` answers from a lubrication-front equation in under a second. The
+  two-phase solve runs on request.
+- A performance contract refuses keys it does not know.
+
+### Fixed
+
+- **Stale answers.** A solve was reused when only the position of a hole, the mesh order or
+  the contents of a case file had changed. The key now covers everything a solve reads.
+- **Structural.** Buckling factors were wrong above about 1.4 times the critical load;
+  thermal loads were left out of static runs, and tension out of modal ones; contact broke
+  equilibrium on the CalculiX 2.23 that FreeCAD 1.1 bundles, and is solved another way there
+  now; mode shapes were reported as stress.
+- **CalculiX's threads.** Its multi-threaded equation solver gave a wrong stress field in 9 of
+  700 identical runs, with exit code 0. It now runs on one thread. Set
+  `CCX_NPROC_EQUATION_SOLVER` if your build uses another solver.
+- **CFD.** Internal pressure drop was twice the mean pressure instead of the difference
+  between the openings; an elbow could be meshed outside the pipe; a laminar solve at a
+  turbulent Reynolds number was trusted.
+- **Heat and electromagnetics.** The first time step was reported as the last; radiation
+  ignored the gap between plates, and the dielectric in a waveguide was ignored.
+- **Optimisation.** The optimiser returned designs that broke the limit, and claimed
+  proof without an error band; topology lost its volume constraint at real loads.
+- **Granular.** Hopper flow was less than half the measured correlation.
+- **Manufacturing.** Holes were lost from sheet-metal flat patterns; wall thickness added up
+  every wall a ray crossed; every process was judged by moulding rules; the CNC verdict
+  changed when the part was turned.
+- **Acoustics, optics and moulding.** Radiated power came from a 12-triangle mesh; light in
+  a pipe was lost after its first reflections; warpage used the whole part's height as
+  its wall.
+- Pip-installed solvers were not found by the FreeCAD worker, so the tools that need them
+  refused on machines that had them.
+
 ## [0.7.0] — 2026-12-22
 
 0.7.0 splits AnkusDrive in two. The engineering math that never needed FreeCAD (the

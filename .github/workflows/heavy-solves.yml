@@ -57,14 +57,17 @@ on:
       - "tests/test_granular.py"
       - "tests/test_warpage.py"
       - "tests/test_impact_case.py"
+      - "tests/test_impact_elastic.py"
       - "tests/test_molding_fill.py"
       - "tests/test_molding_relay.py"
       - "scripts/ci-linux-preflight.sh"
       - "scripts/ci-container-preflight.sh"
       - "tests/test_container_substrate.py"
       - "tests/test_wind_tunnel.py"
+      - "tests/test_cfd_body.py"
       - "tests/test_macos_relay_shim.py"
       - "tests/test_su2_case.py"
+      - "tests/solver_bench/**"
       - "tests/ci/**"
       - "scripts/ci-qemu-vm.sh"
       - "scripts/ci-vmdisk.sh"
@@ -166,6 +169,12 @@ jobs:
 
       - name: Run full suite WITH live external-solver solves
         run: bash scripts/ci-heavy-docker.sh bash tests/run_all.sh
+
+      # The suite asks each solver the textbook case its deck was written for. This asks
+      # what an engineer would, through MCP, against independent references.
+      - name: Solver answers (tests/solver_bench)
+        if: ${{ !cancelled() }}
+        run: bash scripts/ci-heavy-docker.sh python3 tests/solver_bench/run.py --jobs 2 --no-skips
 
   heavy-solves-container:
     name: Container-substrate regressions (hosted Linux, solvers in a sidecar)
@@ -284,7 +293,7 @@ jobs:
         run: >-
           bash tests/run_macos_heavy.sh
           tests/test_container_substrate.py tests/test_fsi.py tests/test_openfoam.py
-          tests/test_meshbridge.py tests/test_wind_tunnel.py tests/test_molding_fill.py
+          tests/test_meshbridge.py tests/test_wind_tunnel.py tests/test_cfd_body.py tests/test_molding_fill.py
           tests/test_molding_relay.py
           tests/test_granular.py tests/test_elmer.py tests/test_cht.py tests/test_em.py
           tests/test_acoustic_fem.py tests/test_harmonic_fem.py tests/test_em_fullwave.py
@@ -378,7 +387,7 @@ jobs:
         run: >-
           bash tests/run_macos_heavy.sh
           tests/test_wsl_routing.py tests/test_su2_native.py tests/test_su2_case.py
-          tests/test_macos_relay_shim.py tests/test_impact_case.py
+          tests/test_macos_relay_shim.py tests/test_impact_case.py tests/test_impact_elastic.py
 
   heavy-vmdisk:
     name: arm64 solver image -> VM disk (for lane D)

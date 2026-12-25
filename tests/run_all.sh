@@ -257,6 +257,10 @@ echo "== A/B panel — fair arms, honest grader (free; SKIPs without pyyaml / ca
 python3 tests/test_ab_panel.py
 
 echo
+echo "== Solver panel and benchmark: honest marking (free) =="
+python3 tests/test_solver_panel.py
+
+echo
 echo "== Scenario panel — harder parts on the real tool surface, replayed (free, review item 9) =="
 # Each scenario's correct build, replayed through the paid run's agent loop and the
 # real server, must PASS its geometry checker and a wrong build must FAIL it. No
@@ -313,6 +317,8 @@ python3 tests/test_impact.py
 # Impact dynamics (#311): deck/parsers/gate always; the live St-Venant ccx gates
 # under RUN_HEAVY_SOLVES=1.
 python3 tests/test_impact_case.py
+python3 tests/test_impact_elastic.py
+python3 tests/test_hull.py
 
 echo
 echo "== Design-for-X toys (DfM/DfA/packaging; pure-Python; no FreeCAD) =="
@@ -337,6 +343,12 @@ python3 tests/test_slicing.py
 echo
 echo "== Async job-registry toys (pure-Python; no FreeCAD) =="
 python3 tests/test_jobs.py
+python3 tests/test_solve_cache.py
+python3 tests/test_solve_deck.py
+# Pure-parser corpus + mutation-fuzz regression for the four deck/case code scanners
+# (foam/elmer/ccx/su2); no heavy solvers. Opt-in full upstream Elmer suite via
+# ANKUSDRIVE_SOLVE_DECK_CORPUS_FULL=1 (needs network; SKIPs otherwise).
+python3 tests/test_solve_deck_corpus.py
 
 echo
 echo "== SU2 plane-channel case (#237 item 3; live gate when SU2 resolves) =="
@@ -463,6 +475,10 @@ echo "== Virtual wind tunnel + CFD trust layer (screen always; solves when prese
 python3 tests/test_wind_tunnel.py
 
 echo
+echo "== Internal flow through CAD bodies (live OpenFOAM solves, RUN_HEAVY_SOLVES) =="
+python3 tests/test_cfd_body.py
+
+echo
 echo "== Conjugate heat transfer (composite-wall oracle always; Elmer gate when present) =="
 python3 tests/test_cht.py
 
@@ -471,8 +487,12 @@ echo "== Low-frequency EM (skin/DC oracles always; Elmer gates when present) =="
 python3 tests/test_em.py
 
 echo
-echo "== MBD dynamics (PyBullet; skip if the mbd extra is absent) =="
+echo "== Mechanism dynamics (MuJoCo; skip if the mbd extra is absent) =="
 $VENV_PY tests/test_mbd.py
+
+echo
+echo "== Wheel solvers through the worker (host interpreter; a missing wheel skips its leg) =="
+$VENV_PY tests/test_worker_wheels.py
 
 echo
 echo "== Topology-optimization toys (SIMP 2-D + 3-D; needs numpy) =="
@@ -485,6 +505,10 @@ $VENV_PY tests/test_toys_advanced.py
 echo
 echo "== Worker / FreeCAD-side tests =="
 python3 tests/test_worker.py
+
+echo
+echo "== Heat, current and electrostatics in CAD solids (CalculiX; Elmer solves gated) =="
+python3 tests/test_body_conduction.py
 
 echo
 echo "== CLI: python3 -m ankusdrive ping/version/box/export/run/fem/setup (spawns the worker) =="
@@ -535,6 +559,12 @@ python3 tests/test_bbox_tight.py
 echo
 echo "== CNC machinability screen + tolerance-cost handle path (issue #231/#235 — worker) =="
 python3 tests/test_machining_worker.py
+
+echo
+echo "== Design-for-X screens on planted defects and clean twins (worker) =="
+python3 tests/test_dfx_worker.py
+
+echo
 echo "== Release packages (issue #233 — vendor/RFQ bundle, lifecycle/ECO/title-block gates, byte-identical re-release) =="
 python3 tests/test_release_package.py
 python3 tests/test_release_package_worker.py
@@ -545,6 +575,10 @@ python3 tests/test_orderable_worker.py
 echo
 echo "== Nonlinear structural FEM (plastic/elastica/Hertz oracles always; ccx gate when present) =="
 python3 tests/test_fem_nonlinear.py
+
+echo
+echo "== FEM answers against hand calculations (thermal, prestress, buckling, contact, loads; deck and .dat text always) =="
+python3 tests/test_fem_answers.py
 
 echo
 echo "== Injection-molding warpage (#113: free-plate bow / deck / .frd parser / gate always; live ccx thermo-elastic solve under RUN_HEAVY_SOLVES=1) =="

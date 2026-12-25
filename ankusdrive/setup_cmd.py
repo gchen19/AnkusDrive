@@ -27,7 +27,7 @@ from . import config
 # The pip-wheel extras a plain `pip install ankusdrive[<extra>]` provisions —
 # label -> (extra name, what it unlocks). Mirrors pyproject's optional deps.
 _WHEEL_EXTRAS = (
-    ("mbd", "PyBullet — rigid-body/mechanism simulation"),
+    ("mbd", "MuJoCo — mechanism dynamics"),
     ("topology", "solidspy — topology optimization"),
     ("optics", "optiland/rayoptics — lens design + sequential tracing"),
     ("fluids", "CoolProp — fluid properties f(T,P)"),

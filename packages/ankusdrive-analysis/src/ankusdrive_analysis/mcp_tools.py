@@ -66,9 +66,10 @@ def bolted_joint_check(
     property_class ("8.8") when given. Preload from torque via T=K*F*d (pass
     torque_nm OR preload_n). Returns {preload_n, tensile_stress_area_mm2,
     bolt_stress_mpa, preload_pct_proof, bolt_stress_with_load_mpa,
-    separation_load_n, separation_margin, pass, governing}. `preload_target_pct` is
-    the fraction of proof strength the preload is judged against (0.75 default;
-    0.65 for a reused bolt, 0.90 for a critical permanent joint)."""
+    tightening_stress_mpa, separation_load_n, separation_margin, pass, governing}.
+    `preload_target_pct` is the preload aimed for, as a fraction of proof (0.75 default;
+    0.65 for a reused bolt, 0.90 for a permanent joint): under 0.7 of it fails, and so does
+    torque_nm whose torsion adds up past proof, which 0.90 reaches at K = 0.2."""
     params = {"k_factor": k_factor, "external_load_n": external_load_n,
               "joint_stiffness_ratio": joint_stiffness_ratio, "material": material,
               "preload_target_pct": preload_target_pct}
@@ -228,10 +229,10 @@ def seal_check(
     max_gland_fill_pct: float = 90.0,
 ) -> dict:
     """Rate an O-ring gland (pairs with oring_groove): squeeze=W-depth, fill=
-    (pi/4 W^2)/(width*depth). Squeeze must sit in the application band (static
-    15-30%, dynamic 10-20%), fill below max_gland_fill_pct. Returns {squeeze_mm,
-    squeeze_pct, gland_fill_pct, squeeze_range_pct, within_squeeze, within_fill,
-    pass}."""
+    (pi/4 W^2)/(width*depth). Squeeze must sit in the application band (static_radial,
+    static_axial 15-30%; dynamic, i.e. reciprocating, 10-20%; others are refused), fill
+    below max_gland_fill_pct. Returns {squeeze_mm, squeeze_pct, gland_fill_pct,
+    squeeze_range_pct, within_squeeze, within_fill, pass}."""
     return _run("seal_check", cross_section_dia_mm=cross_section_dia_mm,
                  groove_depth_mm=groove_depth_mm, groove_width_mm=groove_width_mm,
                  application=application, max_gland_fill_pct=max_gland_fill_pct)
@@ -272,14 +273,14 @@ def weld_group(
     weld_type: str = "fillet",
 ) -> dict:
     """Rate a planar fillet-weld group by Blodgett's treat-weld-as-a-line method.
-    segments=[((x1,y1),(x2,y2)),...] (mm); an in-plane force_n=[Fx,Fy] at
-    load_point_mm=[px,py] gives direct shear f=F/L plus torsional f=T*r/J from the
-    eccentric moment about the weld centroid, added vectorially at the worst end.
+    segments=[((x1,y1),(x2,y2)),...] (mm); force_n=[Fx,Fy(,Fz)] at
+    load_point_mm=[px,py(,pz)] gives direct shear F/L, torsion T*r/J and out-of-plane
+    bending M*c/I about the weld centroid, added vectorially at the worst end.
     required_leg = f_r/(0.707*allowable); given leg_mm, throat stress f_r/(0.707*leg)
     is checked vs allowable. Returns {weld_length_mm, centroid_mm, Ix_mm3, Iy_mm3,
     J_mm3, direct_shear_n_per_mm, max_shear_n_per_mm, worst_point_mm,
-    required_leg_mm, throat_stress_mpa?, shear_sf?, pass}. `weld_type` ('fillet'
-    default) labels the group and selects the throat convention."""
+    required_leg_mm, throat_stress_mpa?, shear_sf?, pass (null without leg_mm)}.
+    `weld_type` only labels the group."""
     params = {"segments": segments, "force_n": force_n, "load_point_mm": load_point_mm,
               "allowable_shear_mpa": allowable_shear_mpa, "weld_type": weld_type}
     if leg_mm is not None:
@@ -393,19 +394,19 @@ def h_estimate(
     nu_m2_s: float | None = None,
     pr: float | None = None,
     beta_per_k: float | None = None,
+    length_mm: float | None = None,
 ) -> dict:
-    """Screening convection coefficient h (NO solver) — the honest h_conv to feed
-    thermal_lumped / thermal_transient_1d / a convection BC, instead of a guess.
-    `geometry` picks the correlation: natural (velocity_m_s = 0)
-    'vertical_plate' | 'horizontal_cylinder' (Churchill–Chu); forced (velocity_m_s > 0)
-    'flat_plate' (averaged laminar/mixed Nu) | 'cylinder_crossflow' (Hilpert).
-    `characteristic_mm` is the plate height/length or cylinder diameter. Film-temp
-    air properties built in; another `fluid` needs explicit k_w_mk + nu_m2_s + pr
-    (+ beta_per_k for natural). emissivity > 0 adds the linearized radiation screen
-    into h_total_w_m2k.
+    """Screening convection coefficient h (NO solver) to feed thermal_lumped /
+    thermal_transient_1d / a convection BC. `geometry` and its `characteristic_mm`:
+    natural (velocity_m_s = 0) 'vertical_plate' (height) | 'horizontal_cylinder'
+    (diameter) | 'horizontal_plate_up' / 'horizontal_plate_down' (the way the surface
+    faces; area/perimeter) | 'fin_channel' (gap; `length_mm` = fin height); forced
+    'flat_plate' (length) | 'cylinder_crossflow' (diameter) | 'duct' (hydraulic diameter,
+    `t_ambient_c` = bulk; `length_mm` adds the entry's higher h). `fluid` is a fluid_props
+    name, or give k_w_mk + nu_m2_s + pr (+ beta_per_k for natural). emissivity > 0 adds
+    linearized radiation into h_total_w_m2k.
 
-    This is a focusing estimate, not a gate: fidelity='correlation' with band_pct
-    the literature scatter (±15–20 %). Escalate to the conjugate solve
+    fidelity='correlation', band_pct the literature scatter (±10–25 %). Escalate to the conjugate solve
     `cht_channel_submit` (or a meshed convection BC via thermal_transient_submit)
     when the thermal margin is within ~2× band_pct. Returns {geometry, mode,
     correlation, h_conv_w_m2k, h_rad_w_m2k, h_total_w_m2k, nusselt, reynolds,
@@ -416,7 +417,7 @@ def h_estimate(
               "velocity_m_s": velocity_m_s, "emissivity": emissivity,
               "fluid": fluid}
     for k, v in (("k_w_mk", k_w_mk), ("nu_m2_s", nu_m2_s), ("pr", pr),
-                 ("beta_per_k", beta_per_k)):
+                 ("beta_per_k", beta_per_k), ("length_mm", length_mm)):
         if v is not None:
             params[k] = v
     return _run("h_estimate", **params)
@@ -570,25 +571,24 @@ def hertz_contact(
     youngs2_gpa: float | None = None,
     poisson2: float | None = None,
     material2: str | None = None,
+    length_mm: float | None = None,
 ) -> dict:
-    """Exact Hertzian point-contact peak pressure (NO solver) — the screening twin
-    of a frictional *CONTACT PAIR solve. Sphere of `radius_mm` on a flat (default)
-    or on a second sphere `radius2_mm` (negative for a conforming socket). Each
-    body's elastics from youngs#_gpa+poisson# or a Materials-DB `material#`; body 2
-    defaults to body 1. Reduced modulus 1/E* = (1−ν₁²)/E₁ + (1−ν₂²)/E₂, effective
-    radius 1/R = 1/R₁ + 1/R₂; contact radius a = (3FR/4E*)^(1/3), peak pressure
-    p₀ = 3F/(2πa²) = 1.5× mean, approach δ = a²/R. Half-space theory: valid while
-    a ≪ R and p₀ below first sub-surface yield (~1.6·σ_y) — past that escalate to
-    the nonlinear `fem_set_nonlinear_material` contact path.
+    """Exact Hertzian contact pressure (NO solver): a sphere of `radius_mm` on a flat
+    (default) or on a second sphere `radius2_mm` (negative for a conforming socket), or
+    with `length_mm` parallel cylinders in line contact. Each body's elastics from
+    youngs#_gpa+poisson# or a Materials-DB `material#`; body 2 defaults to body 1.
+    Warns, with valid_range_ok false, where the theory ends: a patch over a tenth of the
+    radius, or a peak over 1.6 x the yield of a `material#` (then use
+    fem_set_nonlinear_material).
 
-    Returns {e_star_mpa, effective_radius_mm, contact_radius_mm, peak_pressure_mpa,
-    mean_pressure_mpa, approach_mm, a_over_R, fidelity, band_pct, valid_range_ok,
-    warnings, escalate_to}."""
+    Returns {e_star_mpa, effective_radius_mm, contact_radius_mm (line: half-width),
+    peak_pressure_mpa, mean_pressure_mpa, approach_mm (null for line), a_over_R, fidelity,
+    band_pct, valid_range_ok, warnings, escalate_to}."""
     params = {"load_n": load_n, "radius_mm": radius_mm}
     for k, v in (("youngs1_gpa", youngs1_gpa), ("poisson1", poisson1),
                  ("material1", material1), ("radius2_mm", radius2_mm),
                  ("youngs2_gpa", youngs2_gpa), ("poisson2", poisson2),
-                 ("material2", material2)):
+                 ("material2", material2), ("length_mm", length_mm)):
         if v is not None:
             params[k] = v
     return _run("hertz_contact", **params)
@@ -601,30 +601,21 @@ def laminate_properties(
     force_n: float | None = None,
     moment_nmm: float | None = None,
 ) -> dict:
-    """Effective stiffness, thermal warp, and first-ply failure of a bonded
-    multi-layer composite stack (NO solver) — the closed-form screening twin a
-    layered multi-material CalculiX `fem_run` static solve is gated against (e.g.
-    1 metal layer + 1 plastic layer, or any `[(material, thickness), …]`).
+    """Effective stiffness, thermal warp, and first-ply failure of a bonded stack of
+    isotropic layers (NO solver), e.g. 1 metal + 1 plastic layer.
 
     `layers` is the stack bottom→top; each entry is a mapping with a `thickness`
     (mm) and either a corpus `material` name or explicit `E`/`youngs_mpa`/
     `youngs_gpa` (+ optional `nu`/`poisson`, `yield_mpa`, `cte`/`cte_per_k`,
     `density_kg_m3`, `thermal_conductivity_w_mk`); explicit values override the
-    card. `width_mm` scales EI / first-ply. Optional `delta_T` (K) gives the
-    bimetal thermal curvature; `force_n` (in-plane, total across width) and/or
-    `moment_nmm` (about the neutral axis) give the first-ply margin.
+    card. Ply keys (E2, G12, angle) are refused. `width_mm` scales EI / first-ply.
+    `delta_T` (K) gives the thermal curvature; with it, `force_n` (in-plane, total
+    across width) or `moment_nmm` (about the neutral axis) come the layer stresses,
+    thermal ones included, and the first-ply margin. load_factor_to_yield multiplies
+    force and moment at that delta_T.
 
-    Computes the in-plane modulus (Voigt rule-of-mixtures parallel, Reuss series
-    through-thickness); the transformed-section neutral axis, EI_eff, and flexural
-    modulus E_flex = 12·EI/(b·h³); the CLT A/B/D matrices per unit width (B ≠ 0 ⇒
-    bending–extension coupling / warp warning); mass-averaged ρ, stiffness-weighted
-    in-plane CTE, series/parallel thermal conductivity; the transformed-section
-    bimetal curvature (= Timoshenko's two-layer formula exactly, also reported);
-    and per-layer extreme-fibre stress → margin to yield → governing layer + load
-    to first yield. A single-material stack reduces to that material's E / EI; a
-    symmetric stack gives B = 0; ΔT = 0 or zero CTE-mismatch gives zero curl.
-    Escalate to a layered `fem_run` solve for thick stacks, anticlastic curvature,
-    free-edge interlaminar stress, or non-isotropic plies.
+    Escalate to a layered `fem_run` solve (fem_mesh with a list of bodies) for thick
+    stacks, anticlastic curvature or free-edge interlaminar stress.
 
     Returns {n_layers, width_mm, total_thickness_mm, layers, E_inplane_mpa,
     E_through_mpa, neutral_axis_mm, EI_eff_nmm2, E_flex_mpa, A_matrix, B_matrix,
@@ -681,7 +672,7 @@ def drop_impact(
     """Drop/impact screen by exact energy balance (NO solver). Give
     crush_distance_mm (available cushion/crumple stroke) -> deceleration, OR
     deceleration_limit_g (fragility spec) -> required stroke — exactly one.
-    G_avg = h/d exactly (mass cancels); g_peak = pulse_factor·G_avg with `pulse`
+    G_avg = 1 + h/d (force over weight, as an accelerometer reads; mass cancels); g_peak = pulse_factor·G_avg with `pulse`
     bounding the shape: 'constant' (ideal crush, 1×) | 'linear_spring' (elastic,
     2×) | 'half_sine' (π/2×). v = √(2gh). mass_g only adds peak_force_n and
     energy_j. fidelity='exact'; where the part is stressed, or what an edge/corner
@@ -747,8 +738,8 @@ def harmonic_response(
     Q = 1/(2ζ√(1−ζ²)) at f_peak = f_n·√(1−2ζ²), half-power bandwidth ≈ 2ζ·f_n.
     With `frequency_hz` the response at that drive is returned;
     `static_deflection_mm` scales it to an absolute amplitude_mm. fidelity='exact';
-    ζ ≥ 1/√2 has no peak (flagged). Escalate to `harmonic_response_submit` for a
-    real meshed FRF (multi-mode, geometry-true).
+    ζ ≥ 1/√2 has no peak (flagged). `harmonic_response_submit` solves a
+    rectangular cantilever; no tool sweeps a CAD body.
 
     Returns {natural_frequency_hz, damping_ratio, q_factor, f_peak_hz,
     half_power_bandwidth_hz, frequency_ratio, amplification, phase_deg,
@@ -777,10 +768,11 @@ def thermal_lumped(
     τ = m·c_p/(h·A), T(t) = T_amb + ΔT_ss·(1−e^(−t/τ)). c_p is an explicit
     value/quantity-string ('900 J/kg/K') or read from `material`. Get h_conv from
     the `h_estimate` correlation screen rather than guessing. With duration_s
-    the temperature + fraction-of-steady reached are returned. A radiation screen
-    flags when the steady-state radiative HTC exceeds h_conv. Returns
-    {t_ambient_c, delta_t_steady_k, t_steady_c, time_constant_s, t_final_c,
-    reached_steady_pct, h_rad_w_m2k, radiation_significant}."""
+    the temperature + fraction-of-steady reached are returned. Those are convection
+    alone; use the *_with_radiation_c pair when radiation_significant (it exceeds a
+    tenth of h_conv). Returns {t_ambient_c, delta_t_steady_k, t_steady_c,
+    time_constant_s, t_final_c, reached_steady_pct, h_rad_w_m2k,
+    t_steady_with_radiation_c, t_final_with_radiation_c, radiation_significant}."""
     params = {"mass_g": mass_g, "power_w": power_w, "h_conv": h_conv,
               "area_mm2": area_mm2, "t_ambient_c": t_ambient_c,
               "emissivity": emissivity}
@@ -802,10 +794,8 @@ def thermal_transient_1d(
     t_initial_c: float = 100.0,
     t_ambient_c: float = 25.0,
 ) -> dict:
-    """Analytic 1-D plane-wall transient conduction (one-term Heisler series), valid
-    for Fourier ≳ 0.2 — the closed-form transient the Elmer thermal_transient solve is
-    gated against, and the *distributed* (spatial-gradient) answer the lumped screen
-    only approximates. A wall of half-thickness L cools/heats toward ambient by surface
+    """Exact 1-D plane-wall transient conduction (Heisler series, all terms) — the
+    *distributed* (spatial-gradient) answer the lumped screen only approximates. A wall of half-thickness L cools/heats toward ambient by surface
     convection: Bi = h·L/k, Fo = α·t/L², α = k/(ρ·cₚ). Pass `alpha_m2_s`, or k+rho+cp,
     or a `material` (Materials DB: thermal_conductivity/Density/specific_heat); get
     h_conv from the `h_estimate` correlation screen rather than guessing.
@@ -887,7 +877,7 @@ def monopole_sphere(
     c: float = 343.0,
 ) -> dict:
     """Exact pulsating (monopole) sphere radiated power + far-field pressure (NO
-    solver) — the closed-form twin the Bempp exterior-acoustics BEM radiation solve
+    solver) — the closed-form twin the boundary-element radiation solve
     (`acoustic_radiation_submit`) is gated against. A sphere of radius `a_m`
     vibrating with uniform surface normal velocity `u_amp` at `freq_hz` radiates
     W = (ρc/2)|U|²(4πa²)(ka)²/(1+(ka)²) and, at range `r_m`, |p(r)| =
@@ -912,7 +902,7 @@ def rigid_sphere_scattering(
     a_m: float | None = None,
 ) -> dict:
     """Exact rigid-sphere plane-wave scattering far-field form function via the Mie
-    series (NO solver) — the closed-form twin the Bempp exterior-acoustics BEM
+    series (NO solver) — the closed-form twin the boundary-element
     scattering solve (`acoustic_radiation_submit`, problem='scattering') is gated
     against. For compactness `ka` and scattering angle `theta_deg` (from the forward
     direction; 180° is backscatter), f∞(θ) = (2/ika)·Σₙ(2n+1)[−j'ₙ(ka)/h'ₙ(ka)]·
@@ -987,17 +977,16 @@ def cfd_pipe_flow(
 ) -> dict:
     """Analytic straight-pipe pressure drop (NO solver) — the fast internal-flow screen
     and the exact gate the OpenFOAM cfd_internal_flow solve is checked against. Laminar
-    (Re<2300) is Hagen–Poiseuille Δp = 128·μ·L·Q/(π·D⁴) with its D⁴ scaling — exact;
-    turbulent uses smooth-pipe Blasius, or Colebrook–White when `roughness_mm` is given
-    (the Colebrook value is always reported for turbulent flow) — a ±10 % Moody-band
-    correlation (fidelity labeled). Give flow as `flow_rate_lpm` or `velocity_m_s`;
+    (Re<2300) is Hagen–Poiseuille Δp = 128·μ·L·Q/(π·D⁴), exact; turbulent uses
+    smooth-pipe Blasius, or Colebrook–White above Re 1e5 or when `roughness_mm` is given,
+    ±10 %; in between, `pressure_drop_turbulent_pa` is the upper bound. Incompressible. Give flow as `flow_rate_lpm` or `velocity_m_s`;
     fluid μ,ρ from a name ('water-20c','air-20c','oil-sae30-20c','glycerin-20c') or
     explicit `mu_pa_s`+`rho_kg_m3`. Escalate turbulent cases to
     cfd_internal_flow_submit(turbulence='kOmegaSST').
 
     Returns {reynolds, regime, velocity_m_s, flow_rate_m3_s, friction_factor,
     colebrook_friction_factor, relative_roughness, pressure_drop_pa, wall_shear_pa,
-    hagen_poiseuille_pa, laminar, fidelity, band_pct, escalate_to}."""
+    hagen_poiseuille_pa, laminar, warnings, fidelity, band_pct, escalate_to}."""
     params = {"diameter_mm": diameter_mm, "length_mm": length_mm, "fluid": fluid,
               "roughness_mm": roughness_mm}
     for k, v in (("flow_rate_lpm", flow_rate_lpm), ("velocity_m_s", velocity_m_s),
@@ -1014,35 +1003,25 @@ def grid_convergence(
     assumed_order: float = 2.0,
     dimensions: int = 3,
 ) -> dict:
-    """Grid Convergence Index — how much of a solved number is the MESH (no solver,
-    milliseconds). Give it the same quantity solved on 2-3 systematically refined
-    meshes, FINEST FIRST, and it fits the observed order of convergence,
-    Richardson-extrapolates to zero cell size, and returns the percentage band inside
-    which the mesh-independent answer lies. Roache's GCI as codified in ASME V&V 20.
-
-    This is the honest `band_pct` for a result with no analytic oracle — the
-    verification counterpart to every validation ratio in the solver families — and it
-    is deliberately family-agnostic: three CFD drag coefficients, three FEM peak
-    stresses and three modal frequencies are all valid input; only you know what the
-    mesh size means. `cfd_mesh_independence_submit` is the driver that produces the
+    """Grid Convergence Index: how much of a solved number is the MESH (Roache, ASME V&V 20;
+    milliseconds). Give the same quantity solved on 2-3 systematically refined meshes, FINEST
+    FIRST: it fits the order of convergence, extrapolates to zero cell size, and returns the
+    band around the finest value that holds the mesh-independent answer. Use that band as the
+    `band_pct` of any result with no analytic reference. cfd_mesh_independence_submit makes the
     three CFD values for you.
 
-    Describe the meshes with either `cell_sizes` (representative cell length, same
-    order as `values`) or `cell_counts` (total cells; h = N^(-1/`dimensions`)). With
-    THREE values the order is measured and the safety factor is 1.25; with TWO it must
-    be assumed (`assumed_order`, default 2.0) and the factor triples to 3.0 — a much
-    wider band, which is the honest price of the missing mesh.
+    Describe the meshes by `cell_sizes` (same order as `values`) or `cell_counts` (total cells;
+    h = N^(-1/`dimensions`)). With three values the order is measured; with two it is
+    `assumed_order` and the band is much wider.
 
-    Watch three fields before quoting the band: `monotonic` False means the solutions
-    oscillate and the extrapolation is not meaningful (usually an unconverged level,
-    not a mesh effect); `asymptotic_ratio` far from 1 means the meshes have not reached
-    the range where the theory holds, so `gci_pct` is a LOWER bound; `order_clamped`
-    True means the fitted order was unphysical and a clamped one was used.
+    Before quoting the band: `diverging` true means the differences GROW with refinement (a
+    stress singularity), so there is no answer to extrapolate; `monotonic` false means the
+    solutions oscillate (usually an unconverged level); `asymptotic_ratio` far from 1 means
+    gci_pct is a lower bound; `order_clamped` true means the fitted order was unphysical.
 
-    Returns {n_levels, values, cell_sizes, refinement_ratios, observed_order,
-    order_used, order_clamped, extrapolated_value, gci_pct, gci_coarse_pct, band_pct,
-    relative_error_pct, monotonic, asymptotic_ratio, safety_factor, converged_fit,
-    fidelity, warnings}."""
+    Returns {observed_order, order_used, order_clamped, extrapolated_value, gci_pct, band_pct,
+    gci_coarse_pct, relative_error_pct, diverging, monotonic, asymptotic_ratio, safety_factor,
+    refinement_ratios, warnings}."""
     params = {"values": values, "assumed_order": assumed_order,
               "dimensions": dimensions}
     for k, v in (("cell_sizes", cell_sizes), ("cell_counts", cell_counts)):
@@ -1188,9 +1167,9 @@ def moldability_screen(
     section uniform enough (uniformity_ratio = t_max/t_min; warn >2, fail >3) to
     avoid sink/warp; thick-lobe samples (> sink_factor·nominal, k≈1.5) flagged;
     cooling tied to the thickest wall (t ∝ s²). (2) SHRINKAGE — first-order from
-    the resin CTE: S_linear = alpha·ΔT, S_vol ≈ 3·S_linear, cavity_scale_factor =
-    1/(1−S_linear); semicrystalline resins (PP/PE/PA/POM/PLA/HDPE/LDPE) flag
-    model_underpredicts and carry a published_shrinkage_pct.
+    the resin CTE: S_linear = alpha·ΔT, S_vol ≈ 3·S_linear. That is a lower bound for
+    semicrystalline resins (model_underpredicts, a warning), so cavity_scale_factor =
+    1/(1−S) uses published_shrinkage_pct when the resin has one (cavity_scale_basis).
 
     Pass ``wall_samples`` (local wall thicknesses, mm) and/or ``nominal_mm``, plus
     ``material``. Degrades gracefully when the corpus lacks the (issue #106)
@@ -1217,8 +1196,9 @@ def dfa_check(
     symmetric_fraction: float = 0.0,
 ) -> dict:
     """Grade an assembly (Boothroyd-Dewhurst-lite). assembly_efficiency =
-    theoretical_min/(part_count+fastener_count) (theoretical_min = unique_part_count
-    or 1); assembly_score scales that by a handling penalty from insertion_axes/
+    theoretical_min/(part_count+fastener_count), theoretical_min = unique_part_count
+    or 1: NOT the number of distinct parts but of those that must exist, because they
+    move relative to the rest, need another material, or must come apart; assembly_score scales that by a handling penalty from insertion_axes/
     symmetry and decreases monotonically as part/fastener count rises. The grade is
     an ordinal index for comparing variants (fidelity='correlation', band_pct=None)
     — rank with it, don't gate on the absolute value. Returns
@@ -1261,14 +1241,16 @@ def cost_estimate(
     tolerance_class: str | None = None,
     machine_time_hr: float | None = None,
     machine_time_band_pct: float | None = None,
+    stock_volume_mm3: float | None = None,
 ) -> dict:
     """Per-unit cost rollup (Design for Cost). material_cost = volume·density·price
-    ·(1+scrap) from the Materials DB (process: cnc | fdm | casting | injection).
+    ·(1+scrap) from the Materials DB (process: cnc | fdm | casting | injection), on
+    `stock_volume_mm3` when given: pass it for cnc, where the billet is what is bought.
     process_cost = amortized setup + per-process machine time; tooling amortized
     over quantity, so unit_cost falls as quantity rises. The machine-time table is
     order-of-magnitude (fidelity='correlation', band_pct=100) — trust the ratios
-    between processes/quantities, not the absolute dollars; material_cost alone is
-    exact given its inputs.
+    between processes/quantities, not the absolute dollars. `warnings` says what is left
+    out (billet, tooling).
 
     `material` may be any Materials-DB card name (material_list / material_get), or
     anything at all if you price it yourself: `price_usd_kg` and `density_kg_m3`
@@ -1280,14 +1262,13 @@ def cost_estimate(
     Two optional inputs sharpen it. `tolerance_class` ('IT7', '9', …) scales the
     TABLE machine time by the tolerance-cost curve (see tolerance_cost_check):
     holding tighter than the process's natural capability roughly doubles cost every
-    1.5 IT grades. `machine_time_hr` REPLACES the table with a time a real model
-    computed (cnc_time_estimate) and drops band_pct from 100 to that model's band
-    (50 by default, or machine_time_band_pct); the tolerance factor is then not
-    applied again, because cnc_time_estimate already applied the same curve.
-    Both default to None, reproducing the pre-existing behaviour exactly.
+    1.5 IT grades. `machine_time_hr` REPLACES the table with a real cutting time
+    (cnc_time_estimate's cycle_time_hr, with its setup_min_total as setup_min) and drops
+    band_pct to 50, or machine_time_band_pct; the tolerance factor is then not applied
+    again.
 
     Returns {material_cost, process_cost, tooling_amortized, unit_cost, mass_kg,
-    fidelity, band_pct, breakdown:{…, density_kg_m3, price_usd_kg, density_basis,
+    fidelity, band_pct, warnings, breakdown:{…, density_kg_m3, price_usd_kg, density_basis,
     price_basis, machine_time_hr, machine_time_basis, base_machine_time_hr,
     tolerance_class, tolerance_factor, tolerance_applied, tolerance_basis}}. Errors
     on a material with no usable density/price and no override, an unknown
@@ -1298,7 +1279,8 @@ def cost_estimate(
                  scrap_fraction=scrap_fraction, density_kg_m3=density_kg_m3,
                  price_usd_kg=price_usd_kg, tolerance_class=tolerance_class,
                  machine_time_hr=machine_time_hr,
-                 machine_time_band_pct=machine_time_band_pct)
+                 machine_time_band_pct=machine_time_band_pct,
+                 stock_volume_mm3=stock_volume_mm3)
 
 
 def slice_estimate(
@@ -1312,12 +1294,14 @@ def slice_estimate(
     nozzle_mm: float = 0.4,
     filament_dia_mm: float = 1.75,
     density_g_cc: float | None = None,
+    area_mm2: float | None = None,
 ) -> dict:
     """First-order FDM slice estimate (analytic, NO slicer needed; see
     slice_gcode_submit for the real PrusaSlicer CLI). mass_g = volume·density
-    (Materials DB); deposited = volume·(wall_fraction + infill·(1−wall_fraction))
-    so at 100% infill filament_g == mass_g; layer_count = ceil(bbox
-    height/layer_height); print_time from nozzle volumetric flow.
+    (Materials DB); layer_count = ceil(bbox height/layer_height); print_time from nozzle
+    volumetric flow. Pass the part's surface `area_mm2`: the solid shell is then three
+    perimeters over it and the estimate usually lands within 35 %. Without it the shell is a guessed
+    `wall_fraction` of the volume, off by 2x or more on thin-walled parts.
 
     `material` may be any Materials-DB card name (material_list / material_get), or
     anything at all if you supply `density_g_cc` yourself — it overrides the DB
@@ -1327,13 +1311,14 @@ def slice_estimate(
     stock the filament length is computed against.
 
     Returns {mass_g, filament_g, deposited_volume_mm3, layer_count, print_time_min,
-    infill_fraction}. Errors on a material with no density and no override, a
+    infill_fraction, fidelity, band_pct, warnings}. Errors on a material with no density and no override, a
     negative volume, a bbox shorter than [x,y,z], or a non-positive layer height."""
     return _run("slice_estimate", volume_mm3=volume_mm3, bbox_mm=bbox_mm,
                  material=material, infill_fraction=infill_fraction,
                  layer_height_mm=layer_height_mm, wall_fraction=wall_fraction,
                  print_speed_mm_s=print_speed_mm_s, nozzle_mm=nozzle_mm,
-                 filament_dia_mm=filament_dia_mm, density_g_cc=density_g_cc)
+                 filament_dia_mm=filament_dia_mm, density_g_cc=density_g_cc,
+                 area_mm2=area_mm2)
 
 
 def gdt_check(

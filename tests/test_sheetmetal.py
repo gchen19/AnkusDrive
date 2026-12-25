@@ -625,7 +625,9 @@ def test_the_screen_labels_its_fidelity_and_never_raises():
     _ok("and it is informational, not a failure",
         all(f["severity"] == "info" for f in res["findings"]))
     _ok("the rules it applied are reported", set(res["rules"]) == {
-        "min_bend_radius_mm", "min_flange_outer_mm", "hole_to_bend_mm"})
+        "min_bend_radius_mm", "min_flange_outer_mm", "hole_to_bend_mm",
+        "hole_min_diameter_mm", "hole_to_edge_mm", "hole_to_hole_mm"})
+    _ok("and what was not checked is named", res["not_checked"])
     _ok("K is echoed alongside the verdict",
         res["k_factors"][0]["k"] is not None and res["k_factors"][0]["source"])
 

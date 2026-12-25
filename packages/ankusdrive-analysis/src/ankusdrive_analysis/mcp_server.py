@@ -23,6 +23,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
+from . import _unknown_args
 from . import backends as _backends
 from . import mcp_tools
 from . import sidecar as _sidecar
@@ -214,6 +215,7 @@ def _messages_reach_the_client(server, tool_error) -> None:
     @functools.wraps(original)
     async def call_tool(name, arguments, context=None, *a, **kw):
         try:
+            _unknown_args.refuse(manager._tools.get(name), name, arguments)
             return await original(name, arguments, context, *a, **kw)
         except Exception as exc:
             if isinstance(exc, tool_error) and exc.__cause__ is None:

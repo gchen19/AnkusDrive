@@ -20,7 +20,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 import gearbox_real as gb                       # noqa: E402
-from ankusdrive.analysis import mbd               # noqa: E402
+import pybullet_mbd as mbd                              # noqa: E402  (scratch/, the former backend)
 
 W_IN = 10.0           # input drive speed (rad/s)
 C_M = gb.C / 1000.0   # centre distance in metres

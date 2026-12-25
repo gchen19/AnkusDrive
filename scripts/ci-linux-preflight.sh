@@ -27,7 +27,7 @@
 #   All checks run; the exit is non-zero if any failed, and each failure names itself.
 #
 # NOT REQUIRED here, deliberately: su2 (covered natively by the macOS and Windows
-# lanes) and mujoco (the Darwin alternative to pybullet for the mbd family).
+# lanes).
 #
 # USAGE
 #   bash scripts/ci-linux-preflight.sh     # from a checkout, ankusdrive importable
@@ -93,8 +93,8 @@ else:
 # blender is the studio render backend (#335), whose live photoreal tests the image
 # once silently SKIPped while the self-hosted box ran them (#342).
 REQUIRED = (
-    "bempp", "blender", "calculix", "elmer", "kraken", "openems", "openfoam", "optiland",
-    "precice", "prusaslicer", "pybullet", "rayoptics", "topopt", "yade",
+    "bempp", "blender", "calculix", "elmer", "kraken", "mujoco", "openems", "openfoam",
+    "optiland", "precice", "prusaslicer", "rayoptics", "topopt", "yade",
 )
 # Per-platform exclusions (#363): the image lists, one "<solver><TAB><reason>" per line,
 # what THIS architecture deliberately lacks (e.g. Blender on arm64 — no build exists). An
@@ -137,6 +137,24 @@ for name in REQUIRED:
         fail(f"{name}: installed but unwired at {info.get('found_at')} — {info.get('wire_hint')}")
     else:
         fail(f"{name}: absent — {info.get('install') or 'see scripts/install-solvers.sh'}")
+
+# The driver venv is not where a tool call lands. The worker runs in FreeCAD's Python and
+# must reach the same solvers, or every wheel family is dead over MCP while this list
+# is green.
+print("\n== The same solvers, asked in the worker ==")
+try:
+    with client.Worker() as w:
+        wcaps = w.call("solve_capabilities", _timeout=180.0)["solvers"]
+except Exception as e:  # noqa: BLE001
+    fail(f"solve_capabilities did not answer in the worker: {e!r}")
+else:
+    lost = [n for n in REQUIRED if n not in EXCLUDED
+            and caps.get(n, {}).get("available") and not wcaps.get(n, {}).get("available")]
+    for name in lost:
+        fail(f"{name}: resolves here but not in the FreeCAD worker, so its tools answer "
+             "'solver not installed'")
+    if not lost:
+        ok("the worker resolves every one of them")
 
 print("\n== FSI stack ==")
 fsi = solvers.fsi_stack_status()

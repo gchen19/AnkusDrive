@@ -11,7 +11,7 @@ discover its solver, and degrade to a clean structured dict — never an import
 crash — when it is absent.
 
 Two solver shapes:
-  * **wheel** — a pip-installable Python package (PyBullet, MuJoCo, topology libs,
+  * **wheel** — a pip-installable Python package (MuJoCo, topology libs,
     rayoptics). "Available" means the module imports. Installed via an optional
     extra: ``pip install ankusdrive[mbd]``.
   * **binary** — an external executable resolved cross-platform exactly the way the
@@ -48,19 +48,9 @@ from ankusdrive import install_kind as _install_kind
 # ANKUSDRIVE_<NAME>_PATH env override is the upper-cased key). Ordered by the
 # milestone sequence in docs/archive/SIMULATION_P2_KICKOFF.md. Each family lists every
 # solver that can satisfy it; a family is reachable if ANY of its solvers resolves
-# (e.g. MBD is happy with PyBullet OR MuJoCo).
+# (e.g. topology's entry accepts topopt OR solidspy).
 _SOLVERS: dict = {
-    # --- M2 MBD: pip wheels, the lightest external dep -----------------------
-    "pybullet": {
-        "kind": "wheel",
-        "family": "mbd",
-        "extra": "mbd",
-        "modules": ("pybullet",),
-        "install_hint": "pip install 'ankusdrive[mbd]'  (pulls pybullet on "
-                        "Linux/Windows; PyBullet ships no macOS wheels and its sdist "
-                        "fails to compile there — the extra pulls mujoco instead), "
-                        "or: pip install pybullet",
-    },
+    # --- MBD: a pip wheel on every platform (ankusdrive_analysis/mbd_mujoco.py) --
     "mujoco": {
         "kind": "wheel",
         "family": "mbd",
@@ -231,11 +221,10 @@ _SOLVERS: dict = {
     },
     # --- optics: pip wheels (the `optics` extra) -----------------------------
     # Two lanes (see memory optics-library-selection). SEQUENTIAL imaging/lens
-    # design + optimization runs IN-PROCESS on optiland (MIT). NON-SEQUENTIAL
-    # tracing through real STL solids runs on KrakenOS, which is GPL-3.0 and is
-    # therefore invoked ONLY out-of-process via ankusdrive/optics_gpl_runner.py —
-    # find_spec discovery below merely checks the file exists, it does not import
-    # (or link) the GPL code, so the copyleft boundary stays intact.
+    # design + optimization runs IN-PROCESS on optiland (MIT). Rays through real
+    # solids need no solver (analysis/optics.trace_solid). KrakenOS is kept as a cross-check
+    # for tests and examples: GPL-3.0, so invoked ONLY out-of-process via
+    # ankusdrive/optics_gpl_runner.py; discovery below never imports it.
     "rayoptics": {
         "kind": "wheel",
         "family": "optics",
@@ -260,7 +249,8 @@ _SOLVERS: dict = {
         # GPL-3.0: never imported in-process; run via optics_gpl_runner subprocess.
         "license": "GPL-3.0",
         "isolation": "subprocess",
-        "install_hint": "pip install 'ankusdrive[optics_gpl]'  (pulls KrakenOS, GPL-3.0; "
+        "install_hint": "Optional, optics_solid_trace works without it: "
+                        "pip install 'ankusdrive[optics_gpl]'  (pulls KrakenOS, GPL-3.0; "
                         "run out-of-process only), or: pip install KrakenOS",
         # runs under a DEDICATED interpreter (issue #351): discovery probes the one
         # the worker will launch, not this process — see solver_python()
@@ -268,11 +258,12 @@ _SOLVERS: dict = {
                         "requires": ("KrakenOS",)},
     },
     # --- exterior acoustics: Bempp BEM (MIT, but meshio>=4 clashes with solidspy) ---
-    # Bempp is MIT — NOT a license boundary. The subprocess isolation is purely a
+    # A cross-check for tests: acoustic_radiation_submit solves with its own elements
+    # (analysis/acoustics_bem). Bempp is MIT — NOT a license boundary. The subprocess isolation is purely a
     # DEPENDENCY clash: bempp needs meshio>=4 (cells_dict) while the shared venv pins
     # meshio==3.0 for solidspy (ankusdrive_analysis/topology.py). So bempp lives in a
     # DEDICATED venv (.venv-bempp) and is invoked out-of-process via
-    # ankusdrive/bempp_runner.py; discovery and the worker resolve that interpreter
+    # ankusdrive/bempp_runner.py; discovery resolves that interpreter
     # through the one solver_python() (issue #351).
     "bempp": {
         "kind": "wheel",
@@ -282,7 +273,8 @@ _SOLVERS: dict = {
         # MIT — no copyleft. The subprocess is for the meshio>=4 dependency clash.
         "license": "MIT",
         "isolation": "subprocess",
-        "install_hint": "Bempp needs meshio>=4 (cells_dict), which clashes with the "
+        "install_hint": "Optional, acoustic_radiation_submit works without it. "
+                        "Bempp needs meshio>=4 (cells_dict), which clashes with the "
                         "shared venv's meshio==3 (solidspy). Install it in a DEDICATED "
                         "venv and run out-of-process: python3 -m venv .venv-bempp && "
                         ".venv-bempp/bin/pip install bempp-cl gmsh 'meshio>=5'  "
@@ -554,7 +546,7 @@ _SOLVERS: dict = {
 
 def _module_available(module: str) -> bool:
     """True if ``module`` is importable in this interpreter, WITHOUT importing it
-    (find_spec only). Heavy wheels (mujoco, pybullet) have real import-time cost;
+    (find_spec only). Heavy wheels (mujoco, optiland) have real import-time cost;
     discovery must stay cheap. Any lookup error -> treat as absent."""
     try:
         return importlib.util.find_spec(module) is not None
@@ -2200,15 +2192,65 @@ def _venv_pythons(venv: str) -> list:
             os.path.join(venv, "Scripts", "python.exe")]
 
 
+def host_python() -> str | None:
+    """The interpreter AnkusDrive's MCP server or CLI runs under, as seen from the FreeCAD
+    worker; None in the host itself, or in a worker started without a host.
+
+    It is where ``pip install 'ankusdrive[mbd]'`` puts a solver wheel. FreeCAD's bundled
+    Python often has another minor version (3.11 in FreeCAD 1.1), and a compiled wheel
+    only loads in the version it was built for, so the worker cannot import it: every
+    wheel family then said "not installed" while ``doctor``, asking in the host, said
+    "ready". The worker runs those solvers in this interpreter instead (:func:`run_wheel`)."""
+    exe = os.environ.get("ANKUSDRIVE_HOST_PYTHON", "").strip()
+    if not exe or not os.path.isfile(exe) or os.path.abspath(exe) == os.path.abspath(sys.executable):
+        return None
+    return exe
+
+
+def run_wheel(target: str, kwargs: dict, timeout_s: float = 1800.0):
+    """Call ``ankusdrive_analysis.<module>:<function>`` with JSON ``kwargs`` in the host's
+    interpreter and return its JSON result; in this process when there is no host.
+    A ValueError there is raised as a ValueError here, anything else as RuntimeError."""
+    import json
+    import subprocess
+
+    from ankusdrive import wheel_runner
+    exe = host_python()
+    if exe is None:
+        return wheel_runner.call(target, kwargs)
+    # the runner finds ankusdrive_analysis where this process did; PYTHONPATH/PYTHONHOME
+    # belong to FreeCAD's Python and would break another version's standard library
+    import ankusdrive_analysis
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME", "LD_LIBRARY_PATH")}
+    parent = os.path.dirname(os.path.dirname(os.path.abspath(ankusdrive_analysis.__file__)))
+    try:
+        proc = subprocess.run([exe, os.path.abspath(wheel_runner.__file__)],
+                              input=json.dumps({"target": target, "kwargs": kwargs, "path": parent}),
+                              capture_output=True, text=True, timeout=timeout_s, env=env)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"{target} did not finish within {timeout_s:.0f} s") from None
+    _, _, rest = proc.stdout.rpartition(wheel_runner.HEAD)
+    body, mark, _ = rest.partition(wheel_runner.TAIL)
+    if not mark:
+        raise RuntimeError(f"{target} stopped without a result (exit {proc.returncode}): {proc.stderr[-600:]}")
+    out = json.loads(body)
+    if "error" in out:
+        raise (ValueError if out["type"] == "ValueError" else RuntimeError)(out["error"])
+    return out["result"]
+
+
 def _interpreter_candidates(spec: dict) -> list:
     """Ordered interpreters to probe for a dedicated-interpreter solver: the
-    ``*_PYTHON`` override (env -> config.toml) -> the venv that owns the module here
-    (ascending from find_spec's origin) -> the dedicated ``.venv-<x>`` beside the repo
-    or one level up. No existence check (the caller filters)."""
+    ``*_PYTHON`` override (env -> config.toml) -> the host's interpreter (from the
+    worker) -> the venv that owns the module here (ascending from find_spec's origin) ->
+    the dedicated ``.venv-<x>`` beside the repo or one level up. No existence check (the
+    caller filters)."""
     cfg = spec["interpreter"]
     out = []
     if env := _config.get(cfg["env"]):
         out.append(env)
+    if host := host_python():
+        out.append(host)
     if origin := _module_origin(cfg["requires"][0]):
         d = os.path.dirname(origin)
         for _ in range(5):                               # ascend toward the venv root
@@ -2330,10 +2372,17 @@ def find_solver(name: str) -> dict:
             if spec.get("container") and _container_routed(spec):
                 info["via"] = "container"          # launched by solver_argv (#419)
     elif spec["kind"] == "wheel":
-        resolved = next((m for m in spec["modules"] if _module_available(m)), None)
+        # In the worker, ask the host's interpreter, which is where run_wheel runs it.
+        # Finding the module on this path proves nothing: a wheel install shares its
+        # site-packages with the worker, whose Python may not load what is in there.
+        host = host_python()
+        resolved = next((m for m in spec["modules"]
+                         if (_interpreter_imports(host, (m,)) if host else _module_available(m))), None)
         if resolved is not None:
             info["available"] = True
             info["module"] = resolved
+            if host:
+                info["path"], info["via"] = host, "host_python"
     else:                                            # binary
         # a substrate solver under `container` resolves ONLY from the in-container
         # override: a host install is not what `<engine> exec` runs (#361)
@@ -2776,7 +2825,7 @@ def openinjmoldsim_bashrc() -> str | None:
     return None
 
 
-def run_argvs(case_dir: str, argv_list) -> tuple:
+def run_argvs(case_dir: str, argv_list, timeout: float | None = None) -> tuple:
     """Run a sequence of solver argv lists directly in ``case_dir`` — no shell.
 
     The native counterpart of the worker's bash-based OpenFOAM chain, for solvers
@@ -2785,12 +2834,15 @@ def run_argvs(case_dir: str, argv_list) -> tuple:
     survive untouched and neither ``bash`` nor WSL is required. Apps run
     left-to-right, stopping at the first failure. Returns
     ``(returncode, combined_output_tail)`` — the same contract as the worker's
-    ``_run_foam``."""
+    ``_run_foam``. ``timeout`` seconds cover the whole sequence; past them the running app
+    is killed and ``subprocess.TimeoutExpired`` raised."""
     import subprocess
+    import time
     out, rc = "", 0
+    end = None if timeout is None else time.monotonic() + timeout
     for argv in argv_list:
-        proc = subprocess.run([str(a) for a in argv], cwd=case_dir,
-                              capture_output=True, text=True)
+        proc = subprocess.run([str(a) for a in argv], cwd=case_dir, capture_output=True, text=True,
+                              timeout=None if end is None else max(0.0, end - time.monotonic()))
         out += (proc.stdout or "") + (proc.stderr or "")
         rc = proc.returncode
         if rc != 0:

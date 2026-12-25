@@ -7,6 +7,7 @@ solver. Also pins the Reynolds-number regime classification.
 
 Run:  python3 tests/test_cfd.py
 """
+import math
 import sys
 import time
 import traceback
@@ -269,6 +270,47 @@ def test_bluff_body_table_orders_and_overrides():
             pass
         else:
             raise AssertionError("bluff_body_drag should have raised")
+
+
+def test_screens_refuse_or_flag_what_they_cannot_answer():
+    # a smooth D1000 main at Re = 1e7: Colebrook by hand 0.00811; Blasius reads 0.0056
+    f = 0.01
+    for _ in range(50):
+        f = (-2.0 * math.log10(2.51 / (9.96e6 * math.sqrt(f)))) ** -2
+    main = cfd.pipe_pressure_drop(1000, 1e5, velocity_m_s=10)
+    assert abs(main["friction_factor"] / f - 1) < 0.002, (main, f)
+    # transitional: both bounds, 64/Re and 0.316 Re^-0.25
+    mid = cfd.pipe_pressure_drop(10, 1000, velocity_m_s=0.3)
+    assert mid["regime"] == "transitional" and mid["warnings"], mid
+    assert abs(mid["pressure_drop_turbulent_pa"] / mid["pressure_drop_pa"]
+               - 0.316 * mid["reynolds"] ** 0.75 / 64) < 1e-3, mid
+    # in a rough pipe the upper bound is rough too: fully rough, eps/D = 0.05, f = 0.0716
+    rough = cfd.pipe_pressure_drop(10, 1000, velocity_m_s=0.3, roughness_mm=0.5)
+    f_up = 64 / rough["reynolds"] * rough["pressure_drop_turbulent_pa"] / rough["pressure_drop_pa"]
+    assert 0.0716 < f_up < 0.0716 * 1.15, (rough, f_up)
+    assert cfd.pipe_pressure_drop(10, 1000, velocity_m_s=200, fluid="air-20c")["warnings"]
+    for bad in (-2.0, 0.0):
+        try:
+            cfd.pipe_pressure_drop(10, 100, velocity_m_s=bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"velocity {bad} should be refused")
+    slow = cfd.bluff_body_drag("cube_face_on", 100, 0.1, fluid="glycerin-20c")
+    assert slow["valid_range_ok"] is False and slow["reynolds"] < 1, slow
+    assert cfd.bluff_body_drag("cube_face_on", 1e4, 20)["valid_range_ok"] is True
+    assert "Mach" in cfd.bluff_body_drag("cube_face_on", 1e4, 600)["warnings"][0]
+
+
+def test_solve_gate_stops_at_what_was_checked():
+    assert cfd.solve_gate("laminar", "external_body", reynolds=100)["gated"] is True
+    for re_out in (0.01, 1e5):
+        assert cfd.solve_gate("laminar", "external_body", reynolds=re_out)["gated"] is False
+    rans = dict(turbulence="kOmegaSST", family="external_body", reynolds=1e5)
+    assert cfd.solve_gate(**rans, viscous_share=0.02, lift_to_drag=0.01)["gated"] is True
+    # a wing: friction matters, or it lifts
+    for force in (dict(viscous_share=0.4), dict(viscous_share=0.05, lift_to_drag=3.3)):
+        got = cfd.solve_gate(**rans, **force)
+        assert got["gated"] is False and "bluff" in got["reason"], got
 
 
 def test_solve_gate_is_per_turbulence_model_and_case_family():

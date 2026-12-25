@@ -24,11 +24,15 @@ Three tiers, each skipping (and saying so) when its prerequisite is missing:
   fake one:
     - server_fake_test_timeout_respawns_a_fresh_worker : after a timed-out call the
       next call in that workspace gets a fresh worker and its own reply.
+    - server_fake_test_a_waiting_poll_leaves_the_server_free : another call answers while
+      job_status waits, on both SDK lines.
     - server_fake_test_reaper_spares_a_busy_workspace : a call longer than the idle
       limit is not reaped mid-call when another workspace spawns.
 
   worker (needs `mcp` + FreeCAD) — the REAL FastMCP tool functions + real freecadcmd:
     Part A — correctness under concurrent calls
+    - worker_test_a_poll_waits_for_the_job : job_status holds until the job ends and
+      lets other calls through meanwhile.
     - worker_test_concurrent_calls_no_protocol_corruption : N threads hammering
       ping / new_document / mass_properties on the shared default worker never
       produce an id-mismatch, WorkerDied, or a crossed read.
@@ -367,6 +371,43 @@ def server_fake_test_timeout_respawns_a_fresh_worker():
         assert e[-1]["worker_pid"] == srv._workers[name].proc.pid != old.proc.pid
 
 
+def server_fake_test_a_waiting_poll_leaves_the_server_free():
+    """Through the tool manager, as a client calls: while one poll waits another call answers,
+    on either SDK line. mcp 1.x runs a tool on the event loop, where the wait stopped both."""
+    real, asked = srv._call, []
+
+    def fake(method, **params):
+        asked.append(method)
+        return {"status": "running"} if method.startswith("job_") else "pong"
+
+    async def both(tool):
+        call = srv.mcp._tool_manager.call_tool
+        waiting = asyncio.create_task(call(tool, {"job_id": "job_1", "wait_s": 1.5}))
+        await asyncio.sleep(0.3)
+        t = time.monotonic()
+        await call("ping", {})
+        took, still = time.monotonic() - t, not waiting.done()
+        await waiting
+        return took, still
+
+    srv._call = fake
+    try:
+        for tool in ("job_status", "job_result"):
+            took, still = asyncio.run(both(tool))
+            assert still and took < 0.8, (tool, took, still)
+        for bad in (float("nan"), float("inf")):
+            try:
+                srv.job_status("job_1", wait_s=bad)
+            except ValueError as e:
+                assert "wait_s" in str(e), e
+            else:
+                raise AssertionError(f"wait_s={bad} was taken")
+        assert srv._JOB_WAIT_S <= srv._JOB_WAIT_MAX_S < 60, "some clients drop a call after 60 s"
+    finally:
+        srv._call = real
+        journal.clear()
+
+
 def server_fake_test_reaper_spares_a_busy_workspace():
     """_last_used was stamped only when a call STARTED, and spawning another workspace
     reaped anything 'idle' past the limit — including a workspace in the middle of a
@@ -401,6 +442,29 @@ def server_fake_test_reaper_spares_a_busy_workspace():
 
 
 # --- Part A -------------------------------------------------------------------
+
+def worker_test_a_poll_waits_for_the_job():
+    """One job_status answers when the job ends, and other calls run while it waits. An agent
+    has no clock: polls that answered at once cost it 40 to 60 turns a solve."""
+    _reset_pool()
+    try:
+        job = srv.async_demo_submit(duration_s=3.0, value=2.0)["job_id"]
+        assert srv.job_status(job, wait_s=0)["status"] == "running"
+        assert srv.job_result(job, wait_s=0.5)["status"] == "running"
+        got = {}
+        t0 = time.monotonic()
+        waiter = threading.Thread(target=lambda: got.update(srv.job_status(job), waited=time.monotonic() - t0))
+        waiter.start()
+        time.sleep(0.2)
+        t = time.monotonic()
+        srv.ping()
+        assert time.monotonic() - t < 1.0, "a call waited behind the poll"
+        waiter.join(20)
+        assert got["status"] == "done" and 1.0 < got["waited"] < 6.0, got
+        assert srv.job_result(job)["status"] == "done"
+    finally:
+        _reset_pool()
+
 
 def worker_test_concurrent_calls_no_protocol_corruption():
     """The regression for the shared-worker hazard: without serialization, two

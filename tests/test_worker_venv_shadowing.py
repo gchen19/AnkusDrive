@@ -69,41 +69,21 @@ def _path_setup_case(tmp_path):
     assert out == ["True", "1", "True", "freecad"], out
 
 
-def test_worker_python_report_flags_a_mismatch_only_when_wheels_are_shared():
-    same = doctor.worker_python_report([3, 11, 14], (3, 11, 9), reads_host_packages=True)
-    assert same["match"] and "warning" not in same
-
-    bad = doctor.worker_python_report([3, 11, 14], (3, 12, 3), reads_host_packages=True)
-    assert not bad["match"]
-    assert "3.11" in bad["warning"] and "3.12" in bad["warning"]
-    assert "3.11" in bad["fix"]
-
-    # A source checkout: the worker never sees the host's wheels, so no warning.
-    ckout = doctor.worker_python_report([3, 11, 14], (3, 12, 3), reads_host_packages=False)
-    assert "warning" not in ckout
-
+def test_worker_python_report_states_both_versions():
+    """Different versions are normal now: the wheels run in the host's interpreter."""
+    same = doctor.worker_python_report([3, 11, 14], (3, 11, 9))
+    assert same["match"] is True
+    other = doctor.worker_python_report([3, 11, 14], (3, 12, 3))
+    assert other["match"] is False and other["version"] == "3.11.14" and other["host"] == "3.12"
+    assert "fix" not in other and "warning" not in other
     assert doctor.worker_python_report(None) is None  # older worker: says nothing
 
 
-def test_worker_python_fix_is_written_for_pipx():
-    old = os.environ.get("ANKUSDRIVE_INSTALL_KIND")
-    os.environ["ANKUSDRIVE_INSTALL_KIND"] = "pipx"
-    try:
-        rep = doctor.worker_python_report([3, 11, 14], (3, 12, 3), reads_host_packages=True)
-    finally:
-        if old is None:
-            os.environ.pop("ANKUSDRIVE_INSTALL_KIND")
-        else:
-            os.environ["ANKUSDRIVE_INSTALL_KIND"] = old
-    assert rep["fix"] == "pipx reinstall --python 3.11 ankusdrive"
-
-
-def test_render_shows_the_mismatch():
+def test_render_names_the_interpreter_that_runs_the_wheels():
     fc = {"version": "1.1.1", "path": os.sep + "fc", "source": "default", "exists": True,
-          "worker_python": doctor.worker_python_report([3, 11, 14], (3, 12, 3),
-                                                       reads_host_packages=True)}
+          "worker_python": doctor.worker_python_report([3, 11, 14], (3, 12, 3))}
     text = "\n".join(doctor._fmt_freecad(fc))
-    assert "python: 3.11.14 (host venv 3.12)" in text and "fix:" in text
+    assert "python: 3.11.14; solver wheels run in the host's 3.12" in text, text
 
 
 def test_dist_version_prefers_metadata_over_dunder():

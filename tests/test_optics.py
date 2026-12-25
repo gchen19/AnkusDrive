@@ -240,6 +240,34 @@ def test_rayoptics_reproduces_snell():
         assert abs(theta_ro - snell) < 1e-3, (theta_i, theta_ro, snell)
 
 
+# --- rays through a real solid ------------------------------------------------
+
+def _pipe(half=3.0, length=80.0):
+    """A square light pipe along z as 12 triangles."""
+    c = [(x, y, z) for x in (-half, half) for y in (-half, half) for z in (0.0, length)]
+    quads = ((0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3))
+    return [[c[q[0]], c[q[i]], c[q[i + 1]]] for q in quads for i in (1, 2)]
+
+
+def test_light_pipe_unfolds():
+    """A ray in a straight pipe leaves at its own angle, mirrored after an odd number of wall hits:
+    unfold the pipe and count the walls the straight line crosses."""
+    n = 1.49
+    hit, size = optics.triangle_hit(_pipe())
+    for deg in (0.0, 5.0, 10.0, 20.0, 30.0):
+        a = math.radians(deg)
+        r = optics.trace_solid(hit, [{"origin": [0.1, 0.2, -0.5], "dir": [0, math.sin(a), math.cos(a)]}], n, size)[0]
+        inside = math.asin(math.sin(a) / n)
+        walls = math.floor((0.2 + 0.5 * math.tan(a) + 3.0 + 80.0 * math.tan(inside)) / 6.0)
+        assert r["status"] == "exited" and r["n_tir"] == walls, (deg, r["n_tir"], walls)
+        assert abs(r["turn_deg"] - (2 * deg if walls % 2 else 0.0)) < 1e-6, (deg, r["turn_deg"])
+    # two faces at normal incidence, 1 - ((n - 1)/(n + 1))^2 each
+    r = optics.trace_solid(hit, [{"origin": [0.1, 0.2, -0.5], "dir": [0, 0, 1]}], n, size)[0]
+    assert abs(r["transmission"] - (1 - ((n - 1) / (n + 1)) ** 2) ** 2) < 1e-6
+    miss = optics.trace_solid(hit, [{"origin": [9.0, 0, -5], "dir": [0, 0, 1]}], n, size)[0]
+    assert miss["status"] == "missed"
+
+
 # --- sequential lens design / optimization (optiland, in-process) -------------
 
 def test_thick_lens_oracle():
@@ -277,6 +305,75 @@ def test_optiland_optimize_gate():
         targets=[{"operand": "f2", "target": 100.0}])
     assert res["ok"] and res["converged"], res
     assert abs(res["after"]["efl_mm"] - 100.0) < 1e-3, res   # hit the EFL target
+
+
+def test_optiland_uses_every_input():
+    """A conic of -1/n^2 focuses the sphere's aberration away; a short wavelength far from focus
+    widens the spot; the back focus of a plano-convex lens is f - t/n."""
+    if not _has("optiland"):
+        return                                        # SKIP
+    from ankusdrive.analysis import optics_design as od
+    lens = [{"radius": 25.0, "thickness": 5.0, "material": 1.5, "stop": True}, {}]
+    r = od.analyze({"surfaces": lens, "epd": 5.0})
+    assert abs(r["efl_mm"] - 50.0) < 1e-6 and abs(r["bfl_mm"] - (50.0 - 5.0 / 1.5)) < 1e-6, r
+    bk7 = [{"radius": 25.0, "thickness": 10.0, "material": "N-BK7", "stop": True}, {}]
+    one = od.analyze({"surfaces": bk7, "epd": 20.0})["rms_spot_um"][0]
+    assert od.analyze({"surfaces": [dict(bk7[0], conic=-0.6), {}], "epd": 20.0})["rms_spot_um"][0] < 0.2 * one
+    white = {"surfaces": bk7, "epd": 4.0, "wavelengths_um": [0.5876, 0.4861, 0.6563]}
+    assert od.analyze(white)["rms_spot_um"][0] > 1.5 * od.analyze({"surfaces": bk7, "epd": 4.0})["rms_spot_um"][0]
+    for bad in ([dict(bk7[0], curvature=1), {}], [bk7[0], {"stop": True}], [dict(bk7[0], radius=0), {}]):
+        try:
+            od.analyze({"surfaces": bad, "epd": 20.0})
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {bad}")
+
+
+def test_optiland_optimize_returns_what_it_found():
+    """The gap between two thin lenses for a given focal length, 1/f = 1/f1 + 1/f2 - d/(f1 f2)."""
+    if not _has("optiland"):
+        return                                        # SKIP
+    from ankusdrive.analysis import optics_design as od
+    thin = {"thickness": 1e-3, "material": 1.5}       # plano-convex, f = R/(n - 1) = 100
+    system = {"surfaces": [dict(thin, radius=50.0, stop=True), {"thickness": 20.0}, dict(thin, radius=50.0),
+                           {"thickness": 40.0}], "epd": 5.0}
+    r = od.optimize(system, [{"type": "thickness", "surface": 2}], [{"operand": "f2", "target": 80.0}])
+    assert r["ok"] and abs(r["surfaces"][1]["thickness"] - 75.0) < 0.01, r
+    assert abs(od.analyze({**system, "surfaces": r["surfaces"]})["efl_mm"] - 80.0) < 1e-3
+    far = od.optimize(system, [{"type": "thickness", "surface": 2}], [{"operand": "f2", "target": -50.0}])
+    assert far["ok"] is False and "f2" in far["reason"], far
+
+
+def test_optiland_limits_and_typos():
+    """Radius limits hold; an unreachable spot, a misspelt key and a wavelength in nm get no answer."""
+    if not _has("optiland"):
+        return                                        # SKIP
+    from ankusdrive.analysis import optics_design as od
+    lens = [{"radius": 60.0, "thickness": 4.0, "material": 1.5, "stop": True}, {"radius": -60.0}]
+    f75, free = [{"operand": "f2", "target": 75.0}], {"type": "radius", "surface": 2}
+    # f = 75 mm needs R2 = -97.8
+    for limits, r2, ok in (({"min": -200, "max": -20}, -97.7778, True), ({"min": -70}, -70, False),
+                           ({"max": -120}, -120, False)):
+        r = od.optimize({"surfaces": lens}, [{**free, **limits}], f75)
+        assert r["ok"] is ok and abs(r["surfaces"][1]["radius"] / r2 - 1) < 1e-4, (limits, r)
+    r = od.optimize({"surfaces": lens}, [{"type": "thickness", "surface": 1, "max": 5}],
+                    [{"operand": "rms_spot_size", "target": 1e-6}])
+    assert r["ok"] is False and "rms_spot_size" in r["reason"], r
+    for variables, targets in (([{**free, "maximum": -20}], f75), ([{**free, "min": -20, "max": 20}], f75),
+                               ([free], [{"operand": "f2"}])):
+        try:
+            od.optimize({"surfaces": lens}, variables, targets)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {variables} {targets}")
+    for call in (lambda: od.glass_index("N-BK7", 550.0), lambda: od.analyze(
+            {"surfaces": [dict(lens[0], material="N-BK7"), lens[1]], "wavelengths_um": [587.6]})):
+        try:
+            call()
+        except ValueError as e:
+            assert "micrometres" in str(e)
+        else:
+            raise AssertionError("a wavelength in nm was answered")
 
 
 # --- non-sequential STL solid trace (KrakenOS, subprocess-isolated, GPL-3.0) ---

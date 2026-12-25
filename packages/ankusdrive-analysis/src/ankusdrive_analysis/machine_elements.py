@@ -82,13 +82,19 @@ def bolted_joint_check(
     standards-table tensile stress area. preload from torque via T = K*F*d (give
     torque_nm OR preload_n directly). The external tensile load splits by
     joint_stiffness_ratio C: the bolt sees C*P, and the joint separates at
-    P_sep = F_preload/(1-C). proof_strength_mpa is taken from the ISO 898-1
+    P_sep = F_preload/(1-C). It fails above 92% of proof, below 0.7 x preload_target_pct of
+    proof (under-tightened, wider than torque scatter), or when tension plus the torsion
+    left by torque_nm passes proof. proof_strength_mpa is taken from the ISO 898-1
     property_class (e.g. "8.8") when given, else ~0.9*yield from the Materials DB,
     else 640 MPa (~class 8.8).
 
     Returns {preload_n, tensile_stress_area_mm2, bolt_stress_mpa, proof_load_n,
-    preload_pct_proof, bolt_stress_with_load_mpa, separation_load_n,
-    separation_margin, pass, governing}."""
+    preload_pct_proof, tightening_stress_mpa (von Mises, with torque_nm),
+    bolt_stress_with_load_mpa, separation_load_n, separation_margin, pass, governing}."""
+    if not 0.0 <= joint_stiffness_ratio < 1.0:
+        raise ValueError("joint_stiffness_ratio is the bolt's share of the load: 0 <= C < 1")
+    if not 0.0 < preload_target_pct <= 1.0:
+        raise ValueError("preload_target_pct is a fraction of proof load, such as 0.75")
     at = None
     if bolt_size is not None:
         from . import standards
@@ -112,6 +118,8 @@ def bolted_joint_check(
         if torque_nm is None:
             raise ValueError("provide torque_nm or preload_n")
         preload_n = torque_nm / (k_factor * (bolt_dia_mm / 1000.0))  # N
+    if preload_n <= 0:
+        raise ValueError("the preload must be > 0: a bolt cannot push its joint together")
 
     if proof_strength_mpa is None:
         y = _mat_value(material, "yield_mpa")
@@ -126,7 +134,22 @@ def bolted_joint_check(
     sep_load = preload_n / (1.0 - joint_stiffness_ratio)
     sep_margin = (sep_load / external_load_n) if external_load_n > 0 else float("inf")
 
+    tightening = None
+    if torque_nm is not None:
+        # The thread's part of the torque twists the shank. Its friction is the one K stands
+        # for: K d = 0.16 P + 0.58 d2 mu + 0.65 d mu, the head bearing at 1.3 d.
+        d0 = math.sqrt(4.0 * at / math.pi)
+        pitch = (bolt_dia_mm - d0) / 0.9382
+        d2 = bolt_dia_mm - 0.6495 * pitch
+        mu = max(k_factor * bolt_dia_mm - 0.16 * pitch, 0.0) / (0.58 * d2 + 0.65 * bolt_dia_mm)
+        shear = 16.0 * preload_n * (0.16 * pitch + 0.58 * d2 * mu) / (math.pi * d0 ** 3)
+        tightening = math.sqrt(bolt_stress ** 2 + 3.0 * shear ** 2)
+
     reasons = []
+    if pct_proof < 0.7 * preload_target_pct:
+        reasons.append(f"under-tightened: preload is {pct_proof:.0%} of proof, target {preload_target_pct:.0%}")
+    if tightening is not None and tightening > proof_strength_mpa:
+        reasons.append("tension plus tightening torsion exceeds proof")
     if pct_proof > 0.92:
         reasons.append("preload exceeds 92% of proof")
     if bolt_stress_with_load > proof_strength_mpa:
@@ -140,6 +163,7 @@ def bolted_joint_check(
         "bolt_stress_mpa": round(bolt_stress, 1),
         "proof_load_n": round(proof_load, 1),
         "preload_pct_proof": round(pct_proof, 3),
+        "tightening_stress_mpa": None if tightening is None else round(tightening, 1),
         "bolt_stress_with_load_mpa": round(bolt_stress_with_load, 1),
         "separation_load_n": round(sep_load, 1),
         "separation_margin": (round(sep_margin, 2) if math.isfinite(sep_margin) else None),
@@ -614,15 +638,16 @@ def weld_group(
     """Rate a planar fillet-weld group by Blodgett's treat-the-weld-as-a-line method.
 
     ``segments`` is a list of straight welds ``[((x1,y1),(x2,y2)), …]`` (mm), all
-    in the load plane. An in-plane force ``force_n = [Fx, Fy]`` applied at
-    ``load_point_mm = [px, py]`` produces, per unit weld length:
+    in the z = 0 plane. A force ``force_n = [Fx, Fy]`` or ``[Fx, Fy, Fz]`` applied at
+    ``load_point_mm = [px, py]`` or ``[px, py, pz]`` produces, per unit weld length:
 
       * **direct shear** f_d = F / L (uniform over the group),
       * **torsional shear** f_t = T·r / J from the eccentric moment
         T = (px−x̄)·Fy − (py−ȳ)·Fx about the weld centroid, directed ⟂ to the
-        radius (f_tx = −T·(y−ȳ)/J, f_ty = +T·(x−x̄)/J).
+        radius (f_tx = −T·(y−ȳ)/J, f_ty = +T·(x−x̄)/J),
+      * **bending** f_b = M·c / I out of the plane, from Fz and from pz.
 
-    The two are added vectorially at every segment end; the **worst point** sets
+    They are added vectorially at every segment end; the **worst point** sets
     the resultant force per unit length f_r (N/mm). The required fillet leg is
     ``ω = f_r / (0.707 · allowable_shear)``; given ``leg_mm`` the actual throat
     stress ``f_r / (0.707·ω)`` is compared to ``allowable_shear_mpa`` for a
@@ -631,20 +656,45 @@ def weld_group(
 
     Returns {weld_length_mm, centroid_mm, Ix_mm3, Iy_mm3, J_mm3,
     direct_shear_n_per_mm, max_shear_n_per_mm, worst_point_mm, required_leg_mm,
-    leg_mm?, throat_stress_mpa?, shear_sf?, pass}. Raises ValueError on empty /
+    leg_mm?, throat_stress_mpa?, shear_sf?, pass (null without leg_mm)}. Raises ValueError on empty /
     zero-length geometry or a non-positive allowable."""
     if not segments:
         raise ValueError("provide at least one weld segment")
     if allowable_shear_mpa <= 0:
         raise ValueError("allowable_shear_mpa must be > 0")
-    fx, fy = float(force_n[0]), float(force_n[1])
-    px, py = float(load_point_mm[0]), float(load_point_mm[1])
+    if len(force_n) not in (2, 3) or len(load_point_mm) not in (2, 3):
+        raise ValueError("force_n and load_point_mm take 2 or 3 components")
+    fx, fy, fz = (*map(float, force_n), 0.0)[:3]
+    px, py, pz = (*map(float, load_point_mm), 0.0)[:3]
 
     length, cx, cy, ix, iy, j = _weld_line_props(segments)
     torque = (px - cx) * fy - (py - cy) * fx        # about centroid, +z
 
-    fdx, fdy = fx / length, fy / length
-    direct = math.hypot(fdx, fdy)
+    fdx, fdy, fdz = fx / length, fy / length, fz / length
+    direct = math.hypot(fdx, fdy, fdz)
+
+    # out-of-plane bending: normal line load by*(y-cy) + bx*(x-cx) that balances Mx and My
+    mx = (py - cy) * fz - pz * fy
+    my = pz * fx - (px - cx) * fz
+    bx = by = 0.0
+    if abs(mx) + abs(my) > 1e-9 * math.hypot(fx, fy, fz) * length:
+        ixy = 0.0
+        for (x1, y1), (x2, y2) in segments:
+            u1, v1, u2, v2 = x1 - cx, y1 - cy, x2 - cx, y2 - cy
+            ixy += math.hypot(x2 - x1, y2 - y1) * (2 * u1 * v1 + 2 * u2 * v2 + u1 * v2 + u2 * v1) / 6.0
+        det = ix * iy - ixy * ixy
+        if det > 1e-9 * (ix + iy) ** 2:
+            by = (mx * iy + my * ixy) / det
+            bx = (-my * ix - mx * ixy) / det
+        else:                                       # one straight line of weld
+            (x1, y1), (x2, y2) = segments[0]
+            run = math.hypot(x2 - x1, y2 - y1)
+            dx, dy = (x2 - x1) / run, (y2 - y1) / run
+            if abs(mx * dx + my * dy) > 1e-6 * math.hypot(mx, my):
+                raise ValueError("this load bends a single straight weld about its own line, which "
+                                 "the line method cannot carry: weld both sides or add a return")
+            slope = (mx * dy - my * dx) / (ix + iy)
+            bx, by = slope * dx, slope * dy
 
     # evaluate the resultant per-length force at every segment endpoint
     pts = []
@@ -656,7 +706,7 @@ def weld_group(
     for x, y in pts:
         ftx = -torque * (y - cy) / j if j > 0 else 0.0
         fty = torque * (x - cx) / j if j > 0 else 0.0
-        fr = math.hypot(fdx + ftx, fdy + fty)
+        fr = math.hypot(fdx + ftx, fdy + fty, fdz + by * (y - cy) + bx * (x - cx))
         if fr > worst:
             worst = fr
             worst_pt = (x, y)
@@ -683,7 +733,7 @@ def weld_group(
         out["shear_sf"] = round(allowable_shear_mpa / throat_stress, 3)
         out["pass"] = throat_stress <= allowable_shear_mpa
     else:
-        out["pass"] = True
+        out["pass"] = None
     return out
 
 
@@ -691,7 +741,7 @@ def weld_group(
 _SQUEEZE_RANGE = {
     "static_radial": (0.15, 0.30),
     "static_axial": (0.15, 0.30),
-    "dynamic": (0.10, 0.20),
+    "dynamic": (0.10, 0.20),        # reciprocating
 }
 
 
@@ -706,11 +756,20 @@ def seal_check(
 
     squeeze = W - depth; squeeze_pct = squeeze/W. gland_fill = O-ring CS area
     (pi/4 W^2) / groove area (width*depth). Squeeze must fall in the application
-    band (static 15-30%, dynamic 10-20%); fill must stay below max_gland_fill_pct
-    (room for thermal expansion).
+    band (static_radial and static_axial 15-30%, dynamic i.e. reciprocating 10-20%);
+    fill must stay below max_gland_fill_pct (room for thermal expansion). Any other
+    application raises: a rotary seal runs at a few percent and shrinks onto the shaft
+    as it warms, which this rating does not model.
 
     Returns {squeeze_mm, squeeze_pct, gland_fill_pct, squeeze_range_pct,
     within_squeeze, within_fill, pass}."""
+    if application not in _SQUEEZE_RANGE:
+        raise ValueError(f"unknown application {application!r}; choose from "
+                         f"{', '.join(_SQUEEZE_RANGE)} (dynamic = reciprocating; rotary "
+                         "seals are not rated here)")
+    if min(cross_section_dia_mm, groove_depth_mm, groove_width_mm) <= 0:
+        raise ValueError("cross_section_dia_mm, groove_depth_mm and groove_width_mm must "
+                         "be > 0")
     w = cross_section_dia_mm
     squeeze = w - groove_depth_mm
     squeeze_pct = squeeze / w * 100.0
@@ -718,7 +777,7 @@ def seal_check(
     groove_area = groove_width_mm * groove_depth_mm
     fill_pct = ring_area / groove_area * 100.0
 
-    lo, hi = _SQUEEZE_RANGE.get(application, (0.15, 0.30))
+    lo, hi = _SQUEEZE_RANGE[application]
     within_sq = (lo * 100.0) <= squeeze_pct <= (hi * 100.0)
     within_fill = fill_pct <= max_gland_fill_pct
     return {

@@ -46,7 +46,7 @@ Ten examples, each a kickoff gate:
     interface; the outlet bulk temperature must match the exact h-free energy balance
     q″·L = ṁ·c_p·ΔT within 3% and the solid-layer drop must match q″·t/k within 3% —
     no Nusselt correlation involved.
-  * **J — low-frequency EM** (§M6): ``em_conduction_submit`` (Elmer StatCurrentSolver)
+  * **J — low-frequency EM** (§M6): ``body_conduction_submit`` (Elmer StatCurrentSolver)
     must reproduce R = L/(σ·A) to machine precision, and ``em_induction_submit``
     (MagnetoDynamics2DHarmonic) must decay the complex A(x) with e-folding length equal
     to the exact skin depth δ = √(2/(ωμσ)) in BOTH magnitude and phase within 2%.
@@ -234,8 +234,8 @@ def example_radiation(w, log):
         return False
     log("- two parallel plates T₁=500°C, T₂=100°C, ε₁=ε₂=0.8 (gap 10 mm)")
     log(f"- ElmerSolver (Diffuse Gray + ViewFactors): net flux {res['flux_w_m2']:.1f} W/m²")
-    log(f"- two-plate σ(T₁⁴−T₂⁴)/(1/ε₁+1/ε₂−1): {res['two_plate_flux_w_m2']:.1f} W/m² "
-        f"→ oracle_ratio {res['oracle_ratio']}")
+    log(f"- infinite plates {res['two_plate_flux_w_m2']:.1f} W/m²; crossed strings with view "
+        f"factor {res['view_factor']} → oracle_ratio {res['oracle_ratio']}")
     sigma_ok = 0.98 <= res["oracle_ratio"] <= 1.02
 
     # Asymmetric emissivity exercises the 1/ε₁+1/ε₂−1 denominator, not just ε₁=ε₂.
@@ -243,7 +243,7 @@ def example_radiation(w, log):
                            emissivity_1=0.5, emissivity_2=0.9)["job_id"])["result"]
     asym_ok = asym.get("oracle_ratio") is not None and 0.98 <= asym["oracle_ratio"] <= 1.02
     log(f"- asymmetric ε₁=0.5, ε₂=0.9: Elmer {asym.get('flux_w_m2', float('nan')):.1f} vs "
-        f"oracle {asym.get('two_plate_flux_w_m2', float('nan')):.1f} W/m² → "
+        f"infinite plates {asym.get('two_plate_flux_w_m2', float('nan')):.1f} W/m² → "
         f"oracle_ratio {asym.get('oracle_ratio')}")
     log(f"  GATE both oracle_ratios within 2%: {'PASS' if sigma_ok and asym_ok else 'FAIL'}")
     return sigma_ok and asym_ok
@@ -399,21 +399,26 @@ def example_cht(w, log):
 
 def example_em(w, log):
     """§M6 — Elmer DC conduction (machine-exact R) + harmonic skin effect (exact δ)."""
-    log("### Example J — em_conduction_submit + em_induction_submit vs exact EM  (§M6)")
+    log("### Example J — body_conduction_submit + em_induction_submit vs exact EM  (§M6)")
     orc = w.call("em_skin_depth", frequency_hz=50, conductor="copper")
     log(f"- exact anchors: copper δ(50 Hz) = {orc['skin_depth_mm']} mm; "
-        f"strip R = L/(σ·A)")
-    sub = w.call("em_conduction_submit")
+        f"bar R = L/(σ·A)")
+    w.call("new_document", name="busbar")
+    bar = w.call("add_primitive", kind="box", w=100, d=20, h=5)
+    sub = w.call("body_conduction_submit", bodies=bar["handle"], physics="current",
+                 materials="copper", conditions=[{"faces": [1], "voltage_v": 0.001},
+                                                 {"faces": [2], "voltage_v": 0.0}])
     if not _submitted(sub):
         log(f"  SKIP — ElmerSolver not installed ({sub.get('install', '')})")
         return None
     dc = _poll(w, sub["job_id"])["result"]
-    if not dc.get("ok") or dc.get("resistance_ratio") is None:
+    if not dc.get("ok") or dc.get("resistance_ohm") is None:
         log(f"  FAIL — DC solve did not produce a resistance: {str(dc)[:200]}")
         return False
-    log(f"- StatCurrentSolver strip: I {dc['current_a']:.6g} A, "
-        f"R {dc['effective_resistance_ohm']:.6g} Ω vs exact "
-        f"{dc['resistance_exact_ohm']:.6g} Ω → ratio {dc['resistance_ratio']}")
+    exact = w.call("em_dc_resistance", length_mm=100, area_mm2=100, conductor="copper")
+    ratio = dc["resistance_ohm"] / exact["resistance_ohm"]
+    log(f"- StatCurrentSolver bar: I {dc['current_a']:.6g} A, R {dc['resistance_ohm']:.6g} Ω "
+        f"vs exact {exact['resistance_ohm']:.6g} Ω → ratio {ratio:.6f}")
     sk = _poll(w, w.call("em_induction_submit")["job_id"])["result"]
     if not sk.get("ok") or sk.get("decay_ratio") is None:
         log(f"  FAIL — skin-effect solve did not produce a profile: {str(sk)[:200]}")
@@ -422,7 +427,7 @@ def example_em(w, log):
         f"{sk['decay_length_m'] * 1000:.3f} mm, phase {sk['phase_length_m'] * 1000:.3f} mm "
         f"vs exact δ {sk['skin_depth_exact_m'] * 1000:.3f} mm → ratios "
         f"{sk['decay_ratio']} / {sk['phase_ratio']}")
-    ok = (abs(dc["resistance_ratio"] - 1.0) < 1e-3
+    ok = (abs(ratio - 1.0) < 1e-3
           and 0.98 < sk["decay_ratio"] < 1.02 and 0.98 < sk["phase_ratio"] < 1.02)
     log(f"  GATE DC machine-exact and skin decay/phase within 2% of δ: "
         f"{'PASS' if ok else 'FAIL'}")
@@ -985,6 +990,8 @@ def _plot_em(outdir):
     (magnitude + phase) and the machine-exact DC strip resistance across
     conductors."""
     import math as _math
+    import os
+    import shutil
     import subprocess
     import tempfile
 
@@ -992,8 +999,10 @@ def _plot_em(outdir):
 
     from ankusdrive import solvers
     from ankusdrive.analysis import em
+    from ankusdrive.analysis import meshbridge as mb
     if not solvers.is_available("elmer"):
         return False
+    fixture = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "box20_coarse.unv"
     elmer = solvers.find_solver("elmer")["path"]
 
     with tempfile.TemporaryDirectory() as d:
@@ -1014,11 +1023,18 @@ def _plot_em(outdir):
     r_solved, r_exact = [], []
     for name, sigma in sigmas.items():
         with tempfile.TemporaryDirectory() as d:
-            b = em.write_dc_strip_case(d, conductor=name)
+            shutil.copy(fixture, os.path.join(d, "body.unv"))      # a 20 mm cube, face to face
+            conditions = [{"tags": [1], "voltage_v": 1.0}, {"tags": [2], "voltage_v": 0.0}]
+            with open(os.path.join(d, "case.sif"), "w", encoding="utf-8") as f:
+                f.write(mb.body_field_sif("current", materials=[{"sigma": sigma}],
+                                          conditions=conditions))
+            grid = solvers.sibling_bin(elmer, "ElmerGrid", "elmer")
+            subprocess.run([grid] + mb.elmergrid_cmd("body.unv", "bodymesh")[1:], cwd=d,
+                           capture_output=True)
             subprocess.run([elmer, "case.sif"], cwd=d, capture_output=True)
-            p = em.parse_dc_scalars(d)
-            r_solved.append(p["effective_resistance_ohm"] if p else float("nan"))
-            r_exact.append(b["oracle"]["resistance_ohm"])
+            p = mb.parse_field_scalars(d, "current", conditions)
+            r_solved.append(p["resistance_ohm"] if p else float("nan"))
+            r_exact.append(em.dc_resistance(20, 400, conductor=name)["resistance_ohm"])
 
     fig, axes = plt.subplots(1, 2, figsize=(10.4, 4.0))
     ax = axes[0]
@@ -1044,13 +1060,13 @@ def _plot_em(outdir):
     ax = axes[1]
     ax.loglog(r_exact, r_exact, "-", color="C0", label="R = L/(σ·A) (exact)")
     ax.loglog(r_exact, r_solved, "o", ms=9, color="C1",
-              label="StatCurrentSolver effective resistance")
+              label="StatCurrentSolver resistance")
     for x, name in zip(r_exact, sigmas):
         ax.annotate(name, (x, x), textcoords="offset points", xytext=(6, -12),
                     fontsize=8)
     ax.set_xlabel("exact resistance  [Ω]")
     ax.set_ylabel("solved resistance  [Ω]")
-    ax.set_title("DC strip across conductors —\nmachine-exact (ratio 1.000000)", fontsize=9)
+    ax.set_title("DC cube across conductors —\nmachine-exact (ratio 1.000000)", fontsize=9)
     ax.grid(True, which="both", ls=":", alpha=0.4)
     ax.legend(fontsize=8)
     fig.suptitle("Example J — low-frequency EM: DC conduction + AC skin effect  (§M6)",

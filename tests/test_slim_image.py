@@ -518,6 +518,16 @@ def test_the_heavy_image_takes_security_updates_without_recompiling_the_solvers(
     assert "PIP_NO_CACHE_DIR=1" in final, "a shipped pip cache trips the secret scan"
 
 
+def test_one_date_refreshes_both_upgrades():
+    """A PR build keeps the cached upgrade layers, and its scan then fails on packages Ubuntu
+    has already fixed. Changing SECURITY_UPDATES must re-run both, and only them."""
+    for name, upgrade in (("final", "apt-get $ubuntu upgrade"), ("runtime", "; apt-get upgrade -y")):
+        stage = _stage(name)
+        run = stage[stage.index("ARG SECURITY_UPDATES\nRUN "):]
+        assert "$SECURITY_UPDATES" in run[:run.index(upgrade)], name
+    assert "SECURITY_UPDATES" not in _stage("system"), "a new date must not recompile the solvers"
+
+
 def test_every_heavy_image_python_takes_the_setuptools_fix():
     """The heavy image shipped setuptools 80.x, with CVE-2026-59890 (fixed in 83.0.0)
     and GHSA-xmj3-9gf7-h52w (fixed in 84.1.0), in three Pythons: the driver venv,

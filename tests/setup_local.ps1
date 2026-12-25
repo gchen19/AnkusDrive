@@ -120,14 +120,14 @@ if ($LASTEXITCODE -ne 0) { throw 'pip self-upgrade failed' }
 if ($LASTEXITCODE -ne 0) { throw 'pip install of the base package failed' }
 
 # Solver extras that ship real Windows wheels - installed INDEPENDENTLY and best-effort.
-# Not every extra has a wheel for every Python (e.g. pybullet ships none for 3.13 and
+# Not every extra has a wheel for every Python (e.g. a package that ships none for 3.13 and
 # fails to source-build without a compiler); installing them as one atomic set would let
 # that one failure abort the rest. Each family degrades cleanly when absent - its test
 # skips - so a failed extra is a warning, not a fatal error. The Linux-only source-built
 # families (OpenFOAM, YADE, openEMS, bempp, preCICE) have no wheel and are omitted.
 # NB: `$ErrorActionPreference='Stop'` (top of script) turns a native command's stderr
 # into a TERMINATING NativeCommandError the moment it's merged into the pipeline (`2>&1`).
-# A failing extra (pybullet's source build) writes to stderr, so that would abort the whole
+# A failing extra (a source build, say) writes to stderr, so that would abort the whole
 # setup instead of skipping. Drop to 'Continue' for the loop and gate purely on $LASTEXITCODE;
 # `*>$null` discards every stream so nothing reaches the pipeline.
 $prevEAP = $ErrorActionPreference
@@ -146,7 +146,7 @@ $ErrorActionPreference = 'Continue'
 # only ITS package, so e.g. optiland keeps the optics family alive when
 # rayoptics' Qt half is broken in this venv.
 $extraProbes = @{
-    mbd      = @(@{ module = 'pybullet';              package = 'pybullet' })
+    mbd      = @(@{ module = 'mujoco';                package = 'mujoco' })
     topology = @(@{ module = 'solidspy';              package = 'solidspy' })
     optics   = @(@{ module = 'rayoptics.environment'; package = 'rayoptics' },
                  @{ module = 'optiland';              package = 'optiland' })

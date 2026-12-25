@@ -322,6 +322,9 @@ jobs:
         timeout-minutes: 4
         run: python tests/test_ab_panel.py
 
+      - name: The solver panel's and benchmark's marking
+        run: python tests/test_solver_panel.py
+
   introspection-image:
     # Glama builds the root Dockerfile and reads the tool list over stdio; a failed
     # build drops the listing from search, and awesome-mcp-servers needs it passing

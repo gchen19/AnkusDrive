@@ -148,6 +148,7 @@ Test-Module 'MCP tool suite driving the worker (#288)' 'test_mcp.py'
 Test-Module 'Reviewer scenarios (#368)' 'test_reviewer_scenarios.py'
 # The with/without-AnkusDrive panel: arms, prompts, cap, statistics; grader self-test needs cadquery.
 Test-Module 'A/B panel - fair arms, honest grader (free)' 'test_ab_panel.py'
+Test-Module 'Solver panel and benchmark marking' 'test_solver_panel.py'
 # Review item 9's scenario panel, free tier: each correct build replayed through the
 # paid run's agent loop must pass its geometry checker, each wrong one must fail.
 $savedRel = $env:RUN_RELIABILITY
@@ -186,12 +187,17 @@ Test-Module 'Tier A: molding fill'                   'test_molding_fill.py'
 Test-Module 'Molding solvers cross the relay (#386)'  'test_molding_relay.py'
 Test-Module 'Tier A: impact'                         'test_impact.py'
 Test-Module 'Impact dynamics deck/gate (#311)'       'test_impact_case.py'
+Test-Module 'Elastic drop solver'                    'test_impact_elastic.py'
+Test-Module 'Convex hull'                            'test_hull.py'
 Test-Module 'Design-for-X toys'                      'test_dfx.py'
 Test-Module 'Design-for-Cost toys'                   'test_cost.py'
 Test-Module 'Tolerance-cost coupling (#235)'         'test_tolerance_cost.py'
 Test-Module 'CNC machinability + time (#231, pure)'  'test_machining.py'
 Test-Module 'FDM slice-estimate toys'                'test_slicing.py'
 Test-Module 'Async job-registry toys'                'test_jobs.py'
+Test-Module 'Solve cache keys'                       'test_solve_cache.py'
+Test-Module 'A deck the caller wrote'                'test_solve_deck.py'
+Test-Module 'Deck-scanner corpus + fuzz'             'test_solve_deck_corpus.py'
 Test-Module 'SU2 plane-channel case (#237)'           'test_su2_case.py'
 Test-Module 'Main-thread work queue (#260)'          'test_mainthread.py'
 Test-Module 'Random-vibration toys'                  'test_vibration.py'
@@ -222,12 +228,14 @@ Test-Module 'Conjugate heat transfer (oracle; Elmer gated)'         'test_cht.py
 Test-Module 'Low-frequency EM (oracles; Elmer gated)'               'test_em.py'
 
 # --- numpy-backed toys ----------------------------------------------------------
-Test-Module 'MBD dynamics (PyBullet; skips if the mbd extra has no Windows wheel)' 'test_mbd.py'
+Test-Module 'Mechanism dynamics (MuJoCo; skips if the mbd extra is absent)' 'test_mbd.py'
+Test-Module 'Wheel solvers through the worker (host interpreter)' 'test_worker_wheels.py'
 Test-Module 'Topology-optimization toys (SIMP; numpy)'   'test_topology.py'
 Test-Module 'Advanced cross-family toys (numpy)'         'test_toys_advanced.py'
 
 # --- FreeCAD worker / geometry (spawns freecadcmd.exe; CalculiX bundled) --------
 Test-Module 'Worker / FreeCAD-side tests'                'test_worker.py'
+Test-Module 'Heat, current, electrostatics in CAD solids' 'test_body_conduction.py'
 # `python -m ankusdrive <cmd>` as a subprocess of the venv interpreter, driving freecadcmd.exe.
 Test-Module 'CLI: ping/version/box/export/run/fem/setup' 'test_cli.py'
 Test-Module 'Drawing gate: completeness'                 'test_drawing_gate.py'
@@ -246,11 +254,13 @@ Test-Module 'OCP Evenstar fixture (opt-in, skips)'        'test_ocp_evenstar.py'
 Test-Module 'Inspection: balloons/plan/FAI (pure core)'  'test_inspection.py'
 Test-Module 'Inspection: balloons/plan/FAI (worker)'     'test_inspection_worker.py'
 Test-Module 'CNC machinability + tolerance-cost (worker)' 'test_machining_worker.py'
+Test-Module 'Design-for-X planted defects (worker)'       'test_dfx_worker.py'
 Test-Module 'Release package: gates/manifest (pure core)' 'test_release_package.py'
 Test-Module 'Release package: vendor/RFQ bundle (worker)' 'test_release_package_worker.py'
 Test-Module 'Orderable parts: designations + catalog'    'test_orderable.py'
 Test-Module 'Orderable parts: catalog (worker)'          'test_orderable_worker.py'
 Test-Module 'Nonlinear structural FEM (oracles; ccx.exe bundled)' 'test_fem_nonlinear.py'
+Test-Module 'FEM answers against hand calculations (ccx.exe bundled)' 'test_fem_answers.py'
 # Oracle/deck/parser/gate always; the live ccx.exe solve only under RUN_HEAVY_SOLVES=1.
 Test-Module 'Injection-molding warpage (#113; live ccx gated)' 'test_warpage.py'
 Test-Module 'fem_run_submit (#308; wrapper legs POSIX-only)' 'test_fem_run_submit.py'
@@ -316,6 +326,7 @@ $env:RUN_RELIABILITY = $savedRel
 Test-Module 'OpenFOAM CFD (structure + WSL-gated solves)'  'test_openfoam.py'
 Test-Module 'Mesh bridge (ElmerGrid native / snappy via WSL)' 'test_meshbridge.py'
 Test-Module 'Virtual wind tunnel + CFD trust layer (WSL-gated)' 'test_wind_tunnel.py'
+Test-Module 'Internal flow through CAD bodies (WSL-gated)'  'test_cfd_body.py'
 Test-Module 'FSI preCICE (degradation + WSL-gated solve)'  'test_fsi.py'
 
 # --- Linux-only families: skipped on Windows (documented, not silent) -----------

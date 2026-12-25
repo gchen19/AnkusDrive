@@ -23,7 +23,7 @@ Python. The difference is stark — same machine, same moment, two interpreters:
 ```
 # from the venv                        # from FreeCAD's python (what the MCP sees)
 available: calculix, elmer, optiland,  available: calculix, elmer, su2
-           pybullet, rayoptics,          mbd        False
+           mujoco, rayoptics,            mbd        False
            su2, topopt                   topology   False
   mbd/topology/optics -> True            optics     False
 ```
@@ -38,7 +38,7 @@ Install wheel solvers into FreeCAD's Python instead:
 
 ```powershell
 $FCPY = "C:\Program Files\FreeCAD 1.1\bin\python.exe"
-& $FCPY -m pip install "numpy<2" pybullet solidspy optiland
+& $FCPY -m pip install "numpy<2" mujoco solidspy optiland
 ```
 
 Pin `numpy<2` — FreeCAD's bundled numpy is 1.26.x and numpy 2's ABI break takes FreeCAD's

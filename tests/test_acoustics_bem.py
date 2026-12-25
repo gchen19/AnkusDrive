@@ -163,6 +163,53 @@ def test_rigid_sphere_scattering_oracle():
 
 # --- live Bempp BEM solves ----------------------------------------------------
 
+def test_scattering_at_a_multiple_of_pi():
+    """j0 vanishes at ka = n pi, where the recurrence was once normalised by it: a crash at pi and
+    3.85 for 4.79 at 2 pi. Values from the partial-wave sum with scipy's spherical Bessels."""
+    for ka, front, back in ((math.pi, 2.0244652817, 0.7900128543), (2 * math.pi, 4.7892594569, 1.0089816613),
+                            (0.1, 0.0033577377, 0.0165820640)):
+        for theta, want in ((0.0, front), (180.0, back)):
+            got = ab.rigid_sphere_scattering(ka, theta)["form_function_abs"]
+            assert abs(got / want - 1) < 1e-6, (ka, theta, got, want)
+
+
+def test_boundary_elements_radiate_like_a_sphere():
+    """Power of a breathing sphere, rho c u^2/2 * 4 pi a^2 * x^2/(1 + x^2), also at ka = pi,
+    where the plain boundary equation has no unique solution."""
+    for a, f in ((0.05, 1000.0), (0.1, 343.0 / 0.2), (0.05, 50.0)):
+        x = 2 * math.pi * f / 343.0 * a
+        want = 1.204 * 343.0 / 2 * 4 * math.pi * a * a * x * x / (1 + x * x)
+        got = ab.radiation(ab.geodesic_sphere(a, 0.25 * a), f, 1.0, (1.0, 0.0, 0.0))["radiated_power_w"]
+        assert abs(got / want - 1) < 0.02, (a, f, got, want)
+
+
+def test_boundary_elements_radiate_like_a_small_source():
+    """Well under a wavelength any body is a point source of its volume flow Q: rho c k^2 Q^2 / 8 pi."""
+    import numpy as np
+    s, k = 0.05, 2 * math.pi * 100.0 / 343.0
+    corner = np.array([(x, y, z) for x in (-s, s) for y in (-s, s) for z in (-s, s)])
+    quads = ((0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3))
+    tri = []
+    for q in quads:
+        a, b, _, d = corner[list(q)]
+        for i in range(4):
+            for j in range(4):
+                p = [a + (b - a) * u / 4 + (d - a) * v / 4 for u, v in ((i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1))]
+                tri += [(p[0], p[1], p[2]), (p[0], p[2], p[3])]
+    want = 1.204 * 343.0 * k * k * (6 * 0.1 ** 2) ** 2 / (8 * math.pi)
+    got = ab.radiation(np.array(tri), 100.0, 1.0, (1.0, 0.0, 0.0))["radiated_power_w"]
+    assert abs(got / want - 1) < 0.03, (got, want)
+
+
+def test_scattering_too_short_a_wave_is_refused():
+    try:
+        ab.scattering(0.1, 40.0, [180.0])
+    except ValueError as e:
+        assert "rigid_sphere_scattering" in str(e)
+    else:
+        raise AssertionError("ka = 40 was answered")
+
+
 def test_bempp_runner_subprocess_clean():
     """The Bempp engine answers a ping over the subprocess + sentinel-JSON contract,
     and THIS process never imports bempp_cl (keeping meshio>=4 off the shared venv)."""

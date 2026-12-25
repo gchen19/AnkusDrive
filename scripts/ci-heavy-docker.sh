@@ -39,4 +39,7 @@ exec docker run --rm "${tty_flag[@]}" \
   bash -c 'set -euo pipefail
     git config --global --add safe.directory /work
     pip install -q --no-deps -e /work/packages/ankusdrive-analysis -e /work
+    # The pinned image predates the mbd extra moving from PyBullet to MuJoCo. A rebuilt
+    # image has it, so this does nothing once the pin in heavy-solves.yml is bumped.
+    python3 -c "import mujoco" 2>/dev/null || pip install -q "mujoco==4.2.0"
     exec "$@"' ankusdrive-heavy "$@"

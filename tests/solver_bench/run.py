@@ -1,0 +1,210 @@
+"""Do AnkusDrive's solvers give the right answer when an engineer asks through MCP? Free, no agent.
+
+    python3 tests/solver_bench/run.py [FAMILY ...] [--json OUT] [--jobs N] [--case ID]
+    python3 tests/solver_bench/run.py --compare BEFORE.json AFTER.json
+
+The per-solver tests check each tool on the textbook case its deck was written for, usually
+against the closed form the tool ships. This asks off-design questions through the same stdio
+server an agent uses, and checks the answer against a reference that is neither the tool nor
+its own oracle. Each FAMILY.py here holds CASES: {id, family, problem, needs, run(m), want, reference};
+`needs` names solvers or families as solve_capabilities lists them.
+
+An answer is one of
+    right      every value within tolerance, or a refusal where refusing is right
+    WRONG      a value out of tolerance, or an answer where refusing is right. The worst outcome:
+               an agent reports it
+    no answer  the tool refused or crashed on a question it should answer
+    skipped    a solver the case needs is not installed
+
+Exit 1 if any case is not right (skipped ones aside).
+"""
+import argparse
+import importlib.util
+import json
+import os
+import queue
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+NOT_CASES = {"run"}
+
+
+class MCP:
+    """The real `ankusdrive mcp` server over stdio, as an agent's client sees it."""
+
+    def __init__(self):
+        env = dict(os.environ, ANKUSDRIVE_TOOLSETS="all")
+        self.p = subprocess.Popen([sys.executable, "-m", "ankusdrive", "mcp"], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", env=env)
+        self.lines, self.n = queue.Queue(), 0
+        threading.Thread(target=self._read, daemon=True).start()
+        self.rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
+                                "clientInfo": {"name": "solver-bench", "version": "0"}})
+        self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+    def _read(self):
+        for line in self.p.stdout:
+            self.lines.put(line)
+        self.lines.put(None)
+
+    def _send(self, o):
+        self.p.stdin.write(json.dumps(o) + "\n")
+        self.p.stdin.flush()
+
+    def rpc(self, method, params, timeout=600):
+        self.n += 1
+        self._send({"jsonrpc": "2.0", "id": self.n, "method": method, "params": params})
+        end = time.time() + timeout
+        while True:
+            line = self.lines.get(timeout=max(0.1, end - time.time()))
+            if line is None:
+                raise RuntimeError("the server stopped")
+            try:
+                m = json.loads(line)
+            except ValueError:
+                continue
+            if m.get("id") == self.n:
+                return m["result"] if "result" in m else {"__error__": json.dumps(m["error"])}
+
+    def call(self, tool, _timeout=600, /, **args):
+        """The tool's reply as a dict, or {'__error__': text}."""
+        r = self.rpc("tools/call", {"name": tool, "arguments": args}, _timeout)
+        if "__error__" in r:
+            return r
+        text = "\n".join(c.get("text", "") for c in r.get("content", []))
+        if r.get("isError"):
+            return {"__error__": text}
+        s = r.get("structuredContent")
+        if s is not None:
+            return s["result"] if set(s) == {"result"} else s
+        try:
+            return json.loads(text)
+        except ValueError:
+            return {"text": text}
+
+    def job(self, tool, /, timeout=600, **args):
+        """Submit, poll, and return job_result: the solver's output is under 'result'."""
+        end = time.time() + timeout
+        r = self.call(tool, **args)
+        while isinstance(r, dict) and "job_id" in r and time.time() < end:
+            s = self.call("job_result", job_id=r["job_id"])
+            if not isinstance(s, dict) or s.get("status") != "running":
+                return s
+            time.sleep(0.2)
+        return {"__error__": f"still running after {timeout} s"} if "job_id" in r else r
+
+    def close(self):
+        try:
+            self.p.stdin.close()
+            self.p.wait(15)
+        except (OSError, subprocess.TimeoutExpired):
+            self.p.kill()
+
+
+def load():
+    """{family: [case, ...]} from every case file beside this one."""
+    out = {}
+    for f in sorted(HERE.glob("*.py")):
+        if f.stem in NOT_CASES or f.stem.startswith("_"):
+            continue
+        spec = importlib.util.spec_from_file_location(f"solver_bench_{f.stem}", f)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        out[f.stem] = mod.CASES
+    return out
+
+
+def within(got, want):
+    value, tol = want
+    if isinstance(tol, str):
+        tol = abs(value) * float(tol.rstrip("% ")) / 100
+    return isinstance(got, (int, float)) and not isinstance(got, bool) and abs(got - value) <= tol
+
+
+def refused(reply):
+    r = reply
+    while isinstance(r, dict):
+        if "__error__" in r or r.get("ok") is False or r.get("status") == "failed" or r.get("available") is False:
+            return True
+        r = r.get("result")
+    return False
+
+
+def run_case(m, case):
+    t0 = time.time()
+    try:
+        got = case["run"](m)
+        if case["want"] == "refuse":
+            verdict, got = ("right", None) if refused(got) else ("WRONG", str(got)[:200])
+        elif refused(got) or any(got.get(k) is None for k in case["want"]):
+            verdict = "no answer"
+        else:
+            verdict = "right" if all(within(got[k], w) for k, w in case["want"].items()) else "WRONG"
+    except Exception as e:                              # noqa: BLE001 - the tool's reply had no such answer
+        verdict, got = "no answer", f"{type(e).__name__}: {e}"[:200]
+    if isinstance(got, dict):
+        got = {k: got.get(k) for k in case["want"]} if verdict != "no answer" or "__error__" not in got else str(got["__error__"])[:200]
+    return {"id": case["id"], "family": case["family"], "verdict": verdict, "got": got, "want": case["want"],
+            "wall_s": round(time.time() - t0, 1)}
+
+
+def run_family(cases):
+    m = MCP()
+    try:
+        can = m.call("solve_capabilities")
+        ready = ({n for n, v in can.get("families", {}).items() if v.get("any_available")}
+                 | {n for n, v in can.get("solvers", {}).items() if v.get("available")})
+        out = []
+        for c in cases:
+            missing = [n for n in c.get("needs", []) if n not in ready]
+            r = ({"id": c["id"], "family": c["family"], "verdict": "skipped", "got": f"no {', '.join(missing)}", "want": c["want"], "wall_s": 0}
+                 if missing else run_case(m, c))
+            print(f"{r['verdict']:9s} {r['wall_s']:6.1f}s {r['family']}/{r['id']}" + ("" if r["verdict"] == "right" else f"  got {r['got']}  want {r['want']}"), flush=True)
+            out.append(r)
+            if m.p.poll() is not None:                  # a crash must not take the rest with it
+                m = MCP()
+        return out
+    finally:
+        m.close()
+
+
+def tally(rows):
+    n = {v: sum(r["verdict"] == v for r in rows) for v in ("right", "WRONG", "no answer", "skipped")}
+    return f"{n['right']}/{len(rows) - n['skipped']} right, {n['WRONG']} wrong, {n['no answer']} no answer" + (f", {n['skipped']} skipped" if n["skipped"] else "")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("families", nargs="*")
+    ap.add_argument("--case")
+    ap.add_argument("--json")
+    ap.add_argument("--jobs", type=int, default=1, help="families at a time")
+    ap.add_argument("--no-skips", action="store_true", help="a missing solver fails the run: for a machine meant to have them all")
+    ap.add_argument("--compare", nargs=2, metavar=("BEFORE", "AFTER"))
+    o = ap.parse_args()
+    if o.compare:
+        a, b = ({(r["family"], r["id"]): r for r in json.loads(Path(p).read_text(encoding="utf-8"))} for p in o.compare)
+        print("| Family | Before | After |\n|---|---|---|")
+        for fam in sorted({k[0] for k in b}):
+            print(f"| {fam} | {tally([r for k, r in a.items() if k[0] == fam])} | {tally([r for k, r in b.items() if k[0] == fam])} |")
+        print(f"| **All** | {tally(list(a.values()))} | {tally(list(b.values()))} |")
+        return 0
+    cases = load()
+    if unknown := set(o.families) - set(cases):
+        ap.error(f"no such family: {sorted(unknown)}; there are {sorted(cases)}")
+    todo = {f: [c for c in cs if not o.case or c["id"] == o.case] for f, cs in cases.items() if not o.families or f in o.families}
+    with ThreadPoolExecutor(o.jobs) as pool:
+        rows = [r for rs in pool.map(run_family, [cs for cs in todo.values() if cs]) for r in rs]
+    if o.json:
+        Path(o.json).write_text(json.dumps(rows, indent=1), encoding="utf-8")
+    print(tally(rows))
+    return int(any(r["verdict"] in ("WRONG", "no answer", *(["skipped"] if o.no_skips else [])) for r in rows))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

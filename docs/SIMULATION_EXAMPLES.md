@@ -74,20 +74,20 @@ example + verifiable toy" means; every proposed family mirrors its shape.
 
 ```text
 new_document(name="beam")
-add_primitive(kind="box", length=8000, width=1000, height=1000)   -> body_1
+add_primitive(kind="box", w=8000, d=1000, h=1000)                 -> body_1
 fem_new_analysis(name="bend")                                     -> analysis_1
-fem_set_solver(analysis="analysis_1", solver="ccx")
+fem_set_solver(analysis="analysis_1")
 fem_set_material(analysis="analysis_1", body="body_1",
                  material={"YoungsModulus":"210000 MPa",
                            "PoissonRatio":"0.30",
                            "Density":"7900 kg/m^3",
                            "Name":"Steel-Generic"})
 fem_add_constraint(analysis="analysis_1", kind="fixed",
-                   refs=[{"handle":"body_1","tag":"f_x0"}])
+                   refs=[{"handle":"body_1","face":"Face1"}])
 fem_add_constraint(analysis="analysis_1", kind="force", force=9_000_000,
-                   refs=[{"handle":"body_1","tag":"f_xL"}],
-                   direction={"axis":"-z"})
-fem_mesh(analysis="analysis_1", size=500)
+                   refs=[{"handle":"body_1","face":"Face2"}],
+                   direction=[0, 0, -1])
+fem_mesh(analysis="analysis_1", body="body_1", char_length=500)
 fem_run(analysis="analysis_1")
 fem_results(analysis="analysis_1", top_n=5)
 ```
@@ -101,9 +101,9 @@ Actual output from the bundled demo at default args (verified by running it):
 
 ```json
 {
-  "nodes": 162, "tets": 392,
-  "max_displacement_mm": 0.0510,
-  "max_vonmises_mpa": 0.227,
+  "nodes": 871, "tets": 392,
+  "max_displacement_mm": 88.1,
+  "max_vonmises_mpa": 427,
   "workdir": "/tmp/ankusdrive_fem_48213"
 }
 ```
@@ -112,19 +112,17 @@ The default `workdir` is `<TMPDIR>/ankusdrive_fem_<worker pid>`, so the number v
 per worker. The worker removes it when it exits; pass `workdir=` to keep the
 `.inp`/`.frd`/`.dat` files.
 
-### Toy — verify by *scaling laws*, not absolute beam theory
+### Toy — verify against beam theory, then by scaling laws
 
 The closed-form reference is Euler–Bernoulli tip deflection
 δ = P·L³ / (3·E·I), with I = b·h³/12 (= h⁴/12 for a square section). For
 L=8000 mm, b=h=1000 mm, P=9×10⁶ N, E=210 000 MPa: I=8.33×10¹⁰ mm⁴, δ≈**88 mm**.
 
-The bundled demo returns ~0.054 mm — *three orders off* slender-beam theory. That
-is expected and is the whole lesson: the section is stubby (L/h=8, so shear and the
-coarse 164-node mesh dominate) **and** CalculiX-through-the-worker magnitudes are
-not certified-absolute (see `TOYS.md`). So **do not gate FEM on an absolute
-closed-form number.** Verify instead by relations that survive the offset:
+The bundled demo returns 88.1 mm (with shear, beam theory gives 88.8). The peak
+von Mises sits in the corner of the clamped face, where it grows with every mesh
+refinement, so gate stress away from the support.
 
-**Pass (scaling laws — these the solver must obey exactly):**
+**Pass (scaling laws):**
 - Halve E → `max_displacement_mm` doubles (±5%). Linear elasticity.
 - Double P → displacement and von Mises both double (±5%).
 - Double L → deflection rises ~8× (L³), holding section fixed.
@@ -343,7 +341,7 @@ For the radiation flag, a hot small body (T>150 °C, low h) must flip
 ```text
 fem_modal(analysis="analysis_1", n_modes=6)
 fem_run(analysis="analysis_1")
-random_vibration(analysis="analysis_1",
+random_vibration(analysis="analysis_1", direction="z",
                  psd_profile=[{"hz":20,"g2_hz":0.01},{"hz":2000,"g2_hz":0.01}])
 ```
 
@@ -352,8 +350,7 @@ random_vibration(analysis="analysis_1",
 ```json
 {
   "rms_g": 7.4, "first_mode_hz": 312.0,
-  "rms_stress_mpa": 58.0, "three_sigma_stress_mpa": 174.0,
-  "fatigue_damage_per_hr": 0.002, "pass": true
+  "rms_stress_mpa": 58.0, "three_sigma_stress_mpa": 174.0
 }
 ```
 
@@ -475,28 +472,36 @@ moldability scorer that passes a known undercut is broken).
 
 ### Example — drive a four-bar through a full rotation
 
+Crank 40 mm, coupler 100 mm, rocker 80 mm, ground pins 100 mm apart, turned at 60 rpm.
+The boxes stand in for parts; pass `handle` instead to read mass, inertia and shape from
+the CAD solid. `initial_deg` only has to be near: the loop is closed exactly before the
+run starts, and it picks which way the linkage folds.
+
 ```text
-# Sketch of the intent. Shipped as two tools with a different shape:
-#   mechanism_kinematics(...)          — closed-form, synchronous
-#   mechanism_simulate_submit(links, drivers, duration_s, dt_s, gravity,
-#                             obstacles, base, loop_closures, gears)
-# takes `links` rather than assembly+joints; see SIMULATION_TOOLS.md §8 for the
-# authoritative signature.
 mechanism_simulate_submit(
-  links=[...four-bar link definitions...],
-  drivers=[{"joint":0,"rate_dps":360}],
+  links=[
+    {"name":"crank",  "box_mm":[40,10,10], "mass_g":50,"parent":-1,"joint_axis":[0,0,1],
+     "joint_at_mm":[0,0,0],  "com_mm":[20,0,0]},
+    {"name":"coupler","box_mm":[100,10,10],"mass_g":50,"parent":0, "joint_axis":[0,0,1],
+     "joint_at_mm":[40,0,0], "com_mm":[50,0,0],"initial_deg":30},
+    {"name":"rocker", "box_mm":[80,10,10], "mass_g":50,"parent":-1,"joint_axis":[0,0,1],
+     "joint_at_mm":[100,0,0],"com_mm":[40,0,0],"initial_deg":90}],
+  loop_closures=[{"link_a":1,"link_b":2,"at_a_mm":[100,0,0],"at_b_mm":[80,0,0]}],
+  drivers=[{"link":0,"rate_dps":360}],
   duration_s=1.0)
 ```
 
-### Expected result
+### Result (from a run, shortened)
 
 ```json
 {
-  "trajectories": {"coupler_point": [[x,y], ...]},
-  "max_torques": {"joint_0_nm": 4.2},
-  "collisions_through_motion": [],
-  "reachable_envelope": {"bbox_mm": [120, 80, 5]},
-  "mobility_dof": 1
+  "mobility_dof": 1,
+  "gates": {"loops_closed": true, "energy_balance": true, "time_step": true, "not_locked": true},
+  "drives": [{"link": "crank", "unit": "N*m", "peak": 0.005937, "rms": 0.002002}],
+  "joints": [{"link": "rocker", "min_deg": 78.4721, "max_deg": 143.1275, "peak_reaction_n": 0.5152}],
+  "closures": [{"between": ["coupler", "rocker"], "peak_force_n": 0.1771}],
+  "max_closure_gap_mm": 0.01076,
+  "collisions_through_motion": []
 }
 ```
 
@@ -527,28 +532,30 @@ that angle — proving the family sees *time-varying* interference a static
 ### Example — grade one part four ways
 
 ```text
-dfm_check(model="body_1", process="injection")
-dfa_check(assembly="assembly_1")
-slice_estimate(model="body_1", profile="standard", material="PLA")
-cost_estimate(model="body_1", process="injection", material="ABS", quantity=10000)
-pack_check(model_or_assembly="assembly_1", carton={"l_mm":300,"w_mm":200,"h_mm":150})
+dfm_check(handle="body_1", process="injection")
+dfa_check(part_count=12, fastener_count=8, unique_part_count=4, insertion_axes=3)
+slice_gcode_submit(body="body_1", supports=True)          # a job: poll job_result
+cost_estimate(volume_mm3=12000, process="injection", material="ABS", quantity=10000,
+              tooling_usd=8000)
+pack_check(part_bbox_mm=[250, 150, 120], carton_mm=[300, 200, 150], mass_g=900)
 ```
 
 ### Expected result
 
 ```json
 {
-  "dfm": {"draft_violations":[{"face":"f_rib","draft_deg":0.0}],
-          "undercut_faces":[], "min_wall_violations":[],
-          "min_radius_violations":[], "tool_access_issues":[], "score":0.78},
+  "dfm": {"draft_violations":["Face7"], "undercut_faces":[], "min_wall_violations":[],
+          "findings":[{"code":"draft", "severity":"fail", "feature":"Face7",
+                       "value":0.0, "limit":1.0}],
+          "score":0.9, "pass":false},
   "dfa": {"part_count":12, "fastener_count":8, "insertion_axes":3,
-          "handling_difficulty":"medium", "symmetry_score":0.6},
-  "slice": {"print_time_min":92, "support_volume_mm3":4100,
-            "layer_count":250, "filament_g":34.5, "mass_g":34.5},
-  "cost": {"material_cost":0.42,"process_cost":0.18,"unit_cost":0.60,
-           "breakdown":{"tooling_amortized":0.05}},
-  "pack": {"fits":true,"void_fraction":0.34,"dim_weight_kg":1.8,
-           "carrier_tier":"standard","drop_crush_flag":false}
+          "handling_difficulty":"high", "assembly_efficiency":0.2},
+  "slice": {"print_time_s":4022, "support_cm3":4.7, "layer_count":260,
+            "filament_g":11.7, "warnings":[]},
+  "cost": {"material_cost":0.04, "process_cost":0.04, "tooling_amortized":0.8,
+           "unit_cost":0.88, "warnings":[]},
+  "pack": {"fits":true, "void_fraction":0.5, "dim_weight_kg":1.8,
+           "actual_mass_kg":0.9, "billable_weight_kg":1.8}
 }
 ```
 

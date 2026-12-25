@@ -139,6 +139,18 @@ def test_hertz_oracle():
           f"p₀={h['peak_pressure_mpa']:.0f} MPa")
 
 
+def test_hertz_line_contact_and_yield():
+    """Two steel cylinders pressed along a line: p0 = sqrt(W E* / (pi L R)), and yield starts
+    below the surface at p0 = 1.6 sigma_y."""
+    e_star = 210000 / (2 * (1 - 0.3 ** 2))
+    kw = dict(youngs1_gpa=210, poisson1=0.3, youngs2_gpa=210, poisson2=0.3, radius2_mm=10)
+    r = nl.hertz_contact(1000, 10, length_mm=20, **kw)
+    want = math.sqrt(1000 * e_star / (math.pi * 20 * 5))
+    assert abs(r["peak_pressure_mpa"] - want) < 1e-3 * want, (r, want)
+    crushed = nl.hertz_contact(2000, 5, material1="Steel-4140-QT")
+    assert not crushed["valid_range_ok"] and crushed["warnings"], crushed
+
+
 # --- live ccx solves ----------------------------------------------------------
 
 def _new_beam(w, length, width, height, fix_norm=(-1, 0, 0)):

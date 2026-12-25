@@ -18,9 +18,9 @@ from ankusdrive.analysis import impact as im  # noqa: E402
 
 
 def test_energy_balance_identity():
-    # G_avg = h/d exactly (energy method): 1 m onto 10 mm of crush = 100 g
+    # it falls h + d against the crush force: 1 m onto 10 mm is 1010/10 = 101 weights
     r = im.drop_impact(1000, crush_distance_mm=10)
-    assert abs(r["g_avg"] - 100.0) < 1e-9, r["g_avg"]
+    assert abs(r["g_avg"] - 101.0) < 1e-9, r["g_avg"]
     assert r["fidelity"] == "exact" and r["band_pct"] is None, r
 
 
@@ -47,14 +47,26 @@ def test_fragility_round_trip():
     # invert for the required crush at a 50 g limit, then run forward with that
     # stroke: the peak must land exactly back on the limit
     inv = im.drop_impact(1000, deceleration_limit_g=50, pulse="linear_spring")
-    assert abs(inv["required_crush_mm"] - 40.0) < 1e-9, inv  # 2*1000/50
+    assert abs(inv["required_crush_mm"] - 1000 / 24) < 1e-3, inv  # 2*(1000 + d)/d = 50
     fwd = im.drop_impact(1000, crush_distance_mm=inv["required_crush_mm"],
                          pulse="linear_spring")
-    assert abs(fwd["g_peak"] - 50.0) < 1e-6, fwd["g_peak"]
-    # gentler pulse (constant) needs HALF the stroke of the spring for the
-    # same limit — the design lever, exactly 2x
+    assert abs(fwd["g_peak"] - 50.0) < 2e-3, fwd["g_peak"]
+    # a constant force needs about half the stroke of the spring for the same limit
     crumple = im.drop_impact(1000, deceleration_limit_g=50, pulse="constant")
-    assert abs(inv["required_crush_mm"] / crumple["required_crush_mm"] - 2.0) < 1e-9
+    assert abs(crumple["required_crush_mm"] - 1000 / 49) < 1e-3, crumple
+
+
+def test_soft_landing_matches_a_spring_integrated_in_time():
+    # 50 mm drop on an elastic pad that gives 25 mm: the h/d rule reads 4 g, the truth is 6
+    h, d, g = 0.05, 0.025, 9.80665
+    k = 2 * g * (h + d) / d ** 2                                   # per kg, bottoms at d
+    x, v, dt, peak = 0.0, math.sqrt(2 * g * h), 1e-6, 0.0
+    while v > 0:
+        v += (g - k * x) * dt
+        x += v * dt
+        peak = max(peak, k * x / g)
+    r = im.drop_impact(50, crush_distance_mm=25)
+    assert abs(peak - 6.0) < 1e-2 and abs(r["g_peak"] - peak) < 1e-2, (r["g_peak"], peak)
 
 
 def test_mass_cancels_from_g_but_not_force():
@@ -75,7 +87,7 @@ def test_pulse_duration_and_soft_landing_flag():
     assert abs(r["pulse_duration_ms"] - 2 * 0.010 / r["impact_velocity_m_s"] * 1e3) < 1e-3
     # a crush stroke longer than the drop is suspicious — flagged, not silent
     soft = im.drop_impact(100, crush_distance_mm=200)
-    assert soft["g_avg"] < 1.0 and soft["valid_range_ok"] is False, soft
+    assert soft["valid_range_ok"] is False, soft
 
 
 def test_input_validation():
@@ -86,6 +98,7 @@ def test_input_validation():
                                deceleration_limit_g=50),           # both modes
         lambda: im.drop_impact(1000, crush_distance_mm=0),
         lambda: im.drop_impact(1000, deceleration_limit_g=-5),
+        lambda: im.drop_impact(1000, deceleration_limit_g=1.5),    # under the spring's own 2
         lambda: im.drop_impact(1000, crush_distance_mm=10, pulse="square_wave"),
         lambda: im.drop_impact(1000, crush_distance_mm=10, mass_g=0),
     ):

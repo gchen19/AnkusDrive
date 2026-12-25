@@ -38,6 +38,9 @@ Both reuse the **compose → run → extract** shape the existing FEM family alr
 proves:
 
 ```
+fem_solve(bodies, materials, conditions, study='static'|'modal'|'buckling')   # one call, two meshes, converged or not
+
+# the same study step by step, for contact, plasticity or a long solve:
 fem_new_analysis → fem_set_solver → fem_set_material → fem_add_constraint
                  → fem_mesh → fem_run → fem_results / fem_modal_results / ...
 ```
@@ -147,10 +150,13 @@ Each family lists: the agent question it answers · backend · new-dependency we
 - **Signatures (implemented):**
   ```
   h_estimate(geometry, characteristic_mm, t_surface_c, …)  # screening h: Churchill–Chu /
-    # flat-plate / Hilpert correlations + the h_rad screen; fidelity='correlation',
-    # band_pct ±15–20%, escalate_to=cht_channel_submit (SIMULATION_NEXT.md Tier A)
+    # flat-plate / Hilpert / duct / horizontal-plate / fin-channel correlations + the h_rad
+    # screen, fluid by fluid_props name; fidelity='correlation', band_pct ±10–25%, escalate_to=cht_channel_submit (SIMULATION_NEXT.md Tier A)
   thermal_lumped(mass_g, c_p, power_w, h_conv, area_mm2, t_ambient_c, duration_s)
   thermal_transient_1d(half_thickness_mm, h_conv, duration_s, k, rho, cp, …)  # Heisler oracle
+  body_conduction_submit(bodies, conditions, materials, duration_s, …)  # Elmer, async: heat in
+    # one or more CAD solids, a material each, flux/power/convection/radiation/fixed
+    # temperature per face group, steady or with a time history
   thermal_transient_submit(half_thickness_mm|body+convection_faces|case_dir, …)  # Elmer, async
     # body mode (P3 M4 bridge): Gmsh-mesh a real FreeCAD solid (UNV face groups →
     # boundary tags, tag i == Faces[i-1]) → ElmerGrid → HeatSolver; convection_faces
@@ -158,11 +164,11 @@ Each family lists: the agent question it answers · backend · new-dependency we
   thermal_radiation_submit(t1_c, t2_c, emissivity_1, emissivity_2, …)  # Elmer enclosure, async
     -> {ok:false, reason, install}                               # when ElmerSolver absent
      | {job_id, status, cache_hit}  # poll job_result for {ok, flux_w_m2, q_net_w,
-       two_plate_flux_w_m2, oracle_ratio (≈1), t1_c, t2_c, emissivity_1, emissivity_2}
+       view_factor, two_plate_flux_w_m2, oracle_ratio (≈1), …}
   thermal_composite_wall(layers, t_in_c, t_out_c, h_in, h_out)  # exact U/q/interface temps, no solver
   cht_channel_submit(flux_w_m2, velocity_m_s, …)  # P3 M6: ONE Elmer solve over coupled
-    # plug-flow fluid + solid wall regions; gated h-free (energy balance q″L=ṁ·c_p·ΔT
-    # ≈0.5%, solid drop q″t/k ≈0.2%; the builder rejects cell Péclet > 25)
+    # laminar (or plug) flow + solid wall regions; checked h-free against the energy balance
+    # q″L=ṁ·c_p·ΔT and the solid drop q″t/k, ok:false when either is off by more than 3%
   cht_graetz_submit(velocity_m_s, gap_m, …)  # B4: FlowSolve + Convection=Computed between
     # isothermal walls — the TRUE Nusselt validation: solved parabola u_max/u_mean ≡ 3/2,
     # developed mixing-cup decay fits Nu vs the Graetz 7.5407 (slug π² is the discriminator);
@@ -179,9 +185,9 @@ Each family lists: the agent question it answers · backend · new-dependency we
   RC: ΔT_ss, τ, T(t), plus an h_rad-vs-h_conv radiation screen). `thermal_transient_*`
   (P2 M4; Elmer 1-D plane-wall vs the one-term Heisler oracle to <0.1%). **`thermal_radiation_submit`
   (P3 M2):** Elmer **diffuse-gray** two-plate enclosure radiation (ViewFactors + HeatSolver),
-  gated against the exact two infinite parallel plates exchange
-  q = σ(T₁⁴−T₂⁴)/(1/ε₁+1/ε₂−1) — `oracle_ratio` lands within ~0.2% (residual is
-  finite-plate edge leakage), and the small-ΔT limit matches `thermal_lumped`'s h_rad
+  the gap open at its sides to a room at `t_surround_c`, gated against a gray network with
+  the crossed-strings view factor of two finite strips (`oracle_ratio` within ~1%); as the
+  gap closes this becomes q = σ(T₁⁴−T₂⁴)/(1/ε₁+1/ε₂−1), and the small-ΔT limit matches `thermal_lumped`'s h_rad
   screen. The exact closed form is `analysis/thermal.radiation_exchange` (general
   two-surface network + the two-plate limit); the Elmer case builder is
   `analysis/elmer.write_radiation_plates_case`. Acceptance: **Example E** +
@@ -195,7 +201,9 @@ Each family lists: the agent question it answers · backend · new-dependency we
   `topopt` / `solidspy` / FEniCS for topology; PSD math on top of `fem_modal`.
 - **Signatures (implemented):**
   ```
-  topology_optimize_submit(body, keep_fraction, nelz?, loads?, keep_out?, keep_in?)  # SIMP, returns geometry
+  topology_optimize_submit(body, fixed_faces, loads=[{face, force_n}], keep_fraction, …)  # SIMP on a real part
+  topology_optimize_submit(nelx, nely, nelz?, loads?, fixed_nodes?, keep_out?, keep_in?, load_cases?)  # unit-cell box
+  topology_to_solid(job_id)                                # the body, in place, at the requested volume
   random_vibration(analysis|frequencies_hz, psd_profile)   # Miles SRSS on fem_modal results
   harmonic_response(natural_frequency_hz, damping_ratio, frequency_hz?, …)  # exact SDOF FRF:
     # |H|, phase, Q=1/(2ζ√(1−ζ²)), f_peak, half-power bandwidth — bridges beam_modal & random_vibration
@@ -217,8 +225,8 @@ Each family lists: the agent question it answers · backend · new-dependency we
   that closes the loop back into the modeller.
 - **3-D mode shipped (P3 M5):** `topology_optimize_submit(nelz=…)` runs the
   in-house SIMP on trilinear hexahedra (`analysis/topology.simp_topology_3d` —
-  scipy.sparse / dense / matrix-free-PCG backends, all agreeing to 1e-4) with
-  point `loads`=[[i,j,k,axis,value]], clamped `fixed_nodes`, and `keep_out` /
+  scipy.sparse / dense / matrix-free-PCG backends, all agreeing to 1e-4; 2-D is the
+  same code with one layer) with point `loads`=[[i,j,k,axis,value]], clamped `fixed_nodes`, and `keep_out` /
   `keep_in` element boxes (forced void / forced solid). Returns a
   nelz×nely×nelx voxel `density` field; `topology_to_solid` consumes it
   directly (greedy voxel→box merge, `density_to_boxes`). Gates in
@@ -247,8 +255,10 @@ Each family lists: the agent question it answers · backend · new-dependency we
   cfd_internal_flow_submit(diameter_mm,length_mm,…|body+inlet_face+outlet_face|case_dir)  # async
     -> {ok, reynolds, pressure_drop_pa, hagen_poiseuille_pa, hp_ratio (≈1), …}
     # body mode (P3 M4 bridge): tessellate a real FreeCAD solid into per-face STL
-    # regions (inlet/outlet by 1-based face index, the rest no-slip walls) →
-    # blockMesh box → snappyHexMesh → simpleFoam; use the developed pressure_drop_pa
+    # regions (inlet and one or more outlets by 1-based face index, the rest no-slip walls)
+    # → blockMesh box → snappyHexMesh → checkMesh, refused unless the mesh fills the body's
+    # volume → simpleFoam, laminar or kOmegaSST. pressure_drop_pa is the static difference of
+    # the area means over the openings; total_pressure_loss_pa, outlets[].flow_fraction
   cfd_external_flow_submit(velocity_m_s, plate_length_mm, fluid, …|case_dir)  # OpenFOAM flat plate, async
     -> {ok:false, reason, install}                            # when no CFD solver resolves
      | {job_id, status, cache_hit}  # poll job_result for {ok, reynolds_l, cd, cf_solved,
@@ -269,7 +279,9 @@ Each family lists: the agent question it answers · backend · new-dependency we
   over the body patch — Cd/Cl/Cm on the **measured silhouette** (`projected_area`,
   exact for a convex body). Two guards exist because their failure modes are SILENT: a
   background cell as coarse as the body makes snappyHexMesh mesh an **empty tunnel**
-  and report ~1e-14 N with rc=0, so a too-coarse `base_cell_mm` is refused; and a
+  and report ~1e-14 N with rc=0, so a too-coarse `base_cell_mm` is refused, a slender body
+  is refined around before its surface is looked for, and a mesh with no face on the body
+  stops before the solve; and a
   steady laminar request past Re≈1000 is flagged in `warnings` rather than answered
   quietly. Gates: sphere vs the Clift–Gauvin drag curve at
   Re=1 and Re=100 (live 0.8 % / 2.0 %, banded 10 %) and a same-body broadside-vs-edge-on
@@ -286,9 +298,10 @@ Each family lists: the agent question it answers · backend · new-dependency we
   (`tests/test_wind_tunnel.py`), holding at 1.0136 on a finer surface refinement
   (min level 3, 4× the cells). Outside that Reynolds envelope, or for any pair nobody has verified, the
   payload comes back `gated:false` **with the reason in `warnings`** rather than
-  inheriting a neighbour's credibility. Trust evidence is still not validation:
-  the same Re=1e5 cube whose Cd is right is `trusted:false` because measured y+ 583
-  is past the wall-function band.
+  inheriting a neighbour's credibility. The laminar body path is gated over `Re = 0.5–300`,
+  and a lifting or streamlined body (friction above a tenth of the drag, or lift above half
+  of it) is never gated: a NACA 0012 at 8° solved to 0.6 of its lift. y+ out of its band
+  costs a body its `trusted` only when friction is more than a tenth of the drag.
   - **The boundary, measured:** a sharp-edged body is where steady RANS is credible —
     separation is pinned to the edges by geometry. On a **smooth** body it is the
     model's job to predict, and it does it badly: the sphere at Re=1e4 reads **1.091**
@@ -424,7 +437,7 @@ Each family lists: the agent question it answers · backend · new-dependency we
   `optics_moldability_check` is purely geometric: per-face draft vs the pull axis
   (draft_deg = 90 − angle(normal, pull)) plus a ray-cast occlusion test on the live
   FreeCAD solid — a face the straight pull frees in neither direction is a
-  re-entrant **undercut** — scored through `analysis/dfx.dfm_check`.
+  re-entrant **undercut**. It is `dfm_check` on a handle.
 - Acceptance evidence: **Example D** in
   [`run_simulation_examples.py`](../examples/simulation/run_simulation_examples.py) (+ the
   `optics.png` figure); fast-lane gates in
@@ -433,38 +446,47 @@ Each family lists: the agent question it answers · backend · new-dependency we
 ### 8. Multibody dynamics / kinematics
 
 - **Answers:** "Does the linkage reach? Does it collide *through its motion*, not just at rest?"
-- **Backend:** MuJoCo / PyBullet / pinocchio. **Weight: medium-heavy.**
+- **Backend:** MuJoCo (Apache-2.0 wheel, the `mbd` extra). **Weight: medium.**
 - **Signatures:**
   ```
   mechanism_kinematics(...)                     # closed-form planar, synchronous
-  mechanism_simulate_submit(links, drivers, duration_s, dt_s, gravity,
-                            obstacles, base, loop_closures, gears)
-    -> job; job_result -> {trajectories, max_torques,
-                           collisions_through_motion, reachable_envelope}
+  mechanism_simulate_submit(links, drivers, duration_s, loop_closures, gears, springs,
+                            loads, obstacles, self_collision, ...)
+    -> job; job_result -> {drives, joints, closures, springs, limits_hit,
+                           collisions_through_motion, series, gates, gated, warnings}
   ```
-  *(The original scoping sketched this as one `mechanism_simulate(assembly, joints,
-  …)` call; it shipped split in two, and takes `links` rather than assembly+joints.)*
-- Assembly carries constraints but no dynamics today — this is the only family that
-  reasons about *time-varying* geometry.
-- **Status: shipped.** `mechanism_kinematics` (exact closed-form planar gates —
-  four-bar Grashof class + coupler path, slider-crank stroke ≡ 2·R, Grübler DOF;
-  `analysis/kinematics.py`, toys in `tests/test_kinematics.py`) +
-  `mechanism_simulate_submit` (PyBullet rigid-link dynamics behind the `mbd`
-  extra, async with through-motion contact; `analysis/mbd.py`, gates in
-  `tests/test_mbd.py` — kinematics gates the dynamics).
+- **What it takes.** A link is a CAD handle (mass, centre, inertia and contact hulls are
+  read from the solid) or a box. Loops close with `loop_closures`; drives take a constant,
+  a `[t, value]` table or a sine, for speed, position or torque, with an optional
+  `max_force` that makes the motor real. Springs, dampers, stops, dry friction, gears,
+  timed loads and contact between moving parts are part of the same model.
+- **What it returns.** Each drive's peak and RMS torque, each joint's peak reaction (the
+  load for `bearing_life` or `fem_static`), the closure gap, contacts with their times, and
+  a time series.
+- **How it checks itself.** `gates` holds the loop gap, the energy balance and a second
+  run at half the time step. A loop that cannot close is refused with the distance left.
+- **Status: shipped.** `mechanism_kinematics` (exact closed-form planar gates: four-bar
+  Grashof class and coupler path, slider-crank stroke = 2R, Grübler DOF;
+  `analysis/kinematics.py`, `tests/test_kinematics.py`) and `mechanism_simulate_submit`
+  (`analysis/mbd_mujoco.py`). `tests/test_mbd.py` holds the dynamics to exact mechanics:
+  slider-crank crank torque within 0.1 % of the Lagrangian, pendulum pin reaction 2.5 mg.
+- **Not in it:** flexible links, lubricated or rolling-element bearing models, and stress
+  from an impact (contact there is a rigid-body penalty; use `impact_dynamics_submit`).
 
 ### 9. Design for X (DfX)
 
 A cluster of mostly-heuristic checks that grade a design against a downstream
 process. Several reuse existing AnkusDrive tools directly.
 
-- **DfM / Manufacturing** — pure-Python + face-tagging. Generalizes the diffuser
-  moldability scorer; reuses `draft`, `thickness`, `query_faces`.
+- **DfM / Manufacturing** — one screen, with the rules of the process.
   ```
-  dfm_check(model, process='cnc'|'injection'|'sheet'|'fdm')
+  dfm_check(handle, process='injection'|'casting'|'cnc'|'sheet'|'fdm'|'sla'|'sls')
     -> {draft_violations, undercut_faces, min_wall_violations,
-        min_radius_violations, tool_access_issues, score}
+        findings: [{code, feature, value, limit, at_mm}], score, pass, sheet?, printing?}
   ```
+  Moulded processes get draft, undercut and wall; `cnc` the machinability screen (setups,
+  tool reach, slots, corners, walls); `sheet` the press-brake rules; the printed ones
+  overhang, bridges, support volume and sealed voids for `pull_axis` as the build direction.
 - **DfA / Assembly** — Boothroyd-Dewhurst-lite over the assembly graph +
   `interference_check`.
   ```
@@ -474,8 +496,10 @@ process. Several reuse existing AnkusDrive tools directly.
 - **Slicing / print** — PrusaSlicer / OrcaSlicer / CuraEngine CLI on exported STL.
   Self-contained external CLI, high value.
   ```
-  slice_estimate(model, profile='draft'|'standard'|'fine', material)
-    -> {print_time_min, support_volume_mm3, layer_count, filament_g, mass_g}
+  slice_estimate(volume_mm3, bbox_mm, material, infill_fraction, area_mm2)
+    -> {print_time_min, layer_count, filament_g, mass_g, band_pct, warnings}
+  slice_gcode_submit(body, supports, ...)     # the real slicer; job
+    -> {filament_g, support_cm3, print_time_s, layer_count, printer, warnings}
   ```
 - **Packaging / shipping** — reuse `mass_properties`, `envelope_check`.
   ```
@@ -487,8 +511,7 @@ process. Several reuse existing AnkusDrive tools directly.
   cost_estimate(model, process, material, quantity)
     -> {material_cost, process_cost, unit_cost, breakdown}
   ```
-- **Status: shipped (P0, v1 explicit-input)** — `dfm_check` (draft/undercut/min-wall
-  from explicit face descriptors), `dfa_check` (Boothroyd-lite), `pack_check`
+- **Status: shipped** — `dfm_check`, `dfa_check` (Boothroyd-lite), `pack_check`
   (carton fit + dimensional weight) in `ankusdrive_analysis/dfx.py`; `cost_estimate`
   (exact `material_cost = volume·density·price` + a per-process machine-time model)
   in `cost.py`; `slice_estimate` (first-order FDM estimate) +
@@ -496,12 +519,11 @@ process. Several reuse existing AnkusDrive tools directly.
   headless argv builder + G-code footer/layer parser in `slicing.py` — a real
   PrusaSlicer slice of an exported body, async, degrading cleanly; live gate: a
   20 mm cube at 100% infill slices to within 1% of its exact volume). 21 two-sided toys across
-  `tests/test_dfx.py` / `test_cost.py` / `test_slicing.py`. v1 takes **explicit**
-  geometry summaries (face draft angles, bbox, volume) like `tolerance.py` takes an
-  explicit chain. **v2 Shape wiring (issue #175):** `dfm_check` now also reads a
-  live `handle` — per-face draft/undercut/wall descriptors are derived off the
-  solid (`_dfm_face_descriptors`, the moldability face-classification machinery)
-  and scored identically, with a golden parity test vs the hand-built descriptor.
+  `tests/test_dfx.py` / `test_cost.py` / `test_slicing.py`. `dfm_check` also takes
+  hand-built face descriptors. On a live `handle` every screen reads one triangle mesh
+  of the part (`ankusdrive/facets.py`: wall thickness at the thinnest place, largest
+  inscribed ball, trapped faces, tool approaches, slots, overhang);
+  `tests/test_dfx_worker.py` holds it to parts with planted defects and clean twins.
   The tolerance half shipped too: `tolerance_stackup` reads a live `handle` —
   planar step faces perpendicular to the measurement `axis` become
   station-to-station links (ISO 2768-1 general tolerances by default,
@@ -511,14 +533,21 @@ process. Several reuse existing AnkusDrive tools directly.
   (`analysis/molding.py` — exact one-term cooling time t ∝ s² + the ±30 %
   spiral-flow fill check, per-polymer defaults, feeding dfm/cost; escalates to
   `molding_fill_submit` — see [`MOLDING_FILL_SOLVER.md`](MOLDING_FILL_SOLVER.md)) and
-  `drop_impact` (`analysis/impact.py` — exact energy-balance G = h/d with
+  `drop_impact` (`analysis/impact.py` — exact energy-balance G = 1 + h/d (force over weight) with
   pulse-shape bounds, fragility ↔ crush-stroke inversion for packaging). Toys in
   `tests/test_molding.py` / `tests/test_impact.py`.
 - **Impact dynamics (#311):** `drop_impact` escalates to `impact_dynamics_submit`
-  (`analysis/impact_case.py`) — the meshed part flown into a fixed rigid floor through
-  CalculiX `*DYNAMIC` penalty contact. `direction` is the way the part travels; any
-  3-vector works, so an edge or corner drop turns the floor instead of re-meshing.
-  Implicit HHT-α with ccx-adaptive stepping by default (ms-scale drops; `time_step_s`
+  — the meshed part flown into a fixed rigid floor. `direction` is the way the part
+  travels; any 3-vector works, so an edge or corner drop turns the floor instead of
+  re-meshing. By default an elastic part goes to the built-in solver
+  (`analysis/impact_elastic.py`; without scipy the drop goes to CalculiX): one stiffness factorisation in a frame
+  that turns with the part, generalised-α steps, contact solved with the motion, run on
+  until the part has left the floor. Seconds where CalculiX takes minutes: a 1,600-node
+  ball is 4 s against 480 s. Held to Hertz, the St-Venant bar and the momentum of a
+  corner drop in `tests/test_impact_elastic.py`. It is linear in the turned frame, so a
+  part that yields or bends far goes to CalculiX (`plastic=True`, `method='implicit'`),
+  through `analysis/impact_case.py`'s `*DYNAMIC` penalty contact:
+  implicit HHT-α with ccx-adaptive stepping (ms-scale drops; `time_step_s`
   opts in to a faster fixed step where contact comes on smoothly), explicit central
   difference at the computed stable step for stress-wave events; optional bilinear
   plasticity. Peak G, impulse, contact duration and restitution are reduced from the
@@ -565,7 +594,7 @@ returns life / safety-factor, turning "I drew a gear" into "this gear survives."
                    engagement_length_mm, material, friction_coef)        # Lamé
     -> {contact_pressure_mpa, hub_hoop_stress_mpa, torque_capacity_nm, hub_yield_sf}
   seal_check(cross_section_dia_mm, groove_depth_mm, groove_width_mm,
-             application)                                                # O-ring gland
+             application)     # O-ring gland: static_radial | static_axial | dynamic
     -> {squeeze_pct, gland_fill_pct, within_squeeze, within_fill, pass}
   ```
 - **Result:** every tool returns a safety-factor / life number and a `pass` bool,
@@ -595,12 +624,12 @@ returns life / safety-factor, turning "I drew a gear" into "this gear survives."
   ```
   em_skin_depth(frequency_hz, conductivity_s_m|conductor, mu_r)   # δ=√(2/ωμσ) + R_s, exact
   em_dc_resistance(length_mm, area_mm2, …, voltage_v)             # R=L/σA + Ohm/Joule, exact
-  em_field(kind='wire'|'solenoid', …)                             # μ₀I/2πr · μ₀μ_r·n·I, exact
-  em_conduction_submit(voltage_v, length_m, width_m, …)   # Elmer DC strip, async
-    -> resistance_ratio == 1.000000 (machine-exact vs R=L/σA, live)
+  em_field(kind='wire'|'solenoid', length_mm, radius_mm, …)       # μ₀I/2πr · finite coil on its axis
+  body_conduction_submit(bodies, conditions, materials, physics='current'|'electrostatic')
+    -> resistance_ohm + joule_w, or capacitance_f, of real CAD solids (Elmer, async)
   em_induction_submit(frequency_hz, conductor, mu_r, …)   # Elmer harmonic skin slab, async
     -> decay_ratio/phase_ratio ≈ 1 (|A| AND phase e-fold at exactly δ; 0.1% live)
-  em_induction_heating_submit(frequency_hz, a_surface, heat_duration_s, …)  # B5: the
+  em_induction_heating_submit(frequency_hz, a_surface|h_surface_a_m, heat_duration_s, …)  # B5: the
     # harmonic solve + CalcFields Joule field + transient adiabatic HeatSolver — the
     # thermal answer: joule_power_ratio vs exact R_s|H₀|²/2 (live 1.0003) and
     # energy_balance_ratio ΔT=P·t/(m·cₚ) (live 1.005). tests/test_em.py

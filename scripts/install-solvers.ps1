@@ -7,7 +7,7 @@
   Windows splits into three install shapes, and this script automates the two that
   DON'T need a compiler or WSL:
 
-    * pip-wheel solvers (MBD: pybullet/mujoco; topology: solidspy; optics: rayoptics +
+    * pip-wheel solvers (MBD: mujoco; topology: solidspy; optics: rayoptics +
       optiland; fluids: CoolProp) - a plain `pip install '.[<extra>]'` into the venv that
       launches `python -m ankusdrive mcp`. Same as Linux; verified to install on py3.13.
 

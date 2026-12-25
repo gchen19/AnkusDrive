@@ -2,7 +2,7 @@
 
 Pure-Python, FreeCAD-free. These are the *exact* anchors the multibody-dynamics
 family (``docs/SIMULATION_TOOLS.md`` §8) is gated against — the closed-form truths
-that a PyBullet/MuJoCo dynamics run must reproduce (``ankusdrive_analysis/mbd.py``):
+that a MuJoCo dynamics run must reproduce (``ankusdrive_analysis/mbd_mujoco.py``):
 
   * **Grübler/Kutzbach mobility** — DOF = 3·(n−1) − 2·j₁ − j₂ for a planar linkage;
     a four-bar is exactly 1.
@@ -17,7 +17,7 @@ that a PyBullet/MuJoCo dynamics run must reproduce (``ankusdrive_analysis/mbd.py
 Physical collision *through* the motion (the time-varying interference a static
 ``interference_check`` misses) is NOT done here — 2D link-segment crossing is a
 poor proxy (a coupler routinely sweeps over the fixed ground frame). That check
-belongs to the dynamics engine in ``ankusdrive_analysis/mbd.py``, which sees real
+belongs to the dynamics engine in ``ankusdrive_analysis/mbd_mujoco.py``, which sees real
 3D geometry contacts at each timestep.
 
 Units: lengths mm, angles degrees at the API boundary (radians internally). See
@@ -27,10 +27,13 @@ from __future__ import annotations
 
 import math
 
-# Planar lower pairs (1-DOF joints): each removes 2 of the 3 planar DOFs.
-_LOWER_PAIRS = {"revolute", "pin", "prismatic", "slider", "pin-in-slot-1"}
-# Planar higher pairs (2-DOF: cam/gear contact): each removes 1.
-_HIGHER_PAIRS = {"cam", "gear", "rolling", "higher"}
+# Degrees of freedom a joint removes from a body in space. In the plane a revolute or
+# prismatic joint removes 2 of 3, a fixed one 3.
+_REMOVED_DOF = {"revolute": 5, "pin": 5, "prismatic": 5, "slider": 5, "screw": 5,
+                "cylindrical": 4, "universal": 4, "spherical": 3, "ball": 3, "fixed": 6}
+_PLANAR = {"revolute", "pin", "prismatic", "slider", "fixed"}
+# Planar higher pairs (2-DOF: cam/gear contact, a pin in a slot): each removes 1.
+_HIGHER_PAIRS = {"cam", "gear", "rolling", "higher", "pin-in-slot"}
 
 
 def gruebler_dof(n_links: int, joints, planar: bool = True) -> int:
@@ -41,19 +44,25 @@ def gruebler_dof(n_links: int, joints, planar: bool = True) -> int:
     DOF = 3·(n−1) − 2·j₁ − j₂ (j₁ lower pairs, j₂ higher pairs); spatial uses 6 and
     counts each joint's removed DOFs. A four-bar (n=4, four revolutes) -> 1.
 
-    Unknown joint types are treated as lower pairs (the common case) — pass explicit
-    higher pairs to override. Returns the integer DOF (may be ≤0 for a structure)."""
-    j1 = j2 = 0
+    An unknown type is an error: guessing one gives a confident wrong count.
+    Returns the integer DOF (may be ≤0 for a structure)."""
+    j1 = j2 = spatial = 0
     for j in joints:
         jtype = (j.get("type") if isinstance(j, dict) else j) or "revolute"
         if jtype in _HIGHER_PAIRS:
             j2 += 1
+            spatial += 4
+        elif jtype in _REMOVED_DOF:
+            if planar and jtype not in _PLANAR:
+                raise ValueError(f"a {jtype} joint is spatial; pass planar=False")
+            j1 += 1.5 if planar and jtype == "fixed" else 1
+            spatial += _REMOVED_DOF[jtype]
         else:
-            j1 += 1                                   # lower pair (default)
+            raise ValueError(f"unknown joint type {jtype!r}; use one of "
+                             f"{sorted(_REMOVED_DOF)} or {sorted(_HIGHER_PAIRS)}")
     if planar:
-        return 3 * (n_links - 1) - 2 * j1 - j2
-    # spatial: each lower pair removes 5, higher removes 4 (cam), full = 6·(n−1)
-    return 6 * (n_links - 1) - 5 * j1 - 4 * j2
+        return int(3 * (n_links - 1) - 2 * j1 - j2)
+    return 6 * (n_links - 1) - spatial
 
 
 def grashof_classify(crank: float, coupler: float, rocker: float, ground: float) -> dict:
@@ -111,7 +120,7 @@ def grashof_classify(crank: float, coupler: float, rocker: float, ground: float)
     }
 
 
-def slider_crank(crank_mm: float, conrod_mm: float, n_steps: int = 360,
+def slider_crank(crank_mm: float, conrod_mm: float,
                  wrist_offset_mm: float = 0.0) -> dict:
     """In-line (or offset) slider-crank piston kinematics over a full crank turn.
 
@@ -132,21 +141,16 @@ def slider_crank(crank_mm: float, conrod_mm: float, n_steps: int = 360,
         raise ValueError(
             f"conrod {L} too short to assemble (needs > R+|e| = {R + abs(e)})"
         )
-    n = max(int(n_steps), 4)
-    xs = []
-    for k in range(n):
-        th = 2.0 * math.pi * k / n
-        x = R * math.cos(th) + math.sqrt(L * L - (R * math.sin(th) - e) ** 2)
-        xs.append(x)
-    x_max, x_min = max(xs), min(xs)
+    # crank and rod in line: the exact dead centres, which the sweep only samples
+    x_max, x_min = math.sqrt((L + R) ** 2 - e * e), math.sqrt((L - R) ** 2 - e * e)
     stroke = x_max - x_min
     return {
         "crank_mm": R,
         "conrod_mm": L,
         "wrist_offset_mm": e,
         "stroke_mm": round(stroke, 6),
-        "x_tdc_mm": round(R + math.sqrt(L * L - e * e), 6),
-        "x_bdc_mm": round(-R + math.sqrt(L * L - e * e), 6),
+        "x_tdc_mm": round(x_max, 6),
+        "x_bdc_mm": round(x_min, 6),
         "inline_stroke_exact": e == 0.0 and abs(stroke - 2.0 * R) < 1e-6,
     }
 
@@ -166,6 +170,15 @@ def _circle_intersect(c0, r0, c1, r1, branch: int):
     h = math.sqrt(h2) if h2 > 0 else 0.0
     xm, ym = x0 + a * dx / d, y0 + a * dy / d
     return (xm + branch * h * (dy / d), ym - branch * h * (dx / d))
+
+
+def crank_range(crank: float, coupler: float, rocker: float, ground: float) -> list:
+    """[smallest, largest] angle in degrees the crank can make with the ground link, either
+    side of it. The limits are where coupler and rocker come into line; [0, 180] turns fully."""
+    def limit(span):
+        c = (crank ** 2 + ground ** 2 - span ** 2) / (2 * crank * ground)
+        return math.degrees(math.acos(max(-1.0, min(1.0, c))))
+    return [round(limit(abs(coupler - rocker)), 4), round(limit(coupler + rocker), 4)]
 
 
 def fourbar_position(ground: float, crank: float, coupler: float, rocker: float,

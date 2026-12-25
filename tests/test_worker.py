@@ -1287,7 +1287,9 @@ def test_fem_cantilever():
         r = w.call("fem_cantilever_demo", _timeout=180.0, mesh_size=500.0)
         elapsed = time.time() - t0
         assert r["nodes"] > 0 and r["tets"] > 0, f"empty mesh: {r}"
-        assert r["max_displacement_mm"] > 0
+        # F L^3 / 3EI plus shear, for 9 kN on 8 x 1 x 1 m of steel
+        want = 9000.0 * 8000.0 ** 3 / (3 * 210000.0 * 1000.0 ** 4 / 12) + 9000.0 * 8000.0 * 1.2 * 2.6 / 210000.0 / 1e6
+        assert abs(r["max_displacement_mm"] / want - 1) < 0.02, (r["max_displacement_mm"], want)
         assert r["max_vonmises_mpa"] > 0
         print(
             f"    FEM: nodes={r['nodes']} tets={r['tets']} "
@@ -1381,31 +1383,11 @@ def test_fem_modal_cantilever():
 
 def test_fem_buckling_column():
     """Linear buckling of a slender steel column 600×10×10mm with axial unit force.
-    Just verifies the pipeline returns one positive buckling factor."""
+    The factor must be Euler's fixed-free load, on the mesh fem_mesh makes by default."""
     def add_axial_force(w, analysis_h, box_h):
-        # +X face at x=600 (the loaded end). Apply 1 N axial compressive force.
-        loaded = w.call(
-            "query_faces",
-            handle=box_h,
-            predicate={"type": "planar", "normal_dir": [1, 0, 0]},
-        )
-        assert len(loaded) == 1
-        # Pick a Z-edge for the direction (vertical edge of the loaded face).
-        edges = w.call("list_edges", handle=box_h)
-        z_edges = [
-            e for e in edges
-            if e["kind"] == "line" and abs(e["length"] - 10.0) < 1e-3
-            and abs(e["centroid"][0] - 600.0) < 1e-3
-        ]
-        assert z_edges, "no Z-edges at the loaded face"
-        w.call(
-            "fem_add_constraint",
-            analysis=analysis_h, kind="force",
-            refs=[{"handle": box_h, "tag": loaded[0]["tag"]}],
-            force=1.0,
-            direction={"handle": box_h, "edge": z_edges[0]["tag"]},
-            reversed=True,
-        )
+        # 1 N pushing the +X face at x=600 towards the support
+        w.call("fem_add_constraint", analysis=analysis_h, kind="force",
+               refs=[{"handle": box_h, "face": "Face2"}], force=1.0, direction=[-1, 0, 0])
 
     with Worker() as w:
         h = _build_cantilever_fem(
@@ -1418,7 +1400,8 @@ def test_fem_buckling_column():
         results = w.call("fem_buckling_results", analysis=h["analysis"])
         factors = results["buckling_factors"]
         assert len(factors) >= 1, f"expected at least 1 buckling factor, got {factors}"
-        assert factors[0] > 0, f"first buckling factor must be positive: {factors[0]}"
+        euler = math.pi ** 2 * 210000 * 10 ** 4 / 12 / (4 * 600 ** 2)
+        assert abs(factors[0] - euler) < 0.02 * euler, (factors, euler)
         print(f"    buckling factors: {factors}")
 
 
@@ -1453,6 +1436,10 @@ def test_fem_thermal_steady_state():
             refs=[{"handle": box_h, "tag": hot_face["tag"]}],
             temperature=100.0, name="HotT",
         )
+        w.call("fem_add_constraint", analysis=analysis_h, kind="initial_temperature",
+               refs=[], temperature=20.0)      # without it ccx refused, and this test skipped
+        w.call("fem_add_constraint", analysis=analysis_h, kind="initial_temperature",
+               refs=[], temperature=20.0)
 
     with Worker() as w:
         h = _build_cantilever_fem(
@@ -1488,14 +1475,8 @@ def test_fem_thermal_steady_state():
                 "__result__ = 'ok'\n"
             ),
         )
-        try:
-            w.call("fem_run", analysis=h["analysis"],
-                   workdir=fem_workdir("thermal"), _timeout=300.0)
-        except WorkerError as e:
-            # Some FreeCAD/CCX combos error on thermomech without an initial
-            # condition or extra constraint — note and skip rather than fail.
-            print(f"    fem_run skipped: {e.remote_message[:120]}")
-            return
+        w.call("fem_run", analysis=h["analysis"],
+               workdir=fem_workdir("thermal"), _timeout=300.0)
         results = w.call("fem_thermal_results", analysis=h["analysis"])
         temps = results["temperatures_c"]
         if temps is None:
@@ -1624,8 +1605,9 @@ def test_failed_meshing_is_an_error():
 
 def test_fem_peak_stress_at_a_hole():
     """A plate with a hole in tension: Kt is 2.51 on the net section (Peterson, d/w = 0.2),
-    so the peak is 125.5 MPa. A coarse mesh must say its peak is not to be trusted; after
-    fem_mesh_refinement it must be right, without the warning. And the hole's own maximum
+    so the peak is 125.5 MPa. A coarse mesh must give it within 4 % or say it is not to be
+    trusted, and linear tets always say so; after fem_mesh_refinement it must be right,
+    without the warning. And the hole's own maximum
     must be the plate's: most nodes on a curved face used to be left out of it."""
     with Worker() as w:
         w.call("new_document", name="kt")
@@ -1659,10 +1641,13 @@ def test_fem_peak_stress_at_a_hole():
             peak = whole["max_vonmises_mpa"]
             print(f"    {order} order, hole at {refine or 8} mm: {peak:.1f} MPa, "
                   f"{face['node_count']} nodes on the hole, warned: {'warnings' in whole}")
-            for reply in (whole, face):
-                assert ("warnings" in reply) != trusted, (order, refine, reply)
-            if not trusted:
+            warned = "warnings" in whole
+            assert warned == ("warnings" in face), (order, refine, whole, face)
+            assert not (trusted and warned) and (order != "1st" or warned), (order, refine, whole)
+            if warned:
                 assert "fem_mesh_refinement" in whole["warnings"][0], whole
+            else:
+                assert abs(peak - 125.5) < 0.04 * 125.5, peak
             if order == "2nd":
                 assert abs(face["vonmises_mpa"]["max"] - peak) < 1e-9, (face, peak)
             if trusted:
@@ -4660,6 +4645,77 @@ def test_topology_to_solid_3d_voxel_field():
         assert ell["n_solids"] == 1, ell
 
 
+def test_topology_to_solid_edge_contacts_make_a_valid_body():
+    """Cells that meet only along an edge made a non-manifold body, returned without a word."""
+    with Worker() as w:
+        w.call("new_document", name="topo_edge")
+        got = w.call("topology_to_solid", density=[[[1, 1, 1], [1, 0, 1], [1, 1, 0]]])
+        assert abs(got["volume"] - got["solid_cells"]) < 1e-9 and got["warnings"], got
+        chk = w.call("check_shape", handle=got["handle"])
+        assert chk["valid"] and chk["watertight_solid"], chk
+        # the threshold that keeps 5 of these 9 cells, not a fixed 0.5
+        field = [[0.9, 0.8, 0.7], [0.45, 0.4, 0.1], [0.05, 0.05, 0.05]]
+        kept = w.call("topology_to_solid", density=field, keep_fraction=0.55)
+        assert kept["solid_cells"] == 5 and kept["threshold"] == 0.4, kept
+
+
+def test_topology_optimizes_a_real_part_in_newtons():
+    """body, faces and forces in; a solid at the same place, volume and scale out. The
+    deflection of the 30 % design must exceed the full bar's (F L^3/3EI + shear) and stay
+    under the uniform 30 % material's."""
+    with Worker() as w:
+        w.call("new_document", name="topo_part")
+        bar = w.call("add_primitive", kind="box", w=60, d=10, h=20)["handle"]
+        hole = w.call("add_primitive", kind="box", w=10, d=10, h=8)["handle"]
+        for h, at in ((bar, [100, 0, 0]), (hole, [125, 0, 6])):
+            w.call("transform", handle=h, translate=at)
+        faces = {round(f["centroid"][0]): f["tag"] for f in w.call("list_faces", handle=bar)
+                 if abs(f["normal"][0]) > 0.9}
+        sub = w.call("topology_optimize_submit", body=bar, cell_mm=2.5, keep_fraction=0.3,
+                     fixed_faces=[faces[100]], keep_out=[hole], youngs_gpa=70, max_iter=15,
+                     loads=[{"face": faces[160], "force_n": [0, 0, -500]}])
+        for _ in range(600):
+            job = w.call("job_result", job_id=sub["job_id"])
+            if job["status"] != "running":
+                break
+            time.sleep(0.2)
+        assert job["status"] == "done", job
+        r = job["result"]
+        assert (r["nelx"], r["nely"], r["nelz"]) == (24, 4, 8), r["cell_mm"]
+        assert abs(r["mass_fraction"] - 0.3) < 1e-3, r["mass_fraction"]
+        full = 500 * 60 ** 3 / (3 * 70e3 * 10 * 20 ** 3 / 12) + 1.2 * 500 * 60 / (70e3 / 2.6 * 200)
+        assert full < r["deflection_mm"][0] < full / 0.3 ** 3, (full, r["deflection_mm"])
+        body = w.call("topology_to_solid", job_id=sub["job_id"])
+        assert abs(body["volume"] - 0.3 * 60 * 10 * 20) < 0.02 * 3600, body
+        box = w.call("bounding_box", handle=body["handle"])
+        assert abs(box["min"][0] - 100) < 1e-6 and abs(box["max"][0] - 160) < 1e-6, box
+        cut = w.call("boolean_op", op="common", base=body["handle"], tool=hole)
+        assert cut["volume"] < 1e-6, cut            # the keep-out is really clear
+        for bad in ({"nelx": 9}, {"loads": [[1, 1, 1, "x", 1]]}, {"fixed_faces": None}):
+            try:
+                w.call("topology_optimize_submit", **{
+                    "body": bar, "fixed_faces": [faces[100]],
+                    "loads": [{"face": faces[160], "force_n": [0, 0, -1]}], **bad})
+            except WorkerError:
+                pass
+            else:
+                raise AssertionError(f"{bad} should have been refused")
+
+
+def test_topology_to_solid_refuses_inputs_it_would_not_use():
+    field = [[[1, 1], [1, 0.2]]]
+    with Worker() as w:
+        w.call("new_document", name="topo_args")
+        for bad, word in (({"threshold": 0.5, "keep_fraction": 0.3}, "not both"),
+                          ({"keep_fraction": 30}, "share"), ({"thickness_mm": 3}, "2-D")):
+            try:
+                w.call("topology_to_solid", density=field, **bad)
+            except WorkerError as e:
+                assert word in e.remote_message, e.remote_message
+            else:
+                raise AssertionError(f"{bad} was accepted")
+
+
 def test_topology_to_solid_empty_threshold_is_a_clean_error():
     """A threshold above every cell yields no geometry: a structured error, not a
     crash — and the worker survives it."""
@@ -4673,6 +4729,50 @@ def test_topology_to_solid_empty_threshold_is_a_clean_error():
         else:
             raise AssertionError("expected WorkerError for an all-void threshold")
         assert w.call("ping") == "pong", "worker poisoned by the error path"
+
+
+def _job(w, method, **params):
+    r = w.call(method, **params)
+    while (s := w.call("job_result", job_id=r["job_id"]))["status"] == "running":
+        time.sleep(0.2)
+    assert s["status"] == "done", s
+    return s["result"]
+
+
+def test_sound_of_a_filleted_box_and_the_air_in_a_long_pipe():
+    """Small fillets and thin round parts used to be meshed past the element limits. A body small
+    against the wavelength radiates rho c k^2 Q^2 / 8 pi; the air in an open pipe rings at n c / 2L."""
+    try:
+        import scipy  # noqa: F401
+    except ImportError:
+        print("    SKIP — scipy not installed")
+        return
+    with Worker() as w:
+        w.call("new_document", name="sound")
+        box = w.call("add_primitive", kind="box", w=200, d=100, h=40)["handle"]
+        part = w.call("fillet_edges", handle=box, edges=list(range(1, 13)), radius=3)["handle"]
+        rod = w.call("add_primitive", kind="cylinder", r=5, h=500)["handle"]
+        k = 2 * math.pi * 60.0 / 343.0
+        for h in (part, rod):
+            flow = w.call("mass_properties", handle=h)["surface_area_mm2"] * 1e-6      # at 1 m/s
+            got = _job(w, "acoustic_radiation_submit", problem="mesh_solve", model=h, freq_hz=60.0)
+            want = 1.204 * 343.0 * k * k * flow ** 2 / (8 * math.pi)
+            assert abs(got["radiated_power_w"] / want - 1) < 0.02, (got, want)
+        pipe = w.call("add_primitive", kind="cylinder", r=5, h=1000)["handle"]
+        f = _job(w, "acoustic_fem_submit", kind="body", body=pipe, open_faces=[2, 3], n_modes=3)["f_hz"]
+        for i, got in enumerate(f, 1):
+            assert abs(got / (i * 343.0 / 2.0) - 1) < 1e-3, f
+        for method, extra in (("acoustic_fem_submit", {"body": pipe}),              # kind left at 'duct'
+                              ("acoustic_radiation_submit", {"problem": "mesh_solve", "model": pipe, "a_m": 0.1}),
+                              ("molding_fill_submit", {"hold_pressure_pa": 5e6}),
+                              ("molding_fill_submit", {"stages": "pack"}),
+                              ("optics_solid_trace", {"model": pipe, "n_refractive": 1.5, "glass": "N-BK7",
+                                                      "rays": [{"origin": [0, 0, -5], "dir": [0, 0, 1]}]})):
+            try:
+                w.call(method, **extra)
+            except WorkerError:
+                continue
+            raise AssertionError(f"{method} left out part of {extra}")
 
 
 def test_geometry_bridge_validation_errors_are_clean():
@@ -4742,6 +4842,19 @@ def test_slice_gcode_cube_end_to_end_matches_analytic():
         assert res["print_time_s"] and res["filament_g"] > 0, res
         # sliced volume vs the analytic estimate for the same body
         assert 0.95 < res["deposited_ratio"] < 1.10, res["deposited_ratio"]
+        # a 40 mm bridge gets no support unless the slicer is told to, and that is said
+        block = w.call("add_primitive", kind="box", w=60, d=20, h=22)["handle"]
+        gap = w.call("add_primitive", kind="box", w=40, d=20, h=20, placement=[10, 0, 0])["handle"]
+        portal = w.call("boolean_op", op="cut", base=block, tool=gap)["handle"]
+        for extra, supported in (([], False), (["--dont-support-bridges=0"], True)):
+            sub = w.call("slice_gcode_submit", body=portal, supports=True, extra_args=extra)
+            deadline = time.monotonic() + 120
+            while w.call("job_status", job_id=sub["job_id"])["status"] not in ("done", "failed"):
+                assert time.monotonic() < deadline
+                time.sleep(0.5)
+            res = w.call("job_result", job_id=sub["job_id"])["result"]
+            assert (res["support_cm3"] > 1.0) is supported, res["support_cm3"]
+            assert any("none placed" in t for t in res["warnings"]) is not supported, res["warnings"]
         # validation: no body and no stl_path is a clean error
         try:
             w.call("slice_gcode_submit", infill_fraction=0.5)

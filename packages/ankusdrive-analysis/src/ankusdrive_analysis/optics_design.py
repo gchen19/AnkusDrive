@@ -1,9 +1,7 @@
 """Sequential lens-design analysis and optimization, backed by optiland (MIT).
 
-FreeCAD-free and imported IN-PROCESS (optiland is permissively licensed, so unlike
-the GPL non-sequential engine it needs no subprocess isolation — see
-``ankusdrive/optics_gpl_runner.py`` for that boundary). Pure numpy underneath; never
-touches a display (no ``.draw*()``). The worker handlers ``optics_lens_design`` and
+FreeCAD-free; optiland is permissively licensed, so it needs no subprocess isolation.
+Pure numpy underneath; never touches a display (no ``.draw*()``). The worker handlers ``optics_lens_design`` and
 ``optics_lens_optimize`` are thin wrappers over ``analyze`` / ``optimize`` here.
 
 A *system* is a JSON-friendly dict::
@@ -24,6 +22,7 @@ build shows up as an EFL deviation, not a silent number.
 """
 from __future__ import annotations
 
+import functools
 import math
 
 
@@ -53,37 +52,72 @@ def thick_lens_efl(n: float, r1: float, r2: float, t: float) -> float:
 # ---- optiland builders -------------------------------------------------------
 
 
+_SURFACE_KEYS = {"radius", "thickness", "material", "stop", "conic"}
+_SYSTEM_KEYS = {"surfaces", "epd", "fno", "wavelengths_um", "field_angles_deg", "image_solve"}
+
+
+@functools.lru_cache(maxsize=64)
+def _glass_range(glass: str):
+    """(shortest, longest) wavelength in um the catalogue measured this glass at."""
+    from optiland.materials import Material
+    try:
+        data = Material(glass).material_data
+    except (ValueError, KeyError) as e:
+        raise ValueError(f"glass {glass!r} is not in optiland's catalogue: {e}") from None
+    return float(data.get("min_wavelength") or 0.0), float(data.get("max_wavelength") or math.inf)
+
+
+def _check_glass(glass: str, wavelengths_um) -> None:
+    """optiland extrapolates: 550 (nm meant) gives N-BK7 an index of 1.81."""
+    low, high = _glass_range(glass)
+    for wl in wavelengths_um:
+        if not low <= float(wl) <= high:
+            raise ValueError(f"no index on file for {glass} at {float(wl):g} um, only {low:g} to {high:g} um "
+                             "(wavelengths are in micrometres)")
+
+
 def _build(system: dict):
     """Construct an optiland ``Optic`` from a system dict. Imported lazily so the
     module stays import-cheap and degrades only at call time."""
     import numpy as np
+    from optiland.materials import IdealMaterial
     from optiland.optic import Optic
 
     surfaces = system.get("surfaces") or []
     if not surfaces:
         raise ValueError("system needs a non-empty 'surfaces' list")
+    if unknown := set(system) - _SYSTEM_KEYS:
+        raise ValueError(f"unknown system key(s) {sorted(unknown)}; known: {sorted(_SYSTEM_KEYS)}")
+    if system.get("epd") is not None and system.get("fno") is not None:
+        raise ValueError("give either epd or fno, not both")
+    if sum(bool(s.get("stop")) for s in surfaces) != 1:
+        raise ValueError("exactly one surface must set 'stop': true")
     wls = system.get("wavelengths_um") or [0.5876]
     fields = system.get("field_angles_deg") or [0.0]
 
     lens = Optic()
     lens.add_surface(index=0, thickness=np.inf)          # object at infinity
-    stop_seen = False
     for i, s in enumerate(surfaces, start=1):
+        if unknown := set(s) - _SURFACE_KEYS:
+            raise ValueError(f"surface {i}: unknown key(s) {sorted(unknown)}; known: {sorted(_SURFACE_KEYS)}")
         radius = float(s.get("radius", math.inf))
-        thickness = float(s.get("thickness", 0.0))
+        if radius == 0:
+            raise ValueError(f"surface {i}: radius 0; leave radius out for a flat surface")
         material = s.get("material", "air")
-        is_stop = bool(s.get("stop", False))
-        stop_seen = stop_seen or is_stop
-        lens.add_surface(index=i, radius=radius, thickness=thickness,
-                         material=material, is_stop=is_stop)
-    if not stop_seen:                                    # default: first surface is the stop
-        raise ValueError("exactly one surface must set 'stop': true")
+        if isinstance(material, (int, float)):
+            material = IdealMaterial(n=float(material))
+        elif str(material).lower() not in ("air", "mirror"):
+            _check_glass(material, wls)
+        lens.add_surface(index=i, radius=radius, thickness=float(s.get("thickness", 0.0)),
+                         material=material, is_stop=bool(s.get("stop", False)),
+                         conic=float(s.get("conic", 0.0)))
     lens.add_surface(index=len(surfaces) + 1)            # image plane
 
-    if "fno" in system and "epd" not in system:
+    if system.get("fno") is not None:
         lens.set_aperture(aperture_type="imageFNO", value=float(system["fno"]))
     else:
-        lens.set_aperture(aperture_type="EPD", value=float(system.get("epd", 10.0)))
+        epd = system.get("epd")
+        lens.set_aperture(aperture_type="EPD", value=10.0 if epd is None else float(epd))
     lens.set_field_type(field_type="angle")
     for fy in fields:
         lens.add_field(y=float(fy))
@@ -94,20 +128,34 @@ def _build(system: dict):
     return lens, wls, fields
 
 
-def _rms_spot_um(lens, fields, wls) -> list:
-    """RMS geometric spot radius (microns) per field, or [] if it cannot be
-    computed (e.g. afocal). Uses optiland's SpotDiagram with batching disabled
-    (the batched path errors in 0.6.0)."""
+def _spot(lens, field, fields, wls):
+    """(n, 2) landing points in mm about their centroid, all wavelengths together, for rays
+    spread evenly over the pupil's area. Refuses when rays miss a surface."""
     import numpy as np
-    from optiland.analysis import SpotDiagram
-    try:
-        sd = SpotDiagram(lens, fields=[(0.0, fy / max(fields)) if max(fields) else (0.0, 0.0)
-                                       for fy in fields],
-                         wavelengths=[wls[0]], num_rings=12)
-        rms = np.ravel(np.array(sd.rms_spot_radius()))
-        return [round(float(r) * 1000.0, 4) for r in rms]
-    except Exception:
-        return []
+    rings, arms = np.meshgrid(np.sqrt((np.arange(12) + 0.5) / 12), np.arange(24) * math.pi / 12)
+    px, py = (rings * np.cos(arms)).ravel(), (rings * np.sin(arms)).ravel()
+    top = max(abs(f) for f in fields)
+    hy = np.full(px.size, field / top if top else 0.0)
+    pts = []
+    for wl in wls:
+        rays = lens.trace_generic(np.zeros(px.size), hy, px, py, float(wl))
+        pts.append(np.column_stack([rays.x, rays.y]))
+    pts = np.concatenate(pts)
+    lost = int((~np.isfinite(pts).all(axis=1)).sum())
+    if lost:
+        raise ValueError(f"{100 * lost / len(pts):.0f} % of the rays at field {field} deg miss a surface or are "
+                         "totally reflected: the aperture is too large for these radii")
+    return pts - pts.mean(axis=0)
+
+
+def _rms(pts) -> float:
+    return float((pts ** 2).sum(axis=1).mean() ** 0.5)
+
+
+def _bfl(lens) -> float:
+    """Last vertex to the paraxial focus (optiland counts F2 from the image plane)."""
+    z = lens.surface_group.positions.ravel()
+    return float(lens.paraxial.F2()) + float(z[-1] - z[-2])
 
 
 # ---- public API --------------------------------------------------------------
@@ -117,89 +165,205 @@ def analyze(system: dict, want_spot: bool = True) -> dict:
     """First-order + (optional) spot analysis of a sequential system.
 
     Returns {ok, backend:'optiland', optiland_version, efl_mm, bfl_mm, fno,
-    rms_spot_um:[per field], oracle_efl_mm (single-lens only), oracle_dev_pct}."""
+    rms_spot_um:[per field, every wavelength together], oracle_efl_mm (single-lens
+    only), oracle_dev_pct}."""
     import optiland
     lens, wls, fields = _build(system)
-    par = lens.paraxial
-    efl = float(par.f2())
-    fno = float(par.FNO())
-    try:
-        bfl = float(par.BFL())
-    except Exception:
-        bfl = None
-
+    efl = float(lens.paraxial.f2())
+    surfaces = system["surfaces"]
     out = {
         "ok": True,
         "backend": "optiland",
         "optiland_version": dist_version("optiland", optiland),
         "efl_mm": round(efl, 6),
-        "bfl_mm": (round(bfl, 6) if bfl is not None else None),
-        "fno": round(fno, 6),
-        "n_surfaces": len(system.get("surfaces") or []),
+        "bfl_mm": round(_bfl(lens), 6),
+        "fno": round(float(lens.paraxial.FNO()), 6),
+        "n_surfaces": len(surfaces),
     }
     if want_spot:
-        out["rms_spot_um"] = _rms_spot_um(lens, fields, wls)
+        out["rms_spot_um"] = [round(1000 * _rms(_spot(lens, f, fields, wls)), 4) for f in fields]
 
-    # Oracle gate: only meaningful for a single thin/thick lens in air.
-    surfaces = system.get("surfaces") or []
-    if len(surfaces) == 2 and surfaces[0].get("material", "").lower() not in ("", "air"):
-        try:
-            n = float(lens.n(wls[0])[1]) if hasattr(lens.n(wls[0]), "__len__") else float(lens.n(wls[0]))
-            oracle = thick_lens_efl(n, float(surfaces[0]["radius"]),
-                                    float(surfaces[1]["radius"]), float(surfaces[0]["thickness"]))
+    # Oracle gate: only meaningful for a single lens in air.
+    if (len(surfaces) == 2 and surfaces[0].get("material", "air") != "air"
+            and surfaces[1].get("material", "air") == "air"):
+        n = float(lens.n(wls[0])[1])
+        oracle = thick_lens_efl(n, float(surfaces[0].get("radius", math.inf)),
+                                float(surfaces[1].get("radius", math.inf)), float(surfaces[0].get("thickness", 0.0)))
+        if math.isfinite(oracle):
             out["oracle_efl_mm"] = round(oracle, 6)
             out["oracle_dev_pct"] = round(100.0 * (efl - oracle) / oracle, 6)
-        except Exception:
-            pass
     return out
 
 
 def optimize(system: dict, variables: list, targets: list,
              maxiter: int = 200) -> dict:
-    """Optimize a sequential system. ``variables`` is a list of
-    {type:'radius'|'thickness', surface:<int>} (surface index is 1-based into
-    'surfaces'); ``targets`` is a list of {operand:'f2'|'rms_spot_size'|..., target,
-    weight?, surface?}. Returns {ok, converged, n_fev, before, after, surfaces}
-    with the optimized radii/thicknesses folded back into a system-style dict.
+    """Least-squares optimization of a sequential system. ``variables`` is a list of
+    {type:'radius'|'thickness'|'conic', surface:<1-based int>, min?, max?} (a radius keeps
+    the sign of its limits); ``targets`` a list
+    of {operand, target, weight?}: 'f2' (or 'efl'), 'bfl', 'fno', 'rms_spot_size' (mm, every
+    field and wavelength), or another optiland operand with its own arguments. Every trial
+    rebuilds the system, so image_solve keeps it in focus.
 
-    optiland's optimization framework is the reason it wins the sequential lane
-    over rayoptics (which has no optimizer) — see memory optics-library-selection."""
-    from optiland.optimization import OptimizationProblem, OptimizerGeneric
+    Returns {ok, converged, n_fev, before, after, targets (value reached), surfaces}; ok is
+    false when a target is missed by more than 1 % (a spot may be smaller than its target,
+    and a spot target of 0 only means as small as it gets)."""
+    import numpy as np
+    from optiland.optimization.operand.operand import operand_registry
+    from scipy.optimize import least_squares
 
-    lens, wls, fields = _build(system)
-    before = float(lens.paraxial.f2())
+    surfaces = [dict(s) for s in system.get("surfaces") or []]
+    _build(system)                                       # a bad system is refused by name
+    first = {"efl": "f2", "back_focal_length": "bfl"}
+    known = {"f2": lambda o: float(o.paraxial.f2()), "bfl": _bfl, "fno": lambda o: float(o.paraxial.FNO())}
+    names = [first.get(t.get("operand", "f2"), t.get("operand", "f2")) for t in targets]
+    for name in names:
+        if name not in known and name != "rms_spot_size" and operand_registry.get(name) is None:
+            raise ValueError(f"unknown operand {name!r}: use f2, bfl, fno, rms_spot_size or an optiland operand")
 
-    prob = OptimizationProblem()
-    try:
-        prob.disable_batching()                          # batched operands error in 0.6.0
-    except Exception:
-        pass
-    for t in targets:
-        data = {"optic": lens}
-        if "surface" in t:
-            data["surface_number"] = int(t["surface"])
-        prob.add_operand(operand_type=t.get("operand", "f2"),
-                         target=float(t["target"]),
-                         weight=float(t.get("weight", 1.0)),
-                         input_data=data)
+    for t, name in zip(targets, names, strict=True):
+        if "target" not in t and name != "rms_spot_size":
+            raise ValueError(f"target {name!r} has no 'target' value")
+
+    x0, lo, hi = [], [], []
     for v in variables:
-        prob.add_variable(lens, v.get("type", "radius"),
-                          surface_number=int(v["surface"]))
+        if unknown := set(v) - {"type", "surface", "min", "max"}:
+            raise ValueError(f"variable: unknown key(s) {sorted(unknown)}; known: type, surface, min, max")
+        kind, i = v.get("type", "radius"), int(v["surface"])
+        if kind not in ("radius", "thickness", "conic"):
+            raise ValueError(f"unknown variable type {kind!r}: use radius, thickness or conic")
+        if not 1 <= i <= len(surfaces):
+            raise ValueError(f"variable surface {i} is outside 1..{len(surfaces)}")
+        if kind == "thickness" and i == len(surfaces) and system.get("image_solve", True):
+            raise ValueError("the last thickness is set by image_solve; pass image_solve=false to vary it")
+        s, low, high = surfaces[i - 1], v.get("min"), v.get("max")
+        if kind == "radius":                             # curvature passes smoothly through flat
+            ends = [float(q) for q in (low, high) if q is not None]
+            if ends and min(ends) * max(ends) <= 0:
+                raise ValueError(f"variable surface {i}: a radius range cannot reach or cross 0")
+            if ends and ends[0] < 0:
+                low, high = (-np.inf if high is None else 100.0 / high), (0.0 if low is None else 100.0 / low)
+            elif ends:
+                low, high = (0.0 if high is None else 100.0 / high), (np.inf if low is None else 100.0 / low)
+            else:
+                low, high = -np.inf, np.inf
+            x0.append(100.0 / float(s.get("radius", math.inf)))
+        elif kind == "thickness":
+            x0.append(float(s.get("thickness", 0.0)) / 10.0)
+            low, high = (0.0 if low is None else low / 10.0), (np.inf if high is None else high / 10.0)
+        else:
+            x0.append(float(s.get("conic", 0.0)))
+            low, high = -np.inf if low is None else low, np.inf if high is None else high
+        lo.append(low)
+        hi.append(high)
 
-    rss0 = float(prob.rss())
-    res = OptimizerGeneric(prob).optimize(maxiter=maxiter, disp=False)
-    rss1 = float(prob.rss())
+    def built(x):
+        out = [dict(s) for s in surfaces]
+        for v, q in zip(variables, x, strict=True):
+            kind = v.get("type", "radius")
+            out[int(v["surface"]) - 1][kind] = float(
+                {"radius": 100.0 / q if q else math.inf, "thickness": 10.0 * q, "conic": q}[kind])
+        return out, *_build({**system, "surfaces": out})
 
-    radii = [round(float(r), 6) for r in lens.surface_group.radii]
-    out_surfaces = []
-    for i, s in enumerate(system.get("surfaces") or [], start=1):
-        out_surfaces.append({**s, "radius": radii[i]})
-    return {
-        "ok": True,
+    def value(t, name, lens, wls, fields):
+        if name in known:
+            return known[name](lens)
+        if name == "rms_spot_size":
+            return max(_rms(_spot(lens, f, fields, wls)) for f in fields)
+        extra = {k: v for k, v in t.items() if k not in ("operand", "target", "weight", "surface")}
+        if "surface" in t:
+            extra["surface_number"] = int(t["surface"])
+        return float(np.ravel(operand_registry.get(name)(optic=lens, **extra))[0])
+
+    def residuals(x):
+        _, lens, wls, fields = built(x)
+        out = []
+        for t, name in zip(targets, names, strict=True):
+            w, goal = float(t.get("weight", 1.0)), float(t.get("target", 0.0))
+            if name == "rms_spot_size" and goal == 0:    # each ray, a true least-squares sum
+                try:
+                    out.append(np.concatenate([(p / len(p) ** 0.5).ravel() for p in
+                                               (_spot(lens, f, fields, wls) for f in fields)]) * w)
+                except ValueError:                       # a trial too steep for its rays
+                    out.append(np.full(2 * 288 * len(wls) * len(fields), 10.0 * w))
+            else:
+                out.append([w * (value(t, name, lens, wls, fields) - goal)])
+        return np.clip(np.nan_to_num(np.concatenate(out), nan=1e6), -1e6, 1e6)
+
+    r0 = residuals(x0)
+    x0 = np.clip(x0, lo, hi)
+    fit = least_squares(residuals, x0, bounds=(lo, hi), max_nfev=int(maxiter), xtol=1e-12, ftol=1e-12)
+    best, lens, wls, fields = built(fit.x)
+    if system.get("image_solve", True):
+        best[-1]["thickness"] = _bfl(lens)
+    for s in best:
+        s.update({k: round(s[k], 6) for k in ("radius", "thickness", "conic") if k in s})
+        if math.isinf(s.get("radius", 0.0)):
+            del s["radius"]                              # flat
+    reached = [{"operand": name, "target": float(t.get("target", 0.0)),
+                "value": round(value(t, name, lens, wls, fields), 6)}
+               for t, name in zip(targets, names, strict=True)]
+    missed = [r for r in reached if (0 < 1.01 * r["target"] < r["value"] if r["operand"] == "rms_spot_size"
+                                     else abs(r["value"] - r["target"]) > 0.01 * max(abs(r["target"]), 1e-3))]
+    out = {
+        "ok": not missed,
         "backend": "optiland",
-        "converged": bool(getattr(res, "success", rss1 < rss0)),
-        "n_fev": int(getattr(res, "nfev", 0) or 0),
-        "before": {"efl_mm": round(before, 6), "rss": round(rss0, 9)},
-        "after": {"efl_mm": round(float(lens.paraxial.f2()), 6), "rss": round(rss1, 9)},
-        "surfaces": out_surfaces,
+        "converged": bool(fit.success) and not missed,
+        "n_fev": int(fit.nfev),
+        "before": {"efl_mm": round(float(_build(system)[0].paraxial.f2()), 6),
+                   "rss": round(float(np.linalg.norm(r0)), 9)},
+        "after": {"efl_mm": round(float(lens.paraxial.f2()), 6),
+                  "rss": round(float(np.linalg.norm(fit.fun)), 9)},
+        "targets": reached,
+        "surfaces": best,
     }
+    if missed:
+        out["reason"] = ("these variables do not reach " + ", ".join(
+            f"{r['operand']} = {r['target']:g} (best {r['value']:g})" for r in missed)
+            + ": free another radius or thickness, or start closer")
+    return out
+
+
+def glass_index(glass: str, wavelength_um: float) -> float:
+    """Refractive index of a catalogue glass at one wavelength."""
+    from optiland.materials import Material
+    _check_glass(glass, [wavelength_um])
+    return float(Material(glass).n(wavelength_um).item())
+
+
+def rayoptics_flat_trace(n1, n2, angles_deg) -> dict:
+    """Trace each incidence angle (deg) through a single flat n1→n2 interface with
+    rayoptics: {angles_deg: refraction angles, version}. n1 is air-side (the object
+    space); rayoptics owns the geometry so this validates Snell against the analytic
+    oracle. Imported lazily, once the solver is known to be there."""
+    import math as _math
+
+    import numpy as np
+    from rayoptics.environment import OpticalModel
+    from rayoptics.raytr import raytrace
+    from rayoptics.raytr.opticalspec import FieldSpec, PupilSpec, WvlSpec
+
+    opm = OpticalModel(radius_mode=True)
+    sm, osp = opm["seq_model"], opm["optical_spec"]
+    osp["pupil"] = PupilSpec(osp, key=["object", "epd"], value=2.0)
+    osp["fov"] = FieldSpec(osp, key=["object", "angle"], value=[0.0], is_relative=False)
+    osp["wvls"] = WvlSpec([("d", 1.0)], ref_wl=0)
+    sm.gaps[0].thi = 100.0
+    sm.add_surface([1e10, 10.0, n2 / n1, 57.4])      # flat interface, relative index
+    sm.add_surface([1e10, 0.0])
+    sm.gaps[-1].thi = 10.0
+    sm.set_stop()
+    opm.update_model()
+    wvl = sm.central_wavelength()
+    path = list(sm.path(wl=wvl))
+
+    out = []
+    for th in angles_deg:
+        t = _math.radians(th)
+        dir0 = np.array([0.0, _math.sin(t), _math.cos(t)])
+        pt0 = np.array([0.0, 0.0, 0.0])
+        ray, _opd, _w = raytrace.trace_raw(iter(path), pt0, dir0, wvl)
+        after = ray[1][1]
+        nrm = float(np.linalg.norm(after))
+        out.append(_math.degrees(_math.acos(min(1.0, abs(after[2] / nrm)))))
+    import rayoptics
+    return {"angles_deg": out, "version": dist_version("rayoptics", rayoptics)}

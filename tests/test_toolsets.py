@@ -76,6 +76,20 @@ def test_every_tool_is_in_exactly_one_family():
         assert must in ts.FAMILIES["core"], f"{must} must stay in core — it is how a user finds the rest"
 
 
+def test_instructions_name_real_tools_and_fit():
+    """The text a client shows beside the tool names: every tool in it exists in an enabled
+    family, and it is under the 2 kB where clients cut it."""
+    ts, tools = _ts(), _tools()
+    for enabled in (tuple(ts.FAMILIES), ("core",), ("core", "fem"), ts.BUNDLE_DEFAULT):
+        text = ts.instructions(enabled)
+        on = frozenset().union(*(ts.FAMILIES[f] for f in enabled)) | {"job_id"}
+        named = set(re.findall(r"\b[a-z]+(?:_[a-z0-9]+)+\b", text))
+        assert named <= on, f"{sorted(named - on)} named but not enabled in {enabled}"
+        assert len(text.encode()) < 2000, len(text.encode())
+    assert "instructions=_toolsets.instructions()" in (REPO / "ankusdrive" / "mcp_server.py").read_text(encoding="utf-8")
+    assert tools >= named - {"job_id"}
+
+
 def test_selection():
     ts = _ts()
     every = tuple(ts.FAMILIES)

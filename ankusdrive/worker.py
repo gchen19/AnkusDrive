@@ -16,6 +16,7 @@ The very first response line is `{"ready": true, "freecad": [...], "python": [..
 emitted before entering the dispatch loop so the host can confirm the worker booted.
 """
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -23,6 +24,7 @@ import re
 import sys
 import time
 import traceback
+import uuid
 
 # This file is launched as a bare script (`freecadcmd worker.py`), so the repo
 # root isn't on sys.path. Add it so pure-Python `ankusdrive.analysis.*` modules
@@ -62,10 +64,22 @@ import Sketcher  # noqa: E402
 # scope rather than per-handler because the generator handlers stamp a designation
 # on every part they build, so it is on the hot path, not an occasional escape.
 from ankusdrive import orderable as _orderable  # noqa: E402
+from ankusdrive.analysis import fluids as _fluids  # noqa: E402
 # Solver case directories: one managed root with a stated retention, so a session's
 # decks outlive their job (a result names them, and a second tool is handed them)
 # without accumulating forever (issue #437).
 from ankusdrive import cases as _cases  # noqa: E402
+from ankusdrive import ccx_deck as _ccx_deck  # noqa: E402
+
+
+def _host_fluid_props(name, T_K, P_Pa):
+    """CoolProp in the host's interpreter, for a worker whose Python cannot load the wheel
+    (ankusdrive_analysis.fluids.set_provider). None when the host has no CoolProp either."""
+    from ankusdrive import solvers
+    host = solvers.host_python()
+    if host is None or not solvers._interpreter_imports(host, ("CoolProp",)):
+        return None
+    return solvers.run_wheel("fluids:fluid_props", {"name": name, "T_K": T_K, "P_Pa": P_Pa}, timeout_s=60)
 
 
 def _respond(obj):
@@ -94,6 +108,7 @@ def _gmsh_serial_meshing():
             param.RemInt("NumOfThreads")
 
 
+_fluids.set_provider(_host_fluid_props)
 _handles = {}
 _counters = {}
 
@@ -3238,7 +3253,8 @@ def _degenerate_cut_warnings(base_volume, result_volume, what="cut", warn_on_mis
 @handler("boolean_op")
 def _h_boolean_op(p):
     """Boolean of two shaped objects. op: 'cut' (base minus tool) | 'fuse' |
-    'common'. base, tool: handles.
+    'common' | 'fragments' (both solids kept, touching faces shared, so a mesh is
+    conformal across them). base, tool: handles.
 
     Returns {handle, volume, removed_volume, volume_ratio}, plus `warnings` —
     a list of strings — ONLY when the result looks degenerate. The key is
@@ -3267,7 +3283,7 @@ def _h_boolean_op(p):
     doc = App.ActiveDocument
     op = p["op"]
     type_map = {"cut": "Part::Cut", "fuse": "Part::Fuse", "common": "Part::Common"}
-    if op not in type_map:
+    if op not in type_map and op != "fragments":
         raise ValueError(f"unknown boolean op: {op!r}")
     base = _resolve(p["base"])
     tool = _resolve(p["tool"])
@@ -3275,9 +3291,14 @@ def _h_boolean_op(p):
     # the operand keeps a valid Shape either way, but measuring first makes the
     # comparison independent of how FreeCAD reparents the operands.
     base_volume = _body_volume(base)
-    obj = doc.addObject(type_map[op], op.capitalize())
-    obj.Base = base
-    obj.Tool = tool
+    if op == "fragments":
+        from BOPTools import SplitFeatures
+        obj = SplitFeatures.makeBooleanFragments(name="Fragments")
+        obj.Objects = [base, tool]
+    else:
+        obj = doc.addObject(type_map[op], op.capitalize())
+        obj.Base = base
+        obj.Tool = tool
     doc.recompute()
     _set_visibility(base, False)
     _set_visibility(tool, False)
@@ -3300,6 +3321,9 @@ def _h_boolean_op(p):
         "removed_volume": base_volume - volume,
         "volume_ratio": (volume / base_volume) if base_volume > 0 else None,
     }
+    if op == "fragments":                  # their order is not the order they were given in
+        out["solids"] = [{"solid": i, "centroid": [round(v, 4) for v in s.CenterOfMass],
+                          "volume": s.Volume} for i, s in enumerate(obj.Shape.Solids, 1)]
     # Only `cut` can annihilate or miss: a fuse never shrinks the base, and an
     # empty `common` is the expected answer for the clearance checks that use it.
     warnings = _degenerate_cut_warnings(base_volume, volume) if op == "cut" else []
@@ -6178,15 +6202,24 @@ def _subst_handle(value, handle):
     return value
 
 
+# MCP tools whose handler has another name; a caller knows only the tool's
+_TOOL_ALIASES = {"granular_screen": "granular_oracle"}
+
+
+def _tool_handler(tool, where):
+    fn = HANDLERS.get(_TOOL_ALIASES.get(tool, tool))
+    if fn is None:
+        raise ValueError(f"{where} names unknown tool {tool!r}; it must measure with a real "
+                         "AnkusDrive tool")
+    return fn
+
+
 def _measure(tool, conditions, handle):
     """Run one measuring tool through the handler registry — the contract layer is a
     thin orchestrator over the existing catalog, never a second implementation of a
     metric. Returns the tool's payload; a submit-style tool returns its {job_id, …} or
     its degradation dict, which the caller resolves."""
-    fn = HANDLERS.get(tool)
-    if fn is None:
-        raise ValueError(f"unknown measuring tool {tool!r}; a requirement must name a "
-                         "real AnkusDrive tool")
+    fn = _tool_handler(tool, "a requirement")
     return fn(_subst_handle(dict(conditions or {}), handle))
 
 
@@ -6207,6 +6240,8 @@ def _evaluate_measurement(req, payload, tier, metric=None, band=None):
     """Turn one tool payload into a per-requirement verdict row."""
     from ankusdrive.analysis import performance as _pf
     metric = metric or req["metric"]
+    if band is None and tier == "solver":
+        band = req.get("band_pct")
     row = {"name": req["name"], "tier": tier, "metric": metric}
     if isinstance(payload, dict) and payload.get("ok") is False and "reason" in payload:
         row.update({"state": "indeterminate", "measured": None,
@@ -6474,8 +6509,8 @@ def _h_verify_performance(p):
 
 def _subst_params(value, params, handle=None):
     """Replace the study's substitution tokens anywhere in a conditions tree: ``"$name"``
-    becomes that design point's value for the swept variable ``name``, and ``"$handle"``
-    becomes the part this point materialized.
+    becomes that design point's value for the swept variable ``name``, ``"=2*name"`` the
+    value of that expression, and ``"$handle"`` the part this point materialized.
 
     An unknown ``$token`` is a hard error, not a pass-through. A sweep whose response
     silently measured a literal string ``"$diamter_mm"`` at every point produces a
@@ -6494,8 +6529,11 @@ def _subst_params(value, params, handle=None):
             if key not in params:
                 raise ValueError(
                     f"a response references {value!r}, which is not a swept variable "
-                    f"(this study varies {sorted(params)})")
+                    f"(this study varies {sorted(params)}); write arithmetic as \"=w*h\"")
             return params[key]
+        if value.startswith("="):
+            from ankusdrive.analysis.study import evaluate_expression
+            return evaluate_expression(value, params)
         return value
     if isinstance(value, dict):
         return {k: _subst_params(v, params, handle) for k, v in value.items()}
@@ -6584,11 +6622,11 @@ def _h_study_submit(p):
     variables = _st.validate_variables(p.get("variables"))
     responses = _st.validate_responses(p.get("responses"))
     for resp in responses:
-        if resp["tool"] not in HANDLERS:
-            raise ValueError(f"response {resp['name']!r} names unknown tool "
-                             f"{resp['tool']!r}; a response must measure with a real "
-                             "AnkusDrive tool")
+        _tool_handler(resp["tool"], f"response {resp['name']!r}")
+    if not p.get("recipe"):
+        _st.refuse_unused(variables, [q["conditions"] for q in responses])
     sampling = dict(p.get("sampling") or {})
+    _st.refuse_keys("sampling", sampling, ("method", "n_samples", "seed"))
     method = sampling.get("method", "grid")
     seed = int(sampling.get("seed", 0))
     points = _st.sample_points(variables, method=method,
@@ -6608,6 +6646,10 @@ def _h_study_submit(p):
         if target not in names:
             raise ValueError(f"objective names response {target!r}, which this study does "
                              f"not measure (it measures {sorted(names)})")
+        if set(objective.get("limits") or {}) - names:
+            raise ValueError(f"objective limits {sorted(objective['limits'])} must each be a "
+                             f"response of this study ({sorted(names)})")
+        _st.best_point([], objective)
     recipe = p.get("recipe")
     fixed = dict(p.get("fixed_inputs") or {})
     by_name = {r["name"]: r for r in responses}
@@ -6623,7 +6665,7 @@ def _h_study_submit(p):
     def _dispatch(tool, conds):
         sig = _json.dumps([tool, conds], sort_keys=True, default=str)
         if sig not in seen_calls:
-            seen_calls[sig] = HANDLERS[tool](conds)
+            seen_calls[sig] = _tool_handler(tool, "a response")(conds)
         return seen_calls[sig]
 
     rows, pending = [], []
@@ -6685,6 +6727,10 @@ def _h_study_submit(p):
             "points": rows,
             "responses": _st.summarize_responses(rows, [r["name"] for r in responses]),
         }
+        flat = [k for k, q in out["responses"].items() if q["n"] > 1 and q["min"] == q["max"]]
+        if flat:
+            out["warnings"] = [f"{', '.join(flat)} came out the same at every point: check that "
+                               "the variables reach what it measures"]
         best = _st.best_point(rows, objective)
         if objective:
             out["best"] = best
@@ -6791,8 +6837,11 @@ def _h_optimize_submit(p):
     `budget: {max_evals, max_wall_s}`. Revisited points are served from cache and do NOT
     count against the budget.
 
-    `variables` must be continuous and bounded: {"name": "diameter_mm", "min": 5,
-    "max": 25, "start": 10}. `objective` and each `constraints` entry use the
+    `variables` and the point ranking: analysis.optimize.validate_design_vars / score. An
+    all-discrete space that fits the budget is measured whole; otherwise the simplex
+    restarts from spread points while the budget lasts.
+
+    `objective` and each `constraints` entry use the
     performance-requirement mapping ({tool, metric, conditions, limit, screen}), with
     `"$<variable>"` in `conditions` carrying the candidate's value.
 
@@ -6810,14 +6859,15 @@ def _h_optimize_submit(p):
     Returns {job_id, status}; poll job_result for {ok, proven, stop_reason,
     best_params, best_value, objective, constraints: [{name, state, measured, limit,
     margin_pct, band_pct, detail}], phases: [{tier, n_evals, best_params, best_value,
-    converged, reason}], history: [{i, tier, params, value, score, feasible, cached}],
-    n_evals, n_cached, budget, warnings}."""
+    converged, reason}], history: [{i, tier, params, value, violation, feasible,
+    cached}], optimum, n_evals, n_cached, budget, warnings}."""
     import time as _time
 
     from ankusdrive import jobs, mainthread
     from ankusdrive import recipes as _rc
     from ankusdrive.analysis import optimize as _opt
     from ankusdrive.analysis import performance as _pf
+    from ankusdrive.analysis import study as _st
 
     variables = _opt.validate_design_vars(p.get("variables"))
     objective = _opt.validate_objective(p.get("objective"))
@@ -6832,6 +6882,7 @@ def _h_optimize_submit(p):
     norm_cons = []
     for con in constraints:
         norm_cons.append(_pf.validate_requirement(con))
+        _opt.check_constraint(norm_cons[-1])
 
     # Shape optimization (#260): a `recipe` is rebuilt for every candidate, so the
     # search varies GEOMETRY rather than only numbers. The builds — and any response
@@ -6862,10 +6913,21 @@ def _h_optimize_submit(p):
         for sub in (block, block.get("screen")):
             if not sub:
                 continue
-            if sub.get("tool") not in HANDLERS:
-                raise ValueError(f"{label} names unknown tool {sub.get('tool')!r}")
+            _tool_handler(sub.get("tool"), label)
             _refuse_unbuildable_handle(label, sub.get("conditions") or sub.get("args"),
                                        has_geometry)
+
+    blocks = [objective, *norm_cons]
+    blocks += [q["screen"] for q in blocks if q.get("screen")]
+    if not recipe:
+        _st.refuse_unused(variables, [q.get("conditions") or q.get("args") for q in blocks])
+    combos = _opt.every_combination(variables, budget["max_evals"])
+    for v in variables:
+        if not combos and any(not isinstance(q, (int, float)) for q in v.get("levels", ())):
+            raise ValueError(
+                f"variable {v['name']!r} is a choice, which only an exhaustive search can "
+                "handle: give every variable `values` or a step, and max_evals at least the "
+                "number of combinations")
 
     names = [v["name"] for v in variables]
     lower = [v["min"] for v in variables]
@@ -6873,7 +6935,7 @@ def _h_optimize_submit(p):
     start = [v["start"] for v in variables]
     t_start = _time.monotonic()
     memo, history, warnings = {}, [], []
-    counters = {"evals": 0, "cached": 0}
+    counters = {"evals": 0, "cached": 0, "starts": 0}
 
     def _build_candidate(params):
         """Materialize this candidate's geometry and return its handle, or None when
@@ -6888,7 +6950,8 @@ def _h_optimize_submit(p):
 
     def _measure_block(block, params, use_screen, handle):
         """One measurement of one block at one tier: run the tool, wait out an async
-        solve, and return (value, band_pct, payload)."""
+        solve, and return (value, band_pct, payload, no_band); no_band marks a mesh-based
+        number that came without an error band."""
         src = block.get("screen") if (use_screen and block.get("screen")) else block
         conds = _subst_params(dict(src.get("conditions") or src.get("args") or {}),
                               params, handle)
@@ -6898,35 +6961,58 @@ def _h_optimize_submit(p):
         # backgrounded), which is the same split study_submit relies on, so the wait
         # below still happens on this thread and does not hold the queue.
         if _reads_live_geometry(conds):
-            payload = mainthread.call(lambda: HANDLERS[src["tool"]](conds))
+            payload = mainthread.call(lambda: _tool_handler(src["tool"], "a block")(conds))
         else:
-            payload = HANDLERS[src["tool"]](conds)
+            payload = _tool_handler(src["tool"], "a block")(conds)
+        numeric = src["tool"].startswith("fem_")
         if isinstance(payload, dict) and payload.get("job_id"):
+            numeric = True
             jid = payload["job_id"]
             jobs.pin(jid)
             try:
                 while jobs.status(jid)["status"] not in ("done", "failed"):
                     _time.sleep(0.25)
                 if jobs.status(jid)["status"] == "failed":
-                    return None, None, {"ok": False,
-                                        "reason": jobs.status(jid).get("error")}
+                    raise RuntimeError(jobs.status(jid).get("error"))
                 payload = jobs.result(jid)["result"]
             finally:
                 jobs.unpin(jid)
         metric = src.get("metric") or block.get("metric")
         value = _pf._get_path(payload, metric)
+        if value is None:
+            if isinstance(payload, dict) and payload.get("ok") is False:
+                raise RuntimeError(f"{src['tool']}: {payload.get('reason') or payload.get('error')}")
+            where, _, leaf = metric.rpartition(".")
+            holder = _pf._get_path(payload, where) if where else payload
+            if isinstance(holder, dict) and leaf not in holder:
+                # a misspelled metric fails at every point: stop at the first
+                raise _NoSuchMetric(f"{src['tool']} returns no {metric!r}; it returns "
+                                    f"{', '.join(sorted(holder))}")
+            raise RuntimeError(f"{src['tool']} gives {metric} = null here, so it cannot be "
+                               "judged (is an input it needs missing?)")
         # a block may override the band it inherits from the tool: a pipe correlation
         # reports band_pct=10 for its FRICTION FACTOR, but the bulk velocity it also
         # returns is exact kinematics and should not be tarred with it
-        band = src.get("band_pct", block.get("band_pct"))
-        return (value,
-                _band_of(payload if isinstance(payload, dict) else {}, band),
-                payload)
+        band = _band_of(payload if isinstance(payload, dict) else {},
+                        src.get("band_pct", block.get("band_pct")))
+        numeric = numeric and payload.get("fidelity") != "exact"
+        return value, band, payload, numeric and band is None
+
+    def _unmeasured(params, detail, key):
+        """A point that could not be built or measured: scored out, with the cause kept."""
+        if detail not in warnings and len(warnings) < 8:
+            warnings.append(detail)
+        row = {"params": dict(params), "value": None, "band_pct": None, "constraints": [],
+               "feasible": False, "score": None, "cached": False, "detail": detail}
+        memo[key] = row
+        counters["evals"] += 1
+        return row
 
     def _evaluate(params, use_screen):
         """Objective + every constraint at one point. Returns the recorded row."""
         key = (bool(use_screen),
-               tuple(round(float(params[n]), 9) for n in names))
+               tuple(round(v, 9) if isinstance(v, float) else v
+                     for v in (params[n] for n in names)))
         if key in memo:
             counters["cached"] += 1
             row = dict(memo[key])
@@ -6937,46 +7023,38 @@ def _h_optimize_submit(p):
         try:
             handle = _build_candidate(params)
         except Exception as e:                       # noqa: BLE001 - a point, not a raise
-            detail = (f"the recipe did not build at these parameters: "
-                      f"{type(e).__name__}: {e}")
-            # Surface the CAUSE, not just the symptom. A search where every build
-            # fails otherwise reports only "no point could be measured", which is
-            # true and useless. Deduped: one bad reason repeated 40 times is one
-            # finding, and the parameters that produced it are in the history.
-            if detail not in warnings:
-                warnings.append(detail)
-            row = {"params": dict(params), "value": None, "band_pct": None,
-                   "constraints": [], "feasible": False, "score": None,
-                   "cached": False, "detail": detail}
-            memo[key] = row
-            counters["evals"] += 1
-            return row
-        obj_value, obj_band, _ = _measure_block(objective, params, use_screen, handle)
+            return _unmeasured(params, "the recipe did not build at these parameters: "
+                                       f"{type(e).__name__}: {e}", key)
         cons_rows, violations = [], []
-        for con in norm_cons:
-            value, band, payload = _measure_block(con, params, use_screen, handle)
-            if value is None:
-                cons_rows.append({"name": con["name"], "state": "indeterminate",
-                                  "measured": None,
-                                  "detail": "the tool produced no measurement here"})
-                continue
-            verdict = _pf.evaluate_limit(value, con["limit"], band)
-            verdict["name"] = con["name"]
-            reasons = _pf.check_trust(payload if isinstance(payload, dict) else {},
-                                      con.get("trust"))
-            if reasons and verdict["state"] == "pass":
-                verdict["state"] = "indeterminate"
-                verdict["trust_reasons"] = reasons
-            cons_rows.append(verdict)
-            # scored on the NOMINAL value, so an indeterminate constraint neither
-            # attracts nor repels the search — it is a measurement problem, not a
-            # design problem, and gets resolved at proof time
-            violations.append(_opt.relative_violation(value, con["limit"]))
+        try:
+            what = "the objective"
+            obj_value, obj_band, _, _ = _measure_block(objective, params, use_screen, handle)
+            for con in norm_cons:
+                what = f"constraint {con['name']!r}"
+                value, band, payload, no_band = _measure_block(con, params, use_screen, handle)
+                verdict = _pf.evaluate_limit(value, con["limit"], band)
+                verdict["name"] = con["name"]
+                if no_band:
+                    verdict["unverified"] = True
+                reasons = _pf.check_trust(payload if isinstance(payload, dict) else {},
+                                          con.get("trust"))
+                if reasons and verdict["state"] == "pass":
+                    verdict["state"] = "indeterminate"
+                    verdict["trust_reasons"] = reasons
+                cons_rows.append(verdict)
+                # scored on the NOMINAL value, so an indeterminate constraint neither
+                # attracts nor repels the search — it is a measurement problem, not a
+                # design problem, and gets resolved at proof time
+                violations.append(_opt.relative_violation(value, con["limit"]))
+        except _NoSuchMetric as e:
+            raise ValueError(f"{what}: {e}") from None
+        except Exception as e:                       # noqa: BLE001 - a point, not a raise
+            return _unmeasured(params, f"{what} could not be measured at some points: "
+                                       f"{type(e).__name__}: {e}", key)
         row = {"params": dict(params), "value": obj_value, "band_pct": obj_band,
                "constraints": cons_rows,
                "feasible": all(v <= 0 for v in violations),
-               "score": (_opt.score(obj_value, objective["sense"], violations)
-                         if obj_value is not None else None),
+               "score": _opt.score(obj_value, objective["sense"], violations),
                "cached": False}
         if handle is not None:
             row["handle"] = handle
@@ -6984,81 +7062,129 @@ def _h_optimize_submit(p):
         counters["evals"] += 1
         return row
 
-    def _phase(tier_name, x0, evals):
-        """Run one Nelder-Mead phase and return (result, best_row)."""
+    def _phase(tier_name, evals, restarts, best):
+        """Search one tier: every combination when there are few enough, else Nelder-Mead
+        from ``best["x"]`` and, with ``restarts``, from its result and from points spread over the
+        box while the budget lasts. A single simplex reports whichever basin it started in.
+        Leaves the winner in ``best``, also when the wall clock cuts it short, and returns
+        (converged, reason)."""
         use_screen = tier_name == "screen"
-        best = {"row": None}
+        results = []
 
         def f(x):
             if budget["max_wall_s"] is not None and (
                     _time.monotonic() - t_start) > budget["max_wall_s"]:
                 raise _BudgetExhausted("max_wall_s")
-            params = {n: v for n, v in zip(names, x)}
-            row = _evaluate(params, use_screen)
+            row = _evaluate(_opt.decode(variables, x), use_screen)
             history.append({"i": len(history), "tier": tier_name,
                             "params": row["params"], "value": row["value"],
-                            "score": row["score"], "feasible": row["feasible"],
-                            "cached": row["cached"]})
+                            "violation": row["score"][0] if row["score"] else None,
+                            "feasible": row["feasible"], "cached": row["cached"]})
             if row["score"] is None:
                 return None
             if best["row"] is None or row["score"] < best["row"]["score"]:
-                best["row"] = row
+                best.update(row=row, x=list(x), start=len(results))
             return row["score"]
+
+        if combos:
+            for x in combos:
+                f(x)
+            return True, "every combination measured"
 
         # the BUDGET is the worker's count of uncached measurements, not the simplex's
         # count of calls: a shrink step revisits coordinates constantly, and charging
         # for results served from memo would let bookkeeping end the search
         baseline = counters["evals"]
-        res = _opt.nelder_mead(f, x0, lower, upper, max_evals=evals,
-                               spent=lambda: counters["evals"] - baseline)
-        return res, best["row"]
+        # a discrete variable must move by a whole level at least
+        steps = [max(0.1 * (u - lo), 1.0 if "levels" in v else 0.0)
+                 for v, lo, u in zip(variables, lower, upper)]
+
+        def left():
+            return evals - (counters["evals"] - baseline)
+
+        def descend(x, step):
+            if results and left() < 1:
+                return
+            counters["starts"] += 1
+            results.append(_opt.nelder_mead(
+                f, x, lower, upper, max_evals=evals, steps=step,
+                spent=lambda: counters["evals"] - baseline))
+
+        descend(best["x"], steps)
+        if restarts:
+            descend(best["x"], [-q for q in steps])    # again from the best, turned round
+            # look over the whole box with half of what is left, then descend from the best
+            # places seen away from the current answer
+            seen = []
+            for x in _opt.seed_points(lower, upper, min(left() // 2, 12 * len(lower))):
+                if left() < 1:
+                    break
+                seen.append((f(x) or (math.inf, math.inf), x))
+            far = [x for _, x in sorted(seen) if any(
+                abs(c - b) > 0.15 * (u - lo) for c, b, lo, u in zip(x, best["x"], lower, upper))]
+            for x in (best["x"], *far[:2], None):
+                descend(x or best["x"], steps)
+        if best["start"] == len(results):         # a spread point no budget was left to refine
+            return False, "max_evals"
+        won = results[best["start"]]
+        return won["converged"], won["reason"]
 
     def _work():
         phases, stop_reason = [], "converged"
         x = list(start)
         best_row = None
-        try:
-            legs = []
-            want_screen = tier in ("auto", "screen") and (
-                objective.get("screen") or tier == "screen")
-            want_solver = tier in ("auto", "solver")
-            # the screen leg only gives up part of the budget when a solver leg is
-            # actually going to follow it; a screen-only run gets the whole thing,
-            # otherwise asking for tier='screen' silently buys 60 % of what you paid for
-            if want_screen:
-                legs.append(("screen", max(2, int(budget["max_evals"] * 0.6))
-                             if want_solver else budget["max_evals"]))
-            if want_solver:
-                legs.append(("solver", budget["max_evals"]))
-            if not legs:                          # tier='screen' with nothing to screen
-                legs = [("solver", budget["max_evals"])]
-            for tier_name, evals in legs:
-                spent = counters["evals"]
-                # max_evals is a TOTAL ceiling, not a per-leg allowance: the solver leg
-                # gets what the screen leg left, so an 'auto' run costs what was asked
-                # for rather than 1.6x it
-                remaining = budget["max_evals"] - spent
-                if remaining < 2:
-                    stop_reason = "max_evals"
-                    break
-                res, row = _phase(tier_name, x, min(evals, remaining))
-                phases.append({"tier": tier_name, "n_evals": counters["evals"] - spent,
-                               "best_params": row["params"] if row else None,
-                               "best_value": row["value"] if row else None,
-                               "converged": res["converged"], "reason": res["reason"]})
-                if row is not None:
-                    best_row = row
-                    x = [row["params"][n] for n in names]      # polish from here
-                if counters["evals"] >= budget["max_evals"]:
-                    stop_reason = "max_evals"
-                    break
-        except _BudgetExhausted as e:
-            stop_reason = str(e)
+        legs = []
+        want_screen = tier in ("auto", "screen") and (
+            objective.get("screen") or tier == "screen")
+        want_solver = tier in ("auto", "solver")
+        # the screen leg only gives up part of the budget when a solver leg is
+        # actually going to follow it; a screen-only run gets the whole thing,
+        # otherwise asking for tier='screen' silently buys 60 % of what you paid for
+        if want_screen:
+            legs.append(("screen", max(2, int(budget["max_evals"] * 0.6))
+                         if want_solver else budget["max_evals"]))
+        if want_solver:
+            legs.append(("solver", budget["max_evals"]))
+        if combos:                            # all of it fits, on the best tool there is
+            legs = legs[-1:]
+        for n_leg, (tier_name, evals) in enumerate(legs):
+            spent = counters["evals"]
+            # max_evals is a TOTAL ceiling, not a per-leg allowance: the solver leg
+            # gets what the screen leg left, so an 'auto' run costs what was asked
+            # for rather than 1.6x it
+            remaining = budget["max_evals"] - spent
+            if remaining < 2:
+                stop_reason = "max_evals"
+                break
+            best = {"row": None, "x": x, "start": 0}
+            try:
+                converged, reason = _phase(tier_name, min(evals, remaining), n_leg == 0, best)
+            except _BudgetExhausted as e:
+                converged, reason = False, str(e)
+            row, x = best["row"], best["x"]
+            phases.append({"tier": tier_name, "n_evals": counters["evals"] - spent,
+                           "best_params": row["params"] if row else None,
+                           "best_value": row["value"] if row else None,
+                           "converged": converged, "reason": reason})
+            if row is not None:
+                best_row = row                             # the next leg polishes from x
+            if reason == "max_wall_s":
+                stop_reason = reason
+                break
+            if counters["evals"] >= budget["max_evals"]:
+                stop_reason = "converged" if converged else "max_evals"
+                break
 
         out = {"ok": best_row is not None, "stop_reason": stop_reason,
                "phases": phases, "history": history,
                "n_evals": counters["evals"], "n_cached": counters["cached"],
-               "budget": budget, "variables": variables, "warnings": warnings}
+               "budget": budget, "variables": p["variables"], "warnings": warnings,
+               "optimum": ("global: every combination was measured"
+                           if phases and phases[-1]["reason"] == "every combination measured" else
+                           "best of the points measured before the wall clock ran out"
+                           if stop_reason == "max_wall_s" else
+                           "local: the best basin found from "
+                           f"{'several starts' if counters['starts'] > 1 else 'one start'}")}
         if best_row is None:
             out.update({"proven": False, "best_params": None, "best_value": None,
                         "constraints": []})
@@ -7082,12 +7208,20 @@ def _h_optimize_submit(p):
         failed = [c["name"] for c in final["constraints"] if c.get("state") == "fail"]
         noisy = [c["name"] for c in final["constraints"]
                  if _opt.band_covers_margin(c.get("margin_pct"), c.get("band_pct"))]
-        out["proven"] = not (undecided or failed or noisy) and bool(final["constraints"])
+        unverified = [c["name"] for c in final["constraints"] if c.get("unverified")]
+        out["proven"] = (not (undecided or failed or noisy or unverified)
+                         and bool(final["constraints"]))
         if failed:
             warnings.append(
-                f"the spec was NOT met: {', '.join(failed)} still fails at the best "
-                "point found. The limit may be below the physical floor for these "
-                "variables — check best_value against the bounds before widening them")
+                f"the spec was NOT met: {', '.join(failed)} still fails at the point that "
+                "misses by least" + (" of all combinations" if combos else
+                                     "; the search is local, so a wider budget or another "
+                                     "`start` may still meet it"))
+        if unverified:
+            warnings.append(
+                f"{', '.join(unverified)} was measured on one mesh with no error band, so "
+                "this is not proof: repeat the winner on two or three meshes, put them "
+                "through grid_convergence and give its gci_pct as the constraint's band_pct")
         if undecided:
             warnings.append(
                 f"{', '.join(undecided)} could not be decided even at the final "
@@ -7107,6 +7241,10 @@ def _h_optimize_submit(p):
     return jobs.submit("optimize", _work,
                        meta={"variables": names, "tier": tier,
                              "max_evals": budget["max_evals"]})
+
+
+class _NoSuchMetric(ValueError):
+    """A block names a metric its tool does not return, so no point can be measured."""
 
 
 class _BudgetExhausted(RuntimeError):
@@ -13957,13 +14095,53 @@ def _shape_handle_to_obj(handle_or_name):
     return obj
 
 
+def _solve_key(p, kind, derived):
+    """The cache key of a background solve: a hash of everything the caller gave.
+
+    ``p`` is the whole request, so an argument nobody remembered to list cannot be left out.
+    What a request only names is hashed by content: a handle by its shape, a file by its bytes,
+    a prepared case directory by its deck. Keying a body on its volume, area and bounding box
+    returned the previous design's temperatures after a hole was moved, and keying a prepared
+    case on its path returned the old answer after its input was edited. ``derived`` is what
+    the handler resolved from elsewhere (material cards, defaults). Main thread only: it reads
+    shapes."""
+    from ankusdrive import cases, jobs
+
+    named = {}
+
+    def look(v):
+        if isinstance(v, dict):
+            for x in v.values():
+                look(x)
+        elif isinstance(v, (list, tuple)):
+            for x in v:
+                look(x)
+        elif isinstance(v, str) and v not in named:
+            obj = _handles.get(v) or (App.ActiveDocument and App.ActiveDocument.getObject(v))
+            shape = getattr(obj, "Shape", None)
+            if shape is not None and not shape.isNull():
+                named[v] = hashlib.blake2b(shape.exportBrepToString().encode(), digest_size=12).hexdigest()
+            elif os.path.isfile(v):
+                named[v] = cases._file_hash(v)
+            elif os.path.isdir(v):
+                # over cases' size limit there is no digest: never the same key twice
+                named[v] = cases.manifest(v)["digest"] or uuid.uuid4().hex
+
+    look(p)
+    return jobs.content_key(kind, {"args": p, "named": named, "derived": derived})
+
+
 def _resolve_face_ref(handle, ref):
     """Convert a tag string or 'FaceN' into a (object, 'FaceN') tuple."""
     obj = _shape_handle_to_obj(handle)
     if isinstance(ref, str) and ref.startswith("f_"):
         r = _h_resolve_face({"handle": handle, "tag": ref})
         return (obj, r["index"])
-    if isinstance(ref, str) and ref.startswith("Face"):
+    if isinstance(ref, int) and not isinstance(ref, bool):
+        ref = f"Face{ref}"
+    if isinstance(ref, str) and re.fullmatch(r"Face\d+", ref):
+        if not 1 <= int(ref[4:]) <= len(obj.Shape.Faces):
+            raise ValueError(f"{handle!r} has no {ref}: its faces are Face1 to Face{len(obj.Shape.Faces)}")
         return (obj, ref)
     raise ValueError(f"unrecognized face ref: {ref!r}")
 
@@ -14048,26 +14226,27 @@ def _set_solver_prop(solver, prop, value):
 
 @handler("fem_set_solver")
 def _h_fem_set_solver(p):
-    """Add a solver to an analysis. kind='ccx' (CalculiX) | 'elmer'.
-    Tunables are passed through to the solver object's properties."""
+    """Give an analysis its CalculiX solver, or set the one it has back to defaults plus
+    `tunables`, which are passed through to the solver object's properties."""
     doc = _active_doc()
     analysis = _resolve_analysis(p["analysis"])
     kind = p.get("kind", "ccx")
     name = p.get("name", "Solver")
-    if kind == "ccx":
+    if kind != "ccx":
+        raise ValueError(f"unknown solver kind {kind!r}: fem_run drives CalculiX only ('ccx'). "
+                         "Elmer solves go through body_conduction_submit (heat, current, electrostatics)")
+    try:
+        solver = _solver_of(analysis)   # fem_run takes the first one: a second would be ignored
+    except RuntimeError:
         solver = ObjectsFem.makeSolverCalculiXCcxTools(doc, name)
-    elif kind == "elmer":
-        solver = ObjectsFem.makeSolverElmer(doc, name)
-    else:
-        raise ValueError(f"unknown solver kind: {kind!r}")
 
-    tunables = p.get("tunables") or {}
+    tunables = dict(p.get("tunables") or {})
     # Sensible defaults for CCX so an agent doesn't have to set them.
-    if kind == "ccx":
-        tunables.setdefault("GeometricalNonlinearity", "linear")
-        tunables.setdefault("ThermoMechSteadyState", True)
-        tunables.setdefault("MatrixSolverType", "default")
-        tunables.setdefault("IterationsControlParameterTimeUse", False)
+    tunables.setdefault("AnalysisType", "static")
+    tunables.setdefault("GeometricalNonlinearity", "linear")
+    tunables.setdefault("ThermoMechSteadyState", True)
+    tunables.setdefault("MatrixSolverType", "default")
+    tunables.setdefault("IterationsControlParameterTimeUse", False)
 
     for prop, value in tunables.items():
         if prop not in solver.PropertiesList:
@@ -14083,55 +14262,114 @@ def _h_fem_set_solver(p):
     return {"handle": h, "name": solver.Name, "kind": kind}
 
 
+# material_get's names for what FreeCAD's solid card calls something else
+_CARD_KEYS = {"name": "Name", "thermal_conductivity": "ThermalConductivity",
+              "cte": "ThermalExpansionCoefficient", "specific_heat": "SpecificHeat"}
+# the ones CalculiX is given; anything else on a card is carried along unread
+_CARD_WITH_UNIT = {"YoungsModulus", "Density", "ThermalConductivity", "ThermalExpansionCoefficient",
+                   "ThermalExpansionReferenceTemperature", "SpecificHeat"}
+
+
 @handler("fem_set_material")
 def _h_fem_set_material(p):
     """Add a material to an analysis, bound to a body handle.
     material is a dict with at minimum: YoungsModulus (e.g. '210000 MPa'),
-    PoissonRatio (e.g. '0.30'), Density (e.g. '7900 kg/m^3'). Name is optional."""
+    PoissonRatio (e.g. '0.30'), Density (e.g. '7900 kg/m^3'). Name is optional.
+    `solids` (1-based) limits it to some solids of a multi-solid body; default all."""
     doc = _active_doc()
     analysis = _resolve_analysis(p["analysis"])
     body_h = p["body"]
     body_obj = _shape_handle_to_obj(body_h)
     spec = p["material"]
+    count = max(len(body_obj.Shape.Solids), 1)
+    solids = sorted({int(i) for i in p.get("solids") or range(1, count + 1)})
+    if solids[0] < 1 or solids[-1] > count:
+        raise ValueError(f"solids out of range 1..{count}")
 
-    mat_obj = ObjectsFem.makeMaterialSolid(doc, p.get("name", "Material"))
-    mat = mat_obj.Material
-    mat["Name"] = spec.get("Name", "Generic")
-    if "YoungsModulus" in spec:
-        mat["YoungsModulus"] = spec["YoungsModulus"]
-    if "PoissonRatio" in spec:
-        mat["PoissonRatio"] = spec["PoissonRatio"]
-    if "Density" in spec:
-        mat["Density"] = spec["Density"]
+    mat = {"Name": "Generic"}
     for k, v in spec.items():
-        if k in ("Name", "YoungsModulus", "PoissonRatio", "Density"):
-            continue
-        mat[k] = v
+        k = _CARD_KEYS.get(k, k)
+        try:
+            bare = k in _CARD_WITH_UNIT and float(v) is not None
+        except (TypeError, ValueError):
+            bare = False
+        if bare:
+            raise ValueError(f"material {k} needs a unit, for example '210000 MPa' (got {v!r})")
+        mat[k] = str(v)
+    # called again for the same solids, it replaces: ccx would read both and use one
+    from femtools.femutils import type_of_obj
+    on = [(body_obj, tuple(f"Solid{i}" for i in solids))]
+    mat_obj = next((o for o in analysis.Group if type_of_obj(o) == "Fem::MaterialCommon"
+                    and [(b, tuple(subs)) for b, subs in o.References] == on), None)
+    if mat_obj is None:
+        mat_obj = ObjectsFem.makeMaterialSolid(doc, p.get("name", "Material"))
     mat_obj.Material = mat
-    mat_obj.References = [(body_obj, "Solid1")]
+    mat_obj.References = on
     analysis.addObject(mat_obj)
     doc.recompute()
     h = _register("material", mat_obj)
     return {"handle": h, "name": mat_obj.Name}
 
 
+# kind -> (what it needs, what it may take besides)
+_FEM_CONSTRAINT_ARGS = {
+    "fixed": ("", ""),
+    "force": ("force", "direction reversed"),
+    "pressure": ("pressure", "reversed"),
+    "displacement": ("", "x y z x_free y_free z_free"),
+    "temperature": ("temperature", ""),
+    "initial_temperature": ("temperature", ""),
+    "heatflux DFlux": ("flux", "flux_type"),
+    "heatflux Convection": ("ambient_temp film_coef", "flux_type"),
+    "heatflux Radiation": ("ambient_temp", "flux_type emissivity"),
+    "gravity": ("", "direction"),
+    "centrifugal": ("rpm", "point direction"),
+    "remote": ("point", "force direction moment"),
+}
+
+
+def _check_fem_constraint(c):
+    """Refuse what this kind of constraint would ignore: a moment on a 'force' was dropped, and
+    the answer looked complete. Also a missing value, and a displacement that holds nothing."""
+    kind = c.get("kind")
+    name = f"heatflux {c.get('flux_type', 'DFlux')}" if kind == "heatflux" else kind
+    if name not in _FEM_CONSTRAINT_ARGS:
+        kinds = sorted({k.split()[0] for k in _FEM_CONSTRAINT_ARGS})
+        raise ValueError("flux_type must be DFlux|Convection|Radiation" if kind == "heatflux" else
+                         f"unknown constraint kind: {kind!r}; it is one of {', '.join(kinds)}")
+    needs, takes = (set(v.split()) for v in _FEM_CONSTRAINT_ARGS[name])
+    extra = sorted(set(c) - needs - takes - {"analysis", "kind", "refs", "name"})
+    missing = sorted(needs - set(c))
+    if extra or missing:
+        hint = " (a moment is a 'remote' load)" if "moment" in extra else ""
+        raise ValueError(
+            f"{name!r} " + " and ".join(
+                ([f"takes no {', '.join(extra)}{hint}"] if extra else [])
+                + ([f"needs {', '.join(missing)}"] if missing else []))
+            + f"; it takes {', '.join(sorted(needs | takes)) or 'only refs (in fem_solve, or faces)'}")
+    if kind == "displacement" and not {"x", "y", "z"} & set(c):
+        raise ValueError("this displacement holds nothing: give x, y or z (0 to hold it still)")
+
+
 @handler("fem_add_constraint")
 def _h_fem_add_constraint(p):
-    """Add a constraint to an analysis. Kinds: fixed, force, pressure, displacement.
+    """Add a constraint to an analysis; the tool's docstring lists the kinds and arguments.
     refs is a list of {handle, tag} dicts (or {handle, face: 'FaceN'} as escape).
-    Force constraints accept `force` (N), `direction` (face|edge ref), `reversed`.
-    Pressure accepts `pressure` (MPa), `reversed`.
-    Displacement accepts `x`, `y`, `z` (mm) or `xFree`/`yFree`/`zFree` bools."""
+    Temperatures are °C (or a string with a unit, '298 K') and are stored as kelvin, which is
+    what FreeCAD's writer hands ccx (with absolute zero at 0, so radiation needs it)."""
+    from ankusdrive import units
     doc = _active_doc()
     analysis = _resolve_analysis(p["analysis"])
     kind = p["kind"]
+    _check_fem_constraint(p)
     refs = _build_references(p.get("refs") or [])
+    note = None
+    extra = {}
 
     if kind == "fixed":
         c = ObjectsFem.makeConstraintFixed(doc, p.get("name", "Fixed"))
         c.References = refs
     elif kind == "force":
-        from ankusdrive import units
         c = ObjectsFem.makeConstraintForce(doc, p.get("name", "Force"))
         c.References = refs
         # Force is an App::PropertyForce: its raw base unit is mN (kg·mm/s²), so a
@@ -14139,20 +14377,21 @@ def _h_fem_add_constraint(p):
         # layer, which converts to the property's base mN in one place and rejects
         # a wrong-dimension input (e.g. a pressure unit) rather than mis-scaling.
         c.Force = units.freecad_force(p["force"])
-        if "direction" in p:
-            d = p["direction"]
-            obj = _shape_handle_to_obj(d["handle"])
-            ref = d.get("edge") or d.get("face") or d.get("tag")
-            if ref.startswith("e_"):
-                idx = _h_resolve_edge({"handle": d["handle"], "tag": ref})["index"]
-            elif ref.startswith("f_"):
-                idx = _h_resolve_face({"handle": d["handle"], "tag": ref})["index"]
-            else:
-                idx = ref
-            c.Direction = (obj, [idx])
-        c.Reversed = bool(p.get("reversed", False))
+        if isinstance(p.get("direction"), (list, tuple)):
+            c.Direction, c.Reversed = _fem_line(doc, (0, 0, 0), p["direction"]), False
+            doc.recompute()
+            # FreeCAD picks which way along an edge is positive
+            c.Reversed = c.DirectionVector.dot(App.Vector(*map(float, p["direction"]))) < 0
+            if p.get("reversed"):
+                c.Reversed = not c.Reversed
+        else:
+            if "direction" in p:
+                c.Direction = _fem_edge_or_face(p["direction"])
+            c.Reversed = bool(p.get("reversed", False))
+        doc.recompute()
+        extra = {"direction_vector": list(c.DirectionVector),
+                 "total_force_n": units.quantity(p["force"], "force").magnitude("N")}
     elif kind == "pressure":
-        from ankusdrive import units
         c = ObjectsFem.makeConstraintPressure(doc, p.get("name", "Pressure"))
         c.References = refs
         # Pressure is an App::PropertyPressure: raw base unit is kPa, so a bare
@@ -14173,37 +14412,104 @@ def _h_fem_add_constraint(p):
         c = ObjectsFem.makeConstraintTemperature(doc, p.get("name", "Temperature"))
         c.References = refs
         c.ConstraintType = "Temperature"
-        c.Temperature = float(p["temperature"])
+        c.Temperature = units.kelvin(p["temperature"])
     elif kind == "heatflux":
         c = ObjectsFem.makeConstraintHeatflux(doc, p.get("name", "HeatFlux"))
         c.References = refs
         sub = p.get("flux_type", "DFlux")
-        if sub not in ("DFlux", "Convection", "Radiation"):
-            raise ValueError(
-                f"flux_type must be DFlux|Convection|Radiation (got {sub!r})"
-            )
         c.ConstraintType = sub
         if sub == "DFlux":
             c.DFlux = float(p["flux"])
         elif sub == "Convection":
-            c.AmbientTemp = float(p["ambient_temp"])
+            c.AmbientTemp = units.kelvin(p["ambient_temp"])
             c.FilmCoef = float(p["film_coef"])
         elif sub == "Radiation":
-            c.AmbientTemp = float(p["ambient_temp"])
-            c.Emissivity = float(p.get("emissivity", 1.0))
+            c.AmbientTemp = units.kelvin(p["ambient_temp"])
+            emissivity = float(p.get("emissivity", 1.0))
+            if not 0.0 < emissivity <= 1.0:
+                raise ValueError("emissivity must be in (0, 1]")
+            c.addProperty("App::PropertyFloat", "SurfaceEmissivity", "Ankus")
+            c.SurfaceEmissivity = c.Emissivity = emissivity
+            if refs and all(o == refs[0][0] for o, _f in refs):
+                note = _spread_radiation(analysis, refs[0][0], c)
     elif kind == "initial_temperature":
         c = ObjectsFem.makeConstraintInitialTemperature(
             doc, p.get("name", "InitialTemperature"),
         )
         c.References = refs
-        c.initialTemperature = float(p["temperature"])
+        c.initialTemperature = units.kelvin(p["temperature"])
+    elif kind == "gravity":
+        g = App.Vector(*map(float, p.get("direction") or (0, 0, -1)))
+        if refs or g.Length == 0:
+            raise ValueError("gravity acts on the whole model: pass refs=[], and a direction "
+                             "[x, y, z] whose length is the load in g")
+        c = ObjectsFem.makeConstraintSelfWeight(doc, p.get("name", "Gravity"))
+        c.GravityAcceleration = f"{g.Length * 9806.65} mm/s^2"
+        c.GravityDirection = g.normalize()
+    elif kind == "centrifugal":
+        if refs:
+            raise ValueError("centrifugal load acts on the whole model: pass refs=[]")
+        c = ObjectsFem.makeConstraintCentrif(doc, p.get("name", "Centrifugal"))
+        c.RotationFrequency = f"{float(p['rpm']) / 60.0} 1/s"
+        d = p.get("direction")
+        c.RotationAxis = [_fem_edge_or_face(d) if isinstance(d, dict) else
+                          _fem_line(doc, p.get("point") or (0, 0, 0), d or (0, 0, 1))]
+    elif kind == "remote":
+        c = ObjectsFem.makeConstraintRigidBody(doc, p.get("name", "Remote"))
+        c.References = refs
+        c.ReferenceNode = App.Vector(*map(float, p["point"]))
+        d = App.Vector(*map(float, p.get("direction") or (0, 0, 0)))
+        if float(p.get("force") or 0.0) and d.Length == 0:
+            raise ValueError("a remote force needs direction [x, y, z]")
+        if d.Length:
+            d.normalize()
+        push = d * float(p.get("force") or 0.0)
+        turn = [float(v) for v in p.get("moment") or (0, 0, 0)]
+        for axis, f, m in zip("XYZ", push, turn):
+            setattr(c, f"TranslationalMode{axis}", "Load")
+            setattr(c, f"RotationalMode{axis}", "Load")
+            setattr(c, f"Force{axis}", f"{f} N")
+            setattr(c, f"Moment{axis}", f"{m} N*mm")
+        extra = {"force_n": list(push), "moment_nmm": turn}
     else:
         raise ValueError(f"unknown constraint kind: {kind!r}")
 
     analysis.addObject(c)
     doc.recompute()
     h = _register(f"con_{kind}", c)
-    return {"handle": h, "name": c.Name, "kind": kind}
+    out = {"handle": h, "name": c.Name, "kind": kind, **extra}
+    if note:
+        out["warnings"] = [note]
+    return out
+
+
+def _spread_radiation(analysis, body, new):
+    """Set the emissivity every radiating constraint on ``body`` may use, now ``new`` has joined
+    them (see _outward_emissivities); the note, if any differs from its surface's."""
+    cons = [o for o in analysis.Group if getattr(o, "ConstraintType", "") == "Radiation"
+            and hasattr(o, "SurfaceEmissivity") and all(b == body for b, _s in o.References)] + [new]
+    used, note = _outward_emissivities(body.Shape, [
+        ([body.Shape.getElement(n) for _b, subs in o.References for n in subs], o.SurfaceEmissivity)
+        for o in cons])
+    for o, e in zip(cons, used):
+        o.Emissivity = e
+    return note
+
+
+def _fem_edge_or_face(d):
+    ref = d.get("edge") or d.get("face") or d.get("tag")
+    obj, sub = (_resolve_edge_ref if ref.lower().startswith("e") else _resolve_face_ref)(d["handle"], ref)
+    return (obj, [sub])
+
+
+def _fem_line(doc, point, vector):
+    """FreeCAD takes a direction or an axis from an edge only, so draw one for it."""
+    p, v = (App.Vector(*map(float, x)) for x in (point, vector))
+    if v.Length == 0:
+        raise ValueError("a direction needs a length above zero")
+    line = doc.addObject("Part::Feature", "FemDirection")
+    line.Shape = Part.makeLine(p, p + v.normalize() * 10.0)
+    return (line, ["Edge1"])
 
 
 def _create_fem_mesh(mesh_obj):
@@ -14214,6 +14520,11 @@ def _create_fem_mesh(mesh_obj):
     first: whatever is in it afterwards is from this run."""
     import Fem
     from femmesh.gmshtools import GmshTools
+    if mesh_obj.ElementOrder == "2nd" and mesh_obj.Shape is not None and mesh_obj.Shape.Shape.Solids:
+        # As FreeCAD leaves Gmsh, flat slivers and curved edges turn some quadratic tets inside
+        # out, and ccx stops on them. It takes both: either alone still fails on ordinary parts.
+        mesh_obj.OptimizeNetgen = True
+        mesh_obj.HighOrderOptimize = "Optimization"
     old = mesh_obj.FemMesh.copy()  # the property hands out the live mesh
     mesh_obj.FemMesh = Fem.FemMesh()
     said = ""
@@ -14238,19 +14549,51 @@ def _create_fem_mesh(mesh_obj):
         raise
 
 
+def _fem_parts(doc, bodies, bonded):
+    """Several bodies as the one shape a mesh takes. It remembers their names, since each
+    part's material stays on the part (see _check_solid_materials)."""
+    solids = [s for b in bodies for s in b.Shape.Solids]
+    if bonded:
+        # split where parts touch, so that both sides mesh the same faces
+        shape, _ = solids[0].generalFuse(solids[1:])
+        if len(shape.Solids) != len(solids):
+            raise ValueError(f"the {len(solids)} parts overlap (their union splits into "
+                             f"{len(shape.Solids)} solids): bonded parts may touch, not intersect")
+    else:
+        shape = Part.makeCompound(solids)     # an overlap is an interference fit
+    obj = doc.addObject("Part::Feature", "FemParts")
+    obj.Shape = shape
+    obj.addProperty("App::PropertyStringList", "MeshedParts", "Ankus")
+    obj.MeshedParts = [b.Name for b in bodies]
+    return obj
+
+
 @handler("fem_mesh")
 def _h_fem_mesh(p):
     """Create a Gmsh mesh on a body handle and add it to an analysis.
+    `body` may be a list of handles: one mesh of several parts, bonded where they touch,
+    or with bonded=False (implied by an earlier contact_setup) apart, each with its own
+    nodes, for contact. Give each part its material through its own handle.
+    Called again for the same analysis, the new mesh replaces the old one: fem_run takes one.
     `char_length` caps the element size (mm). `element_order` is '1st' or '2nd'
-    (quadratic): use '2nd' for bending/modal accuracy — linear tets (C3D4) shear-lock
-    and badly overstiffen thin sections (a cantilever's first mode comes out ~50% high
-    with 1-2 elements through the thickness). `min_length` floors the element size
+    (quadratic, the default): linear tets (C3D4) shear-lock and badly overstiffen
+    slender parts. `min_length` floors the element size
     (mm); it defaults to char_length/10 so sliver edges in imported CAD cannot drive
     Gmsh to a runaway mesh (FreeCAD's own default floor is 0). Returns handle +
     node/element counts and the applied min_length."""
     doc = _active_doc()
     analysis = _resolve_analysis(p["analysis"])
-    body_obj = _shape_handle_to_obj(p["body"])
+    if _fem_inflight_job(analysis):
+        raise RuntimeError("a fem_run_submit solve is still running on this analysis; poll "
+                           "job_status until it finishes before meshing again")
+    old = [o for o in analysis.Group if o.isDerivedFrom("Fem::FemMeshObject")]
+    bonded = p.get("bonded")
+    if bonded is None:
+        bonded = not any("ConstraintContact" in o.TypeId for o in analysis.Group)
+    parts = p["body"] if isinstance(p["body"], list) else [p["body"]]
+    body_obj = _shape_handle_to_obj(parts[0])
+    if len(parts) > 1:
+        body_obj = _fem_parts(doc, [_shape_handle_to_obj(h) for h in parts], bonded)
     char_length = float(p.get("char_length", 0.0))
     min_length = p.get("min_length")
     min_length = float(min_length) if min_length is not None else char_length / 10.0
@@ -14263,15 +14606,46 @@ def _h_fem_mesh(p):
         mesh.CharacteristicLengthMax = char_length
     if min_length > 0:
         mesh.CharacteristicLengthMin = min_length
-    order = p.get("element_order")
-    if order is not None:
-        if order not in ("1st", "2nd"):
-            raise ValueError("element_order must be '1st' or '2nd'")
-        mesh.ElementOrder = order
+    # FreeCAD's own default, linear tets, bends 2 to 3 times too stiff
+    order = p.get("element_order") or "2nd"
+    if order not in ("1st", "2nd"):
+        raise ValueError("element_order must be '1st' or '2nd'")
+    mesh.ElementOrder = order
+    # Gmsh's Coherence merges the nodes of touching parts, which bonds them
+    mesh.CoherenceMesh = bool(bonded)
+    # refinements of the mesh this replaces hold on, where they are on the same parts
+    names = {_shape_handle_to_obj(b).Name for b in parts}
+    regions = [r for o in old for r in getattr(o, "MeshRegionList", None) or []]
+    kept = [r for r in regions if all(o.Name in names for o, _s in r.References)]
+    if kept:
+        mesh.MeshRegionList = kept
+        finest = min(r.CharacteristicLength.Value for r in kept)
+        if p.get("min_length") is None and min_length > finest > 0:
+            min_length = mesh.CharacteristicLengthMin = finest
     doc.recompute()
-    analysis.addObject(mesh)
 
-    _create_fem_mesh(mesh)
+    try:
+        _create_fem_mesh(mesh)
+    except Exception:
+        doc.removeObject(mesh.Name)              # the analysis keeps the mesh it had
+        raise
+    notes = []
+    if any(o.FemMesh.NodeCount == mesh.FemMesh.NodeCount and o.CharacteristicLengthMax != mesh.CharacteristicLengthMax
+           for o in old):
+        notes.append("The same mesh as before: Gmsh never goes above a tenth of the part's diagonal, and curved "
+                     "faces set their own size. Pass a smaller char_length to see a change.")
+    for r in regions:
+        if r not in kept:
+            doc.removeObject(r.Name)
+            notes.append(f"The refinement {r.Label!r} was on another part and is gone.")
+    for o in old:
+        was = getattr(o, "Shape", None)
+        for h in [h for h, obj in _handles.items() if obj is o]:
+            del _handles[h]
+        doc.removeObject(o.Name)
+        if was is not None and hasattr(was, "MeshedParts"):
+            doc.removeObject(was.Name)
+    analysis.addObject(mesh)
     h = _register("mesh", mesh)
     return {
         "handle": h,
@@ -14279,6 +14653,9 @@ def _h_fem_mesh(p):
         "nodes": mesh.FemMesh.NodeCount,
         "tets": mesh.FemMesh.TetraCount,
         "min_length": min_length,
+        **({"refinements_kept": len(kept)} if kept else {}),
+        **({"bonded": bool(bonded)} if len(body_obj.Shape.Solids) > 1 else {}),
+        **({"warnings": notes} if notes else {}),
     }
 
 
@@ -14396,7 +14773,7 @@ def _remove_own_fem_workdir():
 # A ccx solve is three phases with different threading needs, split so fem_run and
 # fem_run_submit share every line of them (#308):
 #   _fem_prepare  MAIN thread — walks the document, purges old results, writes the .inp
-#   _fem_ccx_exec ANY thread  — the ccx subprocess only; never touches FreeCAD
+#   _fem_ccx_solve ANY thread  — the ccx subprocess only; never touches FreeCAD
 #   _fem_finish   MAIN thread — imports the .frd/.dat back into the analysis
 # fem_run runs all three inline. fem_run_submit runs the first on the request thread,
 # backgrounds the second, and hands the third to the main-thread queue (#260), so it
@@ -14411,12 +14788,13 @@ def _remove_own_fem_workdir():
 _FEM_INFLIGHT: dict = {}
 
 
-def _fem_inflight_job(analysis, workdir):
+def _fem_inflight_job(analysis, workdir=None):
     """The job_id of a still-running fem_run_submit that owns this analysis or this
     workdir, else None. Entries whose job has finished are pruned on the way past."""
     from ankusdrive import jobs
-    keys = [("analysis", analysis.Document.Name, analysis.Name),
-            ("workdir", os.path.abspath(workdir))]
+    keys = [("analysis", analysis.Document.Name, analysis.Name)]
+    if workdir is not None:
+        keys.append(("workdir", os.path.abspath(workdir)))
     for k in keys:
         jid = _FEM_INFLIGHT.get(k)
         if jid is None:
@@ -14431,21 +14809,106 @@ def _fem_inflight_job(analysis, workdir):
     return None
 
 
+def _fem_conditions(analysis):
+    """({support: [constrained axes]}, mechanical loads, thermal loads) of an analysis."""
+    from femtools.femutils import type_of_obj
+    supports, loads, thermal = {}, [], []
+    for o in analysis.Group:
+        kind = type_of_obj(o).replace("Fem::Constraint", "").replace("Fem::Fem", "")
+        if kind == "Fixed":
+            supports[o.Name] = [0, 1, 2]
+        elif kind == "Displacement":
+            held = [i for i, a in enumerate("xyz") if not getattr(o, a + "Free")]
+            if held:
+                supports[o.Name] = held
+            if any(getattr(o, "xyz"[i] + "Displacement").Value for i in held):
+                loads.append(o.Name)
+        elif kind in ("Force", "Pressure", "SelfWeight", "Centrif", "RigidBody"):
+            loads.append(o.Name)
+        elif kind in ("Temperature", "Heatflux"):
+            thermal.append(o.Name)
+    return supports, loads, thermal
+
+
+def _fem_free_motions(analysis):
+    """How many of a part's six rigid motions its supports leave free: the rank they are short of
+    6. ccx solves such a part all the same, and drifts by whatever its round-off says."""
+    import numpy as np
+    held, rows, points = _fem_conditions(analysis)[0], [], []
+    for o in analysis.Group:
+        for body, subs in (o.References if o.Name in held else []):
+            for sub in subs:
+                e = body.Shape.getElement(sub) if sub else body.Shape
+                at = [v.Point for v in e.Vertexes] + [q for w in e.Edges for q in w.discretize(5)]
+                points += at
+                rows += [(q, i) for q in at for i in held[o.Name]]
+    if not rows:
+        return 6
+    mid = sum(points, App.Vector()) * (1.0 / len(points))
+    size = max((o.Shape.Shape.BoundBox.DiagonalLength for o in analysis.Group
+                if o.isDerivedFrom("Fem::FemMeshObject") and getattr(o, "Shape", None)), default=1.0)
+    m = []
+    for q, i in rows:
+        r = (q - mid) * (1.0 / size)
+        axis = [float(i == k) for k in range(3)]
+        m.append(axis + list(App.Vector(*axis).cross(r) * -1.0))
+    return 6 - int(np.linalg.matrix_rank(np.array(m), tol=1e-6 * len(m) ** 0.5))
+
+
+def _fem_ccx_path():
+    """The ccx fem_run launches: the one the environment names, else FreeCAD's preference,
+    else what setup_status finds."""
+    from ankusdrive import solvers
+    pref = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Fem/Ccx").GetString("ccxBinaryPath", "")
+    if os.environ.get("ANKUSDRIVE_CALCULIX_PATH") or not pref:
+        return solvers.ccx_bin()
+    return pref
+
+
+def _contact_faces_by_part(text, analysis, femmesh, elems):
+    """Where two parts touch, FreeCAD lists both parts' elements in both contact surfaces.
+    Keep in each the elements of the part its face was picked on."""
+    from femtools.femutils import type_of_obj
+    mesh = next(o for o in analysis.Group if o.isDerivedFrom("Fem::FemMeshObject"))
+    parts, tets = mesh.Shape.Shape.Solids if getattr(mesh, "Shape", None) else [], None
+    for c in analysis.Group:
+        if type_of_obj(c) != "Fem::ConstraintContact":
+            continue
+        if tets is None:
+            tets = _fem_elements_by_solid(mesh.Shape.Shape, elems, femmesh, parts) if parts else []
+        picked = [(o, f) for o, subs in c.References for f in subs]
+        for side, (obj, face) in zip(("DEP", "IND"), picked):
+            shape = obj.Shape.getElement(face)
+            solid = next((s for s in obj.Shape.Solids if any(f.isSame(shape) for f in s.Faces)), None)
+            if solid is None:
+                continue
+            same = [k for k, s in enumerate(parts) if tets and s.CenterOfMass.distanceToPoint(
+                solid.CenterOfMass) < 1e-6 * s.BoundBox.DiagonalLength]
+            on = {n for i in tets[same[0]] for n in elems[i]} if len(same) == 1 else set(
+                femmesh.getNodesBySolid(solid))
+            head, mark, rest = text.partition(f"*SURFACE, NAME={side}{c.Name}\n")
+            block = re.match(r"(?:\d+,S\d\n)*", rest)[0]
+            keep = [ln for ln in block.splitlines(True) if on.issuperset(elems[int(ln.split(",")[0])])]
+            text = head + mark + "".join(keep) + rest[len(block):]
+    return text
+
+
 def _fem_prepare(p):
-    """Main-thread setup for a ccx solve. Returns the state _fem_ccx_exec and
+    """Main-thread setup for a ccx solve. Returns the state _fem_ccx_solve and
     _fem_finish need. Raises before anything is purged if the analysis cannot run, or
     if a background solve already owns this analysis or workdir — a second solve
-    would purge the first one's results mid-flight or overwrite its .inp."""
-    from femtools import ccxtools
-    analysis = _resolve_analysis(p["analysis"])
-    solver = None
-    for o in analysis.Group:
-        if o.isDerivedFrom("Fem::FemSolverObjectPython") or "Solver" in o.TypeId:
-            solver = o
-            break
-    if solver is None:
-        raise RuntimeError("no solver attached to analysis; call fem_set_solver first")
+    would purge the first one's results mid-flight or overwrite its .inp.
 
+    FreeCAD's writer leaves out, without a word, every constraint its analysis type has no
+    card for. So a static run with a temperature or heat flux is solved as thermomech, a
+    modal run with loads gets them as a first step (prestress), and what cannot be done
+    is refused."""
+    from femtools import ccxtools
+    from femtools.femutils import type_of_obj
+    analysis = _resolve_analysis(p["analysis"])
+    solver = _solver_of(analysis)
+
+    _check_solid_materials(analysis)
     workdir = p.get("workdir") or _default_fem_workdir()
     busy = _fem_inflight_job(analysis, workdir)
     if busy is not None:
@@ -14453,22 +14916,57 @@ def _fem_prepare(p):
             f"a background solve ({busy}) is still running on analysis "
             f"{analysis.Name!r} or in workdir {workdir!r}; poll job_status until it "
             "finishes, or pass a different workdir for a different analysis")
+    supports, loads, thermal = _fem_conditions(analysis)
+    kind = solver.AnalysisType
+    if thermal and kind == "static":
+        kind = solver.AnalysisType = "thermomech"
+    elif kind in ("frequency", "buckling") and any(
+            type_of_obj(o) == "Fem::ConstraintContact" for o in analysis.Group):
+        # ccx's eigen steps drop the friction: pressed blocks slid apart at 0 Hz
+        raise RuntimeError(f"a {kind} analysis cannot carry contact: use a separate analysis with "
+                           "the parts bonded, fem_mesh(body=[...], bonded=true)")
+    elif thermal and kind in ("frequency", "buckling"):
+        raise RuntimeError(f"a {kind} analysis cannot carry the thermal constraints {thermal}: "
+                           "use a separate analysis without them")
+    thermo = solver.ThermoMechType
+    if solver.MaterialNonlinearity in ("linear", False) and any(
+            type_of_obj(o) == "Fem::MaterialMechanicalNonlinear" for o in analysis.Group):
+        raise RuntimeError("the analysis has a yield curve but its solver is linear: call "
+                           "fem_set_nonlinear_material after fem_set_solver")
+    prestress = kind == "frequency" and bool(loads) and _fem_record(analysis).get("prestress", True)
     os.makedirs(workdir, exist_ok=True)
     fea = ccxtools.FemToolsCcx(analysis, solver)
     fea.purge_results()               # first: a stale result mesh confuses mesh detection
-    fea.update_objects()
-    fea.setup_working_dir(workdir)
-    prereq = fea.check_prerequisites()
-    if prereq:
-        raise RuntimeError(f"FEM prereq check failed: {prereq}")
-    fea.setup_ccx()
-    if not fea.ccx_binary_present:
-        raise RuntimeError(
-            f"CalculiX binary ccx not usable (resolved to {fea.ccx_binary!r}); install "
-            "CalculiX or set its path in the FEM preferences — see setup_status")
-    fea.write_inp_file()
+    _fem_record(analysis, run=None)
+    try:
+        if prestress:
+            solver.AnalysisType = "static"
+        if kind == "thermomech" and not supports and not loads:
+            solver.ThermoMechType = "pure heat transfer"   # nothing holds the part: heat only
+        fea.update_objects()
+        fea.setup_working_dir(workdir)
+        prereq = fea.check_prerequisites()
+        if prereq:
+            raise RuntimeError(f"FEM prereq check failed: {prereq}")
+        fea.setup_ccx(_fem_ccx_path())
+        if not fea.ccx_binary_present:
+            raise RuntimeError(
+                f"CalculiX binary ccx not usable (resolved to {fea.ccx_binary!r}); install "
+                "CalculiX or set its path in the FEM preferences — see setup_status")
+        loads_deck = None
+        with _fast_material_sets(fea.mesh):
+            fea.write_inp_file()
+            if prestress and fea.inp_file_name:
+                with open(fea.inp_file_name, encoding="utf-8") as f:
+                    loads_deck = f.read()
+                solver.AnalysisType = kind
+                fea.write_inp_file()
+    finally:
+        solver.AnalysisType = kind
+        solver.ThermoMechType = thermo      # a later run may have supports
     if not fea.inp_file_name:
         raise RuntimeError("CalculiX input file was not written")
+    _fem_edit_deck(fea, analysis, kind, loads_deck, supports)
     return {
         "fea": fea,
         "handle": p["analysis"],
@@ -14476,35 +14974,163 @@ def _fem_prepare(p):
         "workdir": workdir,
         "ccx": fea.ccx_binary,
         "inp": fea.inp_file_name,
-        "analysis_type": solver.AnalysisType,
+        "analysis_type": kind,
+        "prestressed": prestress,
+        "supports": supports,
+        "follower": solver.GeometricalNonlinearity in ("nonlinear", True),
+        "contact": any(type_of_obj(o) == "Fem::ConstraintContact" for o in analysis.Group),
+        "loose": 0 if kind == "frequency" or not supports or any(
+            type_of_obj(o) == "Fem::ConstraintContact" for o in analysis.Group)
+        else _fem_free_motions(analysis),
         "omp_threads": _fem_omp_threads(),
     }
 
 
+def _check_solid_materials(analysis):
+    """Every solid of the meshed body needs exactly one material: a single one is written for
+    the whole mesh whatever solids it names, ccx stops on a missing one without naming it,
+    and of two on one solid it silently keeps one."""
+    mats = [o for o in analysis.Group if o.isDerivedFrom("App::MaterialObject")
+            and getattr(o, "References", None)]
+    mesh = next((o for o in analysis.Group if o.isDerivedFrom("Fem::FemMeshObject")
+                 and getattr(o, "Shape", None)), None)
+    if not mats or mesh is None:
+        return
+    names = getattr(mesh.Shape, "MeshedParts", None)
+    parts = [mesh.Shape.Document.getObject(n) for n in names] if names else [mesh.Shape]
+    parts = [b for b in parts if b is not None]
+    n_solids = sum(len(b.Shape.Solids) for b in parts)
+    if len(mats) == 1 and (n_solids < 2 or not names
+                           and all(o != mesh.Shape for o, _ in mats[0].References)):
+        return
+    owner = {}
+    for m in mats:
+        for obj, subs in m.References:
+            if obj not in parts:
+                raise ValueError(f"material {m.Label!r} is on {obj.Name!r}, but the mesh is of "
+                                 f"{', '.join(b.Name for b in parts)}; set each material on a meshed "
+                                 "body, with `solids` for one with several (join parts with "
+                                 "boolean_op op='fragments', or give fem_mesh a list of bodies)")
+            for sub in subs or [""]:
+                for name in [sub] if sub else [f"Solid{i}" for i in range(1, len(obj.Shape.Solids) + 1)]:
+                    owner.setdefault((obj.Name, name), []).append(m.Label)
+    for b in parts:
+        for i in range(1, len(b.Shape.Solids) + 1):
+            got = owner.get((b.Name, f"Solid{i}"), [])
+            if len(got) != 1:
+                raise ValueError(f"solid {i} of {b.Name!r} has {len(got)} materials {got}; "
+                                 "give every solid exactly one with fem_set_material(solids=[...])")
+
+
+def _fem_edit_deck(fea, analysis, kind, loads_deck, supports):
+    """What FreeCAD's writer cannot write, put into the deck it wrote."""
+    with open(fea.inp_file_name, encoding="utf-8") as f:
+        text = f.read()
+    if loads_deck:
+        text = _ccx_deck.prestressed_modal(text, loads_deck)
+    if "*CONTACT PAIR" in text:
+        text = _contact_faces_by_part(text, analysis, fea.mesh.FemMesh, _ccx_deck.read(text)["elems"])
+        shared = _ccx_deck.shared_contact_nodes(_ccx_deck.read(text))
+        if shared:
+            raise RuntimeError(
+                f"the faces of {sorted(shared)} share mesh nodes, so they are bonded and contact "
+                "cannot act. Mesh again with fem_mesh(bonded=false)")
+    if kind in ("static", "thermomech"):
+        text = _ccx_deck.print_forces(text, list(supports))
+    with open(fea.inp_file_name, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+_FEM_RECORD_PROP = "AD_FemRun"
+
+
+def _fem_record(analysis, **changes):
+    """What the last fem_run on this analysis was and what its .dat said. Kept on the
+    analysis, so results read after reopening the file still know they are mode shapes."""
+    if not _prop_has(analysis, _FEM_RECORD_PROP):
+        if not changes:
+            return {}
+        analysis.addProperty("App::PropertyString", _FEM_RECORD_PROP, "AnkusDrive", "Last FEM run")
+    old = _prop_get(analysis, _FEM_RECORD_PROP, "") or "{}"
+    record = {**json.loads(old), **changes}
+    if changes:
+        _prop_set(analysis, _FEM_RECORD_PROP, json.dumps(record))
+    return record
+
+
 def _fem_omp_threads():
     """The OMP_NUM_THREADS ccx is launched with — the same rule FemToolsCcx.start_ccx
-    uses: the FEM preference when it names more than one CPU, else every core. Read on
+    uses: the FEM preference when it names more than one CPU, else every core we may use. Read on
     the main thread (FreeCAD parameters) and passed to the job as a plain int."""
-    import multiprocessing
     prefs = App.ParamGet("User parameter:BaseApp/Preferences/Mod/Fem/Ccx")
     n = prefs.GetInt("AnalysisNumCPUs", 1)
-    return n if n > 1 else multiprocessing.cpu_count()
+    if n > 1:
+        return n
+    # the cores this process may use: more threads than that only wait for each other
+    return len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
 
 
-def _fem_ccx_exec(ccx, inp, omp_threads):
-    """Run ccx on a written .inp and wait. Background-safe: no FreeCAD, no process-wide
-    cwd or environment change. Returns {returncode, stdout, stderr}."""
-    import subprocess
-    env = dict(os.environ, OMP_NUM_THREADS=str(omp_threads))
+def _fem_ccx_solve(state):
+    """Run ccx on a written .inp and wait, then read its .dat. Background-safe: no FreeCAD,
+    no process-wide cwd or environment change."""
+    inp = state["inp"]
+    run = _fem_ccx_exec(state, inp)
+    if state["contact"] and not _fem_run_adds_up(run):
+        # The ccx 2.23 that FreeCAD 1.1 bundles pushes one face of a face-to-face contact and not
+        # the other. Its node-to-surface contact is right.
+        with open(inp, encoding="utf-8") as f:
+            text = _ccx_deck.node_contact(f.read())
+        if text:
+            with open(inp, "w", encoding="utf-8") as f:
+                f.write(text)
+            again = _fem_ccx_exec(state, inp)
+            if again.get("balance") and _fem_run_adds_up(again):
+                return {**again, "node_contact": True}
+    return run
+
+
+def _fem_run_adds_up(run):
+    return run["returncode"] == 0 and (not run.get("balance") or _ccx_deck.in_equilibrium(run["balance"]))
+
+
+def _fem_ccx_exec(state, inp):
     # ccx's whole input is the .inp; the workdir also holds the last run's .frd/.dat,
     # which are not this run's deck (#437)
     _cases.snapshot(os.path.dirname(inp), only=[os.path.basename(inp)])
-    proc = subprocess.run(
-        [ccx, "-i", os.path.splitext(os.path.basename(inp))[0]],
-        cwd=os.path.dirname(inp), env=env, capture_output=True, text=True,
-    )
-    return {"returncode": proc.returncode, "stdout": proc.stdout or "",
-            "stderr": proc.stderr or ""}
+    buckling = state["analysis_type"] == "buckling"
+    if buckling:
+        run = _ccx_deck.run_buckling(state["ccx"], inp, state["omp_threads"])
+    else:
+        run = _ccx_deck.run(state["ccx"], inp, state["omp_threads"])
+    if run["returncode"] == 0:
+        dat = _ccx_deck.read_dat(inp)
+        if state["analysis_type"] == "frequency":
+            run["modes"] = _ccx_deck.modes(dat)
+            with open(inp, encoding="utf-8") as f:
+                run["mass_t"] = _ccx_deck.mass(_ccx_deck.read(f.read()))
+        elif not buckling:
+            with open(inp, encoding="utf-8") as f:
+                deck = _ccx_deck.read(f.read())
+            if deck["solid"]:
+                run["balance"] = _ccx_deck.balance(deck, dat, state["supports"])
+    return run
+
+
+def _fem_check_balance(state, b):
+    """Refuse a solve whose forces do not add up. ccx reports success on those too: the
+    2.23 that FreeCAD 1.1 bundles pushed one contact face with 37 kN and the other with 128."""
+    advice = (" No results were kept. If the model has contact, use another CalculiX build (2.21 "
+              "is right; set ANKUSDRIVE_CALCULIX_PATH)" if state["contact"] else " No results were kept")
+    if not _ccx_deck.in_equilibrium(b):
+        raise RuntimeError(
+            f"the solve is not in equilibrium: internal forces are off by {b['unbalanced_n']:.4g} N "
+            f"where the largest support force is {b['scale_n']:.4g} N.{advice}")
+    off = math.dist(b["reaction_force_n"], [-v for v in b["applied_force_n"]])
+    # not where ccx iterates on heat, or a pressure turns with its face at large deflection
+    if state["analysis_type"] == "static" and not state["follower"] and off > 0.02 * b["scale_n"] + b["noise_n"]:
+        raise RuntimeError(
+            f"the supports push back with {b['reaction_force_n']} N against {b['applied_force_n']} N "
+            f"applied, so part of the load was lost.{advice}")
 
 
 def _fem_finish(state, run):
@@ -14516,25 +15142,158 @@ def _fem_finish(state, run):
     if rc != 0:
         errors = [ln.strip() for ln in run["stdout"].splitlines() if "*ERROR" in ln]
         detail = "; ".join(errors[:5]) or (run["stderr"] or run["stdout"])[-800:].strip()
+        if "nonpositive jacobian" in detail:
+            detail += (". The mesh has elements turned inside out: fem_mesh again with a char_length a little "
+                       "smaller, below the wall thickness or the fillet radius")
         raise RuntimeError(
             f"CalculiX exited with code {rc} ({state['analysis_type']} analysis, "
             f"workdir {state['workdir']!r}): {detail}")
+    if state["analysis_type"] == "buckling" and not run["factors"]:
+        raise RuntimeError("CalculiX found no buckling factor for this load in either direction")
     analysis = state["analysis"]
     try:
         analysis.Document                # the document may have closed during the solve
     except Exception as e:  # noqa: BLE001 - a deleted FreeCAD object raises on access
         raise RuntimeError(
             f"the analysis was deleted or its document closed while ccx ran: {e}") from e
-    state["fea"].load_results()
+    out = {"analysis_type": state["analysis_type"]}
+    balance = run.get("balance")
+    if balance:
+        _fem_check_balance(state, balance)
+        out.update({k: balance[k] for k in ("applied_force_n", "reaction_force_n", "reactions_n")})
+    if state["analysis_type"] == "frequency":
+        out["prestressed"] = state["prestressed"]
+    if state["loose"]:
+        out["warnings"] = [
+            f"The supports leave {state['loose']} of the part's 6 rigid motions free. The stress holds if the "
+            "loads balance, but the displacements include a drift that means nothing: hold the part fully"]
+    if run.get("node_contact"):
+        out.setdefault("warnings", []).append(
+            "Face-to-face contact did not balance in this CalculiX build, so the contact was solved node to "
+            "surface. Forces balance; stress within an element of the contact is rough")
+    record = dict(out, supports=sorted(state["supports"]),
+                  **{k: run[k] for k in ("modes", "factors", "mass_t") if k in run})
+    with _unique_result_steps():
+        state["fea"].load_results()
+    _fem_record(analysis, run=record)
     n_results = sum(1 for o in analysis.Group if o.isDerivedFrom("Fem::FemResultObject"))
     return {
         "workdir": state["workdir"],
         "status": "ok",
         "returncode": run["returncode"],
-        "analysis_type": state["analysis_type"],
+        **out,
         "result_objects": n_results,
         "analysis": state["handle"],
     }
+
+
+def _fem_elements_by_solid(shape, table, femmesh, solids):
+    """The element ids of a tet mesh in each of `solids`, or None when it cannot tell.
+
+    FreeCAD measures every node's distance to every solid: 100 s for 60,000 nodes and two
+    materials, during which the client gave up and the open document was lost. Walk from tet
+    to tet instead, stopping at the faces two solids share, and ask one point in each piece."""
+    import numpy as np
+    ids = list(table)
+    corners = np.array([table[i][:4] for i in ids])
+    seen, shared = {}, []
+    for s in shape.Solids:
+        for f in s.Faces:
+            if any(f.isSame(g) for g in seen.get(f.hashCode(), [])):
+                shared.append(f)
+            seen.setdefault(f.hashCode(), []).append(f)
+    tris = np.sort(np.concatenate([corners[:, c] for c in ([0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3])]), axis=1)
+    border = np.zeros(len(tris), dtype=bool)
+    for f in shared:
+        border |= np.isin(tris, femmesh.getNodesByFace(f)).all(axis=1)
+    order = np.lexsort(tris.T[::-1])
+    a, b = order[:-1], order[1:]
+    pairs = (tris[a] == tris[b]).all(axis=1) & ~border[a]
+    near = [[] for _ in ids]
+    for i, j in zip(a[pairs] % len(ids), b[pairs] % len(ids)):
+        near[i].append(j)
+        near[j].append(i)
+    nodes = femmesh.Nodes
+    found, todo = [[] for _ in solids], set(range(len(ids)))
+    while todo:
+        piece, stack = [], [todo.pop()]
+        while stack:
+            i = stack.pop()
+            piece.append(i)
+            new = [j for j in near[i] if j in todo]
+            todo.difference_update(new)
+            stack += new
+        hits = [0] * len(solids)
+        for i in piece[::max(1, len(piece) // 25)]:
+            mid = sum((nodes[int(n)] for n in corners[i]), App.Vector()) * 0.25
+            for k, s in enumerate(solids):
+                hits[k] += s.isInside(mid, 1e-7, False)
+        if sum(h > 0 for h in hits) != 1:
+            return None
+        found[hits.index(max(hits))] += [ids[i] for i in piece]
+    return found if all(found) else None
+
+
+@contextlib.contextmanager
+def _fast_material_sets(mesh_obj):
+    """Let FreeCAD's deck writer sort elements into materials with _fem_elements_by_solid,
+    and its own way where that has no answer."""
+    from femmesh import meshtools
+    real = meshtools.get_femelement_sets
+    at_place = getattr(meshtools, "sub_shape_at_global_placement", None)      # FreeCAD 1.1
+    if at_place is None or getattr(mesh_obj, "Shape", None) is None:
+        yield
+        return
+
+    def sets(femmesh, table, objects, nodes_table=None):
+        refs = [[at_place(o, n) for o, subs in d["Object"].References for n in subs]
+                for d in objects]
+        solids = [s for shapes in refs for r in shapes for s in r.Solids]
+        found = None
+        if all(refs) and all(r.Solids for shapes in refs for r in shapes) and all(
+                len(n) in (4, 10) for n in table.values()):
+            found = _fem_elements_by_solid(mesh_obj.Shape.Shape, table, femmesh, solids)
+        if found is None or sum(map(len, found)) != len(table):
+            return real(femmesh, table, objects, nodes_table)
+        rest = iter(found)
+        for i, (d, shapes) in enumerate(zip(objects, refs)):
+            d["ShortName"] = meshtools.get_elset_short_name(d["Object"], i)
+            d["FEMElements"] = sorted(e for r in shapes for _s in r.Solids for e in next(rest))
+        return True
+
+    meshtools.get_femelement_sets = sets
+    try:
+        yield
+    finally:
+        meshtools.get_femelement_sets = real
+
+
+@contextlib.contextmanager
+def _unique_result_steps():
+    """FreeCAD rounds each mode's frequency or factor to 2 decimals and then refuses two
+    equal ones, dropping every result: a square bar's twin modes, the six rigid-body modes
+    of a free part. Tell them apart for its viewer; the numbers we report come from the .dat."""
+    from feminout import importCcxFrdResults as reader
+    real = getattr(reader, "setupPipeline", None)
+    if real is None:
+        yield
+        return
+
+    def setup(doc, analysis, name, data):
+        if len(data) > 1:
+            seen = set()
+            for i, v in enumerate(data[1]):
+                while v in seen:
+                    v += 1e-4
+                seen.add(v)
+                data[1][i] = v
+        return real(doc, analysis, name, data)
+
+    reader.setupPipeline = setup
+    try:
+        yield
+    finally:
+        reader.setupPipeline = real
 
 
 @handler("fem_run")
@@ -14543,8 +15302,7 @@ def _h_fem_run(p):
     Raises when ccx exits non-zero. Returns {workdir, status, returncode,
     analysis_type, result_objects, analysis}."""
     state = _fem_prepare(p)
-    return _fem_finish(state, _fem_ccx_exec(state["ccx"], state["inp"],
-                                            state["omp_threads"]))
+    return _fem_finish(state, _fem_ccx_solve(state))
 
 
 @handler("fem_run_submit")
@@ -14561,10 +15319,9 @@ def _h_fem_run_submit(p):
     from ankusdrive import jobs, mainthread
     state = _fem_prepare(p)
     analysis = state["analysis"]
-    ccx, inp, omp = state["ccx"], state["inp"], state["omp_threads"]
 
     def _work():
-        run = _fem_ccx_exec(ccx, inp, omp)
+        run = _fem_ccx_solve(state)
         return mainthread.call(lambda: _fem_finish(state, run))
 
     sub = jobs.submit("fem_run", _work, meta={
@@ -14617,7 +15374,7 @@ def _peak_stress_warning(femmesh, vonmises, node):
     too big for the gradient and the peak reads low. This is an indicator and not an
     error bound: silence does not prove convergence."""
     peak = vonmises.get(node, 0.0)
-    if peak <= 0:
+    if peak < 1e-6:                      # MPa: round-off
         return None
     bend, linear = 0.0, False
     for e in femmesh.Volumes:
@@ -14652,6 +15409,7 @@ def _h_fem_results(p):
     FINAL increment (highest time = full applied load) is the one summarized."""
     analysis = _resolve_fem_result_analysis(p)
     result = _select_final_mech_result(analysis)
+    _refuse_mode_shape(analysis, [result])
 
     stress = list(result.vonMises)
     disp_lengths = list(result.DisplacementLengths)
@@ -14682,12 +15440,34 @@ def _h_fem_results(p):
         "max_displacement_vector": max_disp_vec,
         "top_stress_nodes": top_stress,
     }
+    for key, prop, pick in (("max_principal_mpa", "PrincipalMax", max),
+                            ("min_principal_mpa", "PrincipalMin", min),
+                            ("max_plastic_strain", "Peeq", max)):
+        if list(getattr(result, prop, None) or []):
+            out[key] = pick(getattr(result, prop))
+    run = _fem_record(analysis).get("run") or {}
+    out.update({k: run[k] for k in ("applied_force_n", "reaction_force_n", "reactions_n") if k in run})
     if stress and len(nodes) == len(stress):
         vm = dict(zip(nodes, stress))
         warning = _peak_stress_warning(_result_femmesh(analysis, result), vm, max(vm, key=vm.get))
         if warning:
             out["warnings"] = [warning]
+    if run.get("warnings"):
+        out["warnings"] = out.get("warnings", []) + run["warnings"]
     return out
+
+
+def _refuse_mode_shape(analysis, results):
+    """After a modal or buckling run the results are mode shapes: a pattern whose size is the
+    eigen solver's own, 470 GPa on a part that carries 600 MPa."""
+    kind = (_fem_record(analysis).get("run") or {}).get("analysis_type")
+    if kind in ("frequency", "buckling") or kind is None and any(
+            getattr(o, "Eigenmode", 0) or "BucklingFactor" in o.Name for o in results):
+        reader = "fem_buckling_results" if kind == "buckling" else "fem_modal_results"
+        raise RuntimeError(
+            f"the last run on this analysis was a {kind or 'modal or buckling'} one: its stress and "
+            f"displacement are mode shapes, not values. Read it with {reader}; for stress, "
+            "call fem_set_solver (static again) and fem_run")
 
 
 def _solver_of(analysis):
@@ -14701,8 +15481,8 @@ def _solver_of(analysis):
 def _h_fem_modal(p):
     """Configure the analysis for modal (frequency) extraction. Sets the
     solver's AnalysisType='frequency' and EigenmodesCount=n_modes. Optional
-    f_low/f_high (Hz) bound the requested mode range. Caller still calls
-    fem_run + fem_modal_results."""
+    f_low/f_high (Hz) bound the requested mode range. Loads on the analysis prestress the
+    part unless `prestress` is false. Caller still calls fem_run + fem_modal_results."""
     analysis = _resolve_analysis(p["analysis"])
     solver = _solver_of(analysis)
     solver.AnalysisType = "frequency"
@@ -14711,71 +15491,120 @@ def _h_fem_modal(p):
         solver.EigenmodeLowLimit = float(p["f_low"])
     if "f_high" in p:
         solver.EigenmodeHighLimit = float(p["f_high"])
+    prestress = bool(p.get("prestress", True))
+    _fem_record(analysis, prestress=prestress)
     return {
         "analysis_type": solver.AnalysisType,
         "n_modes": int(solver.EigenmodesCount),
+        "prestressed_by": _fem_conditions(analysis)[1] if prestress else [],
     }
 
 
 @handler("fem_modal_results")
 def _h_fem_modal_results(p):
-    """Extract natural frequencies (Hz) from a completed modal run. Returns
-    {frequencies_hz: [...], modes: [{mode, frequency_hz, max_displacement_mm}, ...]}.
-    Each eigenmode produces its own ResultMechanical object in the analysis."""
+    """Natural frequencies (Hz) of a completed modal run, from ccx's .dat, with each mode
+    shape's peak displacement (arbitrary scale) from its result object. Returns
+    {frequencies_hz, modes, prestressed, rigid_body_modes?, warnings?}."""
     analysis = _resolve_fem_result_analysis(p)
-    modes = []
+    shapes = {}
     for o in analysis.Group:
-        if not o.isDerivedFrom("Fem::FemResultObject"):
-            continue
-        # Modal result objects expose Eigenmode (int) and EigenmodeFrequency (Hz).
-        mode_n = getattr(o, "Eigenmode", None)
-        freq = getattr(o, "EigenmodeFrequency", None)
-        if mode_n is None or freq is None:
-            continue
-        max_disp = 0.0
-        if hasattr(o, "DisplacementLengths"):
-            dl = list(o.DisplacementLengths)
-            if dl:
-                max_disp = max(dl)
-        modes.append({
-            "mode": int(mode_n),
-            "frequency_hz": float(freq),
-            "max_displacement_mm": max_disp,
-        })
-    modes.sort(key=lambda m: m["mode"])
-    return {
-        "frequencies_hz": [m["frequency_hz"] for m in modes],
-        "modes": modes,
-    }
+        if o.isDerivedFrom("Fem::FemResultObject") and getattr(o, "Eigenmode", 0):
+            shapes[int(o.Eigenmode)] = o
+    run = _fem_record(analysis).get("run") or {}
+    found = run.get("modes") or [{"mode": k, "frequency_hz": float(o.EigenmodeFrequency)}
+                                 for k, o in sorted(shapes.items())]
+    modes = [{"mode": m["mode"], "frequency_hz": m["frequency_hz"],
+              "max_displacement_mm": max(shapes[m["mode"]].DisplacementLengths, default=0.0)
+              if m["mode"] in shapes else None} for m in found]
+    freqs = [m["frequency_hz"] for m in modes]
+    out = {"frequencies_hz": freqs, "modes": modes, "prestressed": run.get("prestressed", False)}
+    if "supports" in run and not run["supports"]:
+        # round-off puts a free part's rigid motions near 0 Hz, not at it, and they come first
+        out["rigid_body_modes"] = (len(freqs) if len(freqs) <= 6 else
+                                   sum(1 for f in freqs if f < 1e-3 * max(freqs)))
+    elif 0.0 in freqs:
+        out["warnings"] = ["A mode at 0 Hz on a supported part has a negative eigenvalue: "
+                           "the load is past buckling."]
+    return out
 
 
 @handler("random_vibration")
 def _h_random_vibration(p):
-    """Random-vibration response from a modal run + a base-acceleration PSD
-    (Miles' equation; pure-Python, no external solver — modal already ran). Reads
-    the natural frequencies from the analysis's completed modal results (same
-    extraction as fem_modal_results) when given an `analysis` handle, or uses an
-    explicit `frequencies_hz` list, then computes the SRSS GRMS response off the
-    PSD. See ankusdrive.analysis.vibration. Returns {rms_g, first_mode_hz,
-    dominant_mode_hz, q, psd_band_hz, miles_grms_g, modes, rms_stress_mpa,
-    three_sigma_stress_mpa, pass}."""
+    """Random-vibration response to a base-acceleration PSD: of a list of SDOF frequencies
+    (Miles), or of a part from its finished modal run and a shake `direction`, with every
+    mode weighted by its participation and shape. See ankusdrive.analysis.vibration."""
     from ankusdrive.analysis import vibration
-    freqs = p.get("frequencies_hz")
-    if not freqs:
-        if "analysis" not in p:
-            raise ValueError("provide an `analysis` handle or `frequencies_hz`")
-        freqs = _h_fem_modal_results({"analysis": p["analysis"]})["frequencies_hz"]
-        if not freqs:
-            raise RuntimeError(
-                "no modal frequencies on the analysis — run fem_modal + fem_run first"
-            )
-    return vibration.random_vibration(
-        frequencies_hz=freqs,
-        psd_profile=p["psd_profile"],
-        q=float(p.get("q", 10.0)),
-        modal_stress_mpa_per_g=p.get("modal_stress_mpa_per_g"),
-        allowable_stress_mpa=p.get("allowable_stress_mpa"),
-    )
+    q, allowable = float(p.get("q", 10.0)), p.get("allowable_stress_mpa")
+    if (p.get("frequencies_hz") is None) == (p.get("analysis") is None):
+        raise ValueError("provide an `analysis` handle or `frequencies_hz`, not both")
+    if p.get("frequencies_hz") is not None:
+        return vibration.random_vibration(
+            frequencies_hz=p["frequencies_hz"], psd_profile=p["psd_profile"], q=q,
+            modal_stress_mpa_per_g=p.get("modal_stress_mpa_per_g"), allowable_stress_mpa=allowable)
+
+    if p.get("direction") not in ("x", "y", "z"):
+        raise ValueError("give the shake direction, 'x', 'y' or 'z': it decides which modes respond")
+    if p.get("modal_stress_mpa_per_g") is not None:
+        raise ValueError("modal_stress_mpa_per_g goes with frequencies_hz; with an analysis the "
+                         "stress comes from the mode shapes")
+    axis = "xyz".index(p["direction"])
+    analysis = _resolve_analysis(p["analysis"])
+    run = _fem_record(analysis).get("run") or {}
+    if not run.get("modes"):
+        raise RuntimeError("no modal results on the analysis: run fem_modal + fem_run first")
+    if not run["supports"]:
+        raise RuntimeError("the part has no supports, so there is nothing to shake it by")
+    if not run.get("mass_t"):
+        raise RuntimeError("the modal run weighed no solid elements, and the share of the mass each mode "
+                           "moves needs that mass: mesh the part as a solid, then fem_modal + fem_run")
+    if any(m["frequency_hz"] == 0.0 for m in run["modes"]):
+        raise RuntimeError("a mode has a negative eigenvalue: the loads on the part buckle it")
+    import numpy as np
+    shapes = {o.Eigenmode: o for o in analysis.Group
+              if o.isDerivedFrom("Fem::FemResultObject") and getattr(o, "Eigenmode", 0)}
+    modes = [m for m in run["modes"] if m["mode"] in shapes]
+    freqs = [m["frequency_hz"] for m in modes]
+    gamma = np.array([m["participation"][axis] for m in modes])
+    sums = vibration.base_shake(freqs, p["psd_profile"], q)
+
+    move = np.array([[v[axis] for v in shapes[m["mode"]].DisplacementVectors] for m in modes])
+    w = gamma[:, None] * move
+    g = np.sqrt(np.maximum(sums["input"] + 2.0 * sums["lin"] @ w
+                           + np.einsum("in,ij,jn->n", w, sums["acc"], w), 0.0))
+    s = gamma[:, None, None] * np.array([
+        [list(getattr(shapes[m["mode"]], "NodeStress" + c)) for c in ("XX", "YY", "ZZ", "XY", "XZ", "YZ")]
+        for m in modes])
+    # von Mises squared is a quadratic form, so its mean square needs no assumption on phase
+    form = np.diag([1.5] * 3 + [3.0] * 3)
+    form[:3, :3] -= 0.5
+    vm = np.sqrt(np.maximum(np.einsum("ian,ab,jbn,ij->n", s, form, s, sums["disp"], optimize=True), 0.0))
+
+    femmesh = _result_femmesh(analysis, shapes[modes[0]["mode"]])
+    ids = list(shapes[modes[0]["mode"]].NodeNumbers)
+    top, hot = int(g.argmax()), int(vm.argmax())
+    out = vibration.random_vibration(frequencies_hz=freqs, psd_profile=p["psd_profile"], q=q)
+    for m, mode in enumerate(out["modes"]):
+        mode["participation"] = round(float(w[m, top]), 4)
+        mode["contribution_g"] = round(mode["contribution_g"] * abs(float(w[m, top])), 4)
+    rms, share = float(vm[hot]), float((gamma ** 2).sum()) / run["mass_t"]
+    warnings = []
+    if share < 0.8:
+        warnings.append(f"these modes carry {share:.0%} of the mass along {p['direction']}: ask "
+                        "fem_modal for more modes if the PSD reaches past the last one")
+    out.update({
+        "direction": p["direction"],
+        "rms_g": round(float(g[top]), 4),
+        "rms_g_at_mm": [round(c, 3) for c in femmesh.Nodes[ids[top]]],
+        "input_rms_g": round(math.sqrt(sums["input"]), 4),
+        "dominant_mode_hz": max(out["modes"], key=lambda m: m["contribution_g"])["frequency_hz"],
+        "effective_mass_fraction": round(share, 4),
+        "rms_stress_mpa": round(rms, 4),
+        "rms_stress_at_mm": [round(c, 3) for c in femmesh.Nodes[ids[hot]]],
+        "three_sigma_stress_mpa": round(3.0 * rms, 4),
+        "pass": None if allowable is None else bool(3.0 * rms <= float(allowable)),
+        "warnings": warnings,
+    })
+    return out
 
 
 @handler("beam_modal")
@@ -14797,7 +15626,7 @@ def _h_contact_setup(p):
     """Set up surface-to-surface contact between face pairs for a CalculiX solve and
     flip the solver to nonlinear — promoting the CCX contact/nonlinear flags the FEM
     path already exposes (no new solver). Each entry of `face_pairs` is
-    {a:{handle, tag|face}, b:{handle, tag|face}} (master, slave). `friction` is the
+    {a:{handle, tag|face}, b:{handle, tag|face}} (slave, master). `friction` is the
     Coulomb coefficient (0 = frictionless); `slope` optionally sets the penalty
     contact stiffness. The two faces become one FemConstraintContact each.
 
@@ -14811,6 +15640,7 @@ def _h_contact_setup(p):
     if not pairs:
         raise ValueError("face_pairs must be a non-empty list of {a, b} face refs")
     friction = float(p.get("friction", 0.0))
+    solver = _solver_of(analysis)
     handles = []
     for i, pair in enumerate(pairs):
         if "a" not in pair or "b" not in pair:
@@ -14828,24 +15658,21 @@ def _h_contact_setup(p):
             else:
                 c.Friction = friction
         if p.get("slope") is not None and "Slope" in c.PropertiesList:
-            c.Slope = p["slope"]
+            # the property's own unit is kPa/mm
+            c.Slope = p["slope"] if isinstance(p["slope"], str) else f"{float(p['slope'])} MPa/mm"
         analysis.addObject(c)
         handles.append(_register("contact", c))
 
     # Contact is a nonlinear analysis in CCX — flip the solver flag unless told not to.
     nonlinear = False
     if p.get("nonlinear", True):
-        try:
-            solver = _solver_of(analysis)
-            if "GeometricalNonlinearity" in solver.PropertiesList:
-                _set_solver_prop(solver, "GeometricalNonlinearity", "nonlinear")
-                nonlinear = True
-            # Store only the final converged increment (see fem_set_nonlinear_material):
-            # a contact run is nonlinear and would otherwise write a many-frame .frd.
-            if "OutputFrequency" in solver.PropertiesList:
-                solver.OutputFrequency = 1000000
-        except RuntimeError:
-            pass                                     # no solver yet; set one with fem_set_solver
+        if "GeometricalNonlinearity" in solver.PropertiesList:
+            _set_solver_prop(solver, "GeometricalNonlinearity", "nonlinear")
+            nonlinear = True
+        # Store only the final converged increment (see fem_set_nonlinear_material):
+        # a contact run is nonlinear and would otherwise write a many-frame .frd.
+        if "OutputFrequency" in solver.PropertiesList:
+            solver.OutputFrequency = 1000000
     doc.recompute()
     return {"contacts": handles, "n_pairs": len(pairs), "friction": friction,
             "nonlinear": nonlinear}
@@ -14880,6 +15707,7 @@ def _h_fem_set_nonlinear_material(p):
     solver_material_nonlinear, solver_geometric_nonlinear, ramp_increments}."""
     doc = _active_doc()
     analysis = _resolve_analysis(p["analysis"])
+    solver = _solver_of(analysis)
     base = _resolve(p["base_material"])
     if not hasattr(base, "Material"):
         raise TypeError(f"base_material handle {p['base_material']!r} is not a "
@@ -14934,31 +15762,27 @@ def _h_fem_set_nonlinear_material(p):
 
     mat_nl = geo_nl = False
     ramp = int(p.get("ramp_increments", 10))
-    try:
-        solver = _solver_of(analysis)
-        if "MaterialNonlinearity" in solver.PropertiesList:
-            _set_solver_prop(solver, "MaterialNonlinearity", "nonlinear")
-            mat_nl = True
-        if p.get("geometric_nonlinearity", False) and \
-                "GeometricalNonlinearity" in solver.PropertiesList:
-            _set_solver_prop(solver, "GeometricalNonlinearity", "nonlinear")
-            geo_nl = True
-        # Ramp the load over several increments so ccx's plastic return-mapping
-        # converges (one-shot loading past first yield routinely diverges).
-        if ramp > 1 and "TimeInitialIncrement" in solver.PropertiesList:
-            period = solver.TimePeriod.getValueAs("s").Value
-            solver.TimeInitialIncrement = period / ramp
-            if "TimeMaximumIncrement" in solver.PropertiesList:
-                solver.TimeMaximumIncrement = period / max(ramp // 2, 1)
-        # Emit only the final converged increment. ccx always stores the last
-        # increment, so a large FREQUENCY avoids the many-frame .frd whose
-        # cutback-clustered time stamps collide on import ("Values need to be
-        # unique"); it also makes fem_results unambiguous (full-load state).
-        if p.get("keep_all_increments", False) is False \
-                and "OutputFrequency" in solver.PropertiesList:
-            solver.OutputFrequency = 1000000
-    except RuntimeError:
-        pass  # no solver yet; set one with fem_set_solver, then re-run this
+    if "MaterialNonlinearity" in solver.PropertiesList:
+        _set_solver_prop(solver, "MaterialNonlinearity", "nonlinear")
+        mat_nl = True
+    if p.get("geometric_nonlinearity", False) and \
+            "GeometricalNonlinearity" in solver.PropertiesList:
+        _set_solver_prop(solver, "GeometricalNonlinearity", "nonlinear")
+        geo_nl = True
+    # Ramp the load over several increments so ccx's plastic return-mapping
+    # converges (one-shot loading past first yield routinely diverges).
+    if ramp > 1 and "TimeInitialIncrement" in solver.PropertiesList:
+        period = solver.TimePeriod.getValueAs("s").Value
+        solver.TimeInitialIncrement = period / ramp
+        if "TimeMaximumIncrement" in solver.PropertiesList:
+            solver.TimeMaximumIncrement = period / max(ramp // 2, 1)
+    # Emit only the final converged increment. ccx always stores the last
+    # increment, so a large FREQUENCY avoids the many-frame .frd whose
+    # cutback-clustered time stamps collide on import ("Values need to be
+    # unique"); it also makes fem_results unambiguous (full-load state).
+    if p.get("keep_all_increments", False) is False \
+            and "OutputFrequency" in solver.PropertiesList:
+        solver.OutputFrequency = 1000000
 
     doc.recompute()
     h = _register("nonlinear_material", nlmat)
@@ -14977,8 +15801,8 @@ def _h_fem_set_nonlinear_material(p):
 @handler("fem_buckling")
 def _h_fem_buckling(p):
     """Configure the analysis for linear buckling. Sets AnalysisType='buckling'
-    and BucklingFactors=n_factors. Apply a unit force constraint at the load
-    location; the result factors are the multipliers at which buckling occurs."""
+    and BucklingFactors=n_factors. The result factors multiply the loads as
+    applied, whatever their size."""
     analysis = _resolve_analysis(p["analysis"])
     solver = _solver_of(analysis)
     solver.AnalysisType = "buckling"
@@ -14989,71 +15813,256 @@ def _h_fem_buckling(p):
     }
 
 
-def _parse_buckling_factor_from_name(name):
-    """CCX buckling result objects are named like CCX_BucklingFactor_<int>_<frac>_Results.
-    The factor value is `<int>.<frac>`. Returns float or None."""
-    import re
-    m = re.match(r"CCX_BucklingFactor_(\d+)_(\d+)_Results", name)
-    if not m:
-        m = re.match(r"CCX_BucklingFactor_(\d+)_Results", name)
-        if m:
-            return float(m.group(1))
-        return None
-    return float(f"{m.group(1)}.{m.group(2)}")
-
-
 @handler("fem_buckling_results")
 def _h_fem_buckling_results(p):
-    """Extract buckling load multipliers from a completed buckling run.
-    CCX writes one Fem::FemResultObject per buckling mode and encodes the load
-    multiplier in the object's name (e.g. 'CCX_BucklingFactor_1234_56_Results'
-    means a factor of 1234.56). Returns {buckling_factors: [...], modes: [...]}.
-    The factor of zero placeholder result is filtered out."""
+    """Buckling load multipliers of the last run, lowest first, from ccx's .dat. All
+    negative: this load only stiffens the part, and it buckles when reversed."""
     analysis = _resolve_fem_result_analysis(p)
-    factors = []
-    for o in analysis.Group:
-        if not o.isDerivedFrom("Fem::FemResultObject"):
+    run = _fem_record(analysis).get("run") or {}
+    if "factors" not in run:
+        raise RuntimeError("no buckling results on this analysis: call fem_buckling, then fem_run")
+    factors = run["factors"]
+    out = {"buckling_factors": factors,
+           "modes": [{"mode": i + 1, "factor": f} for i, f in enumerate(factors)]}
+    if factors[0] < 0:
+        out["note"] = "Negative: buckles only if the load is reversed."
+    elif factors[0] < 1:
+        out["note"] = f"Below 1: the part buckles at {factors[0]:.3g} of the applied load."
+    if run.get("warnings"):
+        out["warnings"] = run["warnings"]
+    return out
+
+
+_FEM_STUDIES = {"static": None, "modal": ("fem_modal", "n_modes", "fem_modal_results"),
+                "buckling": ("fem_buckling", "n_factors", "fem_buckling_results")}
+_FEM_CONVERGED_PCT = 5.0
+_FEM_FINER = 1.4        # a mesh with fewer than this many times the nodes shows nothing new
+
+
+def _fem_solve_sizes(shape, study):
+    """Two element sizes, coarse to fine: about one and then two elements through the mean
+    wall (2 V/A), within what solves in a minute or so."""
+    n = 40000 if study == "static" else 20000
+    wall = 2.0 * shape.Volume / shape.Area
+    # tets of size h: 12 V/h^3 in a block, and 4 A/h^2 where the wall is thinner than h
+    fine = max(0.62 * wall, (12.0 * shape.Volume / n) ** (1 / 3), (4.0 * shape.Area / n) ** 0.5)
+    # Gmsh never goes above a tenth of the diagonal, whatever it is asked
+    coarse = min(fine / 0.62, shape.BoundBox.DiagonalLength / 10.0)
+    return [coarse, 0.62 * coarse]
+
+
+def _fem_ref(bodies, f, what):
+    """A face as fem_solve takes it, 3 | 'Face3' | tag | {handle, face}, as a checked reference."""
+    if not isinstance(f, dict):
+        if len(bodies) > 1:
+            raise ValueError(f"{what}: with several bodies each face is {{handle, face}}")
+        f = {"handle": bodies[0], "face": f}
+    ref = {"handle": f.get("handle") or bodies[0], "face": f.get("face") or f.get("tag")}
+    _build_references([ref])
+    return ref
+
+
+def _fem_solve_probe(bodies, q, i):
+    from numbers import Real
+    q = dict(q) if isinstance(q, dict) else {"point": q}
+    field = q.get("field", "auto")
+    if field not in ("auto", "vonmises", "principal", "stress", "displacement", "temperature"):
+        raise ValueError(f"probe {i}: unknown field {field!r}")
+    if q.get("point") is None:
+        return {**_fem_ref(bodies, q, f"probe {i}"), "field": field}
+    pt = q["point"]
+    if not isinstance(pt, (list, tuple)) or len(pt) != 3 or not all(isinstance(v, Real) for v in pt):
+        raise ValueError(f"probe {i}: a point is [x, y, z] in mm, not {pt!r}. "
+                         "probes is a list of points or of {handle, face}")
+    return {"point": pt, "field": field}
+
+
+def _fem_probe_values(i, r, auto):
+    """{name: value} of the numbers in a probe's answer; of a face, the largest in size."""
+    out = {}
+    for k, v in r.items():
+        if not k.endswith(("_mpa", "displacement_mm", "_c", "_strain")) or auto and k in (
+                "principal_med_mpa", "max_shear_mpa"):
             continue
-        f = _parse_buckling_factor_from_name(o.Name)
-        if f is None or f == 0.0:
-            continue
-        factors.append({"name": o.Name, "factor": f})
-    factors.sort(key=lambda x: x["factor"])
-    return {
-        "buckling_factors": [f["factor"] for f in factors],
-        "modes": factors,
-    }
+        out[f"probe {i} {k}"] = max(v["min"], v["max"], key=abs) if isinstance(v, dict) else v
+    return out
+
+
+def _fem_change(old, new, scale):
+    """Percent change of each value, against its own size or, where that is next to nothing,
+    against `scale(name)`: round-off that doubles has not moved."""
+    return {k: round(100.0 * abs(v - old[k]) / max(abs(v), scale(k)), 2) for k, v in new.items() if k in old}
+
+
+@handler("fem_solve")
+def _h_fem_solve(p):
+    """A whole CalculiX study in one call: analysis, materials, conditions, then each mesh in
+    turn, solved and compared. Composed of the fem_* handlers, so every check they make holds.
+    See the tool docstring in mcp_server.py for the inputs and results."""
+    study = p.get("study", "static")
+    if study not in _FEM_STUDIES:
+        raise ValueError(f"study must be one of {', '.join(_FEM_STUDIES)}, not {study!r}")
+    bodies = p["bodies"] if isinstance(p["bodies"], (list, tuple)) else [p["bodies"]]
+    given = p["materials"]
+    cards = list(given) if isinstance(given, (list, tuple)) else [given] * len(bodies)
+    if not bodies or len(cards) != len(bodies):
+        raise ValueError(f"{len(cards)} materials for {len(bodies)} bodies: give one for all, or one per body")
+    # every input is checked before the document is touched
+    todo = []
+    for i, c in enumerate(p["conditions"], 1):
+        refs = [_fem_ref(bodies, f, f"condition {i}") for f in c.get("faces") or []]
+        c = {**{k: v for k, v in c.items() if k != "faces"}, "refs": list(c.get("refs") or []) + refs}
+        try:
+            _check_fem_constraint(c)
+            _build_references(c["refs"])
+        except ValueError as e:
+            raise ValueError(f"condition {i}: {e}") from None
+        todo.append(c)
+    probes = [_fem_solve_probe(bodies, q, i) for i, q in enumerate(p.get("probes") or [], 1)]
+    if probes and study != "static":
+        raise ValueError(f"probes read stress and displacement, which a {study} study does not have")
+    for i, card in enumerate(cards):
+        if isinstance(card, str):
+            cards[i] = card = _h_material_get({"name": card})
+            if card.get("ok") is False:
+                raise ValueError(card["reason"])
+    shape = Part.makeCompound([_shape_handle_to_obj(b).Shape for b in bodies])
+    own = p.get("char_length")
+    if own is None:
+        sizes = _fem_solve_sizes(shape, study)
+    else:
+        sizes = sorted((float(h) for h in (own if isinstance(own, (list, tuple)) else [own])), reverse=True)
+        if not sizes or sizes[-1] <= 0:
+            raise ValueError("char_length must be above 0")
+    n_modes = int(p.get("n_modes", 3))
+    if study == "modal" and not any(c["kind"] in ("fixed", "displacement") for c in todo):
+        n_modes += 6                              # a free part's rigid motions come first
+
+    a = _h_fem_new_analysis({"name": p.get("name", "Analysis")})["handle"]
+    _h_fem_set_solver({"analysis": a, "tunables": {
+        "GeometricalNonlinearity": "nonlinear"} if p.get("large_deflection") else None})
+    for body, card in zip(bodies, cards):
+        _h_fem_set_material({"analysis": a, "body": body, "material": card})
+    for c in todo:
+        _h_fem_add_constraint({"analysis": a, **c})
+    meshes, tracked, result, probed, said = [], [], {}, [], []
+    for step, h in enumerate(sizes):
+        for _ in range(5):
+            m = _h_fem_mesh({"analysis": a, "body": bodies if len(bodies) > 1 else bodies[0],
+                             "char_length": h})
+            # curved faces set their own size, so go on until this mesh really is finer
+            if own is not None or not step or m["nodes"] >= _FEM_FINER * meshes[-1]["nodes"]:
+                break
+            h *= 0.7
+        meshes.append({"char_length": round(h, 4), "nodes": m["nodes"]})
+        if study == "static":
+            run = _h_fem_run({"analysis": a})
+            result = _h_fem_results({"analysis": a, "top_n": 1})
+            values = {k: result[k] for k in ("max_displacement_mm", "max_vonmises_mpa")}
+            if run["analysis_type"] == "thermomech":
+                result.update(_h_fem_thermal_results({"analysis": a, "top_n": 1}))
+                values["max_temperature_c"] = result["temperatures_c"]["max"]
+            probed = [_h_fem_result_probe({"analysis": a, **q}) for q in probes]
+            for i, r in enumerate(probed, 1):
+                values.update(_fem_probe_values(i, r, probes[i - 1]["field"] == "auto"))
+            said = result.pop("warnings", []) + [
+                f"probe {i}: {w}" for i, r in enumerate(probed, 1) for w in r.pop("warnings", [])]
+        else:
+            setup, count, read = _FEM_STUDIES[study]
+            HANDLERS[setup]({"analysis": a, count: n_modes})
+            _h_fem_run({"analysis": a})
+            result = HANDLERS[read]({"analysis": a})
+            names, key = (("mode", "frequencies_hz") if study == "modal" else ("factor", "buckling_factors"))
+            free = result.get("rigid_body_modes", 0)
+            values = {f"{names} {i}": v for i, v in enumerate(result[key], 1) if i > free}
+            said = result.pop("warnings", [])
+        tracked.append(values)
+
+    out = {"analysis": a, "study": study, "meshes": meshes, "result": result}
+    if probed:
+        out["probes"] = probed
+    if len(tracked) < 2:
+        out["converged"] = None
+        said.insert(0, "One mesh, so nothing says it is fine enough: pass two sizes, or none.")
+    elif meshes[-1]["nodes"] < 1.2 * meshes[-2]["nodes"]:
+        out["converged"] = None
+        said.insert(0, f"The last two meshes are nearly the same ({meshes[-2]['nodes']} and "
+                       f"{meshes[-1]['nodes']} nodes), so comparing them shows nothing: pass a much smaller "
+                       "char_length, below a tenth of the part's diagonal, or none.")
+    else:
+        last = tracked[-1]
+
+        def scale(name):
+            if study != "static":
+                return max(1e-3 * max(map(abs, last.values())), 1e-30)
+            if name.endswith("_c"):
+                t = result["temperatures_c"]
+                return max(t["max"] - t["min"], 1.0)
+            if name.endswith("_mpa"):
+                return max(0.05 * last["max_vonmises_mpa"], 1e-6)
+            return max(0.05 * last["max_displacement_mm"], 1e-9 * shape.BoundBox.DiagonalLength)
+
+        change = out["change_pct"] = _fem_change(tracked[-2], last, scale)
+        peak = "max_vonmises_mpa"
+        moving = [k for k, v in change.items() if v > _FEM_CONVERGED_PCT
+                  or k == peak and any(w.startswith("The peak of") for w in said)]
+        out["converged"] = not moving
+        if moving:
+            still = [k for k in change if k not in moving]
+            said.insert(0, f"Not converged: {', '.join(moving)}"
+                        + (f" (converged: {', '.join(still)})" if still else "")
+                        + ". Pass a smaller char_length"
+                        + (", but a peak at a sharp inside corner or a support's edge never settles: read the "
+                           "stress with probes a wall thickness away." if peak in moving else "."))
+    if said:
+        out["warnings"] = said
+    return out
 
 
 @handler("fem_thermal_results")
 def _h_fem_thermal_results(p):
-    """Extract temperature-field results from a completed steady-state thermal
-    run. Returns {temperatures_c: {min, max, mean}, top_n_hot_nodes: [...]}."""
+    """Temperature field at the end of a thermal run: {temperatures_c: {min, max, mean},
+    top_n_hot_nodes}, plus time_s and history for a transient."""
     analysis = _resolve_fem_result_analysis(p)
-    result = None
-    for o in analysis.Group:
-        if o.isDerivedFrom("Fem::FemResultObject"):
-            result = o
-            break
-    if result is None:
-        raise RuntimeError("no result object on analysis (run fem_run first)")
-    temps = list(getattr(result, "Temperature", []) or [])
+    result = _select_final_mech_result(analysis)
     nodes = list(getattr(result, "NodeNumbers", []) or [])
+    temps = _temperatures_c(result)
     if not temps:
         return {"temperatures_c": None, "top_n_hot_nodes": []}
+
+    def summary(t):
+        return {"min": min(t), "max": max(t), "mean": sum(t) / len(t)}
+
     top_n = int(p.get("top_n", 5))
-    indexed = sorted(enumerate(temps), key=lambda kv: -kv[1])[:top_n]
-    return {
-        "temperatures_c": {
-            "min": min(temps),
-            "max": max(temps),
-            "mean": sum(temps) / len(temps),
-        },
+    hottest = sorted(enumerate(temps), key=lambda kv: -kv[1])[:top_n]
+    out = {
+        "temperatures_c": summary(temps),
         "top_n_hot_nodes": [
             {"node": nodes[i] if i < len(nodes) else i, "temperature_c": t}
-            for i, t in indexed
+            for i, t in hottest
         ],
     }
+    steps = sorted((_result_time(o), o) for o in analysis.Group
+                   if o.isDerivedFrom("Fem::FemResultObject") and _result_time(o) >= 0)
+    solver = _solver_of(analysis)
+    if len(steps) > 1 and not getattr(solver, "ThermoMechSteadyState", True):
+        out["time_s"] = steps[-1][0]
+        out["history"] = [{"t_s": t, **summary(_temperatures_c(o))} for t, o in steps]
+    return out
+
+
+def _temperatures_c(result):
+    """The result's nodal temperatures; ccx solves in kelvin and every tool speaks °C."""
+    return [t - 273.15 for t in getattr(result, "Temperature", None) or []]
+
+
+def _result_time(o):
+    """The step time of a ccx result object, -1 when it has none."""
+    m = re.search(r"Time_(\d+)_(\d+)_Results", o.Name)
+    if m:
+        return float(f"{m.group(1)}.{m.group(2)}")
+    t = getattr(o, "Time", None)
+    return float(t) if t else -1.0
 
 
 def _select_final_mech_result(analysis):
@@ -15063,13 +16072,6 @@ def _select_final_mech_result(analysis):
     results = [o for o in analysis.Group if o.isDerivedFrom("Fem::FemResultObject")]
     if not results:
         raise RuntimeError("no result object on analysis (run fem_run first)")
-
-    def _result_time(o):
-        m = re.search(r"Time_(\d+)_(\d+)_Results", o.Name)
-        if m:
-            return float(f"{m.group(1)}.{m.group(2)}")
-        t = getattr(o, "Time", None)
-        return float(t) if t else -1.0
 
     if any(_result_time(o) >= 0 for o in results):
         return max(results, key=_result_time)
@@ -15091,7 +16093,8 @@ def _result_femmesh(analysis, result):
 
 def _result_field_maps(result, field):
     """Build {node_id: value} maps for the requested field(s). `field` is
-    'auto' (all available) or one of 'vonmises'|'displacement'|'temperature'.
+    'auto' (all but the stress components) or one of 'vonmises'|'principal'|'stress'|
+    'displacement'|'plastic_strain'|'temperature'.
     Returns (maps, vec_map) where maps holds scalar fields and vec_map holds the
     displacement vectors keyed by node id."""
     nodes = list(getattr(result, "NodeNumbers", []) or [])
@@ -15104,7 +16107,7 @@ def _result_field_maps(result, field):
     vm = _col("vonMises")
     dl = _col("DisplacementLengths")
     dv = _col("DisplacementVectors")
-    temp = _col("Temperature")
+    temp = _temperatures_c(result)
 
     want = {
         "vonmises": field in ("auto", "vonmises"),
@@ -15119,12 +16122,22 @@ def _result_field_maps(result, field):
         for i in range(min(len(nodes), len(dv))):
             v = dv[i]
             vec_map[nodes[i]] = [v.x, v.y, v.z] if hasattr(v, "x") else list(v)
+    more = {"principal": (("principal_max_mpa", "PrincipalMax"), ("principal_med_mpa", "PrincipalMed"),
+                          ("principal_min_mpa", "PrincipalMin"), ("max_shear_mpa", "MaxShear")),
+            "stress": tuple((f"s{a}_mpa", "NodeStress" + a.upper()) for a in ("xx", "yy", "zz", "xy", "xz", "yz")),
+            "plastic_strain": (("plastic_strain", "Peeq"),)}
+    for name, columns in more.items():
+        if field == name or field == "auto" and name != "stress":
+            for key, prop in columns:
+                if _col(prop):
+                    maps[key] = dict(zip(nodes, _col(prop)))
     if want["temperature"] and temp:
         maps["temperature_c"] = {nodes[i]: temp[i] for i in range(min(len(nodes), len(temp)))}
     if not maps:
         raise ValueError(
             f"no data for field {field!r} on this result "
-            f"(available: vonMises={bool(vm)}, displacement={bool(dl)}, temperature={bool(temp)})"
+            f"(fields: vonmises, principal, stress, displacement, plastic_strain, temperature; "
+            f"plastic_strain needs fem_set_nonlinear_material, temperature a thermal run)"
         )
     return maps, vec_map
 
@@ -15179,6 +16192,7 @@ def _h_fem_result_probe(p):
     analysis = _resolve_fem_result_analysis(p)
     field = p.get("field", "auto")
     result = _select_final_mech_result(analysis)
+    _refuse_mode_shape(analysis, [result])
     femmesh = _result_femmesh(analysis, result)
     maps, vec_map = _result_field_maps(result, field)
 
@@ -15262,6 +16276,13 @@ def _h_fem_result_probe(p):
                 out[key] = nmap[nid]
         if vec_map and nid in vec_map:
             out["displacement_vector"] = vec_map[nid]
+        box = femmesh.BoundBox
+        if out["distance_mm"] > 0.02 * box.DiagonalLength:
+            inside = any(o.Shape.Shape.isInside(P, 1e-3 * box.DiagonalLength, True) for o in analysis.Group
+                         if o.isDerivedFrom("Fem::FemMeshObject") and getattr(o, "Shape", None))
+            if not inside:
+                out["warnings"] = [f"This point is outside the part: the value is from a node "
+                                   f"{out['distance_mm']:.3g} mm away"]
     return out
 
 
@@ -15537,7 +16558,6 @@ def _h_recompute_stress(p):
 @handler("fem_cantilever_demo")
 def _h_fem_cantilever(p):
     """Full FEM pipeline in one call. Proves the FEM stack is reachable through IPC."""
-    from femtools import ccxtools
 
     doc = App.newDocument(p.get("doc_name", "Cantilever"))
     box = doc.addObject("Part::Box", "Beam")
@@ -15581,22 +16601,14 @@ def _h_fem_cantilever(p):
     mesh = ObjectsFem.makeMeshGmsh(doc, "Mesh")
     mesh.Shape = box
     mesh.CharacteristicLengthMax = float(p.get("mesh_size", 500.0))
+    mesh.ElementOrder = "2nd"
     doc.recompute()
     analysis.addObject(mesh)
     _create_fem_mesh(mesh)
 
+    h_analysis = _register("analysis", analysis)
     workdir = p.get("workdir") or _default_fem_workdir()
-    os.makedirs(workdir, exist_ok=True)
-    fea = ccxtools.FemToolsCcx(analysis, solver)
-    fea.purge_results()
-    fea.update_objects()
-    fea.setup_working_dir(workdir)
-    prereq = fea.check_prerequisites()
-    if prereq:
-        raise RuntimeError(f"FEM prereq check failed: {prereq}")
-    fea.write_inp_file()
-    fea.ccx_run()
-    fea.load_results()
+    _h_fem_run({"analysis": h_analysis, "workdir": workdir})
 
     result = None
     for m in analysis.Group:
@@ -15611,7 +16623,7 @@ def _h_fem_cantilever(p):
     return {
         # Register the analysis so callers can feed it to result-reading tools
         # (fem_results, fem_field_surface, …) after this one-shot solve.
-        "analysis": _register("analysis", analysis),
+        "analysis": h_analysis,
         "nodes": mesh.FemMesh.NodeCount,
         "tets": mesh.FemMesh.TetraCount,
         "max_displacement_mm": max(disp),
@@ -15711,7 +16723,7 @@ def _h_weld_group(p):
 
 def _stackup_chain_from_shape(shape, axis, default_tol=None, general="m"):
     """Derive a 1-D dimension chain off a LIVE solid — the tolerance half of the
-    issue #175 v2 Shape wiring (the DfX half is ``_dfm_face_descriptors``). Every
+    issue #175 v2 Shape wiring. Every
     planar face whose normal is (anti)parallel to the measurement axis is a step
     surface; the sorted unique face stations along the axis cut the solid's
     extent into consecutive links — the chain a height gauge reads off a stepped
@@ -15979,7 +16991,7 @@ def _h_dipole_resonance(p):
 @handler("monopole_sphere")
 def _h_monopole_sphere(p):
     """Exact pulsating (monopole) sphere radiated power + far-field pressure — the
-    closed-form twin the Bempp exterior-Helmholtz BEM radiation solve
+    closed-form twin the boundary-element radiation solve
     (acoustic_radiation_submit) is gated against. W = (ρc/2)|U|²(4πa²)(ka)²/(1+(ka)²)
     and |p(r)| = ρc|U|·ka/√(1+(ka)²)·(a/r), both EXACT. See
     ankusdrive.analysis.acoustics_bem. Returns {a_m, freq_hz, k_per_m, ka, u_amp, rho,
@@ -15993,7 +17005,7 @@ def _h_monopole_sphere(p):
 @handler("rigid_sphere_scattering")
 def _h_rigid_sphere_scattering(p):
     """Exact rigid-sphere plane-wave scattering far-field form function (Mie series)
-    — the closed-form twin the Bempp exterior-Helmholtz BEM scattering solve
+    — the closed-form twin the boundary-element scattering solve
     (acoustic_radiation_submit, problem='scattering') is gated against. f∞(θ) =
     (2/ika)Σₙ(2n+1)[−j'ₙ(ka)/h'ₙ(ka)]Pₙ(cosθ), an exact modal sum; θ=180° is
     backscatter. See ankusdrive.analysis.acoustics_bem. Returns {ka, theta_deg, a_m,
@@ -16032,7 +17044,7 @@ def _h_moldability_screen(p):
 
 @handler("drop_impact")
 def _h_drop_impact(p):
-    """Drop/impact screen by exact energy balance: G_avg = h/d, pulse-shape peak
+    """Drop/impact screen by exact energy balance: G_avg = 1 + h/d, pulse-shape peak
     factors, v = sqrt(2gh), fragility-to-crush inversion. See
     ankusdrive.analysis.impact. Returns {drop_height_mm, impact_velocity_m_s, pulse,
     pulse_factor, crush_distance_mm, g_avg, g_peak, pulse_duration_ms,
@@ -16133,62 +17145,37 @@ def _h_cfd_body_drag(p):
 
 @handler("dfm_check")
 def _h_dfm_check(p):
-    """Manufacturability screen (dfx.dfm_check). Two input modes:
+    """Manufacturability screen (dfx.dfm_check): an explicit `faces` list, or a live
+    `handle` graded by the rules of its `process`:
 
-    * **hand-built** — pass an explicit `faces` list [{name, draft_deg, wall_mm?}].
-    * **live handle (v2 Shape wiring)** — pass a `handle`/`model` and the per-face
-      descriptors are derived off the live solid via the face-classification
-      machinery (`_dfm_face_descriptors`: draft vs the pull axis + a ray-cast
-      undercut test + inward-chord wall sampling), then scored identically. This
-      is the issue #175 acceptance path: dfm_check(handle) reproduces the finding a
-      hand-built descriptor produces today, plus a wall_thickness_stats block.
+    * injection / casting — draft and undercut against `pull_axis`, wall thickness.
+    * cnc — the cnc_machinability_check screen, the same call.
+    * sheet — the sheet_check screen, the same call. The default process for a part
+      built by the sheet tools.
+    * fdm / sla / sls — overhang, bridges, support volume, sealed voids and wall
+      thickness with `pull_axis` as the build direction, and the best of several
+      orientations.
 
-    A SHEET-METAL handle needs no third mode: when the handle carries a sheet-metal
-    feature model (it came from sheet_base and friends) the press-brake rules —
-    minimum bend radius, minimum flange, hole-to-bend, refold collision — are
-    derived from that model and folded in under `sheet`, by DELEGATING to the same
-    `sheetmetal.check_bends` the sheet_check tool calls. Pass an explicit `sheet`
-    block to screen bends on a part AnkusDrive did not model. Either way there is one
-    implementation of those rules, so dfm_check and sheet_check cannot disagree
-    about the same part.
-
-    An ASSEMBLY handle is refused by name (#529, `_dfm_part_shape`): the screen is
-    one part against one pull axis and one process, and it costs three booleans per
-    face against the whole shape it is given.
+    An ASSEMBLY handle is refused by name (#529, `_dfm_part_shape`): the screen is one
+    part against one axis and one process.
 
     Args: faces OR handle/model; pull_axis ('+z'/… or [x,y,z]), process, min_wall_mm,
     min_draft_deg, sheet. Returns the dfx.dfm_check verdict (with wall_thickness_stats
-    and n_faces added on the handle path, and `sheet` on the sheet-metal path)."""
+    and n_faces added on the handle path)."""
     from ankusdrive.analysis import dfx
     p = dict(p)
     handle = p.pop("model", None) or p.pop("handle", None)
-    if handle and p.get("sheet") is None and handle in _sheet_models:
-        model, flat = _sheet_flat(handle, p)
-        p["sheet"] = {
-            "thickness_mm": model["thickness"], "material": model.get("material"),
-            "bends": [dict(b, id=b["name"]) for b in flat["bends"]],
-            "interferences": _sheet_interferences(model),
-        }
+    if not (handle or p.get("faces") or p.get("sheet")):
+        raise ValueError("dfm_check needs a `handle`, `faces`, or a `sheet` block")
     if handle and not p.get("faces"):
-        shape = _dfm_part_shape(handle)
-        pull_axis = p.get("pull_axis", "+z")
-        pull = _pull_vector(pull_axis)
-        min_draft = float(p.get("min_draft_deg", 1.0))
-        faces, walls = _dfm_face_descriptors(shape, pull, min_draft)
-        res = dfx.dfm_check(
-            faces=faces, pull_axis=str(pull_axis),
-            process=p.get("process", "injection"),
-            min_wall_mm=p.get("min_wall_mm"), min_draft_deg=min_draft,
-            sheet=p.get("sheet"))
-        res["n_faces"] = len(shape.Faces)
-        if walls:
-            res["wall_thickness_stats"] = {
-                "min_mm": round(min(walls), 4), "mean_mm": round(sum(walls) / len(walls), 4),
-                "max_mm": round(max(walls), 4), "n": len(walls)}
-        else:
-            res["wall_thickness_stats"] = {"min_mm": None, "mean_mm": None,
-                                           "max_mm": None, "n": 0}
-        return res
+        if p.get("process") is None and (handle in _sheet_models or p.get("sheet")):
+            p["process"] = "sheet"
+        if p.get("sheet") and p["process"] != "sheet":
+            raise ValueError(f"a `sheet` block is graded for process 'sheet', not "
+                             f"{p['process']!r}")
+        return _dfm_on_part(handle, p, "dfm_check")
+    p["process"] = p.get("process") or ("injection" if p.get("faces") else "sheet")
+    p["faces"] = p.get("faces") or []
     return dfx.dfm_check(**p)
 
 
@@ -16293,23 +17280,141 @@ def _h_suggest_loosening(p):
 
 # --- CNC machinability + machining time (issue #231) --------------------------
 #
-# The geometry half of the two screening tiers. Deliberately reuses the moldability
-# ray machinery (`_ray_hits_solid`): "no straight pull frees this face" and "no
-# 3-axis approach reaches this face" are the same occlusion question asked of
-# different direction sets, and there is no reason for two ray casters in one file.
+# The geometry half of the two screening tiers, on the same rays the moldability
+# checks cast (ankusdrive/facets.py): "no straight pull frees this face" and "no
+# 3-axis approach reaches this face" are one occlusion question.
 #
 # NO CAM engine, by design — no toolpath, no gouge check, no holder collision.
 
-def _stock_faces(shape, tol=None):
+# Both hold the Shape itself: isSame on a dead one could match a recycled pointer.
+_facet_cache = []                       # [(shape, Facets)]
+_cnc_cache = []                         # [(shape, _cnc_part dict)]
+
+
+def _cached(cache, shape, make, keep=4):
+    for held, value in cache:
+        if held.isSame(shape):
+            return value
+    value = make(shape)
+    cache.append((shape, value))
+    del cache[:-keep]
+    return value
+
+
+def _facets_of(shape):
+    """The shape's ankusdrive.facets.Facets, tessellated once."""
+    return _cached(_facet_cache, shape, _tessellated)
+
+
+def _tessellated(shape):
+    import Mesh  # noqa: F401  (registers the module MeshPart needs)
+    import MeshPart
+    import numpy as np
+
+    from ankusdrive.facets import Facets
+    tol = max(shape.BoundBox.DiagonalLength * 2e-4, 0.005)
+    # A copy, to leave no mesh behind on the caller's shape. One segment per B-rep face.
+    mesh = MeshPart.meshFromShape(Shape=shape.copy(), LinearDeflection=tol,
+                                  AngularDeflection=0.2, Relative=False, Segments=True)
+    if not mesh.CountFacets:
+        raise ValueError("the shape has no surface to screen")
+    pts, idx = mesh.Topology
+    tris = np.array([tuple(q) for q in pts])[np.array(idx)]
+    owner = np.zeros(len(tris), int)
+    for i in range(mesh.countSegments()):
+        owner[mesh.getSegment(i)] = i
+    if np.einsum("ij,ij->", tris[:, 0], np.cross(tris[:, 1], tris[:, 2])) < 0:
+        tris = tris[:, ::-1]            # an inside-out import
+    return Facets(tris, owner, tol,
+                  [_surface_kind(f) != "planar" for f in shape.Faces])
+
+
+def _at_mm(point):
+    return [round(float(c), 3) for c in point]
+
+
+def _cnc_part(shape):
+    """The part standing square to its own machine axes, with everything both CNC tools
+    read off it: {shape, facets, stock, faces, axes, back}. ``axes`` is None when the
+    CAD frame already serves, else {'+x': [x, y, z], ...}; ``back`` maps a point to the
+    caller's frame."""
+    return _cached(_cnc_cache, shape, _cnc_read)
+
+
+def _cnc_read(shape):
+    import numpy as np
+    turn = _cnc_frame(shape)
+    axes = None
+    if turn is not None:
+        m = App.Matrix(*[float(v) for row in turn for v in (*row, 0.0)], 0, 0, 0, 1)
+        shape = shape.copy()
+        shape.Placement = App.Placement(m).multiply(shape.Placement)
+        axes = {name: _at_mm(turn.T @ np.array(d)) for name, d in _PULL_AXES.items()}
+    facets = _facets_of(shape)
+    box = _blend_envelope(shape)            # BoundBox is loose around a tilted cylinder
+    stock = _stock_faces(shape, box)
+    return {"shape": shape, "facets": facets, "stock": stock, "axes": axes, "box": box,
+            "faces": _cnc_face_census(shape, facets, stock),
+            "back": lambda p: _at_mm(p if turn is None else turn.T @ np.asarray(p))}
+
+
+def _cnc_frame(shape):
+    """Rows of the rotation that stands the part square to the world axes, or None when
+    it already is. Built from the planar faces' normals, taking the pair whose box is
+    smallest: a machinist squares the billet to the part, not to the CAD origin."""
+    import numpy as np
+    normals, areas = [], []
+    for face in shape.Faces:
+        if _surface_kind(face) == "planar":
+            n = np.array(_outward_normal(face))
+        elif _surface_kind(face) == "cylindrical":
+            n = np.array(face.Surface.Axis)
+        else:
+            continue
+        for i, m in enumerate(normals):
+            if abs(n @ m) > 1.0 - 1e-8:
+                areas[i] += face.Area
+                break
+        else:
+            normals.append(n)
+            areas.append(face.Area)
+    if not normals:
+        return None
+    pts = _facets_of(shape).tris.reshape(-1, 3)
+    box = lambda r: float(np.prod(np.ptp(pts @ r.T, axis=0)))  # noqa: E731
+    order = sorted(range(len(normals)), key=lambda i: -round(areas[i], 6))
+    best = None
+    for i in order[:6]:
+        across = [normals[j] for j in order if abs(normals[i] @ normals[j]) < 1e-6][:3]
+        across = across or [np.eye(3)[np.abs(normals[i]).argmin()]]
+        for b in across:
+            b = b - (b @ normals[i]) * normals[i]
+            b = b / np.linalg.norm(b)
+            r = np.array([normals[i], b, np.cross(normals[i], b)])
+            v = box(r)
+            if best is None or v < best[0] * (1.0 - 1e-6):
+                best = (v, r)
+    if box(np.eye(3)) <= best[0] * (1.0 + 1e-3):
+        return None
+    # Name each axis after the world axis it lies closest to.
+    from itertools import permutations
+    r = max((best[1][list(p)] for p in permutations(range(3))),
+            key=lambda q: np.abs(np.diag(q)).sum())
+    r = r * np.where(np.diag(r) < 0, -1.0, 1.0)[:, None]
+    if np.linalg.det(r) < 0:
+        k = int(np.abs(np.diag(r)).argmin())
+        r[k] = -r[k]
+    return r
+
+
+def _stock_faces(shape, bbox):
     """Per-face flags marking the ones lying ON the stock envelope.
 
     A planar face whose outward normal is a principal direction and whose centroid
     sits on the matching bounding-box plane is a sawn/extruded billet surface, not a
     machined feature. Excluding these is what makes a plain rectangular block quote
     ONE setup instead of six — see analysis/machining.setup_cover."""
-    bbox = shape.BoundBox
-    if tol is None:
-        tol = max(bbox.DiagonalLength * 1e-6, 1e-6)
+    tol = max(bbox.DiagonalLength * 1e-6, 1e-6)
     limits = {"+x": bbox.XMax, "-x": bbox.XMin, "+y": bbox.YMax,
               "-y": bbox.YMin, "+z": bbox.ZMax, "-z": bbox.ZMin}
     axis_of = {"+x": 0, "-x": 0, "+y": 1, "-y": 1, "+z": 2, "-z": 2}
@@ -16332,88 +17437,36 @@ def _stock_faces(shape, tol=None):
     return flags
 
 
-def _face_probe_points(face, max_points=5):
-    """A few points that are genuinely ON ``face``, centroid first.
-
-    The centroid alone is not enough and not even always valid: a face with a hole
-    in it (the top of a block with a boss fused on) has its centre of mass sitting
-    in the hole, so a ray from there reports the boss as an obstruction and the
-    ordinary top face reads as an undercut. Walking a small parameter grid and
-    keeping only the points ``isInside`` accepts fixes that, and it also makes the
-    reachability answer the RIGHT question — can the tool get at ANY of this face —
-    rather than the accidental question of what one particular point can see."""
-    pts = []
-    tol = 1e-7
-    c = face.CenterOfMass
-    try:
-        if face.isInside(c, max(face.BoundBox.DiagonalLength * 1e-6, 1e-6), True):
-            pts.append(c)
-    except Exception:
-        pass
-    u0, u1, v0, v1 = face.ParameterRange
-    for fu in (0.5, 0.25, 0.75):
-        for fv in (0.5, 0.25, 0.75):
-            if len(pts) >= max_points:
-                return pts
-            u = u0 + (u1 - u0) * fu
-            v = v0 + (v1 - v0) * fv
-            try:
-                p = face.valueAt(u, v)
-                if face.isInside(p, tol, True):
-                    pts.append(p)
-            except Exception:
-                continue
-    return pts or [c]
-
-
-def _cnc_face_census(shape, directions):
+def _cnc_face_census(shape, facets, stock):
     """Per-face tool-approach descriptors for analysis/machining.setup_cover.
 
-    A face is REACHABLE from direction d when the tool can address it (the outward
-    normal does not point away from d — a wall parallel to the tool axis is milled
-    by the cutter's periphery, so ``n·d >= 0`` is the test, not ``> 0``) and can get
-    to it (a ray from just off the face along d escapes the solid). The escape test
-    is `_ray_hits_solid`, the moldability undercut caster.
-
-    A handful of points per face are probed (`_face_probe_points`) and the face
-    counts as reachable from d if ANY of them escapes — the tool only has to get at
-    part of the surface. Sampling is still sparse, so a face shadowed everywhere
-    except at a probe point can read as reachable; that limitation is reported on
-    the screen rather than papered over."""
-    bbox = shape.BoundBox
-    reach = bbox.DiagonalLength * 2.0 + 1.0
-    eps = max(bbox.DiagonalLength * 1e-4, 1e-4)
-    stock = _stock_faces(shape)
-    faces = []
+    A direction serves a face when the tool can address it (the outward normal does not
+    point away — a wall along the tool axis is milled by the cutter's periphery) and
+    points spread over the face see clear of the solid along it. A closed bore is only
+    reached along its own axis. Visibility is a line, not a cutter with a radius."""
+    axes = {i: (tuple(f.Surface.Axis), f.Surface.Radius)
+            for i, f in enumerate(shape.Faces) if _surface_kind(f) == "cylindrical"}
+    reach = facets.approaches(_PULL_AXES, axes)
+    out = []
     for i, face in enumerate(shape.Faces):
-        n = _outward_normal(face)
-        if n.Length == 0:
-            continue
-        n = App.Vector(n).normalize()
-        reachable = []
-        if not stock[i]:
-            offsets = [p + App.Vector(n).multiply(eps)
-                       for p in _face_probe_points(face)]
-            for name in directions:
-                d = App.Vector(*_PULL_AXES[name])
-                if n.dot(d) < -1e-6:
-                    continue                       # the tool would be behind it
-                if any(not _ray_hits_solid(shape, pt, App.Vector(d), reach)
-                       for pt in offsets):
-                    reachable.append(name)
-        faces.append({"name": f"Face{i + 1}", "reachable": reachable,
-                      "on_stock": bool(stock[i]), "area_mm2": round(face.Area, 4)})
-    return faces
+        parts = [] if stock[i] else reach.get(i, [])
+        entry = {"name": f"Face{i + 1}", "on_stock": bool(stock[i]),
+                 "reachable": [d for d in _PULL_AXES if any(d in p for p in parts)],
+                 "area_mm2": round(face.Area, 4)}
+        if len(parts) > 1:
+            entry["approaches"] = parts
+        out.append(entry)
+    return out
 
 
-def _cnc_internal_radii(shape, faces, max_edges=400):
+def _cnc_internal_radii(shape, faces, stock):
     """Internal (concave) corner records ``{name, radius_mm, depth_mm}``.
 
     Two sources, both of which cap the tool a machinist can use:
 
     * a CONCAVE cylindrical face — a bored hole or a filleted pocket corner. Its
-      surface radius is the largest cutter that fits and its axial extent is how far
-      that cutter has to reach, so depth/(2·radius) is the classic L/D number.
+      surface radius is the largest cutter that fits and its extent along the approach
+      is how far that cutter has to reach, so depth/(2·radius) is the classic L/D number.
       Concavity is read from the normal: an internal cylinder's outward normal
       points back toward its own axis.
     * a SHARP straight internal corner between two planar faces — radius 0. A
@@ -16421,11 +17474,9 @@ def _cnc_internal_radii(shape, faces, max_edges=400):
       reporting it as "radius 0" rather than omitting it is what stops the screen
       from silently passing an unmakeable pocket.
 
-    Concavity of an edge is decided by how much material surrounds it: intersect a
-    small sphere centred on the edge midpoint with the solid — over half inside means
-    the material wraps around the edge, i.e. it is an internal corner. That is
-    unambiguous, unlike any test built from the two face normals alone (a 90°
-    convex and a 90° concave edge have identical normal pairs).
+    An edge is concave when one face, stepping away from the edge, climbs above the
+    other's plane. The two normals alone cannot say (a 90° convex and a 90° concave
+    edge have identical normal pairs).
 
     **Not every concave edge needs a fillet**, and this is the distinction that
     keeps the finding useful: a pocket's floor-to-wall corner is cut sharp by the
@@ -16437,9 +17488,7 @@ def _cnc_internal_radii(shape, faces, max_edges=400):
     :func:`_cnc_face_census`, which is where those directions come from.
 
     Edges are only examined when at least one neighbouring face is machined (a
-    stock-to-stock edge is a billet arris), and the sphere test is capped at
-    ``max_edges`` so a dense import cannot turn a screen into a solve."""
-    import Part
+    stock-to-stock edge is a billet arris)."""
     out = []
     for i, face in enumerate(shape.Faces):
         if _surface_kind(face) != "cylindrical":
@@ -16467,24 +17516,30 @@ def _cnc_internal_radii(shape, faces, max_edges=400):
             continue
         if App.Vector(n).normalize().dot(App.Vector(radial).normalize()) >= 0:
             continue                              # convex boss, not a bore/fillet
-        depth = abs(float(pr[3]) - float(pr[2]))
+        # A floor fillet or a half-round channel is cut across its axis: its length is
+        # travel, not reach.
+        bb = face.BoundBox
+        depth = min(({"x": bb.XLength, "y": bb.YLength, "z": bb.ZLength}[d[1]]
+                     for d in faces[i]["reachable"]
+                     if abs(axis.dot(App.Vector(*_PULL_AXES[d]))) < 1.0 - 1e-6),
+                    default=math.inf)
+        depth = min(depth, abs(float(pr[3]) - float(pr[2])))
         out.append({"name": f"Face{i + 1}", "radius_mm": round(radius, 4),
                     "depth_mm": round(depth, 4)})
 
-    stock = _stock_faces(shape)
     if all(stock):
         return out                                # a plain billet has no corners
     reach = {f["name"]: set(f.get("reachable") or []) for f in faces}
-    bbox = shape.BoundBox
-    r_probe = max(min(bbox.DiagonalLength * 0.005, 1.0), 1e-3)
-    examined = 0
+    owners = {}
+    for k, f in enumerate(shape.Faces):
+        for e in f.Edges:
+            owners.setdefault(e.hashCode(), []).append((e, k))
+    step = max(shape.BoundBox.DiagonalLength * 1e-5, 1e-6)
     for j, edge in enumerate(shape.Edges):
-        if examined >= max_edges:
-            break
-        if _surface_kind_of_curve(edge) != "line":
+        # The pole of a sphere or cone is an edge with no curve at all.
+        if edge.Degenerated or _surface_kind_of_curve(edge) != "line":
             continue
-        neighbours = [k for k, f in enumerate(shape.Faces)
-                      if any(e.isSame(edge) for e in f.Edges)]
+        neighbours = [k for e, k in owners.get(edge.hashCode(), ()) if e.isSame(edge)]
         if len(neighbours) != 2:
             continue
         if all(stock[k] for k in neighbours):
@@ -16498,11 +17553,8 @@ def _cnc_internal_radii(shape, faces, max_edges=400):
             # undercut finding already owns. Reporting it again would just noise up
             # the same defect.
             continue
-        tangent = edge.tangentAt(
-            (edge.FirstParameter + edge.LastParameter) / 2.0)
-        if tangent.Length == 0:
-            continue
-        tangent = App.Vector(tangent).normalize()
+        middle = (edge.FirstParameter + edge.LastParameter) / 2.0
+        tangent = App.Vector(edge.tangentAt(middle)).normalize()
         # A sharp corner only needs a fillet when the cutter has to reach it with
         # its PERIPHERY, i.e. when every shared approach runs along the edge. A
         # floor-to-wall corner (edge across the approach) is cut by the flat end of
@@ -16510,14 +17562,12 @@ def _cnc_internal_radii(shape, faces, max_edges=400):
         if not all(abs(tangent.dot(App.Vector(*_PULL_AXES[d]))) > 1.0 - 1e-4
                    for d in common):
             continue
-        mid = edge.valueAt((edge.FirstParameter + edge.LastParameter) / 2.0)
-        examined += 1
-        try:
-            probe = Part.makeSphere(r_probe, mid)
-            inside = shape.common(probe).Volume
-        except Exception:
-            continue
-        if inside > 0.5 * probe.Volume + 1e-12:
+        a, b = (shape.Faces[k] for k in neighbours)
+        mid = edge.valueAt(middle)
+        into = _outward_normal(a).cross(tangent)
+        if not a.isInside(mid + into * step, step * 1e-3, True):
+            into = into * -1.0
+        if into.dot(_outward_normal(b)) > 1e-3:
             out.append({"name": f"Edge{j + 1}", "radius_mm": 0.0,
                         "depth_mm": round(edge.Length, 4)})
     return out
@@ -16530,33 +17580,20 @@ def _surface_kind_of_curve(edge):
     return name.lower()
 
 
-def _cnc_wall_samples(shape):
-    """Local wall thickness per machined face, by the inward chord the moldability
-    tools already use. Only machined faces are probed: the chord across a plain
-    billet is the stock thickness, which says nothing about a thin rib."""
-    import Part
-    bbox = shape.BoundBox
-    reach = bbox.DiagonalLength * 2.0 + 1.0
-    eps = max(bbox.DiagonalLength * 1e-4, 1e-4)
-    stock = _stock_faces(shape)
-    walls = []
-    for i, face in enumerate(shape.Faces):
-        if stock[i]:
-            continue
-        n = _outward_normal(face)
-        if n.Length == 0:
-            continue
-        n = App.Vector(n).normalize()
-        in_pt = face.CenterOfMass - App.Vector(n).multiply(eps)
-        try:
-            chord = shape.common(
-                Part.makeLine(in_pt, in_pt - App.Vector(n).multiply(reach)))
-            if chord.Length > 1e-6:
-                walls.append({"name": f"Face{i + 1}",
-                              "wall_mm": round(chord.Length, 4)})
-        except Exception:
-            pass
-    return walls
+def _cnc_wall_samples(part, min_wall_mm):
+    """The thinnest wall under each machined face. The chord across a plain billet is
+    the stock thickness, which says nothing about a thin rib."""
+    return [{"name": f"Face{i + 1}", "wall_mm": round(wall, 4), "at_mm": part["back"](at)}
+            for i, (wall, at) in part["facets"].thinnest(min_wall_mm).items()
+            if not part["stock"][i]]
+
+
+def _cnc_slots(part):
+    """Gaps between facing machined walls, as {name, width_mm, depth_mm, at_mm}."""
+    reach = {i: f["reachable"] for i, f in enumerate(part["faces"]) if f["reachable"]}
+    return [{"name": f"Face{i + 1}", "width_mm": round(width, 4),
+             "depth_mm": round(depth, 4), "at_mm": part["back"](at)}
+            for i, width, depth, at in part["facets"].slots(reach, _PULL_AXES)]
 
 
 @handler("cnc_machinability_check")
@@ -16565,14 +17602,13 @@ def _h_cnc_machinability_check(p):
     engine (no toolpath, no gouge check, no holder collision; the Path/CAM tier is a
     separate decision).
 
-    Resolves the `model` handle's shape and derives four things: a tool-approach
-    census (for each machined face, which of ±X/±Y/±Z can both address it and reach
-    it, the reach test being the same ray caster the moldability undercut check
-    uses) reduced to a minimum setup cover; internal corner records (concave
-    cylinders give radius + axial reach, sharp planar internal corners give radius
-    0); and inward-chord wall samples. Faces lying on the stock envelope are
-    excluded from the census — they are billet surfaces, and counting them would
-    quote six setups for a plain block.
+    The part is squared to its own planar faces first (`setup_axes` says how when that
+    is not the CAD frame), then five things are read off it: a tool-approach census per
+    machined face reduced to a minimum setup cover; internal corner records (concave
+    cylinders give radius + axial reach, sharp planar internal corners give radius 0);
+    the width and depth of slots; and wall thickness. Faces on the stock envelope are
+    excluded from the census — they are billet surfaces, and counting them would quote
+    six setups for a plain block.
 
     Findings: `undercut` (a machined face no principal approach reaches),
     `deep_pocket` (L/D past the tooling limit), `small_radius` /
@@ -16584,25 +17620,32 @@ def _h_cnc_machinability_check(p):
     {setups, setup_directions, coverage, machined_faces, stock_faces,
     machined_area_mm2, min_internal_radius_mm, max_l_over_d_seen, undercut_faces,
     findings, warnings, score, pass, fidelity, band_pct, basis, escalate_to,
-    limitations, n_faces}."""
-    from ankusdrive.analysis import machining
+    limitations, n_faces, setup_axes}."""
     handle = p.get("model") or p.get("handle")
     if not handle:
         raise ValueError("cnc_machinability_check needs a `model` handle")
-    _, shape = _shape_of(handle)
+    return _cnc_screen(_shape_of(handle)[1], p)
 
-    faces = _cnc_face_census(shape, machining.PRINCIPAL_DIRECTIONS)
+
+def _cnc_screen(shape, p):
+    from ankusdrive.analysis import machining
+    part = _cnc_part(shape)
+    faces = part["faces"]
+    min_wall_mm = p.get("min_wall_mm")          # 0 is a value: no limit
+    min_wall_mm = float(machining.MIN_WALL_MM if min_wall_mm is None else min_wall_mm)
     res = machining.machinability_screen(
         faces=faces,
-        internal_radii=_cnc_internal_radii(shape, faces),
-        wall_samples=_cnc_wall_samples(shape),
+        internal_radii=_cnc_internal_radii(part["shape"], faces, part["stock"]),
+        wall_samples=_cnc_wall_samples(part, min_wall_mm),
+        slots=_cnc_slots(part),
         max_l_over_d=float(p.get("max_l_over_d", machining.MAX_L_OVER_D)),
         min_tool_radius_mm=float(
             p.get("min_tool_radius_mm", machining.MIN_TOOL_RADIUS_MM)),
-        min_wall_mm=float(p.get("min_wall_mm", machining.MIN_WALL_MM)),
+        min_wall_mm=min_wall_mm,
         max_setups=int(p.get("max_setups", machining.MAX_SETUPS)),
     )
     res["n_faces"] = len(shape.Faces)
+    res["setup_axes"] = part["axes"]
     return res
 
 
@@ -16639,17 +17682,15 @@ def _h_cnc_time_estimate(p):
     if not handle:
         raise ValueError("cnc_time_estimate needs a `model` handle")
     _, shape = _shape_of(handle)
-    bbox = shape.BoundBox
+    part = _cnc_part(shape)
+    bbox = part["box"]
     bbox_mm = [round(bbox.XLength, 6), round(bbox.YLength, 6),
                round(bbox.ZLength, 6)]
-
-    stock = _stock_faces(shape)
-    machined_area = sum(f.Area for f, s in zip(shape.Faces, stock) if not s)
+    machined_area = sum(f.Area for f, s in zip(shape.Faces, part["stock"]) if not s)
 
     setups = p.pop("setups", None)
     if setups is None:
-        cover = machining.setup_cover(
-            _cnc_face_census(shape, machining.PRINCIPAL_DIRECTIONS))
+        cover = machining.setup_cover(part["faces"])
         setups = cover["setups"]
         setups_basis = ("derived from the tool-approach census "
                         f"({'/'.join(cover['directions']) or 'none'})")
@@ -16663,8 +17704,10 @@ def _h_cnc_time_estimate(p):
     res["bbox_mm"] = bbox_mm
     res["part_volume_mm3"] = round(shape.Volume, 3)
     res["setups_basis"] = setups_basis
-    res["next"] = ("cost_estimate(machine_time_hr=<machine_time_hr>) — replaces "
-                   "the order-of-magnitude table and tightens the rollup's band")
+    res["setup_axes"] = part["axes"]
+    res["next"] = ("cost_estimate(process='cnc', machine_time_hr=<cycle_time_hr>, "
+                   "setup_min=<setup_min_total>, stock_volume_mm3=<stock_volume_mm3>) — "
+                   "setup is then spread over the lot and the whole billet is paid for")
     return res
 
 
@@ -16691,9 +17734,9 @@ def _h_slice_gcode_submit(p):
     skirt).
 
     Returns the degradation dict or {job_id, status, cache_hit}; poll job_result
-    for {ok, gcode_path, filament_mm, filament_cm3, filament_g, print_time_s,
-    print_time_text, layer_count, config, analytic?, deposited_ratio?,
-    stdout_tail}."""
+    for {ok, warnings, gcode_path, filament_mm, filament_cm3, filament_g, support_cm3,
+    print_time_s, print_time_text, layer_count, printer, config, analytic?,
+    deposited_ratio?, stdout_tail}."""
     info = _require_solver("prusaslicer")
     if not info["ok"]:                               # graceful degradation (verified)
         return info
@@ -16721,7 +17764,7 @@ def _h_slice_gcode_submit(p):
             volume_mm3=obj.Shape.Volume,
             bbox_mm=[bb.XLength, bb.YLength, bb.ZLength],
             material=material, infill_fraction=infill_fraction,
-            layer_height_mm=layer_height_mm,
+            layer_height_mm=layer_height_mm, area_mm2=obj.Shape.Area,
             **({"density_g_cc": float(density)} if density is not None else {}))
     elif stl_path:
         if not os.path.isfile(stl_path):
@@ -16737,7 +17780,7 @@ def _h_slice_gcode_submit(p):
         stl_path, gcode_path, layer_height_mm=layer_height_mm,
         infill_fraction=infill_fraction, supports=supports,
         extra_args=p.get("extra_args"))
-    key = jobs.content_key("slice_gcode", {
+    key = _solve_key(p, "slice_gcode", {
         "stl": os.path.abspath(stl_path), "argv": argv[1:], "rho": rho})
 
     def _work():
@@ -16761,12 +17804,23 @@ def _h_slice_gcode_submit(p):
                 out["reason"] = f"unparseable G-code: {exc}"
                 return out
             out.update(stats)
+            out["warnings"] = _slicing.slicer_warnings(
+                (proc.stdout or "") + (proc.stderr or "")) + stats["warnings"]
+            if supports and not stats["support_cm3"]:
+                out["warnings"].append(
+                    "supports were asked for and none placed: the slicer leaves bridges "
+                    "of any length unsupported unless "
+                    "extra_args=['--dont-support-bridges=0']")
             if analytic:
                 out["analytic"] = analytic
                 if analytic["deposited_volume_mm3"] > 0 and stats["filament_cm3"]:
                     out["deposited_ratio"] = round(
                         stats["filament_cm3"] * 1000.0
                         / analytic["deposited_volume_mm3"], 4)
+        elif not out["ok"]:
+            said = [ln.strip() for ln in out["stdout_tail"].splitlines()
+                    if ln.strip() and " => " not in ln]
+            out["reason"] = "the slicer refused the part: " + " ".join(said[-3:])
         return out
 
     return jobs.submit("slice_gcode", _work, key=key,
@@ -16806,21 +17860,6 @@ def _pull_vector(pull_axis):
     return v
 
 
-def _ray_hits_solid(shape, start, direction, reach):
-    """True if the segment from `start` along unit `direction` for `reach` mm
-    passes through the solid's interior — the occlusion test behind the undercut
-    check. Uses a boolean common of the solid with the probe edge; any surviving
-    edge length above a small tolerance means the ray re-enters material."""
-    import Part
-    end = start + direction.multiply(reach)
-    try:
-        seg = Part.makeLine(start, end)
-        common = shape.common(seg)
-    except Exception:
-        return False
-    return common.Length > 1e-6
-
-
 def _dfm_part_shape(handle, tool="dfm_check"):
     """The ONE part a `dfm_check` handle names, or a refusal that says what to pass.
     `tool` names the caller in the message: the moldability checks share the
@@ -16857,105 +17896,184 @@ def _dfm_part_shape(handle, tool="dfm_check"):
         f"own pull_axis and process. Parts: {shown}. list_assembly_parts names them all.")
 
 
-def _dfm_face_descriptors(shape, pull, min_draft_deg=1.0):
-    """Derive per-face DfM descriptors {name, draft_deg, wall_mm?} off a LIVE
-    solid, using the same face-classification geometry as the moldability tools:
-    draft_deg = 90 - angle(outward normal, pull) (its sign encodes which mold half
-    releases the face), a re-entrant face the straight pull cannot free in either
-    direction is reported with a negative draft (an undercut for dfx.dfm_check),
-    and an inward chord samples the local wall thickness. Returns (faces, walls)
-    where `walls` is the list of sampled wall thicknesses (mm). This is the v2
-    Shape-wiring bridge: it lets dfx.dfm_check read a handle instead of a
-    hand-built descriptor list (issue #175)."""
+def _wall_stats(thin, thick):
+    # Faces with a wall behind them: across a rim the ray reads the wall's height.
+    walls = [w for i, (w, _) in thin.items() if i in thick]
+    return {"min_mm": round(min(walls), 4) if walls else None,
+            "mean_mm": round(sum(walls) / len(walls), 4) if walls else None,
+            "max_mm": round(max(walls), 4) if walls else None, "n": len(walls)}
+
+
+def _dfm_on_part(handle, p, tool):
+    """dfm_check on a live part: the rules of `process`, in dfx.dfm_check's shape."""
+    from ankusdrive.analysis import dfx
+    shape = _dfm_part_shape(handle, tool)
+    process = p.get("process") or "injection"
+    axis = p.get("pull_axis") or "+z"
+    pull = _pull_vector(axis)
+    limit = dfx.min_wall(process, p.get("min_wall_mm"))
+    sheet = None
+    if process == "sheet":
+        sheet = p.get("sheet") or _sheet_screen(handle, p)
+        if p.get("min_wall_mm") is None:    # thin sheet is a gauge, not a thin wall
+            limit = min(limit, float(sheet["thickness_mm"]))
+    facets = _facets_of(shape)
+    thin, thick = facets.thinnest(limit), facets.sections()
+    if process == "cnc":
+        got = _cnc_screen(shape, p)
+        return {"process": process, "min_wall_mm": got["min_wall_mm"],
+                "undercut_faces": got["undercut_faces"],
+                "min_wall_violations": [f["feature"] for f in got["findings"]
+                                        if f["code"] == "thin_wall"],
+                "score": got["score"], "pass": got["pass"], "findings": got["findings"],
+                "warnings": got["warnings"], "setups": got["setups"],
+                "setup_directions": got["setup_directions"],
+                "setup_axes": got["setup_axes"], "n_faces": got["n_faces"],
+                "wall_thickness_stats": _wall_stats(thin, thick)}
+
+    faces = [{"name": f"Face{i + 1}"} for i in range(len(shape.Faces))]
+    for i, (wall, at) in thin.items():
+        faces[i].update(wall_mm=round(wall, 4), at_mm=_at_mm(at))
+    if process in dfx.MOULDED:
+        for i, draft in _drafts(shape, facets, pull).items():
+            faces[i]["draft_deg"] = round(draft, 4)
+        for i, (share, at) in facets.trapped(tuple(pull)).items():
+            faces[i].update(draft_deg=-max(faces[i]["draft_deg"], 1e-4),
+                            blocked_fraction=round(share, 3), blocked_at_mm=_at_mm(at))
+    res = dfx.dfm_check(faces=faces, pull_axis=str(axis), process=process,
+                        min_wall_mm=limit,
+                        min_draft_deg=float(p.get("min_draft_deg", 1.0)), sheet=sheet)
+    if process in _PRINT_RULES:
+        printing = _print_screen(shape, facets, pull, process)
+        res["findings"] += printing.pop("findings")
+        res["printing"] = printing
+        flagged = {*res["min_wall_violations"], *printing.get("overhang_faces", ())}
+        res["score"] = round(1.0 - len(flagged) / len(faces), 3)
+        res["pass"] = not any(f["severity"] == "fail" for f in res["findings"])
+    res["n_faces"] = len(shape.Faces)
+    res["wall_thickness_stats"] = _wall_stats(thin, thick)
+    return res
+
+
+def _drafts(shape, facets, pull):
+    """{face index: draft in degrees off ``pull``}, unsigned. A curved face reads the
+    draft all but the shallowest tenth of its area exceeds: a dome passes through zero at
+    its rim, a cylinder is zero all over."""
     import math as _math
 
-    import Part
-    bbox = shape.BoundBox
-    reach = bbox.DiagonalLength * 2.0 + 1.0          # comfortably exits the solid
-    eps = max(bbox.DiagonalLength * 1e-4, 1e-4)      # step just off the surface
-    faces = []
-    walls = []
+    import numpy as np
+    pts, tri, inner = facets.samples
+    out = {}
     for i, face in enumerate(shape.Faces):
-        idx = f"Face{i + 1}"
-        n = _outward_normal(face)
-        if n.Length == 0:
+        if facets.curved[i]:
+            normals = []
+            for q in pts[inner & (facets.face[tri] == i)]:
+                try:
+                    normals.append(face.normalAt(*face.Surface.parameter(App.Vector(*q))))
+                except Exception:       # noqa: BLE001 - a pole has no normal
+                    continue
+            normals = normals or [_outward_normal(face)]
+        else:
+            normals = [_outward_normal(face)]
+        lean = np.sort([abs(n.dot(pull)) / n.Length for n in normals if n.Length])
+        if len(lean):
+            out[i] = _math.degrees(_math.asin(min(1.0, lean[len(lean) // 10])))
+    return out
+
+
+# Down-facing surfaces flatter than this (degrees from horizontal) need support, and
+# the gap that prints without any between two anchored ends (mm). A powder bed holds
+# the part up, so sls has neither. Common design-guide values.
+_PRINT_RULES = {"fdm": (45.0, 10.0), "sla": (30.0, 0.0), "sls": None}
+# Share of the support column that is printed: slicers fill it at 15-25 %.
+_SUPPORT_DENSITY = 0.2
+
+
+def _print_screen(shape, facets, up, process):
+    """Additive screen along build direction ``up``: {rules, overhang_area_mm2,
+    bridge_area_mm2, overhang_faces, support_envelope_cm3, support_material_cm3,
+    height_mm, bed_contact_mm2, sealed_voids_mm3, best_orientation, findings}."""
+    import numpy as np
+    voids = []
+    for solid in shape.Solids:
+        outer = solid.OuterShell
+        voids += [round(abs(Part.Solid(sh).Volume), 3) for sh in solid.Shells
+                  if not sh.isSame(outer)]
+    findings = []
+    if voids:
+        what = {"fdm": "nothing gets in to remove support",
+                "sla": "uncured resin stays inside",
+                "sls": "loose powder stays inside"}[process]
+        findings.append({"code": "sealed_void",
+                         "severity": "warn" if process == "fdm" else "fail",
+                         "detail": f"{len(voids)} closed cavity(ies), "
+                                   f"{sum(voids) / 1000:.3g} cm3: {what}; add drain holes"})
+    out = {"sealed_voids_mm3": voids, "findings": findings}
+    rules = _PRINT_RULES[process]
+    if rules is None:
+        return out
+    angle, bridge = rules
+
+    def look(direction, count):
+        return facets.overhang(direction, angle_deg=angle, bridge=bridge, count=count)
+
+    here = look(tuple(up), 2000)
+    # Lay each large flat face on the bed, and try the six CAD axes.
+    tries = [tuple(up)] + [d for d in _PULL_AXES.values()]
+    flat = sorted((f for f in shape.Faces if _surface_kind(f) == "planar"),
+                  key=lambda f: -f.Area)
+    tries += [tuple(_outward_normal(f) * -1.0) for f in flat[:12]]
+    seen, best = [], None
+    for d in tries:
+        d = np.array(d, float) / np.linalg.norm(d)
+        if any(d @ e > 1.0 - 1e-6 for e in seen):
             continue
-        n = App.Vector(n).normalize()
-        cos = max(-1.0, min(1.0, n.dot(pull)))
-        phi = _math.degrees(_math.acos(cos))         # angle of normal from +pull
-        draft = 90.0 - phi                           # >0 toward pull, <0 against
-
-        c = face.CenterOfMass
-        out_pt = c + App.Vector(n).multiply(eps)
-        releasable_plus = not _ray_hits_solid(shape, out_pt, App.Vector(pull), reach)
-        releasable_minus = not _ray_hits_solid(
-            shape, out_pt, App.Vector(pull).multiply(-1.0), reach)
-        undercut = not (releasable_plus or releasable_minus)
-        draft_deg = -abs(draft) if undercut else abs(draft)
-
-        in_pt = c - App.Vector(n).multiply(eps)
-        wall_mm = None
-        try:
-            chord = shape.common(Part.makeLine(in_pt, in_pt - App.Vector(n).multiply(reach)))
-            if chord.Length > 1e-6:
-                wall_mm = round(chord.Length, 4)
-                walls.append(chord.Length)
-        except Exception:
-            pass
-
-        fdesc = {"name": idx, "draft_deg": round(draft_deg, 4)}
-        if wall_mm is not None:
-            fdesc["wall_mm"] = wall_mm
-        faces.append(fdesc)
-    return faces, walls
+        seen.append(d)
+        got = look(d, 300)
+        # Least support first; among equals the lowest part, which prints fastest.
+        rank = (round(got["support_volume"] / 1000.0, 2), round(got["height"], 3))
+        if best is None or rank < best[0]:
+            best = (rank, d, got)
+    out.update(
+        rules={"self_supporting_deg": angle, "bridge_mm": bridge},
+        overhang_area_mm2=round(here["area"], 2),
+        bridge_area_mm2=round(here["bridge_area"], 2),
+        overhang_faces=[f"Face{i + 1}" for i in here["faces"]],
+        support_envelope_cm3=round(here["support_volume"] / 1000.0, 3),
+        support_material_cm3=round(
+            here["support_volume"] / 1000.0 * _SUPPORT_DENSITY, 3),
+        height_mm=round(here["height"], 3), bed_contact_mm2=round(here["bed_area"], 2),
+        best_orientation={
+            "pull_axis": [round(float(c), 6) for c in best[1]],
+            "support_envelope_cm3": best[0][0], "height_mm": best[0][1],
+            "overhang_area_mm2": round(best[2]["area"], 2)})
+    if here["area"] > max(1.0, 1e-4 * facets.diag ** 2):
+        findings.append({
+            "code": "overhang", "severity": "fail", "at_mm": _at_mm(here["at"]),
+            "detail": f"{here['area']:.4g} mm2 faces down flatter than {angle:g} deg from "
+                      "horizontal with nothing under it"
+                      + (f" and spans over {bridge:g} mm" if bridge else "")
+                      + "; print with supports, or see best_orientation"})
+    return out
 
 
 @handler("optics_moldability_check")
 def _h_optics_moldability_check(p):
-    """Moldability screen for an optical (or any) part against a single pull axis —
-    geometric, no solver. Resolves the `model` handle to its solid, then for every
-    face computes the draft relative to `pull_axis` from the outward normal
-    (draft_deg = 90 − angle(normal, pull); 0 is a wall parallel to the pull that
-    needs draft) and ray-casts the face centroid along ±pull to decide releasability
-    — a face the straight pull cannot free in either direction is a re-entrant
-    UNDERCUT (its draft_deg is reported negative so it falls out as an undercut).
-    Inward chords give a wall-thickness distribution. The per-face descriptors are
-    scored through analysis/dfx.dfm_check.
-
-    Args: model (handle), pull_axis ('+z'/'-x'/… or [x,y,z]), process
-    ('injection'|'cnc'|'sheet'|'fdm', default injection), min_draft_deg (default 1.0),
-    min_wall_mm (optional, else the process default). Returns {process, pull_axis,
-    n_faces, undercut_faces, draft_violations, min_wall_violations,
-    wall_thickness_stats:{min_mm,mean_mm,max_mm,n}, score, pass}."""
-    from ankusdrive.analysis import dfx
+    """Moldability screen for an optical (or any) part against a single pull axis: the
+    dfm_check screen of `process` (default injection) on the `model` handle, the same
+    call. See dfm_check."""
     handle = p.get("model") or p.get("handle")
     if not handle:
         raise ValueError("optics_moldability_check needs a `model` handle")
-    shape = _dfm_part_shape(handle, "optics_moldability_check")
-    pull = _pull_vector(p.get("pull_axis", "+z"))
-    min_draft = float(p.get("min_draft_deg", 1.0))
-
-    faces, walls = _dfm_face_descriptors(shape, pull, min_draft)
-
-    res = dfx.dfm_check(
-        faces=faces, pull_axis=str(p.get("pull_axis", "+z")),
-        process=p.get("process", "injection"),
-        min_wall_mm=p.get("min_wall_mm"), min_draft_deg=min_draft)
-    if walls:
-        res["wall_thickness_stats"] = {
-            "min_mm": round(min(walls), 4), "mean_mm": round(sum(walls) / len(walls), 4),
-            "max_mm": round(max(walls), 4), "n": len(walls)}
-    else:
-        res["wall_thickness_stats"] = {"min_mm": None, "mean_mm": None, "max_mm": None, "n": 0}
-    res["n_faces"] = len(shape.Faces)
-    return res
+    return _dfm_on_part(handle, p, "optics_moldability_check")
 
 
 @handler("moldability_check")
 def _h_moldability_check(p):
     """Geometry-aware moldability DFx screen — resolves the `model` handle's
-    solid, samples local wall thickness per face via inward chords (the same
-    machinery as optics_moldability_check), then grades it through the pure-Python
+    solid, measures the typical section under each face that has a wall behind it (the
+    largest ball that fits, so a rim does not read as thick) plus the thinnest and the
+    thickest place in the part, then grades it through the pure-Python
     moldability screen (ankusdrive.analysis.molding): the wall-thickness quality
     sub-screen (range / uniformity / sink risk, cooling tied to the thickest
     wall) plus the CTE shrinkage estimate for the resin. Low-fidelity gate —
@@ -16968,33 +18086,22 @@ def _h_moldability_check(p):
     t_solidify_c, t_ambient_c, sink_factor, warn_ratio, fail_ratio). Returns the
     moldability_screen verdict {thickness:{…}, shrinkage:{…}, pass, score,
     fidelity, band_pct, warnings, escalate_to} augmented with
-    {n_faces, n_wall_samples}."""
+    {n_faces, n_wall_samples, thinnest, thickest} (each {wall_mm, face?, at_mm})."""
     from ankusdrive.analysis import molding
     handle = p.get("model") or p.get("handle")
     if not handle:
         raise ValueError("moldability_check needs a `model` handle")
     shape = _dfm_part_shape(handle, "moldability_check")
 
-    bbox = shape.BoundBox
-    reach = bbox.DiagonalLength * 2.0 + 1.0
-    eps = max(bbox.DiagonalLength * 1e-4, 1e-4)
-
-    # Inward-chord wall samples per face (reuse optics_moldability_check's chord).
-    walls = []
-    import Part
-    for face in shape.Faces:
-        n = _outward_normal(face)
-        if n.Length == 0:
-            continue
-        n = App.Vector(n).normalize()
-        c = face.CenterOfMass
-        in_pt = c - App.Vector(n).multiply(eps)
-        try:
-            chord = shape.common(Part.makeLine(in_pt, in_pt - App.Vector(n).multiply(reach)))
-            if chord.Length > 1e-6:
-                walls.append(round(chord.Length, 4))
-        except Exception:
-            pass
+    facets = _facets_of(shape)
+    sections = facets.sections()
+    thick = sections.pop(None)
+    # To the micron: finer is ray-casting noise, which tips an exact 2:1 step over 2.
+    walls = [round(w, 3) for w, _ in sections.values()] + [round(thick[0], 3)]
+    thin = min(((w, i, at) for i, (w, at) in facets.thinnest().items()),
+               key=lambda t: t[0], default=None)
+    if thin:
+        walls.append(round(thin[0], 3))
 
     res = molding.moldability_screen(
         wall_samples=(walls or None),
@@ -17007,47 +18114,12 @@ def _h_moldability_check(p):
         warn_ratio=p.get("warn_ratio", 2.0),
         fail_ratio=p.get("fail_ratio", 3.0),
     )
+    res["thickest"] = {"wall_mm": round(thick[0], 4), "at_mm": _at_mm(thick[1])}
+    res["thinnest"] = thin and {"wall_mm": round(thin[0], 4), "face": f"Face{thin[1] + 1}",
+                                "at_mm": _at_mm(thin[2])}
     res["n_faces"] = len(shape.Faces)
     res["n_wall_samples"] = len(walls)
     return res
-
-
-def _rayoptics_flat_trace(n1, n2, angles_deg):
-    """Trace each incidence angle (deg) through a single flat n1→n2 interface with
-    rayoptics, returning the list of refraction angles (deg). n1 is air-side (the
-    object space); rayoptics owns the geometry so this validates Snell against the
-    analytic oracle. Imported lazily — only after _require_solver('rayoptics')."""
-    import math as _math
-
-    import numpy as np
-    from rayoptics.environment import OpticalModel
-    from rayoptics.raytr import raytrace
-    from rayoptics.raytr.opticalspec import FieldSpec, PupilSpec, WvlSpec
-
-    opm = OpticalModel(radius_mode=True)
-    sm, osp = opm["seq_model"], opm["optical_spec"]
-    osp["pupil"] = PupilSpec(osp, key=["object", "epd"], value=2.0)
-    osp["fov"] = FieldSpec(osp, key=["object", "angle"], value=[0.0], is_relative=False)
-    osp["wvls"] = WvlSpec([("d", 1.0)], ref_wl=0)
-    sm.gaps[0].thi = 100.0
-    sm.add_surface([1e10, 10.0, n2 / n1, 57.4])      # flat interface, relative index
-    sm.add_surface([1e10, 0.0])
-    sm.gaps[-1].thi = 10.0
-    sm.set_stop()
-    opm.update_model()
-    wvl = sm.central_wavelength()
-    path = list(sm.path(wl=wvl))
-
-    out = []
-    for th in angles_deg:
-        t = _math.radians(th)
-        dir0 = np.array([0.0, _math.sin(t), _math.cos(t)])
-        pt0 = np.array([0.0, 0.0, 0.0])
-        ray, _opd, _w = raytrace.trace_raw(iter(path), pt0, dir0, wvl)
-        after = ray[1][1]
-        nrm = float(np.linalg.norm(after))
-        out.append(_math.degrees(_math.acos(min(1.0, abs(after[2] / nrm)))))
-    return out
 
 
 @handler("optics_raytrace")
@@ -17086,7 +18158,10 @@ def _h_optics_raytrace(p):
         raise ValueError(
             "optics_raytrace's rayoptics flat-interface trace expects an air-incident "
             "model (n1=1.0); set model.n1=1.0 (use the analytic core for n1>1 TIR cases)")
-    ro_exit = _rayoptics_flat_trace(n1, n2, angles)
+    from ankusdrive import solvers
+    traced = solvers.run_wheel("optics_design:rayoptics_flat_trace",
+                               {"n1": n1, "n2": n2, "angles_deg": list(angles)})
+    ro_exit = traced["angles_deg"]
 
     # Energy partition from the exact Fresnel/TIR core; geometry from rayoptics.
     efficiency = leakage = absorbed = tir = 0.0
@@ -17115,12 +18190,10 @@ def _h_optics_raytrace(p):
     hot = sorted((b for b in dist if b["intensity"] > 0),
                  key=lambda b: b["intensity"], reverse=True)[:3]
     theta_c = optics.critical_angle(n1, n2)
-    import rayoptics as _ro
-    from ankusdrive.analysis import optics_design as _optics_design
     return {
         "ok": True,
         "backend": "rayoptics",
-        "rayoptics_version": _optics_design.dist_version("rayoptics", _ro),
+        "rayoptics_version": traced["version"],
         "n_rays": n_rays,
         "n1": n1,
         "n2": n2,
@@ -17143,7 +18216,7 @@ def _h_optics_lens_design(p):
     extra is absent, never raising. optiland is gated against the analytic
     thick-lens oracle for single lenses (`oracle_dev_pct`).
 
-    Args: surfaces ([{radius, thickness, material, stop?}], object->image; exactly
+    Args: surfaces ([{radius, thickness, material, stop?, conic?}], object->image; exactly
     one surface sets stop:true), epd OR fno, wavelengths_um (first is primary,
     default [0.5876]), field_angles_deg (default [0.0]), image_solve (default true).
 
@@ -17153,31 +18226,21 @@ def _h_optics_lens_design(p):
     info = _require_solver("optiland")
     if not info["ok"]:
         return info
-    from ankusdrive.analysis import optics_design
+    from ankusdrive import solvers
     system = {k: p[k] for k in (
         "surfaces", "epd", "fno", "wavelengths_um", "field_angles_deg", "image_solve")
         if k in p}
-    return optics_design.analyze(system, want_spot=bool(p.get("want_spot", True)))
+    return solvers.run_wheel("optics_design:analyze",
+                             {"system": system, "want_spot": bool(p.get("want_spot", True))})
 
 
 @handler("optics_lens_optimize")
 def _h_optics_lens_optimize(p):
-    """Optimize a SEQUENTIAL optical system with optiland's optimizer (MIT,
-    in-process) — the capability that makes optiland the chosen sequential engine
-    (rayoptics has none). Degrades to {ok:false, reason, install} when the optics
-    extra is absent.
-
-    Args: surfaces (as in optics_lens_design), variables ([{type:'radius'|
-    'thickness', surface:<1-based int>}]), targets ([{operand:'f2'|
-    'rms_spot_size'|…, target, weight?, surface?}]), maxiter (default 200), plus
-    the same epd/wavelengths_um/field_angles_deg knobs.
-
-    Returns the degradation dict, or {ok, backend:'optiland', converged, n_fev,
-    before:{efl_mm,rss}, after:{efl_mm,rss}, surfaces:[optimized]}."""
+    """Least-squares optimization of a sequential system; see optics_design.optimize."""
     info = _require_solver("optiland")
     if not info["ok"]:
         return info
-    from ankusdrive.analysis import optics_design
+    from ankusdrive import solvers
     system = {k: p[k] for k in (
         "surfaces", "epd", "fno", "wavelengths_um", "field_angles_deg", "image_solve")
         if k in p}
@@ -17185,128 +18248,113 @@ def _h_optics_lens_optimize(p):
     targets = p.get("targets") or []
     if not variables or not targets:
         raise ValueError("optics_lens_optimize needs non-empty `variables` and `targets`")
-    return optics_design.optimize(system, variables, targets,
-                                  maxiter=int(p.get("maxiter", 200)))
+    return solvers.run_wheel("optics_design:optimize", {
+        "system": system, "variables": variables, "targets": targets,
+        "maxiter": int(p.get("maxiter", 200))})
 
 
-_OPTICS_GPL_PY = None  # cache: None=unprobed, False=absent, str=python exe that imports KrakenOS
+def _face_hit(shape):
+    """(hit, size) for optics.trace_solid on the part's own surfaces, not a tessellation."""
+    faces = []
+    for f in shape.Faces:
+        bb = f.BoundBox
+        bb.enlarge(1e-4)
+        faces.append((f, f.Surface, bb))
+    flip = -1.0 if shape.Volume < 0 else 1.0
+
+    def hit(x, d, t_min):
+        x, d = App.Vector(*x), App.Vector(*d)
+        line, best = Part.Line(x, x + d), None
+        for f, surface, bb in faces:
+            if not bb.intersect(x, d):
+                continue
+            for q in line.intersectCS(surface)[0]:
+                q = App.Vector(q.X, q.Y, q.Z)
+                t = (q - x).dot(d)
+                if t > t_min and (best is None or t < best[0]) and bb.isInside(q):
+                    u, v = surface.parameter(q)
+                    if f.isPartOfDomain(u, v):
+                        best = (t, f, u, v)
+        if best is None:
+            return None
+        nrm = best[1].normalAt(*best[2:]) * flip
+        return best[0], [nrm.x, nrm.y, nrm.z]
+
+    return hit, shape.BoundBox.DiagonalLength
 
 
-def _optics_gpl_python():
-    """The Python interpreter to run the GPL non-sequential engine under — the one
-    whose environment can import KrakenOS, NOT this worker's interpreter (which is
-    freecadcmd); override ANKUSDRIVE_OPTICS_GPL_PYTHON.
-    Resolved by solvers.solver_python("kraken") — the same resolver discovery
-    (solve_capabilities / doctor) reports from, so the two cannot disagree (issue
-    #351): the override, then the venv owning the module, then the dedicated venv
-    beside the repo, each probed with find_spec IN that interpreter (never an
-    import, so the copyleft boundary holds), then this interpreter. Cached.
-    Returns the exe path, or None."""
-    global _OPTICS_GPL_PY
-    if _OPTICS_GPL_PY is not None:
-        return _OPTICS_GPL_PY or None
-    from ankusdrive import solvers as _solvers
-    _OPTICS_GPL_PY = _solvers.solver_python("kraken") or False
-    return _OPTICS_GPL_PY or None
-
-
-def _run_optics_gpl(problem, python_exe, timeout=120):
-    """Invoke the GPL-3.0 non-sequential engine (KrakenOS) OUT-OF-PROCESS via
-    ankusdrive/optics_gpl_runner.py (a standalone script that imports no ankusdrive code)
-    and return its JSON result. AnkusDrive never imports KrakenOS in-process; this
-    fork/exec + pipe-IPC keeps the copyleft boundary clean — the same isolation used
-    for the GPL Elmer/OpenFOAM binaries. Raises RuntimeError if the subprocess emits
-    no sentinel-delimited JSON."""
-    import json as _json
-    import subprocess
-    runner = os.path.join(os.path.dirname(os.path.abspath(__file__)), "optics_gpl_runner.py")
-    proc = subprocess.run(
-        [python_exe, runner],
-        input=_json.dumps(problem), capture_output=True, text=True, timeout=timeout)
-    _, _, rest = proc.stdout.partition("@@JSON@@")
-    body, _, _ = rest.partition("@@END@@")
-    if not body:
-        raise RuntimeError(
-            f"optics_gpl_runner produced no JSON (rc={proc.returncode}); "
-            f"stderr tail: {proc.stderr[-400:]}")
-    return _json.loads(body)
+def _refractive_index(p):
+    if p.get("n_refractive") is not None:
+        if p.get("glass"):
+            raise ValueError("give either n_refractive or a glass, not both")
+        return float(p["n_refractive"])
+    if not p.get("glass"):
+        raise ValueError("give n_refractive, or a glass name such as 'N-BK7'")
+    info = _require_solver("optiland")
+    if not info["ok"]:
+        raise ValueError(f"no glass catalogue here ({info['install']}): give n_refractive instead")
+    from ankusdrive import solvers
+    return solvers.run_wheel("optics_design:glass_index",
+                             {"glass": str(p["glass"]), "wavelength_um": float(p.get("wavelength_um", 0.55))})
 
 
 @handler("optics_solid_trace")
 def _h_optics_solid_trace(p):
-    """NON-SEQUENTIAL ray trace through a real solid (STL mesh) with a refractive
-    index — the lane for molded optical parts (light-pipes, prisms, lenses). Backed
-    by KrakenOS, which is GPL-3.0 and therefore run ONLY in a subprocess via
-    optics_gpl_runner; degrades to {ok:false, reason, install} when the `optics_gpl`
-    extra is absent, never raising.
-
-    Geometry source: pass a `model` handle (exported to STL here) or a ready
-    `stl_path`. Material: `glass` (KrakenOS catalog name) or `n_refractive` (constant
-    index). Rays: `rays` ([{origin:[x,y,z], dir:[l,m,n]}]); turn_deg is each ray's
-    input->exit bend (~90 for a TIR corner prism, ~0 for a straight pass). Solid
-    placement knobs: solid:{diameter, thickness, axis_move}, wavelength_um.
-
-    Set want_paths=True to also return `paths` — each valid ray's polyline of
-    per-surface hit points; the last point is the ray's exit location on the solid.
-
-    Returns the degradation dict, or {ok, backend:'KrakenOS' (subprocess),
-    n_launched, n_valid, valid_fraction, mean_turn_deg, max_turn_deg, rays:[{valid,
-    exit_dir, turn_deg}], stl_path, paths?}."""
-    # Gate on a Python that can actually import KrakenOS (a .venv subprocess), NOT this
-    # freecadcmd worker — KrakenOS is GPL-3.0 and is only ever run out-of-process.
-    python_exe = _optics_gpl_python()
-    if python_exe is None:
-        from ankusdrive import solvers
-        info = solvers.find_solver("kraken")
-        return {"ok": False, "solver": "kraken", "reason": "solver not installed",
-                "install": info.get("install_hint") or solvers.install_hint("kraken")}
-
-    stl_path = p.get("stl_path")
-    tmp = None
-    if not stl_path:
-        handle = p.get("model") or p.get("handle")
-        if not handle:
-            raise ValueError("optics_solid_trace needs a `model` handle or an `stl_path`")
-        _, shape = _shape_of(handle)
-        import tempfile
-        tmp = tempfile.NamedTemporaryFile(suffix=".stl", delete=False)
-        tmp.close()
-        shape.exportStl(tmp.name)               # real CAD geometry -> mesh the GPL engine reads
-        stl_path = tmp.name
-
+    """Rays through a solid of one refractive index in air, in the model's own coordinates
+    (mm): Snell and total internal reflection on the part's exact faces (`model`), or on an
+    STL with interpolated normals (`stl_path`). The maths is analysis/optics.trace_solid."""
+    from ankusdrive.analysis import optics
     rays = p.get("rays")
     if not rays:
         raise ValueError("optics_solid_trace needs a non-empty `rays` list "
                          "([{origin:[x,y,z], dir:[l,m,n]}])")
-    problem = {
-        "problem": "solid_trace",
-        "stl_path": stl_path,
-        "wavelength_um": float(p.get("wavelength_um", 0.55)),
-        "rays": rays,
-        "solid": p.get("solid") or {},
+    if any(set(r) != {"origin", "dir"} for r in rays):
+        raise ValueError("every ray is {origin:[x,y,z], dir:[l,m,n]}, nothing else")
+    handle = p.get("model") or p.get("handle")
+    if handle and p.get("stl_path"):
+        raise ValueError("give either a `model` or an `stl_path`, not both")
+    if handle:
+        _, shape = _shape_of(handle)
+        if not shape.Solids:
+            raise ValueError(f"{handle} has no solid body to trace through")
+        hit, size = _face_hit(shape)
+        box = shape.BoundBox
+    elif p.get("stl_path"):
+        import Mesh
+        mesh = Mesh.Mesh(p["stl_path"])
+        hit, size = optics.triangle_hit([f.Points for f in mesh.Facets])
+        box = mesh.BoundBox
+    else:
+        raise ValueError("optics_solid_trace needs a `model` handle or an `stl_path`")
+    n = _refractive_index(p)
+    t0 = time.time()
+    traced = optics.trace_solid(hit, rays, n, size)
+    count = {k: sum(r["status"] == k for r in traced) for k in ("exited", "missed", "trapped")}
+    turns = [r["turn_deg"] for r in traced if r["status"] == "exited"]
+    out = {
+        "ok": count["missed"] < len(traced),
+        "n_refractive": round(n, 6),
+        "n_launched": len(traced),
+        **{f"n_{k}": v for k, v in count.items()},
+        "n_valid": count["exited"],
+        "valid_fraction": round(count["exited"] / len(traced), 6),
+        "mean_turn_deg": round(sum(turns) / len(turns), 4) if turns else None,
+        "max_turn_deg": round(max(turns), 4) if turns else None,
+        "rays": [{"status": r["status"], "valid": r["status"] == "exited",
+                  **({"exit_point": [round(v, 5) for v in r["exit_point"]],
+                      "exit_dir": [round(v, 6) for v in r["exit_dir"]],
+                      "turn_deg": round(r["turn_deg"], 4), "n_tir": r["n_tir"],
+                      "transmission": round(r["transmission"], 5)} if r["status"] == "exited" else {})}
+                 for r in traced],
+        "wall_s": round(time.time() - t0, 3),
     }
-    if p.get("glass") is not None:
-        problem["glass"] = p["glass"]
-    if p.get("n_refractive") is not None:
-        problem["n_refractive"] = float(p["n_refractive"])
-    if "obj_thickness" in p:
-        problem["obj_thickness"] = float(p["obj_thickness"])
-    if "ima_diameter" in p:
-        problem["ima_diameter"] = float(p["ima_diameter"])
+    if not out["ok"]:
+        out["reason"] = ("every ray missed the part, which spans "
+                         f"[{box.XMin:.4g}, {box.YMin:.4g}, {box.ZMin:.4g}] to "
+                         f"[{box.XMax:.4g}, {box.YMax:.4g}, {box.ZMax:.4g}] mm: move the origins or directions")
     if p.get("want_paths"):
-        problem["want_paths"] = True            # per-surface hit points -> exit locations
-
-    try:
-        result = _run_optics_gpl(problem, python_exe, timeout=int(p.get("timeout", 120)))
-    finally:
-        if tmp is not None:
-            try:
-                os.unlink(tmp.name)
-            except OSError:
-                pass
-    result["backend"] = "KrakenOS (subprocess-isolated, GPL-3.0)"
-    result["stl_path"] = (None if tmp is not None else stl_path)
-    return result
+        out["paths"] = [[[round(v, 5) for v in q] for q in r["path"]] for r in traced]
+    return out
 
 
 # --- full-wave EM: openEMS FDTD (GPL-3.0, subprocess-isolated) -----------------
@@ -17403,19 +18451,23 @@ def _h_em_fullwave_submit(p):
     from ankusdrive import jobs
     kind = p.get("problem", "waveguide_sweep")
     if kind == "waveguide_sweep":
+        a_mm, eps_r = float(p.get("a_mm", 22.86)), float(p.get("eps_r", 1.0))
+        if a_mm <= 0 or eps_r < 1.0:
+            raise ValueError("need a_mm > 0 and eps_r >= 1")
+        scale = 22.86 / (a_mm * eps_r ** 0.5)      # the default window follows the cutoff
         problem = {
             "problem": "waveguide_sweep",
-            "a_mm": float(p.get("a_mm", 22.86)),
-            "b_mm": float(p.get("b_mm", p.get("a_mm", 22.86) / 2.0)),
+            "a_mm": a_mm,
+            "b_mm": float(p.get("b_mm", a_mm / 2.0)),
             "length_mm": float(p.get("length_mm", 120.0)),
-            "f_start_ghz": float(p.get("f_start_ghz", 4.0)),
-            "f_stop_ghz": float(p.get("f_stop_ghz", 10.0)),
+            "f_start_ghz": float(p.get("f_start_ghz", 4.0 * scale)),
+            "f_stop_ghz": float(p.get("f_stop_ghz", 10.0 * scale)),
             "n_freq": int(p.get("n_freq", 121)),
             "nrts": int(p.get("nrts", 30000)),
             "cells_per_wl": float(p.get("cells_per_wl", 20)),
-            "eps_r": float(p.get("eps_r", 1.0)),
+            "eps_r": eps_r,
             "decay_f_ratio": float(p.get("decay_f_ratio", 0.7)),
-            "end_criteria": float(p.get("end_criteria", 1e-6)),
+            "end_criteria": float(p.get("end_criteria", 1e-12)),
         }
     elif kind == "dipole_s11":
         problem = {
@@ -17437,7 +18489,7 @@ def _h_em_fullwave_submit(p):
                          "(want 'waveguide_sweep' or 'dipole_s11')")
 
     timeout = int(p.get("timeout", 600))
-    key = jobs.content_key("em_fullwave", problem)
+    key = _solve_key(p, "em_fullwave", problem)
 
     def _work():
         out = _run_em_fullwave_gpl(problem, python_exe, timeout=timeout)
@@ -17506,7 +18558,7 @@ def _h_fsi_pressure_plate_submit(p):
         "max_iterations": int(p.get("max_iterations", 50)),
     }
     timeout = int(p.get("timeout", 900))
-    key = jobs.content_key("fsi_pressure_plate", params)
+    key = _solve_key(p, "fsi_pressure_plate", params)
 
     def _work():
         case_dir = _cases.new("fsi_precice")
@@ -17616,54 +18668,67 @@ def _dem_unavailable():
             "install": info.get("install_hint") or solvers.install_hint("yade")}
 
 
+def _dem_problem(p, **defaults):
+    """The runner's problem dict from the request, refusing values no bed can have."""
+    out = {}
+    for k, d in defaults.items():
+        v = p.get(k, d)
+        if k == "box_m":
+            v = [float(x) for x in v]
+            if len(v) != len(d) or min(v) <= 0:
+                raise ValueError(f"box_m must be {len(d)} positive lengths in m, got {v}")
+        else:
+            v = type(d)(v)
+            if v < 0 or (v == 0 and k != "friction_deg"):
+                raise ValueError(f"{k} must be > 0, got {v}")
+        out[k] = v
+    if out["friction_deg"] >= 90:
+        raise ValueError("friction_deg must be < 90")
+    if min(out["box_m"]) < 4 * out["radius_m"]:
+        raise ValueError(f"box_m {out['box_m']} is under 2 grains wide (grain diameter "
+                         f"{2 * out['radius_m']:g} m)")
+    return out
+
+
 @handler("dem_pack_submit")
 def _h_dem_pack_submit(p):
-    """Pour N monodisperse spheres into a box and settle them under gravity with
-    the real YADE DEM engine, then measure the random close-packing fraction φ of
-    the settled bed — the granular twin of analysis.granular.packing_fraction
-    (RCP band 0.60–0.66). YADE is GPL-3.0 and is run ONLY in a subprocess via
-    dem_gpl_runner; degrades to {ok:false, reason, install} when no `yade`
-    resolves, never raising. Runs OFF the MCP channel via jobs.py (a settle is
-    multi-second), so it never blocks the worker.
-
-    Knobs: n_spheres, radius_m, box_m([Lx,Ly]), friction_deg, young_pa, density,
-    steps. Returns {job_id, status, cache_hit} (poll job_status / job_result);
-    the job result is the oracle band PLUS the measured {packing_fraction,
-    packing_fraction_bulk, in_band, gated_on, gated_fraction, n_settled,
-    settled_height_m, mean_coordination, positions:[[x,y,z,r],...]}. in_band
-    judges the wall-free bulk φ (whole-bed φ only when the bed has no bulk
-    region); gated_on names which one."""
+    """Pour N equal spheres into a box and settle them under gravity with the real YADE
+    DEM engine, then measure the solid fraction of the bed. YADE is GPL-3.0 and is run
+    ONLY in a subprocess via dem_gpl_runner; degrades to {ok:false, reason, install} when
+    no `yade` resolves. The job result carries `oracle`, the band such grains settle in
+    (granular.packing_fraction 'poured' at this friction), and the measured
+    packing_fraction_bulk judged against it (whole-bed only when the bed has no bulk
+    region; gated_on names which)."""
     from ankusdrive import jobs
     from ankusdrive.analysis import granular
 
     yade_exe = _yade_exec()
-    oracle = granular.packing_fraction("random_close")
+    problem = _dem_problem(p, n_spheres=800, radius_m=0.004, box_m=[0.06, 0.06],
+                           friction_deg=26.0, young_pa=1e7, density=2600.0, steps=30000)
+    oracle = granular.packing_fraction(
+        "poured", friction_coeff=math.tan(math.radians(problem["friction_deg"])))
     if yade_exe is None:
         return {**_dem_unavailable(), "oracle": oracle}
-
-    problem = {
-        "problem": "pack",
-        "n_spheres": int(p.get("n_spheres", 800)),
-        "radius_m": float(p.get("radius_m", 0.004)),
-        "box_m": list(p.get("box_m", [0.06, 0.06])),
-        "friction_deg": float(p.get("friction_deg", 26.0)),
-        "young_pa": float(p.get("young_pa", 1e7)),
-        "density": float(p.get("density", 2600.0)),
-        "steps": int(p.get("steps", 30000)),
-    }
     timeout = int(p.get("timeout", 600))
-    key = jobs.content_key("dem_pack", problem)
+    key = _solve_key(p, "dem_pack", problem)
 
     def _work():
-        res = _run_dem_gpl(problem, yade_exe, timeout=timeout)
+        res = _run_dem_gpl({"problem": "pack", **problem}, yade_exe, timeout=timeout)
         res["oracle"] = oracle
         if res.get("ok") and res.get("packing_fraction") is not None:
-            # #471: gate the wall-free bulk φ the RCP band describes; the
-            # whole-bed φ only when the bed is too small to have a bulk region
+            bulk = granular.bulk_fraction(res["positions"], problem["box_m"])
+            res["packing_fraction_bulk"] = None if bulk is None else round(bulk, 4)
+            # #471: gate the wall-free bulk φ the band describes; the whole-bed φ only
+            # when the bed is too small to have a bulk region
             res.update(granular.pack_band_gate(
-                res["packing_fraction"], res.get("packing_fraction_bulk"),
-                oracle["band"]))
+                res["packing_fraction"], bulk, oracle["band"]))
             res["backend"] = "YADE (subprocess-isolated, GPL-3.0)"
+            res["warnings"] = _dem_warnings(res, problem)
+            if res["max_unbalanced"] >= 0.005:
+                res["warnings"].append("the bed was still moving at the last step: raise `steps`")
+            if bulk is None:
+                res["warnings"].append("the bed is too small to have a wall-free middle: "
+                                       "in_band judges the looser whole bed")
         return res
 
     out = jobs.submit("dem_pack", _work, key=key,
@@ -17672,51 +18737,65 @@ def _h_dem_pack_submit(p):
     return out
 
 
+def _dem_warnings(res, problem):
+    if res["n_placed"] < problem["n_spheres"]:
+        return [f"only {res['n_placed']} of {problem['n_spheres']} spheres fit in the box"]
+    return []
+
+
 @handler("dem_flow_submit")
 def _h_dem_flow_submit(p):
-    """Discharge spheres from a flat-bottomed hopper box through a central orifice
-    with the real YADE DEM engine and measure the steady mass-flow rate — the
-    granular twin of analysis.granular.beverloo_discharge (flow ∝ outlet^2.5). Run
-    two outlet sizes and feed the pair to granular.beverloo_exponent to check the
-    Beverloo 2.5 exponent (vs the Torricelli 2.0 of a draining fluid). YADE is
-    GPL-3.0, run ONLY in a subprocess via dem_gpl_runner; degrades cleanly when no
-    `yade` resolves. Runs OFF the MCP channel via jobs.py.
-
-    Knobs: n_spheres, radius_m, box_m([Lx,Ly,Lz]), outlet_m (orifice diameter),
-    friction_deg, young_pa, density, settle_steps, flow_steps. Returns {job_id,
-    status, cache_hit}; the job result carries the Beverloo oracle PLUS the
-    measured {mass_flow_kg_s, n_discharged, discharge_time_s, positions:[...]}."""
+    """Discharge equal spheres from a flat-bottomed box through a central round orifice
+    with the real YADE DEM engine and measure the steady mass-flow rate, compared with
+    Beverloo at the measured bulk density. YADE is GPL-3.0, run ONLY in a subprocess via
+    dem_gpl_runner; degrades cleanly when no `yade` resolves."""
     from ankusdrive import jobs
     from ankusdrive.analysis import granular
 
     yade_exe = _yade_exec()
-    outlet = float(p.get("outlet_m", 0.03))
-    radius = float(p.get("radius_m", 0.003))
-    oracle = granular.beverloo_discharge(outlet, 2 * radius,
-                                         bulk_density_kg_m3=float(p.get("density", 2600.0)) * 0.6)
+    problem = _dem_problem(p, n_spheres=1500, radius_m=0.003, box_m=[0.10, 0.10, 0.20],
+                           outlet_m=0.03, friction_deg=26.0, young_pa=1e7, density=2600.0,
+                           settle_steps=20000, flow_steps=60000)
+    outlet, grain = problem["outlet_m"], 2 * problem["radius_m"]
+    if outlet >= min(problem["box_m"][:2]):
+        raise ValueError(f"outlet_m {outlet:g} is not smaller than the box "
+                         f"{problem['box_m'][:2]}: there is no floor left to hold a bed")
+    if outlet <= grain:
+        raise ValueError(f"outlet_m {outlet:g} does not pass a grain of diameter {grain:g} m")
+
+    def beverloo(rho_bulk):
+        return granular.beverloo_discharge(outlet, grain, bulk_density_kg_m3=rho_bulk)
+
+    oracle = beverloo(problem["density"] * 0.6)
     if yade_exe is None:
         return {**_dem_unavailable(), "oracle": oracle}
-
-    problem = {
-        "problem": "flow",
-        "n_spheres": int(p.get("n_spheres", 1500)),
-        "radius_m": radius,
-        "box_m": list(p.get("box_m", [0.10, 0.10, 0.20])),
-        "outlet_m": outlet,
-        "friction_deg": float(p.get("friction_deg", 26.0)),
-        "young_pa": float(p.get("young_pa", 1e7)),
-        "density": float(p.get("density", 2600.0)),
-        "settle_steps": int(p.get("settle_steps", 20000)),
-        "flow_steps": int(p.get("flow_steps", 60000)),
-    }
     timeout = int(p.get("timeout", 900))
-    key = jobs.content_key("dem_flow", problem)
+    key = _solve_key(p, "dem_flow", problem)
 
     def _work():
-        res = _run_dem_gpl(problem, yade_exe, timeout=timeout)
-        res["oracle"] = oracle
-        if res.get("ok"):
-            res["backend"] = "YADE (subprocess-isolated, GPL-3.0)"
+        res = _run_dem_gpl({"problem": "flow", **problem}, yade_exe, timeout=timeout)
+        if not res.get("ok"):
+            return {**res, "oracle": oracle}
+        res["oracle"] = ref = beverloo(res["bulk_density_kg_m3"])
+        warn = _dem_warnings(res, problem)
+        ratio = res["mass_flow_kg_s"] / ref["mass_flow_kg_s"] if ref["mass_flow_kg_s"] else None
+        res["ratio_to_beverloo"] = None if ratio is None else round(ratio, 4)
+        if res["jammed"]:
+            warn.append(f"the outlet JAMMED after {res['n_discharged']} grains: no steady flow, "
+                        "so mass_flow_kg_s is 0. Use a wider outlet")
+        elif res["n_in_window"] < 100:
+            warn.append(f"the rate rests on {res['n_in_window']} grains: raise flow_steps or "
+                        "n_spheres")
+        elif ratio is not None and not 0.7 <= ratio <= 1.3:
+            warn.append(f"the flow is {ratio:.2f} of Beverloo's: outside the scatter of real "
+                        "hoppers, so check the bed height and the outlet against the box")
+        if res["settled_unbalanced"] >= 0.02:
+            warn.append("the bed was still moving when the outlet opened: raise settle_steps")
+        if res["bed_height_m"] < 1.5 * outlet:
+            warn.append(f"the bed is only {res['bed_height_m']:g} m deep over a {outlet:g} m "
+                        "outlet: too shallow for a steady rate, raise n_spheres")
+        res["warnings"] = warn
+        res["backend"] = "YADE (subprocess-isolated, GPL-3.0)"
         return res
 
     out = jobs.submit("dem_flow", _work, key=key,
@@ -17741,7 +18820,7 @@ def _h_granular_oracle(p):
     if kind == "packing":
         return granular.packing_fraction(
             regime=p.get("regime", "random_close"),
-            coordination=p.get("coordination"))
+            coordination=p.get("coordination"), friction_coeff=p.get("friction_coeff"))
     if kind == "beverloo":
         return granular.beverloo_discharge(
             outlet_m=p["outlet_m"], particle_d_m=p["particle_d_m"],
@@ -17770,196 +18849,148 @@ def _h_granular_oracle(p):
 
 
 
-# --- exterior acoustics: Bempp boundary-element method (MIT, dep-isolated) -----
-# Bempp is MIT — the SAME permissive footing as AnkusDrive — so the subprocess here
-# is NOT a license boundary. It is a DEPENDENCY-CLASH boundary: Bempp needs
-# meshio>=4 (cells_dict), but AnkusDrive's shared venv pins meshio==3.0 for solidspy
-# (ankusdrive_analysis/topology.py). Rather than break topology optimisation, Bempp
-# lives in a DEDICATED venv (.venv-bempp) and is invoked OUT-OF-PROCESS via
-# ankusdrive/bempp_runner.py (sentinel-delimited JSON over a pipe), resolved exactly
-# like _optics_gpl_python resolves KrakenOS. The two analytic oracles
-# (monopole_sphere / rigid_sphere_scattering) are FreeCAD-free and run in-process
-# above; the BEM solve runs out-of-process.
+# --- exterior acoustics: boundary elements (analysis/acoustics_bem.py) ----------
 
-_BEMPP_PY = None  # cache: None=unprobed, False=absent, str=python exe that imports bempp_cl
-
-
-def _bempp_python():
-    """The Python interpreter to run the Bempp BEM engine under — the one whose
-    environment can import bempp_cl (a dedicated .venv-bempp with meshio>=5), NOT
-    this worker's interpreter (which pins meshio==3 for solidspy); override
-    ANKUSDRIVE_BEMPP_PYTHON.
-    Resolved by solvers.solver_python("bempp") — the same resolver discovery
-    (solve_capabilities / doctor) reports from, so the two cannot disagree (issue
-    #351): the override, then the venv owning the module, then the dedicated venv
-    beside the repo, each probed with find_spec IN that interpreter (never an
-    import, so the copyleft boundary holds), then this interpreter. Cached.
-    Returns the exe path, or None."""
-    global _BEMPP_PY
-    if _BEMPP_PY is not None:
-        return _BEMPP_PY or None
-    from ankusdrive import solvers as _solvers
-    _BEMPP_PY = _solvers.solver_python("bempp") or False
-    return _BEMPP_PY or None
-
-
-def _run_bempp(problem, python_exe, timeout=900):
-    """Invoke the Bempp BEM engine OUT-OF-PROCESS via ankusdrive/bempp_runner.py (a
-    standalone script that imports no ankusdrive code) and return its JSON result.
-    AnkusDrive never imports bempp_cl in-process; this fork/exec + pipe-IPC keeps the
-    meshio dependency clash off the shared venv. Raises RuntimeError if the
-    subprocess emits no sentinel-delimited JSON."""
-    import json as _json
-    import subprocess
-
-    from ankusdrive import solvers
-    runner = solvers.stage_runner("bempp", os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "bempp_runner.py"))
-    proc = subprocess.run(
-        solvers.solver_argv("bempp", [python_exe, runner], stdin=True),
-        input=_json.dumps(problem), capture_output=True, text=True, timeout=timeout)
-    _, _, rest = proc.stdout.partition("@@JSON@@")
-    body, _, _ = rest.partition("@@END@@")
-    if not body:
-        raise RuntimeError(
-            f"bempp_runner produced no JSON (rc={proc.returncode}); "
-            f"stderr tail: {proc.stderr[-400:]}")
-    return _json.loads(body)
-
-
-def _surface_mesh_arrays(shape, linear_deflection=0.0):
-    """Tessellate a FreeCAD shape to a triangular surface mesh and return
-    (vertices 3×nv, elements 3×ne, 0-based) — the arrays bempp_runner builds a Grid
-    from. Runs on the worker thread (FreeCAD lives here); the BEM solve consumes the
-    arrays out-of-process so no FreeCAD type crosses the pipe."""
-    tol = linear_deflection or 0.0
-    if tol <= 0:
-        # default deflection: a fraction of the bounding-box diagonal
-        bb = shape.BoundBox
-        tol = 0.02 * (bb.DiagonalLength or 1.0)
-    tri = shape.tessellate(tol)
-    verts = [[v.x, v.y, v.z] for v in tri[0]]
-    faces = list(tri[1])
-    vx = [[v[0] for v in verts], [v[1] for v in verts], [v[2] for v in verts]]
-    ex = [[f[0] for f in faces], [f[1] for f in faces], [f[2] for f in faces]]
-    return vx, ex
+def _skin_triangles(shape, edge_mm):
+    """The outer skin of a solid as an even triangle mesh (n x 3 x 3, mm), Gmsh, main thread.
+    A tessellation will not do: a box is 12 triangles however short the wavelength."""
+    import numpy as np
+    doc = _active_doc()
+    skin = doc.addObject("Part::Feature", "SkinShape")
+    mesh = ObjectsFem.makeMeshGmsh(doc, "SkinMesh")
+    try:
+        skin.Shape = Part.makeCompound([s.OuterShell for s in shape.Solids])
+        mesh.Shape = skin
+        mesh.ElementDimension = "2D"
+        mesh.ElementOrder = "1st"
+        mesh.CharacteristicLengthMax = edge_mm
+        mesh.CharacteristicLengthMin = edge_mm / 10
+        mesh.MeshSizeFromCurvature = 0               # 12 round every 3 mm fillet is 67000 on a small box
+        doc.recompute()
+        _create_fem_mesh(mesh)
+        fm = mesh.FemMesh
+        at = {i: tuple(v) for i, v in fm.Nodes.items()}
+        return np.array([[at[i] for i in fm.getElementNodes(f)] for f in fm.Faces])
+    finally:
+        doc.removeObject(mesh.Name)
+        doc.removeObject(skin.Name)
+        doc.recompute()
 
 
 @handler("acoustic_radiation_submit")
 def _h_acoustic_radiation_submit(p):
-    """Exterior-acoustics boundary-element solve on Bempp, OFF the MCP channel
-    (asynchronous) — the real-field twin of the analytic monopole_sphere /
-    rigid_sphere_scattering oracles. Bempp is MIT but needs meshio>=4 (clashing with
-    solidspy's meshio==3 in the shared venv), so it is run ONLY in a subprocess via
-    bempp_runner under a dedicated .venv-bempp; degrades to {ok:false, reason,
-    install} when no bempp venv resolves, never raising.
+    """Exterior acoustics by boundary elements, off the MCP channel (asynchronous).
 
-    Problems (`problem`):
-      'radiation' (default): a pulsating (monopole) sphere of radius `a_m` vibrating
-        with uniform surface normal velocity `u_amp` at `freq_hz` radiates into air
-        (`rho`, `c`). Solve the exterior Neumann problem for the surface pressure,
-        recover the radiated power W and the far-field |p(r_m)|. Knobs: a_m, freq_hz,
-        u_amp, r_m, h (mesh size, fraction of a). The result's radiated_power_w and
-        farfield_pressure_x_r vs the monopole_sphere oracle (ratio≈1) is the gate.
-      'scattering': a rigid (sound-hard) sphere of radius `a_m` insonified by a unit
-        plane wave; sweep `ka_list`, report the far-field form function at `theta_deg`
-        angles. Gated against the rigid_sphere_scattering Mie oracle.
-      'mesh_solve': a 'radiation' solve on a REAL FreeCAD model (`model`/`handle`),
-        tessellated to a surface mesh here on the worker thread and fed to the BEM
-        engine — the path that consumes the actual exported geometry.
-
-    Returns the degradation dict, or {job_id, status, cache_hit}; poll job_result for
-    {ok, ka, radiated_power_w, farfield_pressure_x_r, surface_pressure_abs_mean,
-    n_elements, wall_s} (radiation/mesh_solve) or {results:[{ka, form_function_abs{},
-    backscatter_abs}]} (scattering)."""
-    python_exe = _bempp_python()
-    if python_exe is None:
-        from ankusdrive import solvers
-        info = solvers.find_solver("bempp")
-        return {"ok": False, "solver": "bempp", "reason": "solver not installed",
-                "install": info.get("install_hint") or solvers.install_hint("bempp")}
-
+    `problem`: 'radiation' a pulsating sphere (a_m, h) or, with 'mesh_solve', the outer skin
+    of a CAD `model`, at `freq_hz` with normal velocity `u_amp`; 'scattering' a rigid sphere
+    in a plane wave over `ka_list` and `theta_deg`. See analysis/acoustics_bem.py."""
     from ankusdrive import jobs
+    from ankusdrive.analysis import acoustics_bem as _bem
+    import numpy as np
     kind = p.get("problem", "radiation")
-    if kind == "radiation":
-        problem = {
-            "problem": "radiation",
-            "a_m": float(p.get("a_m", 0.1)),
-            "freq_hz": float(p.get("freq_hz", 2000.0)),
-            "u_amp": float(p.get("u_amp", 1.0)),
-            "r_m": float(p.get("r_m", p.get("a_m", 0.1) * 10.0)),
-            "rho": float(p.get("rho", 1.204)),
-            "c": float(p.get("c", 343.0)),
-            "h": float(p.get("h", 0.25)),
-        }
-        meta = {"problem": kind}
-    elif kind == "scattering":
-        problem = {
-            "problem": "scattering",
-            "a_m": float(p.get("a_m", 1.0)),
-            "ka_list": [float(x) for x in p.get("ka_list", [1.0, 2.0, 3.0, 4.0])],
-            "theta_deg": [float(t) for t in p.get("theta_deg", [180.0])],
-            "h_per_wl": float(p.get("h_per_wl", 10.0)),
-        }
-        meta = {"problem": kind}
-    elif kind == "mesh_solve":
-        handle = p.get("model") or p.get("handle")
-        if not handle:
-            raise ValueError("acoustic_radiation_submit mesh_solve needs a `model` handle")
-        _, shape = _shape_of(handle)
-        # tessellate on the worker thread (FreeCAD lives here); units mm → m
-        verts, elems = _surface_mesh_arrays(
-            shape, linear_deflection=float(p.get("linear_deflection", 0.0)))
-        scale = float(p.get("scale_to_m", 1e-3))      # FreeCAD mm → SI metres
-        verts = [[x * scale for x in row] for row in verts]
-        problem = {
-            "problem": "mesh_solve",
-            "vertices": verts, "elements": elems,
-            "a_m": float(p.get("a_m", 0.1)),
-            "freq_hz": float(p.get("freq_hz", 2000.0)),
-            "u_amp": float(p.get("u_amp", 1.0)),
-            "r_m": float(p.get("r_m", p.get("a_m", 0.1) * 10.0)),
-            "rho": float(p.get("rho", 1.204)),
-            "c": float(p.get("c", 343.0)),
-        }
-        meta = {"problem": kind, "n_vertices": len(verts[0]), "n_faces": len(elems[0])}
+    if p.get("model") and kind != "mesh_solve":
+        raise ValueError("`model` is solved by problem='mesh_solve'")
+    unused = [k for k in {"scattering": ("h", "r_m"), "mesh_solve": ("a_m", "ka_list", "theta_deg")}.get(
+        kind, ("ka_list", "theta_deg")) if p.get(k) is not None]
+    if unused:
+        raise ValueError(f"problem={kind!r} does not use {', '.join(unused)}: leave them out or change `problem`")
+    if kind == "scattering":
+        a = float(p.get("a_m") or 1.0)
+        ka_list = [float(x) for x in p.get("ka_list") or [1.0, 2.0, 3.0, 4.0]]
+        theta = [float(t) for t in p.get("theta_deg") or [180.0]]
+        per_wl = float(p.get("h_per_wl", 10.0))
+
+        def _solve():
+            return {"a_m": a, "h_per_wl": per_wl,
+                    "results": [_bem.scattering(a, ka, theta, per_wl) for ka in ka_list]}
+        meta = {}
+    elif kind in ("radiation", "mesh_solve"):
+        rho, c = float(p.get("rho", 1.204)), float(p.get("c", 343.0))
+        freq, u_amp = float(p.get("freq_hz", 2000.0)), float(p.get("u_amp", 1.0))
+        if min(rho, c, freq) <= 0:
+            raise ValueError("rho, c and freq_hz must be > 0")
+        wl = c / freq
+        if kind == "radiation":
+            a = float(p.get("a_m") or 0.1)
+            edge = min(float(p.get("h") or 0.2) * a, wl / 6)
+            area, centre, half = 4 * math.pi * a * a, (0.0, 0.0, 0.0), a
+        else:
+            handle = p.get("model") or p.get("handle")
+            if not handle:
+                raise ValueError("acoustic_radiation_submit mesh_solve needs a `model` handle")
+            _, shape = _shape_of(handle)
+            if not shape.Solids:
+                raise ValueError(f"{handle} has no solid body")
+            scale = float(p.get("scale_to_m", 1e-3))          # FreeCAD mm to SI metres
+            bb = shape.BoundBox
+            a = max(bb.XLength, bb.YLength, bb.ZLength) / 2 * scale
+            area = sum(s.OuterShell.Area for s in shape.Solids) * scale ** 2
+            centre, half = [v * scale for v in bb.Center], bb.ZLength / 2 * scale
+            edge = min(float(p["h"]) * a if p.get("h") else math.sqrt(area / 350), wl / 6)
+        r_m = float(p.get("r_m") or 10.0 * a)
+        if r_m <= half:
+            raise ValueError(f"r_m = {r_m:g} m is inside the body: it is measured from its centre along +z")
+
+        def too_big(n):
+            fits = c / 6 / math.sqrt(area / 0.38 / _bem.MAX_ELEMENTS)
+            return ValueError(
+                f"{freq:g} Hz on this body needs about {n:.0f} surface elements; the limit is {_bem.MAX_ELEMENTS}, "
+                f"which reaches about {fits:.3g} Hz (small faces and fillets lower that: remove them)")
+        if area / (0.43 * edge * edge) > 1.3 * _bem.MAX_ELEMENTS:
+            raise too_big(area / (0.43 * edge * edge))
+        tri = _bem.geodesic_sphere(a, edge) if kind == "radiation" else _skin_triangles(shape, edge / scale) * scale
+        if len(tri) > _bem.MAX_ELEMENTS:
+            raise too_big(len(tri))
+        # flat elements cut the corners of a thin rod: keep the volume it moves
+        u_amp *= area / (0.5 * float(np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1).sum()))
+        meta = {"n_faces": len(tri)}
+
+        def _solve():
+            out = _bem.radiation(tri, freq, u_amp, [centre[0], centre[1], centre[2] + r_m], rho, c)
+            return {"a_m": a, "freq_hz": freq, "ka": round(2 * math.pi * a / wl, 6), "rho": rho, "c": c,
+                    "u_amp": float(p.get("u_amp", 1.0)), "r_m": r_m, "elements_per_wavelength": round(wl / edge, 1),
+                    "farfield_pressure_x_r": out["farfield_pressure_abs"] * r_m, **out}
     else:
         raise ValueError(f"unknown acoustic_radiation problem {kind!r} "
                          "(want 'radiation', 'scattering' or 'mesh_solve')")
 
-    timeout = int(p.get("timeout", 900))
-    # mesh_solve carries the (large) vertex arrays in the cache key only by a hash
-    key = jobs.content_key("acoustic_bem", problem)
-
     def _work():
-        out = _run_bempp(problem, python_exe, timeout=timeout)
-        out["backend"] = "bempp-cl (subprocess-isolated, MIT; meshio>=5 venv)"
-        return out
+        t0 = time.time()
+        out = _solve()
+        return {"ok": True, "problem": kind, "backend": "boundary elements (numpy)", **out,
+                "wall_s": round(time.time() - t0, 2)}
 
-    return jobs.submit("acoustic_bem", _work, key=key, meta=meta)
-
+    return jobs.submit("acoustic_bem", _work, key=_solve_key(p, "acoustic_bem", {}), meta={"problem": kind, **meta})
 
 
 # --- multibody dynamics / kinematics (family 8) -------------------------------
 # Two surfaces: mechanism_kinematics is the closed-form, solver-free gate (Grübler
 # DOF, Grashof, slider-crank stroke = 2R, four-bar sweep) in analysis/kinematics.py;
-# mechanism_simulate_submit runs the PyBullet dynamics (analysis/mbd.py) off the MCP
-# channel via jobs.py, degrading through _require_solver when the wheel is absent.
+# mechanism_simulate_submit runs MuJoCo (analysis/mbd_mujoco.py) off the MCP channel via
+# jobs.py, degrading through _require_solver when the wheel is absent.
 
 @handler("mechanism_kinematics")
 def _h_mechanism_kinematics(p):
     """Closed-form planar mechanism kinematics — exact, no external solver. Dispatches
     on `mechanism`: 'fourbar' (ground/crank/coupler/rocker) -> {mobility_dof, grashof,
-    reachable, coupler_path, reachable_bbox_mm, n_reached}; 'slider_crank'
+    crank_range_deg, reachable, coupler_path, reachable_bbox_mm, n_reached}; 'slider_crank'
     (crank_mm/conrod_mm[/wrist_offset_mm]) -> {stroke_mm (=2R inline), x_tdc_mm,
     x_bdc_mm, inline_stroke_exact}; 'gruebler' (n_links + joints) -> {mobility_dof}.
     See ankusdrive.analysis.kinematics."""
     from ankusdrive.analysis import kinematics as kin
     mech = p.get("mechanism", "fourbar")
+    needs = {"slider_crank": ("crank_mm", "conrod_mm"), "fourbar": ("ground", "crank", "coupler", "rocker"),
+             "gruebler": ("n_links", "joints")}
+    lost = [k for k in needs.get(mech, ()) if p.get(k) is None]
+    if lost:
+        raise ValueError(f"{mech} needs {', '.join(lost)}")
+    if mech == "fourbar" and p.get("config", "open") not in ("open", "crossed"):
+        raise ValueError("config is 'open' or 'crossed'")
+    if mech == "fourbar" and (int(p.get("n_steps", 72)) < 1 or len(p.get("coupler_point", (0, 0))) != 2):
+        raise ValueError("n_steps must be at least 1, and coupler_point is [along, across]")
     if mech == "slider_crank":
         return kin.slider_crank(
             crank_mm=p["crank_mm"], conrod_mm=p["conrod_mm"],
-            n_steps=int(p.get("n_steps", 360)),
             wrist_offset_mm=float(p.get("wrist_offset_mm", 0.0)))
     if mech == "fourbar":
         grashof = kin.grashof_classify(crank=p["crank"], coupler=p["coupler"],
@@ -17970,7 +19001,8 @@ def _h_mechanism_kinematics(p):
             n_steps=int(p.get("n_steps", 72)),
             coupler_point=tuple(p.get("coupler_point", (0.5, 0.0))))
         return {"mobility_dof": kin.gruebler_dof(4, [{"type": "revolute"}] * 4),
-                "grashof": grashof, **sweep}
+                "grashof": grashof, "crank_range_deg": kin.crank_range(
+                    p["crank"], p["coupler"], p["rocker"], p["ground"]), **sweep}
     if mech == "gruebler":
         return {"mobility_dof": kin.gruebler_dof(
             int(p["n_links"]), p.get("joints", []), planar=bool(p.get("planar", True)))}
@@ -17978,216 +19010,534 @@ def _h_mechanism_kinematics(p):
         f"unknown mechanism {mech!r}; use 'fourbar', 'slider_crank', or 'gruebler'")
 
 
-def _mbd_to_si_spec(links, drivers, obstacles=None, base=None, gears=None):
-    """Convert a physical-unit (mm / g / deg·s⁻¹) link/driver/obstacle description to
-    the SI spec ankusdrive.analysis.mbd.run_mbd expects. Pure unit math, FreeCAD-free —
-    runs on the main thread to build the background job's payload."""
+_MBD_KEYS = {
+    "links": {"name", "box_mm", "handle", "mass_g", "density_g_cm3", "material", "parent", "joint_type",
+              "joint_axis", "joint_at_mm", "com_mm", "initial_deg", "initial_mm", "initial_rate_dps",
+              "initial_rate_mm_s", "limits_deg", "limits_mm", "damping", "dry_friction", "stiffness",
+              "spring_rest_deg", "spring_rest_mm"},
+    "drivers": {"link", "rate_dps", "rate_mm_s", "angle_deg", "position_mm", "torque_nm", "force_n", "max_force"},
+    "obstacles": {"name", "box_mm", "at_mm", "handle"},
+    "loop_closures": {"link_a", "link_b", "at_a_mm", "at_b_mm", "at_mm", "axis", "type"},
+    "gears": {"link_a", "link_b", "ratio"},
+    "springs": {"link_a", "link_b", "at_a_mm", "at_b_mm", "stiffness_n_mm", "free_length_mm",
+                "damping_n_s_mm", "tension_only"},
+    "loads": {"link", "at_mm", "force_n", "torque_nm", "t_start_s", "t_end_s", "follower"},
+    "base": {"box_mm", "mass_g", "at_mm"},
+}
+_MBD_NEEDS = {"springs": ("stiffness_n_mm", "free_length_mm"), "gears": ("link_a", "link_b", "ratio"),
+              "loads": ("link",), "loop_closures": ("link_a", "link_b")}
+# what each joint can be given beyond its axis; anything else would do nothing
+_MBD_JOINT_KEYS = {
+    "revolute": {"initial_deg", "initial_rate_dps", "limits_deg", "spring_rest_deg", "damping", "dry_friction", "stiffness"},
+    "prismatic": {"initial_mm", "initial_rate_mm_s", "limits_mm", "spring_rest_mm", "damping", "dry_friction", "stiffness"},
+    "ball": {"initial_rate_dps", "damping", "dry_friction"}, "free": {"initial_rate_dps", "initial_rate_mm_s"},
+    "fixed": set()}
+
+
+def _mbd_check_keys(p):
+    """A misspelt or unsupported key used to be dropped in silence. Now it is an error."""
+    for group, known in _MBD_KEYS.items():
+        items = p.get(group) or []
+        for i, item in enumerate([items] if isinstance(items, dict) else items):
+            extra = sorted(set(item) - known)
+            if extra:
+                raise ValueError(f"{group}[{i}]: unknown {', '.join(extra)}; use {', '.join(sorted(known))}")
+            lost = [k for k in _MBD_NEEDS.get(group, ()) if item.get(k) is None]
+            if lost:
+                raise ValueError(f"{group}[{i}]: give {', '.join(lost)}")
+    joint_keys = set().union(*_MBD_JOINT_KEYS.values())
+    for i, lk in enumerate(p["links"]):
+        jt = lk.get("joint_type", "revolute")
+        if jt not in _MBD_JOINT_KEYS:
+            raise ValueError(f"links[{i}]: unknown joint_type {jt!r}; use {', '.join(_MBD_JOINT_KEYS)}")
+        idle = sorted(k for k in joint_keys - _MBD_JOINT_KEYS[jt] if lk.get(k))
+        if idle:
+            raise ValueError(f"links[{i}]: {', '.join(idle)} does nothing on a {jt} joint, which takes "
+                             f"{', '.join(sorted(_MBD_JOINT_KEYS[jt])) or 'none of these'}")
+        both = [k for k in ("box_mm", "com_mm") if lk.get("handle") and lk.get(k) is not None]
+        if both:
+            raise ValueError(f"links[{i}]: the handle already gives the shape and its centre; leave out {', '.join(both)}")
+
+
+def _mbd_vec(v, what):
+    try:
+        out = [float(x) for x in v]
+    except (TypeError, ValueError):
+        out = []
+    if isinstance(v, str) or len(out) != 3:
+        raise ValueError(f"{what} is three numbers [x, y, z], not {v!r}")
+    return out
+
+
+def _mbd_law(v, f, what):
+    """A drive law in the caller's units, scaled by ``f`` to SI."""
+    def table(rows):
+        try:
+            return [[float(t), float(y) * f] for t, y in rows]
+        except (TypeError, ValueError):
+            raise ValueError(f"{what}: a table is [[t_s, value], ...]") from None
+    if isinstance(v, (int, float)):
+        return float(v) * f
+    if isinstance(v, list):
+        return {"table": table(v)}
+    sine = {"amplitude", "freq_hz", "phase_deg", "offset"}
+    if not isinstance(v, dict) or not (set(v) <= sine and "freq_hz" in v and "amplitude" in v
+                                       or set(v) <= {"table", "smooth"} and "table" in v):
+        raise ValueError(f"{what} is a number, a [[t_s, value], ...] table, or {{amplitude, freq_hz, phase_deg?, "
+                         f"offset?}}, not {v!r}")
+    if "table" in v:
+        return {**v, "table": table(v["table"])}
+    return {**v, **{k: float(v[k]) * f for k in ("amplitude", "offset") if k in v}}
+
+
+def _mbd_density(item, vol_mm3, what):
+    """g/mm^3, from whichever of mass, density and material was given."""
+    from ankusdrive.analysis import materials
+    if item.get("mass_g") is not None:
+        return float(item["mass_g"]) / vol_mm3
+    if item.get("density_g_cm3") is not None:
+        return float(item["density_g_cm3"]) / 1000.0
+    if item.get("material"):
+        return materials.numeric(materials.get(item["material"]), "density_g_cc") / 1000.0
+    raise ValueError(f"{what}: give mass_g, density_g_cm3 or material")
+
+
+def _mbd_cad_part(handle, item):
+    """Mass, centre, inertia (kg, m, about the centre) and contact hulls of a real part."""
+    _, shape = _shape_of(handle)
+    solids = shape.Solids
+    if not solids:
+        raise ValueError(f"{handle} has no solid body")
+    vol = sum(s.Volume for s in solids)
+    rho = _mbd_density(item, vol, handle)
+    com = App.Vector(0, 0, 0)
+    for s in solids:
+        com += s.CenterOfMass * (s.Volume / vol)
+    inertia = [0.0] * 6                                                     # xx yy zz xy xz yz, g*mm^2
+    for s in solids:
+        m, r, a = s.Volume * rho, s.CenterOfMass - com, s.MatrixOfInertia
+        inertia[0] += a.A11 * rho + m * (r.y ** 2 + r.z ** 2)
+        inertia[1] += a.A22 * rho + m * (r.x ** 2 + r.z ** 2)
+        inertia[2] += a.A33 * rho + m * (r.x ** 2 + r.y ** 2)
+        inertia[3] += a.A12 * rho - m * r.x * r.y
+        inertia[4] += a.A13 * rho - m * r.x * r.z
+        inertia[5] += a.A23 * rho - m * r.y * r.z
+    from ankusdrive.analysis.hull import convex_hull
+    hulls, hull_vol = [], 0.0
+    for s in solids:
+        tol = max(s.BoundBox.DiagonalLength / 1000, 0.01)
+        for _ in range(4):
+            pts = sorted({(round(v.x, 5), round(v.y, 5), round(v.z, 5)) for v in s.tessellate(tol)[0]})
+            if len(pts) <= 1500:
+                break
+            tol *= 4
+        hulls.append(pts)
+        try:
+            hull_vol += convex_hull(pts)[2]
+        except ValueError:
+            hull_vol = float("nan")
+    return {"mass_kg": vol * rho / 1000, "com_mm": [com.x, com.y, com.z],
+            "inertia_kg_m2": [v * 1e-9 for v in inertia], "hulls_mm": hulls,
+            "hull_excess": None if hull_vol != hull_vol else hull_vol / vol - 1}
+
+
+def _mbd_spec(p):
+    """The mm / g / degree description, with CAD parts read, as the SI spec
+    ankusdrive_analysis.mbd_mujoco.run takes. Main thread (it reads FreeCAD shapes).
+    Returns (spec, warnings)."""
     import math as _m
+    _mbd_check_keys(p)
+    links = p["links"]
+    has_cad = any(lk.get("handle") for lk in links)
+    frame = p.get("coordinates") or ("world" if has_cad else "parent")
+    if frame not in ("world", "parent"):
+        raise ValueError("coordinates is 'world' or 'parent'")
+    if has_cad and frame == "parent":
+        raise ValueError("a CAD handle is where it was modelled, so its joints are given in world "
+                         "coordinates: leave out coordinates='parent'")
+    world = frame == "world"
+    warnings = []
 
-    def hx(box_mm):                                  # full box dims (mm) -> half extents (m)
-        return [float(b) / 2.0 / 1000.0 for b in box_mm]
+    def mm(v, what="a point or box in mm"):
+        return [x / 1000.0 for x in _mbd_vec(v, what)]
 
-    def mm2m(v):
-        return [float(x) / 1000.0 for x in v]
+    def minus(a, b):
+        return [x - y for x, y in zip(a, b)]
+    base_at = mm((p.get("base") or {}).get("at_mm", [0, 0, 0]))
+    anchor = [mm(lk.get("joint_at_mm", [0, 0, 0])) for lk in links]         # world, when world
 
-    si_links = [{
-        "name": lk.get("name"),
-        "half_extents_m": hx(lk["box_mm"]),
-        "mass_kg": float(lk.get("mass_g", 0.0)) / 1000.0,
-        "parent": int(lk.get("parent", -1)),
-        "joint_type": lk.get("joint_type", "revolute"),
-        "joint_axis": lk.get("joint_axis", [0, 0, 1]),
-        "joint_pos_m": mm2m(lk.get("joint_at_mm", [0, 0, 0])),
-        "com_m": mm2m(lk.get("com_mm", [0, 0, 0])),
-    } for lk in links]
+    def local(i, at_mm):
+        """A point of link i (-1 = ground) in that link's own frame."""
+        return minus(mm(at_mm), anchor[i] if i >= 0 else base_at) if world else mm(at_mm)
 
-    si_drivers = []
-    for d in drivers or []:
-        if "rate_dps" in d:
-            vel = float(d["rate_dps"]) * _m.pi / 180.0      # revolute -> rad/s
-        elif "rate_mm_s" in d:
-            vel = float(d["rate_mm_s"]) / 1000.0            # prismatic -> m/s
+    out = []
+    for i, lk in enumerate(links):
+        jt = lk.get("joint_type", "revolute")
+        ang = jt == "revolute"
+        f = _m.pi / 180 if ang else 1e-3
+        unit = "deg" if ang else "mm"
+        parent = int(lk.get("parent", -1))
+        axis = _mbd_vec(lk.get("joint_axis", [0, 0, 1]), f"links[{i}]: joint_axis")
+        if not any(axis):
+            raise ValueError(f"links[{i}]: joint_axis has no length")
+        si = {"name": lk.get("name"), "parent": parent, "joint_type": jt, "joint_axis": axis,
+              "joint_pos_m": minus(anchor[i], anchor[parent] if parent >= 0 else base_at) if world else anchor[i],
+              "initial": f * float(lk.get(f"initial_{unit}") or 0.0),
+              "damping": float(lk.get("damping") or 0), "dry_friction": float(lk.get("dry_friction") or 0),
+              "stiffness": float(lk.get("stiffness") or 0),
+              "spring_rest": f * float(lk.get(f"spring_rest_{unit}") or 0.0)}
+        if jt in ("ball", "free"):
+            for k, to, g in (("initial_rate_dps", "initial_spin", _m.pi / 180), ("initial_rate_mm_s", "initial_velocity", 1e-3)):
+                if lk.get(k):
+                    si[to] = [g * x for x in _mbd_vec(lk[k], f"links[{i}]: on a {jt} joint {k}")]
         else:
-            vel = float(d.get("target_velocity", 0.0))
-        si_drivers.append({"link": int(d["link"]), "target_velocity": vel,
-                           "max_force": float(d.get("max_force", 1e3))})
+            si["initial_rate"] = f * float(lk.get("initial_rate_dps" if ang else "initial_rate_mm_s") or 0.0)
+        if lk.get(f"limits_{unit}") is not None:
+            si["limits"] = [f * float(x) for x in lk[f"limits_{unit}"]]
+        if lk.get("handle"):
+            part = _mbd_cad_part(lk["handle"], lk)
+            si.update(mass_kg=part["mass_kg"], inertia_kg_m2=part["inertia_kg_m2"], com_m=local(i, part["com_mm"]),
+                      hulls_m=[[local(i, q) for q in h] for h in part["hulls_mm"]])
+            if (part["hull_excess"] or 0) > 0.05 and (p.get("self_collision") or p.get("obstacles")):
+                warnings.append(f"{lk.get('name') or lk['handle']} is concave: contact uses its convex hull, "
+                                f"{100 * part['hull_excess']:.0f} % larger. Pass a compound of convex solids "
+                                "(each gets its own hull) if the hollow side makes contact")
+        else:
+            if not lk.get("box_mm"):
+                raise ValueError(f"links[{i}]: give a CAD handle, or box_mm and mass_g")
+            vol = _m.prod(_mbd_vec(lk["box_mm"], f"links[{i}]: box_mm"))
+            if not vol > 0:
+                raise ValueError(f"links[{i}]: the sides of box_mm must be > 0")
+            si.update(mass_kg=_mbd_density(lk, vol, f"links[{i}]") * vol / 1000.0,
+                      com_m=local(i, lk["com_mm"]) if lk.get("com_mm") is not None else [0.0, 0.0, 0.0],
+                      half_extents_m=[x / 2 for x in mm(lk["box_mm"])])
+        out.append(si)
 
-    si_obstacles = [{"half_extents_m": hx(o["box_mm"]),
-                     "pos_m": mm2m(o.get("at_mm", [0, 0, 0]))}
-                    for o in (obstacles or [])]
-    spec = {"links": si_links, "drivers": si_drivers, "obstacles": si_obstacles}
-    if base is not None:
-        spec["base"] = {"half_extents_m": hx(base.get("box_mm", [10, 10, 10])),
-                        "mass_kg": float(base.get("mass_g", 0.0)) / 1000.0,
-                        "pos_m": mm2m(base.get("at_mm", [0, 0, 0]))}
-    # gears couple two revolute links by ratio (dimensionless) — link indices, ratio,
-    # axis and forces are already unit-free/SI, so they pass straight through.
-    if gears:
-        spec["gears"] = [{
-            "link_a": int(g["link_a"]), "link_b": int(g["link_b"]),
-            "ratio": float(g["ratio"]), "axis": g.get("axis", [0, 0, 1]),
-            "max_force": float(g.get("max_force", 1e4)), "erp": float(g.get("erp", 0.8)),
-        } for g in gears]
-    return spec
+    drivers = []
+    modes = {"rate_dps": ("velocity", _m.pi / 180), "rate_mm_s": ("velocity", 1e-3),
+             "angle_deg": ("position", _m.pi / 180), "position_mm": ("position", 1e-3),
+             "torque_nm": ("torque", 1.0), "force_n": ("torque", 1.0)}
+    for i, d in enumerate(p.get("drivers") or []):
+        given = [k for k in modes if d.get(k) is not None]
+        if "link" not in d or len(given) != 1:
+            raise ValueError(f"drivers[{i}]: give link and exactly one of {', '.join(modes)}")
+        rev = links[int(d["link"])].get("joint_type", "revolute") == "revolute"
+        if rev != (given[0] in ("rate_dps", "angle_deg", "torque_nm")):
+            raise ValueError(f"drivers[{i}]: {given[0]} does not fit a "
+                             f"{links[int(d['link'])].get('joint_type', 'revolute')} joint")
+        mode, f = modes[given[0]]
+        entry = {"link": int(d["link"]), "mode": mode, "law": _mbd_law(d[given[0]], f, f"drivers[{i}].{given[0]}"),
+                 "max_force": None if d.get("max_force") is None else float(d["max_force"])}
+        if mode == "position" and isinstance(entry["law"], dict) and "table" in entry["law"]:
+            entry["law"].setdefault("smooth", True)
+        drivers.append(entry)
+
+    def ends(k, it):
+        a, b = int(it.get("link_a", -1)), int(it.get("link_b", -1))
+        if it.get("at_mm") is not None:
+            if not world:
+                raise ValueError(f"{k}: at_mm is a world point; with coordinates='parent' give at_a_mm and "
+                                 "at_b_mm in each link's own frame")
+            pa = pb = it["at_mm"]
+        elif it.get("at_a_mm") is None or it.get("at_b_mm") is None:
+            raise ValueError(f"{k}: give at_a_mm and at_b_mm, the pin's position on each link")
+        else:
+            pa, pb = it["at_a_mm"], it["at_b_mm"]
+        return {"link_a": a, "link_b": b, "at_a_m": local(a, pa), "at_b_m": local(b, pb)}
+    closures = []
+    for i, lc in enumerate(p.get("loop_closures") or []):
+        if lc.get("type", "revolute") not in ("revolute", "spherical"):
+            raise ValueError(f"loop_closures[{i}]: type is 'revolute' or 'spherical'")
+        closures.append({**ends(f"loop_closures[{i}]", lc), "axis": lc.get("axis")})
+    springs = [{**ends(f"springs[{i}]", s), "stiffness_n_m": 1000.0 * float(s["stiffness_n_mm"]),
+                "free_length_m": float(s["free_length_mm"]) / 1000.0,
+                "damping_n_s_m": 1000.0 * float(s.get("damping_n_s_mm", 0)),
+                "tension_only": bool(s.get("tension_only"))} for i, s in enumerate(p.get("springs") or [])]
+    for i, ld in enumerate(p.get("loads") or []):
+        if not 0 <= int(ld["link"]) < len(out) or not (ld.get("force_n") or ld.get("torque_nm")):
+            raise ValueError(f"loads[{i}]: give the index of a link, and force_n or torque_nm")
+        for k in ("force_n", "torque_nm"):
+            if ld.get(k) is not None:
+                _mbd_vec(ld[k], f"loads[{i}]: {k}")
+    loads = [{**{k: v for k, v in ld.items() if k != "at_mm" and v is not None}, "link": int(ld["link"]),
+              "at_m": local(int(ld["link"]), ld["at_mm"]) if ld.get("at_mm") is not None
+              else out[int(ld["link"])]["com_m"]} for ld in p.get("loads") or []]
+
+    def per_m(i):          # a gear ratio is rad to rad, or rad to mm on a rack
+        return 1000.0 if 0 <= int(i) < len(out) and out[int(i)]["joint_type"] == "prismatic" else 1.0
+    obstacles = []
+    for i, o in enumerate(p.get("obstacles") or []):
+        if bool(o.get("handle")) == bool(o.get("box_mm")) or (o.get("handle") and o.get("at_mm")):
+            raise ValueError(f"obstacles[{i}]: give box_mm and at_mm, or a handle, which stays where it was modelled")
+        if o.get("handle"):
+            part = _mbd_cad_part(o["handle"], {"mass_g": 1.0})
+            obstacles.append({"name": o.get("name") or o["handle"], "hulls_m": [[mm(q) for q in h] for h in part["hulls_mm"]]})
+        else:
+            obstacles.append({"name": o.get("name"), "half_extents_m": [x / 2 for x in mm(o["box_mm"])],
+                              "pos_m": mm(o.get("at_mm", [0, 0, 0]))})
+    spec = {"links": out, "drivers": drivers, "loop_closures": closures, "springs": springs, "loads": loads,
+            "obstacles": obstacles, "self_collision": bool(p.get("self_collision")),
+            "friction": float(p.get("friction", 0.3)), "contact_time_s": float(p.get("contact_time_s", 0.002)),
+            "gears": [{"link_a": int(g["link_a"]), "link_b": int(g["link_b"]),
+                       "ratio": float(g["ratio"]) * per_m(g["link_b"]) / per_m(g["link_a"])}
+                      for g in p.get("gears") or []]}
+    if p.get("base") is not None:
+        b = p["base"]
+        spec["base"] = {"half_extents_m": [x / 2 for x in mm(b.get("box_mm", [10, 10, 10]))],
+                        "mass_kg": float(b.get("mass_g", 0.0)) / 1000.0, "pos_m": base_at}
+    return spec, warnings
 
 
 @handler("mechanism_simulate_submit")
 def _h_mechanism_simulate_submit(p):
-    """Simulate a rigid-link mechanism's dynamics with PyBullet, OFF the MCP channel.
+    """Simulate a mechanism's rigid-body dynamics with MuJoCo, off the MCP channel. The
+    arguments and the result are documented on the MCP tool; the physics and its checks in
+    ankusdrive_analysis/mbd_mujoco.py.
 
-    `links` is a tree of {name, box_mm, mass_g, parent (index, −1 = fixed base),
-    joint_type ('revolute'|'prismatic'|'fixed'), joint_axis, joint_at_mm (in the
-    parent frame), com_mm}; `drivers` drive a link's joint (rate_dps for revolute,
-    rate_mm_s for prismatic); optional `obstacles`, `base`, and `gears`
-    ([{link_a, link_b, ratio, axis?, max_force?}], coupling two revolute links by
-    ω_b = −ω_a/ratio — pass ratio = Nb/Na for an Na/Nb external mesh). The closed-form
-    `mobility_dof` (Grübler) is computed on the main thread and always returned.
+    The model is checked and its CAD parts are read here, on the main thread; the solve
+    runs in the host's interpreter (solvers.run_wheel), where the wheel is. When MuJoCo is
+    absent: {ok:false, reason, install, n_links}."""
+    from ankusdrive import jobs, solvers
+    from ankusdrive.analysis import mbd_mujoco
 
-    Degrades when PyBullet is absent: returns {ok:false, reason, install, mobility_dof,
-    n_links} instead of submitting. Otherwise exports the SI spec on the main thread
-    and runs the solve in a background job (FreeCAD-free), returning {job_id, status,
-    cache_hit, mobility_dof}; poll job_result for {trajectories, orientations,
-    max_torques, collisions_through_motion, reachable_envelope, mobility_dof}.
-    `orientations` is each link's world quaternion sampled in lockstep with
-    `trajectories` — what a review video needs to place the real mesh of a link
-    whose COM sits on its own spin axis (see docs/archive/KICKOFF_simulation_video_capture.md)."""
-    from ankusdrive import jobs
-    from ankusdrive.analysis import kinematics as kin
-    from ankusdrive.analysis import mbd
-
-    links = p["links"]
-    drivers = p.get("drivers", [])
-    duration_s = float(p.get("duration_s", 1.0))
-    dt_s = float(p.get("dt_s", 1.0 / 240.0))
-    gravity = list(p.get("gravity", [0.0, 0.0, -9.81]))
-
-    # closed-form mobility (Grübler) — main thread, no solver. Count each link's
-    # parent joint plus any loop-closure joints.
-    joints = [{"type": lk.get("joint_type", "revolute")} for lk in links]
-    joints += [{"type": lc.get("type", "revolute")} for lc in (p.get("loop_closures") or [])]
-    n_links = len(links) + 1                          # + ground/base
-    mobility = kin.gruebler_dof(n_links, joints)
-
-    info = _require_solver("pybullet")
+    spec, warnings = _mbd_spec(p)
+    mbd_mujoco.validate(spec)
+    info = _require_solver("mujoco")
     if not info["ok"]:                                # graceful degradation
-        return {**info, "mobility_dof": mobility, "n_links": n_links}
-
-    spec = _mbd_to_si_spec(links, drivers, p.get("obstacles"), p.get("base"),
-                           p.get("gears"))
-    key = jobs.content_key("mechanism_simulate",
-                           {"spec": spec, "duration_s": duration_s,
-                            "dt_s": dt_s, "gravity": gravity})
+        return {**info, "n_links": len(spec["links"]) + 1}
+    kwargs = {"spec": spec, "duration_s": float(p.get("duration_s", 1.0)),
+              "dt_s": None if p.get("dt_s") is None else float(p["dt_s"]),
+              "gravity": _mbd_vec(p.get("gravity", [0.0, 0.0, -9.81]), "gravity"),
+              "samples": int(p.get("samples", 60)), "check_dt": bool(p.get("check_dt", True)),
+              "poses": bool(p.get("poses", False))}
+    if not kwargs["duration_s"] > 0 or (kwargs["dt_s"] is not None and not kwargs["dt_s"] > 0):
+        raise ValueError("duration_s and dt_s must be > 0")
 
     def _work():
-        out = mbd.run_mbd(spec, duration_s=duration_s, dt_s=dt_s, gravity=tuple(gravity))
-        out["mobility_dof"] = mobility
+        out = solvers.run_wheel("mbd_mujoco:run", kwargs)
+        out["warnings"] = warnings + out["warnings"]
         return out
 
-    res = jobs.submit("mechanism_simulate", _work, key=key,
-                      meta={"n_links": n_links, "duration_s": duration_s})
-    res["mobility_dof"] = mobility
-    return res
+    return jobs.submit("mechanism_simulate", _work, key=_solve_key(p, "mechanism_simulate", kwargs),
+                       meta={"n_links": len(spec["links"]) + 1, "duration_s": kwargs["duration_s"]})
 
 
 # --- topology optimization (family 5; in-house SIMP, no external solver) ------
 
+def _voxel_part(p):
+    """The voxel model of a real part for topology optimization: cells inside the body,
+    supports and loads on its faces, keep-out/keep-in from other bodies. Main thread only.
+    Returns (kwargs of topology.simp_topology_part, facts for the result)."""
+    import numpy as np
+
+    from ankusdrive.analysis import topology as topo
+    for bad in ("nelx", "nely", "nelz", "load", "fixed_dofs", "fixed_nodes"):
+        if p.get(bad) is not None:
+            raise ValueError(f"{bad} belongs to a box domain; with `body` the grid comes from "
+                             "cell_mm, supports from fixed_faces and loads from faces")
+    body = p["body"]
+    _, shape = _shape_of(body)
+    if not shape.Solids:
+        raise ValueError(f"{body!r} is not a solid")
+    bb = shape.BoundBox
+    size = (bb.XLength, bb.YLength, bb.ZLength)
+    for k in ("cell_mm", "youngs_gpa"):
+        if p.get(k) is not None and not float(p[k]) > 0:
+            raise ValueError(f"{k} must be > 0")
+    cell = float(p.get("cell_mm") or (size[0] * size[1] * size[2] / 3000.0) ** (1 / 3))
+    n = [max(1, round(L / cell)) for L in size]
+    ndof = 3 * (n[0] + 1) * (n[1] + 1) * (n[2] + 1)
+    if ndof > _TOPO_DOF_CAP_3D:
+        raise ValueError(f"cell_mm={cell:g} gives {n[0]}x{n[1]}x{n[2]} cells (~{ndof} DOF, cap "
+                         f"{_TOPO_DOF_CAP_3D}); use a larger cell_mm")
+    if min(n[:2]) < 2:
+        raise ValueError(f"cell_mm={cell:g} gives {n[0]}x{n[1]}x{n[2]} cells: too coarse, use a "
+                         "smaller cell_mm")
+    c = [L / k for L, k in zip(size, n)]               # faces of the box land on cell faces
+    origin = (bb.XMin, bb.YMin, bb.ZMin)
+
+    def cells_in(s):
+        out = np.zeros((n[2], n[0], n[1]), dtype=bool)
+        b = s.BoundBox
+        lo, hi = (b.XMin, b.YMin, b.ZMin), (b.XMax, b.YMax, b.ZMax)
+        rng = [range(max(0, int((lo[a] - origin[a]) / c[a]) - 1),
+                     min(n[a], int((hi[a] - origin[a]) / c[a]) + 2)) for a in range(3)]
+        for i in rng[0]:
+            for j in rng[1]:
+                for k in rng[2]:
+                    out[k, i, j] = s.isInside(App.Vector(*(
+                        origin[a] + (q + 0.5) * c[a] for a, q in enumerate((i, j, k)))), 1e-7, False)
+        return out
+
+    inside = cells_in(shape)
+    if not inside.any():
+        raise ValueError(f"no cell centre falls inside {body!r}: use a smaller cell_mm")
+    facets = topo.surface_facets(inside)
+    nodes = np.unique(facets.reshape(-1, 3), axis=0)
+    pos = np.array(origin) + nodes * np.array(c)
+
+    def on_face(ref):
+        obj, name = _resolve_face_ref(body, ref)
+        face = obj.Shape.getElement(name)
+        b, r = face.BoundBox, 0.5001 * max(c)
+        near = np.flatnonzero(
+            ((pos >= (b.XMin - r, b.YMin - r, b.ZMin - r))
+             & (pos <= (b.XMax + r, b.YMax + r, b.ZMax + r))).all(axis=1))
+        hit = [q for q in near
+               if Part.Vertex(App.Vector(*pos[q])).distToShape(face)[0] <= r]
+        if not hit:
+            raise ValueError(f"face {ref!r} is smaller than a cell: use a smaller cell_mm")
+        return [tuple(int(v) for v in nodes[q]) for q in hit]
+
+    loaded = np.zeros([k + 1 for k in n], dtype=bool)
+
+    def spread(entry):
+        """A face force as node loads, shared by the cell area around each node."""
+        if not isinstance(entry, dict) or set(entry) != {"face", "force_n"} or len(entry["force_n"]) != 3:
+            raise ValueError("with `body` a load is {'face': tag, 'force_n': [Fx, Fy, Fz]}, "
+                             f"got {entry!r}")
+        share = dict.fromkeys(on_face(entry["face"]), 0)
+        for quad in facets.tolist():
+            quad = [tuple(q) for q in quad]
+            if all(q in share for q in quad):
+                for q in quad:
+                    share[q] += 1
+        loaded[tuple(np.array(list(share)).T)] = True
+        total = sum(share.values())
+        if not total:
+            share, total = dict.fromkeys(share, 1), len(share)
+        return [[*q, a, float(f) * s / total] for q, s in share.items() if s
+                for a, f in enumerate(entry["force_n"])]
+
+    if not p.get("fixed_faces"):
+        raise ValueError("`body` needs fixed_faces: the tags of the faces that are held")
+    cases = p.get("load_cases")
+    if cases is None:
+        cases = [{"loads": p.get("loads")}]
+    elif p.get("loads") is not None:
+        raise ValueError("give the loads inside load_cases, not beside it")
+    if not all(isinstance(q, dict) and q.get("loads") for q in cases):
+        raise ValueError("`body` needs loads: [{'face': tag, 'force_n': [Fx, Fy, Fz]}]")
+
+    def region(key):
+        mask = np.zeros_like(inside)
+        for h in p.get(key) or []:
+            if not isinstance(h, str):
+                raise ValueError(f"with `body`, {key} is a list of body handles")
+            mask |= cells_in(_shape_of(h)[1])
+        return mask
+
+    load_cases = [{**q, "loads": [x for e in q["loads"] for x in spread(e)]} for q in cases]
+    keep_out = region("keep_out")
+    # a loaded face has to exist: the cells behind it (4 of 8 nodes on it) stay solid
+    on = sum(loaded[i:i + n[0], j:j + n[1], k:k + n[2]].astype(int)
+             for i in (0, 1) for j in (0, 1) for k in (0, 1)).transpose(2, 0, 1)
+    keep_in = (region("keep_in") | (on >= 4)) & inside & ~keep_out
+    vol = float(inside.sum()) * c[0] * c[1] * c[2]
+    facts = {"cell_mm": c, "origin_mm": list(origin), "domain_cells": int(inside.sum()),
+             "body_volume_mm3": shape.Volume, "voxel_volume_mm3": vol}
+    kw = {"inside": inside, "cell_mm": tuple(c),
+          "fixed_nodes": sorted({q for ref in p["fixed_faces"] for q in on_face(ref)}),
+          "load_cases": load_cases, "keep_out": keep_out, "keep_in": keep_in,
+          "youngs_mpa": float(p["youngs_gpa"]) * 1000.0 if p.get("youngs_gpa") else None}
+    return kw, facts
+
+
+_TOPO_DOF_CAP_2D = 250000
+_TOPO_DOF_CAP_3D = 60000       # a direct 3-D solve past this takes minutes per iteration
+
+
 @handler("topology_optimize_submit")
 def _h_topology_optimize_submit(p):
-    """Minimum-compliance topology optimization (in-house NumPy SIMP — no external
-    solver), run OFF the MCP channel because each iteration solves an FE system.
-    Optimizes a 2-D rectangular design domain (nelx×nely unit cells) — or, when
-    `nelz` >= 1, a 3-D nelx×nely×nelz grid of trilinear hexahedra — to the stiffest
-    layout subject to Σdensity = keep_fraction (held exactly by the OC update).
-    Default BCs (both): left face clamped + unit downward load at the right-face
-    centre. 2-D overrides: `fixed_dofs` / `load`=[dof_index, value]. 3-D overrides:
-    `loads`=[[i,j,k,axis,value],...] (node grid coords, axis 'x'|'y'|'z'),
-    `fixed_nodes`=[[i,j,k],...], and `keep_out`/`keep_in` half-open element-index
-    boxes [i0,i1,j0,j1,k0,k1] forced void / forced solid.
-
-    Returns {job_id, status, cache_hit}; poll job_result for {density (2-D: nely×nelx
-    grid; 3-D: nelz×nely×nelx voxel field — this is geometry), mass_fraction,
-    compliance, compliance_initial, iterations, converged, gray_fraction}.
-    Pure-Python background body (no FreeCAD)."""
+    """Minimum-compliance topology optimization (in-house SIMP, no external solver), run
+    OFF the MCP channel because each iteration solves an FE system. The design domain is a
+    2-D nelx×nely grid, a 3-D nelx×nely×nelz grid (`nelz` >= 1), or a real part (`body`,
+    voxelized at `cell_mm`, with `fixed_faces` and face loads in newtons). Terms and
+    returns: analysis.topology.simp_topology_3d / simp_topology_part."""
     from ankusdrive import jobs
     from ankusdrive.analysis import topology as topo
     nelz = int(p.get("nelz") or 0)
-    # 3-D DOFs grow as the product of three dims, so a 3-D run must NOT inherit the
-    # 2-D grid defaults (nelx=60,nely=20 → ~40k DOFs in 3-D, a multi-minute solve).
-    # Use the small 3-D defaults the optimizer itself ships with, unless overridden.
-    if nelz >= 1:
-        nelx = int(p.get("nelx", 16))
-        nely = int(p.get("nely", 8))
-        max_iter = int(p.get("max_iter", 40))
-    else:
-        nelx = int(p.get("nelx", 60))
-        nely = int(p.get("nely", 20))
-        max_iter = int(p.get("max_iter", 60))
-    # Guard against a runaway grid (accidental or otherwise): cap total DOFs.
-    ndof_est = (3 * (nelx + 1) * (nely + 1) * (nelz + 1) if nelz >= 1
-                else 2 * (nelx + 1) * (nely + 1))
-    if ndof_est > 250000:
-        raise ValueError(
-            f"requested grid is ~{ndof_est} DOFs (cap 250000) — reduce nelx/nely"
-            + ("/nelz" if nelz >= 1 else "") + " to avoid a runaway solve")
-    keep_fraction = float(p.get("keep_fraction", 0.4))
-    penal = float(p.get("penal", 3.0))
-    rmin = float(p.get("rmin", 1.5))
-    tol = float(p.get("tol", 0.01))
-    load = p.get("load")
-    fixed_dofs = p.get("fixed_dofs")
-    loads = p.get("loads")
-    fixed_nodes = p.get("fixed_nodes")
-    keep_out = p.get("keep_out")
-    keep_in = p.get("keep_in")
-    key = jobs.content_key("topology_optimize", {
-        "nelx": nelx, "nely": nely, "nelz": nelz, "keep_fraction": keep_fraction,
-        "penal": penal, "rmin": rmin, "max_iter": max_iter, "tol": tol, "load": load,
-        "fixed_dofs": fixed_dofs, "loads": loads, "fixed_nodes": fixed_nodes,
-        "keep_out": keep_out, "keep_in": keep_in})
+    is_3d = nelz >= 1 or p.get("body") is not None
+    common = {"keep_fraction": float(p.get("keep_fraction", 0.4)),
+              "penal": float(p.get("penal", 3.0)), "rmin": float(p.get("rmin", 1.5)),
+              "max_iter": int(p.get("max_iter", 60)),
+              "tol": float(p.get("tol", 0.01))}
+    if p.get("body") is not None:
+        kw, facts = _voxel_part(p)
 
-    if nelz >= 1:
         def _work():
-            return topo.simp_topology_3d(
-                nelx=nelx, nely=nely, nelz=nelz, keep_fraction=keep_fraction,
-                penal=penal, rmin=rmin, max_iter=max_iter, tol=tol, loads=loads,
-                fixed_nodes=fixed_nodes, keep_out=keep_out, keep_in=keep_in)
-    else:
-        def _work():
-            return topo.simp_topology_2d(
-                nelx=nelx, nely=nely, keep_fraction=keep_fraction, penal=penal,
-                rmin=rmin, max_iter=max_iter, tol=tol, load=load, fixed_dofs=fixed_dofs)
+            r = {**topo.simp_topology_part(**kw, **common), **facts}
+            off = facts["voxel_volume_mm3"] / facts["body_volume_mm3"] - 1.0
+            if abs(off) > 0.05:
+                r["warnings"].append(f"the voxels hold {100 * off:+.0f} % of the part's volume: "
+                                     "use a smaller cell_mm")
+            return r
 
-    return jobs.submit("topology_optimize", _work, key=key,
+        return jobs.submit("topology_optimize", _work, meta=facts,
+                           key=_solve_key(p, "topology_optimize", common))
+
+    for bad in ("fixed_faces", "cell_mm", "youngs_gpa"):
+        if p.get(bad) is not None:
+            raise ValueError(f"{bad} needs `body`: a box domain has unit cells and E = 1")
+    # 3-D DOFs grow as the product of three dims, so 3-D has its own smaller default grid
+    nelx = int(p.get("nelx") or (16 if is_3d else 60))
+    nely = int(p.get("nely") or (8 if is_3d else 20))
+    ndof, cap = ((3 * (nelx + 1) * (nely + 1) * (nelz + 1), _TOPO_DOF_CAP_3D) if is_3d
+                 else (2 * (nelx + 1) * (nely + 1), _TOPO_DOF_CAP_2D))
+    if ndof > cap:
+        raise ValueError(f"requested grid is ~{ndof} DOFs (cap {cap}) — reduce nelx/nely"
+                         + ("/nelz" if is_3d else ""))
+    kw = {k: p.get(k) for k in ("loads", "fixed_nodes", "keep_out", "keep_in", "load_cases")}
+    if is_3d:
+        for raw, use in (("load", "loads"), ("fixed_dofs", "fixed_nodes")):
+            if p.get(raw) is not None:
+                raise ValueError(f"{raw} is 2-D only; in 3-D use {use}")
+        solve, kw["nelz"] = topo.simp_topology_3d, nelz
+    else:
+        solve = topo.simp_topology_2d
+        kw.update(load=p.get("load"), fixed_dofs=p.get("fixed_dofs"))
+    key = _solve_key(p, "topology_optimize", {"nelx": nelx, "nely": nely, **common})
+    return jobs.submit("topology_optimize",
+                       lambda: solve(nelx=nelx, nely=nely, **common, **kw), key=key,
                        meta={"nelx": nelx, "nely": nely, "nelz": nelz or None,
-                             "keep_fraction": keep_fraction})
+                             "keep_fraction": common["keep_fraction"]})
 
 
 @handler("topology_to_solid")
 def _h_topology_to_solid(p):
-    """Reconstruct a FreeCAD solid from a topology-optimization density field — the
-    modeller-side follow-on that closes the loop opened by topology_optimize_submit
-    (whose `density` this consumes). 2-D: thresholds the nely×nelx grid (a cell is
-    solid when density >= `threshold`, default 0.5), run-length-merges each row into
-    solid spans, tiles each span as a `cell_mm` box extruded `thickness_mm` in Z
-    (grid row 0 at the top (+Y), matching the grid's reading order). 3-D (a
-    nelz×nely×nelx voxel field from the `nelz` mode): greedy-merges voxels into
-    maximal boxes tiled at (i·cx, j·cy, k·cz) — j=0 at the BOTTOM, no flip;
-    `thickness_mm` is ignored. Fuses the boxes and bakes a static Part::Feature.
-    `cell_mm` is a scalar or [cx, cy(, cz)] mm; `placement` an optional [x, y, z] mm
-    origin offset. Runs synchronously on the main thread (it builds geometry —
-    unlike the *_submit solves it does NOT use jobs.py). Returns {handle, name,
-    volume (mm^3), solid_cells, total_cells, mass_fraction (==solid_cells/
-    total_cells), n_solids (>1 = a split load path), threshold, nelx, nely,
-    nelz (None for 2-D), bbox_mm}."""
-    doc = _active_doc()
+    """Build a FreeCAD solid from a topology-optimization density field: `job_id` of a
+    finished topology_optimize_submit (which brings its cell size, origin and volume
+    target), or a raw `density`. A 2-D nely×nelx grid has row 0 at the top (+Y) and is
+    extruded `thickness_mm`; a 3-D field is density[k][j][i], j=0 at the bottom. Cells at or
+    above `threshold` are solid; without one, the threshold that holds `keep_fraction` (or
+    0.5 when neither is known). Edge-only contacts are closed first, because they make a
+    non-manifold body. Runs on the main thread: it builds geometry."""
+    import numpy as np
+
+    from ankusdrive import jobs
     from ankusdrive.analysis import topology as topo
-    density = p.get("density")
-    if not density:
-        raise ValueError("density (nely×nelx grid or nelz×nely×nelx field, 0..1) is required")
-    threshold = float(p.get("threshold", 0.5))
-    is_3d = (isinstance(density[0], (list, tuple)) and density[0]
-             and isinstance(density[0][0], (list, tuple)))
-    cell = p.get("cell_mm", 1.0)
+    doc = _active_doc()
+    density, job_id = p.get("density"), p.get("job_id")
+    if (density is None) == (job_id is None):
+        raise ValueError("give density (nely×nelx or nelz×nely×nelx, 0..1) or the job_id of a "
+                         "finished topology_optimize_submit")
+    run = {}
+    if job_id is not None:
+        job = jobs.result(job_id)
+        run = job.get("result")
+        if not isinstance(run, dict) or "density" not in run:
+            raise ValueError(f"job {job_id!r} is no finished topology optimization "
+                             f"(status {job.get('status')})")
+        density = run["density"]
+    try:
+        field = np.array(density, dtype=float)
+    except (TypeError, ValueError):
+        field = np.zeros(0)
+    if field.ndim not in (2, 3) or not field.size:
+        raise ValueError("density must be a full nely×nelx or nelz×nely×nelx grid of numbers")
+    is_3d = field.ndim == 3
+
+    cell = p.get("cell_mm") if p.get("cell_mm") is not None else run.get("cell_mm", 1.0)
     if isinstance(cell, (list, tuple)):
         if len(cell) not in (2, 3):
             raise ValueError("cell_mm must be a number, [cx, cy] or [cx, cy, cz] in mm")
@@ -18195,66 +19545,75 @@ def _h_topology_to_solid(p):
         cz = float(cell[2]) if len(cell) == 3 else min(cx, cy)
     else:
         cx = cy = cz = float(cell)
+    if is_3d and p.get("thickness_mm") is not None:
+        raise ValueError("thickness_mm extrudes a 2-D grid; a 3-D field's depth is cell_mm")
+    if not is_3d:
+        cz = float(p.get("thickness_mm", p.get("thickness", min(cx, cy))))
+        field = field[None, ::-1]                      # one layer, row 0 at the top
+    if min(cx, cy, cz) <= 0:
+        raise ValueError("cell_mm and thickness_mm must be > 0")
 
-    if is_3d:
-        # 3-D voxel field from simp_topology_3d: density[k][j][i], j=0 at the
-        # BOTTOM (no display flip) — boxes tile at (i·cx, j·cy, k·cz).
-        if cx <= 0 or cy <= 0 or cz <= 0:
-            raise ValueError("cell_mm must be > 0")
-        dec = topo.density_to_boxes(density, threshold)
-        if not dec["boxes"]:
-            raise ValueError(
-                f"no cells at or above threshold {threshold}; lower `threshold` or "
-                f"check the density field (max cell < {threshold})")
-        nelx, nely, nelz = dec["nelx"], dec["nely"], dec["nelz"]
-        boxes = [
-            Part.makeBox(w * cx, h * cy, d * cz,
-                         App.Vector(i0 * cx, j0 * cy, k0 * cz))
-            for (i0, j0, k0, w, h, d) in dec["boxes"]
-        ]
-        total = nelx * nely * nelz
+    total = run.get("domain_cells", field.size)
+    if p.get("threshold") is not None and p.get("keep_fraction") is not None:
+        raise ValueError("give threshold or keep_fraction, not both: each sets the other")
+    threshold, keep = p.get("threshold"), p.get("keep_fraction", run.get("keep_fraction"))
+    if keep is not None and not 0 < float(keep) <= 1:
+        raise ValueError(f"keep_fraction is a share of the cells, 0 to 1, got {keep}")
+    if threshold is None and keep is None:
+        threshold = 0.5
+    vox = topo.solid_voxels(
+        field, threshold=None if threshold is None else float(threshold),
+        cells=None if threshold is not None else round(float(keep) * total),
+        # the optimizer leaves exactly 0 only where material may not go
+        forbidden=field == 0 if run else None)
+    n_cells = int(vox["solid"].sum())
+    if not n_cells:
+        raise ValueError(
+            f"no cells at or above threshold {vox['threshold']}; lower `threshold` or "
+            f"check the density field (max cell {field.max():g})")
+    dec = topo.density_to_boxes(vox["solid"].astype(float).tolist(), 0.5)
+    boxes = [Part.makeBox(w * cx, h * cy, d * cz, App.Vector(i0 * cx, j0 * cy, k0 * cz))
+             for (i0, j0, k0, w, h, d) in dec["boxes"]]
+    fused = boxes[0] if len(boxes) == 1 else boxes[0].multiFuse(boxes[1:])
+    want = n_cells * cx * cy * cz
+    # adjacent boxes leave coplanar seams; collapse them into single faces, unless the
+    # kernel loses something doing it
+    for solid in (fused.removeSplitter(), fused):
+        if solid.isValid() and abs(solid.Volume - want) <= 1e-6 * want:
+            break
     else:
-        thickness = float(p.get("thickness_mm", p.get("thickness", min(cx, cy))))
-        if cx <= 0 or cy <= 0 or thickness <= 0:
-            raise ValueError("cell_mm and thickness_mm must be > 0")
-        dec = topo.density_to_rects(density, threshold)
-        if not dec["rects"]:
-            raise ValueError(
-                f"no cells at or above threshold {threshold}; lower `threshold` or "
-                f"check the density field (max cell < {threshold})")
-        nelx, nely, nelz = dec["nelx"], dec["nely"], None
-        boxes = [
-            Part.makeBox(w * cx, cy, thickness,
-                         App.Vector(i0 * cx, (nely - 1 - j) * cy, 0.0))
-            for (i0, j, w) in dec["rects"]
-        ]
-        total = nelx * nely
-
-    solid = boxes[0] if len(boxes) == 1 else boxes[0].multiFuse(boxes[1:])
-    # adjacent boxes leave coplanar seams; collapse them into single faces.
-    solid = solid.removeSplitter()
+        raise ValueError(
+            f"the kernel could not fuse these {n_cells} cells into a valid solid (volume "
+            f"{solid.Volume:.6g} against {want:.6g} mm³); use a slightly different threshold")
 
     out = doc.addObject("Part::Feature", p.get("name", "TopologySolid"))
     out.Shape = solid
-    placement = p.get("placement")
+    placement = p.get("placement") if p.get("placement") is not None else run.get("origin_mm")
     if placement is not None:
         if len(placement) != 3:
             raise ValueError("placement must be [x, y, z] in mm")
         out.Placement.Base = App.Vector(*(float(c) for c in placement))
     doc.recompute()
-    h = _register("toposolid", out)
+    warnings = []
+    if vox["filled"] or vox["dropped"]:
+        warnings.append(f"closed edge-only contacts between cells: {vox['filled']} filled, "
+                        f"{vox['dropped']} removed")
+    if len(solid.Solids) > 1:
+        warnings.append(f"{len(solid.Solids)} separate bodies: the load path is split; lower "
+                        "threshold or refine the grid")
     bb = solid.BoundBox
     return {
-        "handle": h,
+        "handle": _register("toposolid", out),
         "name": out.Name,
         "volume": solid.Volume,
-        "solid_cells": dec["solid_cells"],
+        "solid_cells": n_cells,
         "total_cells": total,
-        "mass_fraction": round(dec["solid_cells"] / total, 6),
+        "mass_fraction": round(n_cells / total, 6),
         "n_solids": len(solid.Solids),
-        "threshold": threshold,
-        "nelx": nelx, "nely": nely, "nelz": nelz,
+        "threshold": vox["threshold"],
+        "nelx": field.shape[2], "nely": field.shape[1], "nelz": field.shape[0] if is_3d else None,
         "bbox_mm": [round(bb.XLength, 4), round(bb.YLength, 4), round(bb.ZLength, 4)],
+        "warnings": warnings,
     }
 
 
@@ -18321,8 +19680,8 @@ def _run_solver(solver, argv, cwd=None, **kw):
     return subprocess.run(solvers.solver_argv(solver, argv, cwd), cwd=cwd, **kw)
 
 
-def _ensure_unv_face_groups(unv_path, femmesh):
-    """Make sure the exported UNV carries the per-face element groups the geometry
+def _ensure_unv_groups(unv_path, femmesh):
+    """Make sure the exported UNV carries the face and solid element groups the geometry
     bridge's boundary contract rides on (tag i == shape.Faces[i-1]).
 
     The Windows FreeCAD 1.1.1 SMESH build DROPS mesh groups from ``FemMesh.write``
@@ -18338,17 +19697,16 @@ def _ensure_unv_face_groups(unv_path, femmesh):
         has_2467 = any(line.strip() == "2467" for line in f)
     if has_2467:
         return True
-    face_groups = []
+    groups = []
     for gid in femmesh.Groups:
-        name = femmesh.getGroupName(gid)
-        if (name.startswith("Face") and name[4:].isdigit()
-                and femmesh.getGroupElementType(gid) == "Face"):
-            face_groups.append((int(name[4:]), name, femmesh.getGroupElements(gid)))
-    if not face_groups:
+        m = re.fullmatch(r"(Face|Solid)(\d+)", femmesh.getGroupName(gid))
+        if m and femmesh.getGroupElementType(gid) == {"Face": "Face", "Solid": "Volume"}[m[1]]:
+            groups.append((m[1], int(m[2]), m[0], femmesh.getGroupElements(gid)))
+    if not any(g[0] == "Face" for g in groups):
         return False
-    face_groups.sort()
+    groups.sort()                                  # faces first, in face order
     lines = ["    -1", f"{2467:6d}"]
-    for gnum, (_idx, name, elems) in enumerate(face_groups, start=1):
+    for gnum, (_kind, _idx, name, elems) in enumerate(groups, start=1):
         lines.append(f"{gnum:10d}" + f"{0:10d}" * 6 + f"{len(elems):10d}")
         lines.append(name)
         for i in range(0, len(elems), 2):
@@ -18360,17 +19718,216 @@ def _ensure_unv_face_groups(unv_path, femmesh):
     return True
 
 
-def _thermal_body_submit(p, info):
-    """Geometry-driven transient thermal — the P3 M4 bridge. Gmsh-meshes a FreeCAD
-    solid on the MAIN thread (FemMesh + UNV export; the jobs.py contract keeps all
-    FreeCAD work out of the background fn), then ElmerGrid-converts and
-    ElmerSolver-solves in the background. FreeCAD's UNV export preserves per-face
-    groups, so `convection_faces` are the solid's 1-based face indices (boundary
-    tag i == shape.Faces[i-1], verified live); every unlisted face is adiabatic.
-    Degrades to {ok:false, reason, install} when ElmerGrid is missing."""
+def _open_area(shape, faces):
+    """The part of ``faces``' convex envelope through which they see the room, mm2. Not open:
+    the envelope inside or against the solid (the covered base of a sink) and that along a
+    face radiating the other way (the wall of a pocket or bore)."""
+    from ankusdrive.analysis.hull import convex_hull
+    area = sum(f.Area for f in faces)
+    pts = []
+    for f in faces:
+        flat = f.Surface.TypeId == "Part::GeomPlane"
+        pts += [tuple(v) for v in f.tessellate(max(f.Area ** 0.5 / (20.0 if flat else 200.0), 0.01))[0]]
+    try:
+        triangles, normals, _volume = convex_hull(pts)
+    except ValueError:                     # one flat face: nothing to see of itself
+        return area
+    skin, sides, open_area = Part.makeCompound(faces), {}, 0.0
+    for tri, plane in zip(triangles, normals):
+        a, b, c = (App.Vector(*pts[i]) for i in tri)
+        mid = Part.Vertex((a + b + c) * (1.0 / 3.0))
+        gap, _points, info = skin.distToShape(mid)
+        if gap > 0.02 * area ** 0.5:
+            covered = shape.isInside(mid.Point, 1e-4, True)
+        elif info[0][0] == "Face":
+            n = info[0][1]
+            face = sides.setdefault(n, skin.Faces[n])
+            covered = face.normalAt(*info[0][2]).dot(App.Vector(*plane)) < -0.5
+        else:
+            covered = gap > 1e-3 and shape.isInside(mid.Point, 1e-4, True)
+        open_area += 0.0 if covered else (b - a).cross(c - a).Length / 2.0
+    return min(open_area, area)
 
+
+def _outward_emissivities(shape, groups):
+    """([emissivity to use per group], why any differs or None) for ``groups`` of radiating
+    faces, [(faces, emissivity)].
+
+    The solvers give each face a view factor of 1 to the room, but fins and pockets mostly
+    see themselves: only their open area Ae radiates outward, with the apparent emissivity of
+    a gray cavity, 1/(1 + (Ae/A)(1/e - 1)). Spread over the real area A that is what each
+    face may use. Groups that face each other (fins given one by one) share the opening of all."""
+    areas = [sum(f.Area for f in faces) for faces, _e in groups]
+    opens = [_open_area(shape, faces) for faces, _e in groups]
+    if len(groups) > 1:
+        whole = _open_area(shape, [f for faces, _e in groups for f in faces])
+        opens = [o * min(1.0, whole / max(sum(opens), 1e-12)) for o in opens]
+    used = []
+    for area, seen, (_faces, e) in zip(areas, opens, groups):
+        share = seen / area
+        if share < 1e-6:
+            raise ValueError("these radiating faces enclose a cavity and see no room, so nothing "
+                             "leaves them by radiation; leave them out")
+        used.append(e if share > 0.95 else share / (1.0 + share * (1.0 / e - 1.0)))
+    if used == [e for _f, e in groups]:
+        return used, None
+
+    def listed(values):
+        return ", ".join(dict.fromkeys(f"{v:.3g}" for v in values))
+
+    return used, (f"these faces partly see each other: {sum(areas):.4g} mm2 radiate through an opening of "
+                  f"{sum(opens):.4g} mm2, so emissivity {listed(used)} was used on them "
+                  f"instead of {listed([e for _f, e in groups])}")
+
+
+def _bridge_shape(bodies):
+    """(object, shape, solids of each body) for the mesh bridge.
+
+    Several bodies become one shape whose touching faces are shared, so the mesh is conformal
+    and heat or current crosses from one to the next."""
+    objs = [_shape_handle_to_obj(b) for b in bodies]
+    for b, o in zip(bodies, objs):
+        if not getattr(o, "Shape", None) or not o.Shape.Solids:
+            raise ValueError(f"{b!r} has no solid to mesh")
+    if len(objs) == 1:
+        shape = objs[0].Shape
+        return objs, shape, [list(range(1, len(shape.Solids) + 1))]
+    whole = objs[0].Shape.generalFuse([o.Shape for o in objs[1:]])[0]
+    total = sum(o.Shape.Volume for o in objs)
+    if abs(whole.Volume - total) > 1e-6 * total:
+        raise ValueError(f"the bodies overlap by about {total - whole.Volume:.4g} mm3, so the "
+                         "material there is ambiguous; cut one from the other with boolean_op")
+    # by volume: the fuse's own map leaves out a solid it did not have to change
+    groups = [[i for i, s in enumerate(whole.Solids, 1)
+               if s.common(o.Shape).Volume > 0.5 * s.Volume] for o in objs]
+    return objs, whole, groups
+
+
+def _shared_faces(shape):
+    """({face shared by two solids: those solids}, solids in groups that faces join), 1-based."""
+    owners = {}
+    for n, solid in enumerate(shape.Solids, 1):
+        for f in solid.Faces:
+            owners.setdefault(f.hashCode(), []).append((f, n))
+    inner = {}
+    for i, f in enumerate(shape.Faces, 1):
+        touching = {n for g, n in owners.get(f.hashCode(), ()) if f.isSame(g)}
+        if len(touching) > 1:
+            inner[i] = touching
+    joined = [{n} for n in range(1, len(shape.Solids) + 1)]
+    for pair in inner.values():
+        joined = [g for g in joined if not g & pair] + [set().union(*(g for g in joined if g & pair))]
+    return inner, joined
+
+
+def _bridge_faces(refs, bodies, objs, shape, inner, exposed_only):
+    """1-based face indices of ``shape`` that the caller's face references cover. A reference
+    is an index, 'FaceN' or face tag of the only body, or {handle, face|tag}. A face another
+    solid touches is dropped when ``exposed_only``: no air or heater reaches it."""
+    found = set()
+    for r in refs if isinstance(refs, (list, tuple)) else [refs]:
+        if isinstance(r, dict):
+            handle, face = r.get("handle"), r.get("face") or r.get("tag")
+        elif len(bodies) == 1:
+            handle, face = bodies[0], r
+        else:
+            raise ValueError(f"face {r!r}: with several bodies name one, {{handle, face}}")
+        if handle not in bodies:
+            raise ValueError(f"face {r!r} is not on one of the bodies being solved")
+        obj = objs[bodies.index(handle)]
+        n = face if isinstance(face, int) else int(face) if str(face).isdigit() \
+            else int(re.sub(r"\D", "", _resolve_face_ref(handle, face)[1]))
+        if not 1 <= n <= len(obj.Shape.Faces):
+            raise ValueError(f"face {n} out of range 1..{len(obj.Shape.Faces)}")
+        if len(bodies) == 1:
+            hits = [n]
+        else:                             # sharing faces may have split this one
+            want = obj.Shape.Faces[n - 1]
+            box = App.BoundBox(want.BoundBox)
+            box.enlarge(1e-3)
+            hits = [i for i, f in enumerate(shape.Faces, 1) if box.isInside(f.BoundBox)
+                    and f.common(want).Area > 0.5 * f.Area]
+        kept = [i for i in hits if not (exposed_only and i in inner)]
+        if not kept:
+            raise ValueError(f"face {n} of {handle!r} lies against another solid, so no flux or "
+                             "convection reaches it; use an exposed face")
+        found.update(kept)
+    return sorted(found)
+
+
+def _field_material(spec, physics, transient):
+    """One solid's properties in SI for the body deck: a material name or a dict of
+    {material?, k, rho, cp, sigma, eps_r}, checked for what this physics needs."""
+    from ankusdrive.analysis import em as _em
+    from ankusdrive.analysis import materials as _materials
+    from ankusdrive.analysis import thermal as _thermal
+    spec = {"material": spec} if isinstance(spec, str) else dict(spec)
+    unknown = set(spec) - {"material", "k", "rho", "cp", "sigma", "eps_r"}
+    if unknown:
+        raise ValueError(f"materials: unknown {sorted(unknown)}; use material, k, rho, cp, sigma, eps_r")
+    name = spec.get("material")
+    card = _materials.get(name) if name else {}
+    if physics == "current":
+        out = {"sigma": spec.get("sigma") or (_em.conductor_conductivity(name) if name else None)}
+    elif physics == "electrostatic":
+        out = {"eps_r": spec.get("eps_r")}
+    else:
+        out = {"k": _thermal._thermal_property(spec.get("k"), card, "thermal_conductivity"),
+               "rho": _thermal._thermal_property(spec.get("rho"), card, "Density", "density"),
+               "cp": _thermal._thermal_property(spec.get("cp"), card, "specific_heat",
+                                                "specific_heat_j_kgk")}
+        if not transient:
+            out = {k: v for k, v in out.items() if k == "k" or v}
+    bad = [k for k, v in out.items() if not v or float(v) <= 0]
+    if bad:
+        raise ValueError(f"materials: need {bad} > 0 for a {physics} solve"
+                         + (f" ({name!r} does not carry it)" if name else ""))
+    return {k: float(v) for k, v in out.items()}
+
+
+def _mesh_to_unv(obj, char_length, element_order, case_dir):
+    """Gmsh ``obj`` and write body.unv with its face and solid groups; (nodes, tets).
+    Main thread. Meshes serially: threaded 3-D Delaunay differs run to run and under load can
+    fall back to a mesh that ignores the size cap."""
     from femmesh.gmshtools import GmshTools
+    doc = obj.Document
+    mesh = ObjectsFem.makeMeshGmsh(doc, "BridgeMesh")
+    mesh.Shape = obj
+    if char_length > 0:
+        mesh.CharacteristicLengthMax = char_length
+    if element_order is not None:
+        if element_order not in ("1st", "2nd"):
+            raise ValueError("element_order must be '1st' or '2nd'")
+        mesh.ElementOrder = element_order
+    doc.recompute()
+    with _gmsh_serial_meshing():
+        try:
+            err = GmshTools(mesh).create_mesh()
+            nodes, tets = mesh.FemMesh.NodeCount, mesh.FemMesh.TetraCount
+            if not tets:
+                raise RuntimeError(f"Gmsh produced no volume mesh ({err or 'no detail'})")
+            if char_length > 0:
+                achieved = (8.485 * obj.Shape.Volume / tets) ** (1.0 / 3.0)  # l of V = l^3/(6 sqrt 2)
+                if achieved > 4.0 * char_length:
+                    raise RuntimeError(
+                        f"Gmsh ignored the {char_length:.3g} mm size cap (elements of about "
+                        f"{achieved:.3g} mm), so the solve could not be trusted; re-run")
+            unv_path = os.path.join(case_dir, "body.unv")
+            mesh.FemMesh.write(unv_path)
+            if not _ensure_unv_groups(unv_path, mesh.FemMesh):
+                raise RuntimeError("the UNV export carries no face groups and the mesh has none to "
+                                   "rebuild them from, so no condition can be placed")
+            return nodes, tets
+        finally:
+            doc.removeObject(mesh.Name)
+            doc.recompute()
 
+
+def _body_field_submit(p, info, *, kind, physics, bodies, materials, conditions,
+                       duration_s=None, t_initial_c=25.0, n_steps=60, char_length=None,
+                       element_order="2nd"):
+    """Solve heat, current or an electrostatic field on real CAD: Gmsh on the main thread, then
+    ElmerGrid and ElmerSolver in the background (jobs.py: no FreeCAD off the main thread)."""
     from ankusdrive import jobs
     from ankusdrive.analysis import meshbridge as _mb
 
@@ -18381,139 +19938,205 @@ def _thermal_body_submit(p, info):
                 "reason": "ElmerGrid not found (converts the Gmsh UNV mesh for Elmer)",
                 "install": "ElmerGrid ships with Elmer — apt install elmerfem-csc, "
                            "or put ElmerGrid next to ElmerSolver on PATH"}
+    if duration_s is not None and physics != "thermal":
+        raise ValueError(f"duration_s: a {physics} solve is steady")
+    if duration_s is not None and (duration_s <= 0 or n_steps < 1):
+        raise ValueError("duration_s must be > 0 and n_steps >= 1")
+    if not t_initial_c > -273.15:
+        raise ValueError("t_initial_c is below absolute zero")
+    dt = duration_s / n_steps if duration_s is not None else None
+    _mb.check_conditions(physics, conditions, steady=dt is None)
+    if dt:
+        for c in conditions:
+            times = sorted({float(t) for t, _f in c.get("schedule") or []})
+            gaps = [b - a for a, b in zip(times, times[1:]) if a < duration_s]
+            if gaps and min(gaps) < dt:
+                raise ValueError(f"the schedule changes within {min(gaps):.4g} s but a time step is "
+                                 f"{dt:.4g} s; raise n_steps to at least "
+                                 f"{int(duration_s / min(gaps)) + 1}")
 
-    doc = _active_doc()
-    obj = _shape_handle_to_obj(p["body"])
-    faces = obj.Shape.Faces
-    conv = p.get("convection_faces")
-    if not conv:
-        raise ValueError("convection_faces (1-based face indices of `body`) is "
-                         "required for the geometry bridge")
-    conv = sorted({int(i) for i in conv})
-    if any(i < 1 or i > len(faces) for i in conv):
-        raise ValueError(f"convection_faces out of range 1..{len(faces)}")
-    if p.get("h_conv") is None or p.get("duration_s") is None:
-        raise ValueError("h_conv and duration_s are required")
-    k, rho, cp = _resolve_thermal_props(p)
-    h_conv = float(p["h_conv"])
-    duration_s = float(p["duration_s"])
-    t_initial_c = float(p.get("t_initial_c", 100.0))
-    t_ambient_c = float(p.get("t_ambient_c", 25.0))
-    n_steps = int(p.get("n_steps", 120))
-    char_length = float(p.get("char_length_mm", 0.0))
-    element_order = p.get("element_order")
+    objs, shape, groups = _bridge_shape(bodies)
+    n_solids = len(shape.Solids)
+    specs = materials if isinstance(materials, (list, tuple)) else [materials] * n_solids
+    if len(bodies) > 1 and len(specs) == len(bodies):        # one per body, not per solid
+        specs = [next(m for m, g in zip(specs, groups) if s in g) for s in range(1, n_solids + 1)]
+    if len(specs) != n_solids:
+        raise ValueError(f"{len(specs)} materials for {n_solids} solids; give one for all, or one "
+                         f"per {'body' if len(bodies) > 1 else 'solid'}")
+    mats = [_field_material(m, physics, dt is not None) for m in specs]
 
-    # mesh + export on the MAIN thread; the temp FemMesh never outlives this call
-    mesh = ObjectsFem.makeMeshGmsh(doc, "BridgeMesh")
-    mesh.Shape = obj
-    if char_length > 0:
-        mesh.CharacteristicLengthMax = char_length
-    # 2nd-order (quadratic) tets resolve a sharp transient gradient far better than
-    # linear C3D4 — a coarse linear box can under-resolve a high-Biot wall and report
-    # too little cooling. Default keeps Gmsh's choice.
-    if element_order is not None:
-        if element_order not in ("1st", "2nd"):
-            raise ValueError("element_order must be '1st' or '2nd'")
-        mesh.ElementOrder = element_order
-    doc.recompute()
+    inner, joined = _shared_faces(shape)
+    placed, rest = {}, None
+    built = []
+    for n, c in enumerate(conditions, 1):
+        c = dict(c)
+        if c.get("power_w") is not None:
+            solids = c.get("solids")
+            if solids is None:
+                c["solids"] = list(range(1, n_solids + 1))
+            elif len(bodies) > 1:
+                if any(b not in bodies for b in solids):
+                    raise ValueError(f"condition {n}: solids must be handles from bodies")
+                c["solids"] = sorted(i for b in solids for i in groups[bodies.index(b)])
+            elif any(not 1 <= int(i) <= n_solids for i in solids):
+                raise ValueError(f"condition {n}: solids out of range 1..{n_solids}")
+            c["volume_m3"] = sum(shape.Solids[i - 1].Volume for i in c["solids"]) * 1e-9
+        elif c["faces"] == "rest":
+            if rest is not None:
+                raise ValueError("only one condition can take the rest of the faces")
+            rest = c
+        else:
+            fixed = c.get("temperature_c") is not None or c.get("voltage_v") is not None
+            c["tags"] = _bridge_faces(c["faces"], bodies, objs, shape, inner, not fixed)
+            for t in c["tags"]:
+                if t in placed:
+                    raise ValueError(f"conditions {placed[t]} and {n} share a face; put what acts "
+                                     "on one face in one condition")
+                placed[t] = n
+        built.append(c)
+    if rest is not None:
+        rest["tags"] = [i for i in range(1, len(shape.Faces) + 1) if i not in placed and i not in inner]
+        if not rest["tags"]:
+            raise ValueError("faces 'rest': every exposed face is already in another condition")
+    warnings = []
+    for c in built:
+        if "tags" in c:
+            c["area_m2"] = sum(shape.Faces[i - 1].Area for i in c["tags"]) * 1e-6
+    radiating = [c for c in built if c.get("emissivity") is not None]
+    if radiating:
+        used, note = _outward_emissivities(shape, [
+            ([shape.Faces[i - 1] for i in c["tags"]], float(c["emissivity"])) for c in radiating])
+        for c, e in zip(radiating, used):
+            c["emissivity"] = e
+        warnings += [note] if note else []
+    if len(joined) > 1:
+        if dt is None:
+            holds = {t for c in built if any(c.get(k) is not None for k in (
+                "temperature_c", "h", "emissivity", "voltage_v")) for t in c["tags"]}
+            for g in joined:
+                own = {f.hashCode() for n in g for f in shape.Solids[n - 1].Faces}
+                if not any(shape.Faces[t - 1].hashCode() in own for t in holds):
+                    raise ValueError(f"solids {sorted(g)} share no face with the rest and no condition "
+                                     "holds them, so they have no answer: close the gap (or join the "
+                                     "parts with boolean_op op='fragments')")
+        warnings.append(f"solids {' and '.join(str(sorted(g)) for g in joined)} share no face, so nothing "
+                        "crosses between them")
+
+    if char_length is not None and char_length < 0:
+        raise ValueError("char_length_mm must be > 0")
+    if char_length is None:                # about one '2nd' element across the thinnest section
+        diag = shape.BoundBox.DiagonalLength
+        char_length = min(max(3.0 * shape.Volume / shape.Area, diag / 60.0), diag / 10.0)
     case_dir = _cases.new("elmer_body")
-    # Mesh SERIALLY: Gmsh's parallel 3-D Delaunay (General.NumThreads, which
-    # FreeCAD defaults to the host core count) is non-deterministic and, under CPU
-    # contention, can silently fall back to a near-degenerate mesh that ignores the
-    # size cap entirely — the solve still returns ok:true but the coarse wall
-    # under-cools and over-reports the centre temperature (the env-flaky Heisler gate).
-    # Serial meshing is reproducible and host-load independent. Restore the pref after.
-    with _gmsh_serial_meshing():
-        try:
-            err = GmshTools(mesh).create_mesh()
-            nodes, tets = mesh.FemMesh.NodeCount, mesh.FemMesh.TetraCount
-            if not tets:
-                raise RuntimeError(f"Gmsh produced no volume mesh ({err or 'no detail'})")
-            # Adequacy guard: if the size cap was silently ignored the mesh comes out
-            # far coarser than requested and the physics is untrustworthy. Compare the
-            # achieved mean element edge (from the regular-tet volume relation) to the
-            # cap and fail loudly rather than handing back a wrong-but-ok solve.
-            if char_length > 0:
-                mean_tet_vol = obj.Shape.Volume / tets
-                achieved_h = (8.485 * mean_tet_vol) ** (1.0 / 3.0)  # ℓ for V=ℓ³/(6√2)
-                if achieved_h > 4.0 * char_length:
-                    raise RuntimeError(
-                        f"Gmsh ignored the {char_length:.3g} mm size cap — achieved "
-                        f"~{achieved_h:.3g} mm elements ({tets} tets) on a "
-                        f"{obj.Shape.Volume:.0f} mm³ body. The mesh is too coarse to "
-                        f"trust the solve; re-run (serial meshing is deterministic).")
-            unv_path = os.path.join(case_dir, "body.unv")
-            mesh.FemMesh.write(unv_path)
-            if not _ensure_unv_face_groups(unv_path, mesh.FemMesh):
-                raise RuntimeError(
-                    "UNV export carries no face groups and the FemMesh has none "
-                    "to rebuild them from — the convective faces cannot be "
-                    "identified (boundary contract tag i == Faces[i-1] broken)")
-        finally:
-            doc.removeObject(mesh.Name)
-            doc.recompute()
+    temp = None
+    try:
+        if len(objs) > 1:
+            temp = _active_doc().addObject("Part::Feature", "BridgeShape")
+            temp.Shape = shape
+        nodes, tets = _mesh_to_unv(temp or objs[0], char_length, element_order, case_dir)
+    finally:
+        if temp is not None:
+            _active_doc().removeObject(temp.Name)
 
-    built = _mb.write_body_transient_case(
-        case_dir, k=k, rho=rho, cp=cp, h_conv=h_conv, duration_s=duration_s,
-        convection_tags=conv, t_initial_c=t_initial_c, t_ambient_c=t_ambient_c,
-        n_steps=n_steps)
-    grid_argv = [elmergrid] + built["elmergrid_argv"][1:]
+    def write(names):
+        order = [names.get(f"Solid{i}", i) for i in range(1, n_solids + 1)]
+        deck = [dict(c, tags=[names.get(f"Face{t}", t) for t in c["tags"]]) if "tags" in c
+                else dict(c, solids=[order[i - 1] for i in c["solids"]]) for c in built]
+        text = _mb.body_field_sif(
+            physics, materials=[mats[order.index(i)] for i in range(1, n_solids + 1)],
+            conditions=deck, dt=dt, n_steps=n_steps, t_initial_c=t_initial_c)
+        with open(os.path.join(case_dir, "case.sif"), "w", encoding="utf-8") as f:
+            f.write(text)
 
-    bb = obj.Shape.BoundBox
-    key = jobs.content_key("thermal_transient", {"body": {
-        "volume": round(obj.Shape.Volume, 6), "area": round(obj.Shape.Area, 6),
-        "bbox": [round(v, 6) for v in (bb.XLength, bb.YLength, bb.ZLength)],
-        "n_faces": len(faces), "conv": conv, "char": char_length,
-        "k": k, "rho": rho, "cp": cp, "h": h_conv, "ti": t_initial_c,
-        "ta": t_ambient_c, "t": duration_s, "ns": n_steps}})
+    write({})
+    with open(os.path.join(case_dir, "ELMERSOLVER_STARTINFO"), "w", encoding="utf-8") as f:
+        f.write("case.sif\n")
+    grid_argv = [elmergrid] + _mb.elmergrid_cmd("body.unv", "bodymesh")[1:]
+    key = _solve_key(p, kind, {"materials": mats, "char": char_length})
 
     def _work():
         grid = _run_solver("elmer", grid_argv, cwd=case_dir, capture_output=True, text=True)
+        tail = ((grid.stdout or "") + (grid.stderr or ""))[-2000:]
         if grid.returncode != 0:
             return {"ok": False, "returncode": grid.returncode, "solver": "elmergrid",
-                    "mode": "body", "case_dir": case_dir,
-                    "stdout_tail": ((grid.stdout or "") + (grid.stderr or ""))[-2000:]}
-        # ElmerGrid can succeed (rc=0) yet drop the boundary groups during UNV import
-        # (the silent-zero-boundary failure the .grd path hit). Then the convective BC
-        # binds to nothing, the body stays adiabatic, and the solve returns ok:true
-        # with physically wrong temperatures. Fail loudly instead.
-        if not _mb.mesh_boundary_count(case_dir, built["mesh_name"]):
+                    "mode": "body", "case_dir": case_dir, "stdout_tail": tail}
+        # rc=0 with the groups lost would leave every condition bound to nothing
+        if not _mb.mesh_boundary_count(case_dir, "bodymesh"):
             return {"ok": False, "returncode": grid.returncode, "solver": "elmergrid",
-                    "mode": "body", "case_dir": case_dir,
-                    "reason": "ElmerGrid produced 0 boundary elements — the convective "
-                              "faces would bind to nothing (adiabatic). The mesh's face "
-                              "groups did not survive UNV import; check the solid/mesh.",
-                    "stdout_tail": ((grid.stdout or "") + (grid.stderr or ""))[-2000:]}
-        # ElmerGrid v26 renumbers the UNV face groups (mesh.names carries its
-        # Face-name -> boundary-number mapping), so retarget the convection BC
-        # at the numbers it actually assigned; older ElmerGrids write no
-        # mesh.names and preserve tag order (the legacy contract).
-        name_map = _mb.boundary_name_map(case_dir, built["mesh_name"])
-        if name_map:
-            _mb.retarget_convection_boundaries(
-                case_dir, built["sif"],
-                [name_map.get(f"Face{i}", i) for i in conv])
-        proc = _run_solver("elmer", [elmer_bin, built["sif"]], cwd=case_dir,
-                              capture_output=True, text=True)
-        out = {
-            "ok": proc.returncode == 0,
-            "returncode": proc.returncode,
-            "solver": "elmer",
-            "mode": "body",
-            "case_dir": case_dir,
-            "nodes": nodes,
-            "tets": tets,
-            "dt": built["dt"],
-            "n_steps": built["n_steps"],
-            "stdout_tail": (proc.stdout or "")[-2000:],
-        }
-        parsed = _mb.parse_minmax_scalars(case_dir, built["scalars"])
+                    "mode": "body", "case_dir": case_dir, "stdout_tail": tail,
+                    "reason": "ElmerGrid produced 0 boundary elements: the mesh's face groups did "
+                              "not survive the import, so no condition would act"}
+        write(_mb.mesh_name_map(case_dir, "bodymesh"))
+        proc = _run_solver("elmer", [elmer_bin, "case.sif"], cwd=case_dir,
+                           capture_output=True, text=True)
+        out = {"ok": proc.returncode == 0, "returncode": proc.returncode, "solver": "elmer",
+               "mode": "body", "physics": physics}
+        if not out["ok"]:
+            errors = re.findall(r"^ERROR.*", (proc.stdout or "") + (proc.stderr or ""), re.M)
+            out["reason"] = "ElmerSolver stopped: " + ("; ".join(errors[:3]) or "see stdout_tail")
+        parsed = _mb.parse_field_scalars(case_dir, physics, built)
         if parsed:
-            out.update(parsed)                       # t_max_c, t_min_c, ...
+            out.update(parsed)
+        elif out["ok"]:
+            out.update(ok=False, reason="ElmerSolver wrote no results")
+        notes = list(warnings)
+        if parsed and dt and physics == "thermal":
+            over = _mb.temperature_overshoot(parsed, conditions, t_initial_c)
+            if over > 0.01:
+                alpha = max(m["k"] / (m["rho"] * m["cp"]) for m in mats)
+                why = (f"temperatures leave the physically possible range by {over:.0%} of it: the "
+                       f"mesh is too coarse for this short a time. Use char_length_mm about "
+                       f"{1000.0 * (alpha * duration_s) ** 0.5 / 3.0:.2g} and element_order '2nd'")
+                if over > 0.05:
+                    out.update(ok=False, reason=why)
+                else:
+                    notes.append(why)
+        if notes:
+            out["warnings"] = notes
+        out.update({"nodes": nodes, "tets": tets, "char_length_mm": round(char_length, 4),
+                    "case_dir": case_dir, "stdout_tail": (proc.stdout or "")[-2000:]})
+        if dt:
+            out.update({"dt": dt, "n_steps": n_steps})
         return out
 
-    return jobs.submit("thermal_transient", _work, key=key,
-                       meta={"mode": "body", "duration_s": duration_s, "tets": tets})
+    return jobs.submit(kind, _work, key=key, meta={"mode": "body", "physics": physics, "tets": tets})
+
+
+def _thermal_body_submit(p, info):
+    """thermal_transient_submit's body mode: one solid cooled through convection_faces."""
+    if not p.get("convection_faces"):
+        raise ValueError("convection_faces (1-based face indices of `body`) is required")
+    if p.get("h_conv") is None or p.get("duration_s") is None:
+        raise ValueError("h_conv and duration_s are required")
+    k, rho, cp = _resolve_thermal_props(p)
+    return _body_field_submit(
+        p, info, kind="thermal_transient", physics="thermal", bodies=[p["body"]],
+        materials={"k": k, "rho": rho, "cp": cp},
+        conditions=[{"faces": [int(i) for i in p["convection_faces"]], "h": float(p["h_conv"]),
+                     "t_ambient_c": float(p.get("t_ambient_c", 25.0))}],
+        duration_s=float(p["duration_s"]), t_initial_c=float(p.get("t_initial_c", 100.0)),
+        n_steps=int(p.get("n_steps", 120)),
+        char_length=float(p["char_length_mm"]) if p.get("char_length_mm") else None,
+        element_order=p.get("element_order") or "2nd")
+
+
+@handler("body_conduction_submit")
+def _h_body_conduction_submit(p):
+    """Heat, electric current or an electrostatic field in real CAD solids (Elmer), as a job.
+    See the tool docstring in mcp_server.py for the inputs and results."""
+    info = _require_solver("elmer")
+    if not info["ok"]:                               # graceful degradation
+        return info
+    bodies = p["bodies"] if isinstance(p["bodies"], (list, tuple)) else [p["bodies"]]
+    if not bodies or p.get("materials") is None:
+        raise ValueError("bodies and materials are required")
+    return _body_field_submit(
+        p, info, kind="body_conduction", physics=p.get("physics", "thermal"),
+        bodies=list(bodies), materials=p["materials"], conditions=list(p["conditions"]),
+        duration_s=float(p["duration_s"]) if p.get("duration_s") is not None else None,
+        t_initial_c=float(p.get("t_initial_c", 25.0)), n_steps=int(p.get("n_steps", 60)),
+        char_length=(float(p["char_length_mm"]) if p.get("char_length_mm") is not None else None),
+        element_order=p.get("element_order", "2nd"))
 
 
 # --- injection-molding warpage (issue #113 Part B; CalculiX thermo-elastic) ---
@@ -18570,17 +20193,83 @@ def _warp_dT_from_cooling(p):
         nz=int(p.get("cooling_nz", 1)), time_dir=p.get("cooling_time"))
 
 
+def _wall_temperatures(shape, nodes, axis, hot_faces, dT):
+    """Nodal temperatures (about 0) that put ``dT`` across the local wall, hot side first.
+
+    ``hot_faces`` (1-based) are the skins on the hotter mould half; by default those facing
+    down the thickness ``axis``. A point is as far through as its distance from that skin over
+    the wall's thickness there; what stands behind the wall (a rib) is at the cold side's
+    temperature. Spreading dT over the part's whole height instead gave a ribbed or L-shaped
+    part almost no warp. Returns (temps, wall_mm, fraction of the volume behind the walls,
+    the hot skins' normals)."""
+    faces = shape.Faces
+    if hot_faces:
+        ids = [int(str(f).replace("Face", "")) for f in hot_faces]
+        if not all(1 <= i <= len(faces) for i in ids):
+            raise ValueError(f"hot_faces out of range 1..{len(faces)}")
+        hot = [faces[i - 1] for i in ids]
+    else:
+        down = App.Vector(*[-1.0 if k == axis else 0.0 for k in range(3)])
+        hot = [f for f in faces if _outward_normal(f).dot(down) > 0.72]      # not an edge fillet, at 45 deg
+    if not hot:
+        raise ValueError("no skin faces down the thickness axis: name the hotter side's faces in hot_faces")
+    hit, size = _face_hit(shape)
+
+    def chord(point, into):
+        h = hit(tuple(point), tuple(into), 1e-6 * size)
+        return h[0] if h else 0.0
+
+    walls, normals = [], []
+    for f in hot:
+        pts, tris = f.tessellate(size / 50)
+        n = _outward_normal(f)
+        normals.append(n)
+        for t in tris:
+            a, b, c = (pts[k] for k in t)
+            cr = (b - a).cross(c - a)
+            if cr.Length > 0:
+                into = cr.normalize() * (-1.0 if cr.dot(n) > 0 else 1.0)
+                walls.append((chord((a + b + c) / 3.0, into), 0.5 * (b - a).cross(c - a).Length))
+    walls.sort()
+    total, seen = sum(w[1] for w in walls), 0.0
+    for wall, area in walls:
+        seen += area
+        if seen >= 0.5 * total:
+            break
+    if wall <= 0:
+        raise ValueError("no wall was found behind the hot faces")
+    # through this much of its volume the part is thinner another way: not these walls
+    if wall > 3.5 * 2.0 * shape.Volume / shape.Area:
+        raise ValueError(
+            f"the part is {wall:.3g} mm thick across the chosen direction but its walls are about "
+            f"{2.0 * shape.Volume / shape.Area:.2g} mm: it is not a plate along that axis. Name the faces on "
+            "the hotter mould half in hot_faces (1-based), and dT_through_k is put across the walls behind them")
+    behind = max(0.0, 1.0 - sum(min(t, wall) * a for t, a in walls) / shape.Volume)
+    if behind > 0.4 and not hot_faces:
+        raise ValueError(
+            f"{behind:.0%} of the part stands off the {wall:.3g} mm wall that faces the thickness axis, so one "
+            "axis does not say which side of each wall is hotter. Name those faces in hot_faces (1-based)")
+    skin = hot[0] if len(hot) == 1 else Part.makeCompound(hot)
+    temps = {}
+    for i, q in nodes.items():
+        v = App.Vector(*q)
+        d, pairs, _ = Part.Vertex(v).distToShape(skin)
+        if d > 1e-9 * size:
+            t = chord(pairs[0][1], (v - pairs[0][1]) / d)
+            d /= t if 0 < t <= 1.5 * wall else wall
+        temps[i] = dT * (0.5 - min(1.0, d))
+    return temps, wall, behind, normals
+
+
 def _molding_warpage_submit(p, info):
     """Thermo-elastic warpage post-step (#113 Part B). Gmsh-meshes a FreeCAD solid on
     the MAIN thread (FemMesh + CalculiX ABAQUS export; the jobs.py contract keeps all
     FreeCAD work out of the background fn), then writes a thermo-elastic ccx deck and
     runs ``ccx`` in the background.
 
-    Drives the part's free distortion from the frozen-in differential cooling: a
-    linear through-thickness temperature differential ``dT_through_k`` (``T`` at the
-    thin-face minimum minus the maximum) imposed as a thermal eigenstrain, with a 3-2-1
-    rigid-body constraint, so a balanced field warps ~0 and an asymmetric one bows to
-    the analytic curvature. Degrades to ``{ok:false, reason, install}`` upstream when
+    Drives the part's free distortion from the frozen-in differential cooling:
+    ``dT_through_k`` across each local wall (:func:`_wall_temperatures`) as a thermal
+    eigenstrain, with a 3-2-1 rigid-body constraint. Degrades to ``{ok:false, reason, install}`` upstream when
     ccx is absent."""
 
     from femmesh.gmshtools import GmshTools
@@ -18616,11 +20305,15 @@ def _molding_warpage_submit(p, info):
         axis = {"x": 0, "y": 1, "z": 2}.get(axis, axis)
         axis = int(axis)
 
+    if char_length <= 0:                             # bending wants a few elements per rib and wall
+        solid = obj.Shape
+        char_length = max(5.0 * solid.Volume / solid.Area, (solid.Volume * 8.5 / 40000) ** (1 / 3))
     # mesh + export on the MAIN thread; the temp FemMesh never outlives this call
     mesh = ObjectsFem.makeMeshGmsh(doc, "WarpMesh")
     mesh.Shape = obj
-    if char_length > 0:
-        mesh.CharacteristicLengthMax = char_length
+    mesh.CharacteristicLengthMax = char_length
+    mesh.MeshSizeFromCurvature = 0     # 12 elements round every edge fillet never finishes,
+    mesh.SecondOrderLinear = True      # and curved elements that coarse fold there
     mesh.ElementOrder = "2nd"          # C3D10 quadratic tets bend without locking
     doc.recompute()
     case_dir = _cases.new("warpage_ccx")
@@ -18638,32 +20331,32 @@ def _molding_warpage_submit(p, info):
             doc.removeObject(mesh.Name)
             doc.recompute()
 
+    if axis is None:
+        axis = _warp.thickness_axis(nodes)
+    temps, wall_mm, behind, normals = _wall_temperatures(obj.Shape, nodes, axis, p.get("hot_faces"), dT)
+    ref_c = float(ref_temp_c or 0.0)
     built = _warp.write_warpage_case(
         case_dir, nodes=nodes, youngs_mpa=E, poisson=nu, cte_per_k=cte,
-        dT_through_k=dT, ref_temp_c=ref_temp_c, axis=axis)
+        node_temps={i: t + ref_c for i, t in temps.items()}, ref_temp_c=ref_c, axis=axis)
     span_mm = built["span_mm"]
-    thick_mm = built["thickness_mm"]
     flatness_tol_mm = p.get("flatness_tol_mm")
     flatness_tol_frac = float(p.get("flatness_tol_frac", 0.002))
-    twin = _warp.free_plate_thermal_bow(
-        span_mm=span_mm, thickness_mm=thick_mm, dT_through_k=dT, cte_per_k=cte)
-
-    bb = obj.Shape.BoundBox
-    key = jobs.content_key("molding_warpage", {"body": {
-        "volume": round(obj.Shape.Volume, 6), "area": round(obj.Shape.Area, 6),
-        "bbox": [round(v, 6) for v in (bb.XLength, bb.YLength, bb.ZLength)],
-        "char": char_length, "E": E, "nu": nu, "cte": cte, "dT": dT,
-        "ref": ref_temp_c, "axis": built["axis_index"],
-        "ftol": flatness_tol_mm, "ffrac": flatness_tol_frac}})
+    one_way = all(abs(n[axis]) > 0.99 for n in normals)
+    plate_mm = None
+    if one_way and behind < 0.02 and abs(wall_mm - built["thickness_mm"]) < 0.02 * wall_mm:
+        plate_mm = _warp.free_plate_warp(nodes, built["anchors_full"], cte * dT / wall_mm)
+    threads = _fem_omp_threads()
+    key = _solve_key(p, "molding_warpage", {"char": char_length, "E": E, "nu": nu, "cte": cte, "dT": dT})
 
     def _work():
         import subprocess
         argv = [ccx_bin] + built["argv"][1:]
         _cases.snapshot(case_dir)
-        proc = subprocess.run(argv, cwd=case_dir, capture_output=True, text=True)
+        proc = subprocess.run(argv, cwd=case_dir, capture_output=True, text=True,
+                              env=_ccx_deck.environment(threads))
         parsed = _warp.parse_warp_frd(
             os.path.join(case_dir, built["job_name"] + ".frd"),
-            axis_index=built["axis_index"])
+            axis_index=built["axis_index"], nodes=None if one_way else nodes)
         out = {
             "ok": proc.returncode == 0 and parsed is not None,
             "returncode": proc.returncode,
@@ -18671,12 +20364,12 @@ def _molding_warpage_submit(p, info):
             "case_dir": case_dir,
             "nodes": nodes_n,
             "tets": tets,
-            "warp_axis": built["axis"],
+            "warp_axis": built["axis"] if one_way else None,
             "span_mm": span_mm,
-            "thickness_mm": thick_mm,
+            "thickness_mm": built["thickness_mm"],
+            "wall_mm": round(wall_mm, 4),
             "dT_through_k": dT,
             "dT_source": dT_source,
-            "analytic_bow_mm": round(twin["bow_mm"], 6),
             "stdout_tail": (proc.stdout or "")[-2000:],
         }
         if parsed is None:
@@ -18685,7 +20378,7 @@ def _molding_warpage_submit(p, info):
             return out
         gate = _warp.warpage_gate(
             parsed, span_mm=span_mm, flatness_tol_mm=flatness_tol_mm,
-            flatness_tol_frac=flatness_tol_frac, analytic_bow_mm=twin["bow_mm"])
+            flatness_tol_frac=flatness_tol_frac, analytic_bow_mm=plate_mm)
         if used_defaults:
             gate["warnings"].append(
                 "used solidified-resin default(s) for " + ", ".join(used_defaults) +
@@ -18705,9 +20398,8 @@ def _h_molding_warpage_submit(p):
     ``{ok:false, reason, install}`` when ``ccx`` is absent (never raises on a miss).
 
     Hand it the part (`body` handle) and the frozen-in differential cooling as a
-    through-thickness temperature differential `dT_through_k` (K, ``T`` at the
-    thin-face minimum minus the maximum — the asymmetric component that drives bow;
-    the higher-fidelity warp twin of the #104 CTE shrinkage screen). Or, for the
+    temperature differential `dT_through_k` (K) across the local wall, hotter on the
+    skins that face down the thickness axis, or on `hot_faces` (1-based). Or, for the
     coupled hand-off (issue #116), omit `dT_through_k` and pass `cooling_case_dir`
     (+ `cooling_nx`/`cooling_ny`) — a `molding_fill_submit(stages='fill_pack')` cooling
     case — and the worker auto-derives the antisymmetric differential from its cell-
@@ -18720,7 +20412,7 @@ def _h_molding_warpage_submit(p):
 
     Gmsh meshes the solid on the main thread (2nd-order tets); ccx runs in the
     background. Poll job_result for `{ok, returncode, solver, case_dir, nodes, tets,
-    warp_axis, span_mm, thickness_mm, analytic_bow_mm, gate}` where `gate` is the
+    warp_axis, span_mm, thickness_mm, wall_mm, gate}` where `gate` is the
     house verdict `{pass, score, fidelity:'solve', band_pct, max_warp_mm,
     flatness_tol_mm, warp_per_span, warp_faithful, warnings}`. The one-way linear-
     elastic loose coupling (no viscoelastic relaxation / flow anisotropy) is honest in
@@ -18757,15 +20449,55 @@ def _resolve_impact_props(p):
     sy = p.get("yield_mpa")
     if sy is None and card:
         sy = _materials.numeric(card, "yield_mpa")
+    if not E > 0 or not 0 <= nu < 0.5:
+        raise ValueError("youngs_mpa must be > 0 and poisson from 0 to below 0.5 (0.49 for rubber)")
+    if not rho >= 5:
+        raise ValueError(f"density_kg_m3 = {rho:g} is lighter than any solid: steel is 7850, a plastic about 1100")
+    for k, v in (("yield_mpa", sy), *((k, p.get(k)) for k in ("duration_s", "deceleration_limit_g"))):
+        if v is not None and not float(v) > 0:
+            raise ValueError(f"{k} must be > 0")
     return E, nu, rho, (float(sy) if sy is not None else None)
 
 
-def _impact_dynamics_submit(p, info):
+# options that only mean something to the CalculiX deck; giving one selects it
+_IMPACT_CCX_ONLY = ("gap_mm", "contact_stiffness_mpa_mm", "time_step_s", "max_time_step_s",
+                    "samples", "contact", "tangent_mpa")
+_IMPACT_MAX_NODES = 25000
+
+
+def _impact_method(p):
+    """'elastic' (built in) unless the caller asks for something only CalculiX does."""
+    method = p.get("method", "auto")
+    if method not in ("auto", "elastic", "implicit", "explicit"):
+        raise ValueError("method must be 'auto', 'elastic', 'implicit' or 'explicit'")
+    ccx_only = [k for k in _IMPACT_CCX_ONLY if p.get(k) is not None]
+    if p.get("plastic"):
+        ccx_only.insert(0, "plastic")
+    elif "tangent_mpa" in ccx_only:
+        raise ValueError("tangent_mpa only applies with plastic=True")
+    if method == "elastic" and ccx_only:
+        raise ValueError(f"{', '.join(ccx_only)}: only the CalculiX methods take this; "
+                         "use method='implicit'")
+    if method == "auto":
+        return "implicit" if ccx_only else "elastic"
+    return method
+
+
+def _missing_scipy():
+    """The refusal for a solve that needs scipy in this interpreter, or None. FreeCAD's own
+    builds carry it; conda-forge's does not."""
+    import importlib.util
+    if importlib.util.find_spec("scipy"):
+        return None
+    return {"ok": False, "reason": "this solve needs scipy in FreeCAD's Python, and it is not there",
+            "install": f"install scipy for the Python in {sys.prefix} (conda install scipy, or pip)"}
+
+
+def _impact_dynamics_submit(p):
     """Transient drop/impact solve (#311). Gmsh-meshes the FreeCAD solid on the MAIN
-    thread (the jobs.py contract keeps all FreeCAD work out of the background fn) —
-    second-order tets for the implicit integrator, first-order for the explicit one,
-    whose lumped mass needs them — then writes the ``*DYNAMIC`` contact deck and runs
-    ``ccx`` in the background. Degrades upstream when ccx is absent."""
+    thread (the jobs.py contract keeps all FreeCAD work out of the background fn), then
+    solves in the background: an elastic part with ``analysis.impact_elastic``, anything
+    with yielding or a stress wave with a CalculiX ``*DYNAMIC`` contact deck."""
     import math
 
     from femmesh.gmshtools import GmshTools
@@ -18774,7 +20506,18 @@ def _impact_dynamics_submit(p, info):
     from ankusdrive.analysis import impact as _screen
     from ankusdrive.analysis import impact_case as _imp
 
-    ccx_bin = info["path"]
+    method = _impact_method(p)
+    if method == "elastic":
+        missing = _missing_scipy()
+        if missing and p.get("method", "auto") != "auto":
+            return missing
+        if missing:                                  # slower, but the same question answered
+            method = "implicit"
+    if method != "elastic":
+        info = _require_solver("calculix")
+        if not info["ok"]:                           # graceful degradation
+            return info
+        ccx_bin = info["path"]
     doc = _active_doc()
     obj = _shape_handle_to_obj(p["body"])
     h_drop, v = p.get("drop_height_mm"), p.get("velocity_m_s")
@@ -18785,9 +20528,8 @@ def _impact_dynamics_submit(p, info):
             raise ValueError("drop_height_mm must be > 0")
         v = math.sqrt(2.0 * _imp.G0_MM_S2 * float(h_drop)) / 1e3
     v = float(v)
-    method = p.get("method", "implicit")
-    if method not in ("implicit", "explicit"):
-        raise ValueError("method must be 'implicit' or 'explicit'")
+    if v <= 0:
+        raise ValueError("velocity_m_s must be > 0")
     E, nu, rho, sy = _resolve_impact_props(p)
     plastic = bool(p.get("plastic", False))
     if plastic and sy is None:
@@ -18795,6 +20537,8 @@ def _impact_dynamics_submit(p, info):
     direction = p.get("direction", "-z")
     _imp.drop_direction(direction)                   # fail fast, before meshing
     char_length = float(p.get("char_length_mm", 0.0))
+    if char_length < 0:
+        raise ValueError("char_length_mm must be > 0")
 
     # mesh + export on the MAIN thread; the temp FemMesh never outlives this call
     mesh = ObjectsFem.makeMeshGmsh(doc, "ImpactMesh")
@@ -18814,6 +20558,8 @@ def _impact_dynamics_submit(p, info):
         finally:
             doc.removeObject(mesh.Name)
             doc.recompute()
+    if method == "elastic":
+        return _impact_elastic_job(p, case_dir, E, nu, rho, sy, v, nodes_n, tets)
 
     built = _imp.write_impact_case(
         case_dir, mesh=_imp.parse_mesh_inp(os.path.join(case_dir, "mesh.inp")),
@@ -18829,7 +20575,7 @@ def _impact_dynamics_submit(p, info):
                               density_kg_m3=rho)
 
     bb = obj.Shape.BoundBox
-    key = jobs.content_key("impact_dynamics", {"body": {
+    key = _solve_key(p, "impact_dynamics", {"body": {
         "volume": round(obj.Shape.Volume, 6), "area": round(obj.Shape.Area, 6),
         "bbox": [round(c, 6) for c in (bb.XLength, bb.YLength, bb.ZLength)],
         "char": char_length, "E": E, "nu": nu, "rho": rho, "sy": sy,
@@ -18840,12 +20586,14 @@ def _impact_dynamics_submit(p, info):
         "dtmax": p.get("max_time_step_s"),
         "grav": built["gravity"], "samples": built["samples"], "glim": g_limit,
         "contact": built["contact"]}})
+    threads = _fem_omp_threads()
 
     def _work():
         import subprocess
         argv = [ccx_bin] + built["argv"][1:]
         _cases.snapshot(case_dir)              # the deck, before ccx writes into it
-        proc = subprocess.run(argv, cwd=case_dir, capture_output=True, text=True)
+        proc = subprocess.run(argv, cwd=case_dir, capture_output=True, text=True,
+                              env=_ccx_deck.environment(threads))
         hist = _imp.parse_impact_dat(
             os.path.join(case_dir, built["job_name"] + ".dat"), tuple(built["direction"]))
         out = {
@@ -18901,45 +20649,68 @@ def _impact_dynamics_submit(p, info):
                              "direction": built["direction"], "tets": tets})
 
 
+def _impact_elastic_job(p, case_dir, E, nu, rho, sy, v, nodes_n, tets):
+    """The built-in elastic drop on an already meshed part, as a background job."""
+    from ankusdrive import jobs
+    from ankusdrive.analysis import impact as _screen
+    from ankusdrive.analysis import impact_case as _imp
+    from ankusdrive.analysis import impact_elastic as _el
+    if nodes_n > _IMPACT_MAX_NODES:
+        raise ValueError(f"the mesh has {nodes_n} nodes, more than {_IMPACT_MAX_NODES}: "
+                         "raise char_length_mm (4000 nodes resolve most drops)")
+    direction, g_limit = _imp.drop_direction(p.get("direction", "-z")), p.get("deceleration_limit_g")
+    twin = {"youngs_mpa": E, "poisson": nu, "density_kg_m3": rho}
+
+    def _work():
+        mesh = _imp.parse_mesh_inp(os.path.join(case_dir, "mesh.inp"))
+        r = _el.drop_mesh(mesh, velocity_m_s=v, direction=direction,
+                          duration_s=p.get("duration_s"), gravity=bool(p.get("gravity", True)),
+                          **twin)
+        hist = r.pop("force_history")
+        out = {"ok": r["stopped"] in ("left the floor", "duration_s reached"),
+               "solver": "built-in elastic", "method": "elastic", "case_dir": case_dir,
+               "nodes": nodes_n, "tets": tets, "direction": list(direction),
+               "velocity_m_s": round(v, 6), "drop_height_mm": p.get("drop_height_mm")}
+        out.update({k: float(f"{x:.6g}") if isinstance(x, float) else x for k, x in r.items()})
+        bar = _screen.bar_impact(v, r["extent_mm"], youngs_gpa=E / 1e3, density_kg_m3=rho)
+        out["bar_stress_mpa"] = bar["elastic_stress_mpa"]
+        out["force_history"] = hist
+        out["gate"] = _imp.impact_gate(
+            dict(r, contact_samples=None),
+            {"peak_von_mises_mpa": r["peak_von_mises_mpa"],
+             "location_mm": r["peak_stress_location_mm"]},
+            yield_mpa=sy, deceleration_limit_g=g_limit, extent_mm=r["extent_mm"])
+        warn = out["gate"]["warnings"]
+        if 0 < r["contact_samples"] < 10:
+            warn.append(f"the contact lasts only {r['contact_samples']} steps: the part is a few elements thick "
+                        "along the fall, so force and contact time are rough (30 %). Lower char_length_mm")
+        if r["stopped"] == "step limit":
+            out["reason"] = "the part was still on the floor at the step limit; give duration_s"
+        if r["second_hit_expected"]:
+            warn.append(f"the part leaves turning at {r['spin_rad_s']:.0f} rad/s and will land "
+                        "again on another corner, sometimes harder; that hit is not in this "
+                        "result unless duration_s covers it")
+        if r["local_turn_rad"] > 0.2:
+            warn.append(f"parts of it bend by {r['local_turn_rad']:.2f} rad relative to the "
+                        "whole; the elastic method takes strains as small. Check with "
+                        "method='implicit'")
+        return out
+
+    return jobs.submit("impact_dynamics", _work, key=_solve_key(p, "impact_dynamics", twin),
+                       meta={"velocity_m_s": round(v, 6), "method": "elastic",
+                             "direction": list(direction), "tets": tets})
+
+
 @handler("impact_dynamics_submit")
 def _h_impact_dynamics_submit(p):
-    """Transient **drop / impact dynamics** via CalculiX ``*DYNAMIC`` with penalty
-    contact (issue #311), OFF the MCP channel — the solve `drop_impact` escalates to.
-    Degrades to ``{ok:false, reason, install}`` when ``ccx`` is absent (never raises on
-    a miss).
-
-    Flies the meshed `body` at `velocity_m_s` (or the free-fall speed of
-    `drop_height_mm` — exactly one) along `direction` ('-z' default, '+x' …, or any
-    3-vector: (-1,-1,-1) is a corner drop) into a fixed rigid floor normal to it.
-    Material from `material` or explicit `youngs_mpa`/`poisson`/`density_kg_m3`
-    (required — no defaults), `yield_mpa` for the stress criterion;
-    `plastic=True` (+ `tangent_mpa`) switches on bilinear plasticity.
-    `method='implicit'` (default, HHT-α, ccx-adaptive stepping, ms-scale drops,
-    2nd-order tets) or 'explicit' (central difference at the stable step, stress-wave
-    events, 1st-order tets). Optional: `duration_s` (default free flight + 10 wave
-    round trips along the drop), `gap_mm`, `char_length_mm`,
-    `contact_stiffness_mpa_mm`, `time_step_s` (implicit: run a FIXED step instead —
-    several times faster where contact comes on smoothly, but ccx stops if an
-    increment diverges), `max_time_step_s`, `samples`, `gravity`,
-    `deceleration_limit_g`, `contact` ('auto' default | 'face' | 'node' — ccx's
-    face-to-face penalty never engages a corner strike and its node-to-face one locks
-    up on a broad flat landing, so 'auto' picks by how squarely the strike point faces
-    the floor).
-
-    Poll job_result for `{ok, returncode, solver, case_dir, nodes, tets, method,
-    direction, velocity_m_s, mass_g, peak_force_n, peak_g, impulse_n_s,
-    contact_duration_s, separated, arrested, restitution, energy_end_ratio,
-    mass_check, peak_von_mises_mpa, peak_stress_location_mm, bar_stress_mpa,
-    force_history, gate}` — everything kinematic is reduced from the floor reaction by
-    Newton's second law. `gate` is the house verdict `{pass, score, fidelity:'solve',
-    band_pct, checks, utilisation, warnings}`: a run that ends before the fall is
-    arrested, or whose energy grows, FAILS rather than reporting a gentle drop."""
-    info = _require_solver("calculix")
-    if not info["ok"]:                               # graceful degradation
-        return info
+    """Transient **drop / impact dynamics** (issue #311), OFF the MCP channel — the solve
+    `drop_impact` escalates to. An elastic part goes to the built-in solver
+    (``analysis.impact_elastic``); yielding, stress waves, or any CalculiX deck option go to
+    ``ccx`` ``*DYNAMIC`` with penalty contact, which degrades to ``{ok:false, reason, install}``
+    when absent. Arguments and result: the MCP tool's docstring."""
     if not p.get("body"):
         raise ValueError("body (a shape handle) is required for the impact solve")
-    return _impact_dynamics_submit(p, info)
+    return _impact_dynamics_submit(p)
 
 
 @handler("thermal_transient_submit")
@@ -18981,7 +20752,7 @@ def _h_thermal_transient_submit(p):
         if not os.path.isdir(case_dir):
             raise ValueError(f"case_dir {case_dir!r} is not a directory")
         sif = p.get("sif", "case.sif")
-        key = jobs.content_key("thermal_transient",
+        key = _solve_key(p, "thermal_transient",
                                {"case_dir": os.path.abspath(case_dir), "sif": sif})
 
         def _work():
@@ -19018,7 +20789,7 @@ def _h_thermal_transient_submit(p):
         "n_elements": int(p.get("n_elements", 40)),
         "n_steps": int(p.get("n_steps", 120)),
     }
-    key = jobs.content_key("thermal_transient", {"slab": slab})
+    key = _solve_key(p, "thermal_transient", {"slab": slab})
 
     def _work():
         from ankusdrive.analysis import elmer as _elmer
@@ -19055,10 +20826,9 @@ def _h_thermal_radiation_submit(p):
       * **Build the two-plate enclosure case** — pass `t1_c`, `t2_c` and the two
         emissivities (`emissivity_1`, `emissivity_2`, default 0.8). The handler writes
         a 2-D two-parallel-plate case (each plate held isothermal, their facing faces
-        radiating across an unmeshed vacuum gap), runs **ViewFactors then ElmerSolver**,
-        and SaveScalars-extracts the net radiative exchange — directly gateable against
-        thermal_radiation's two-plate oracle q = σ(T₁⁴−T₂⁴)/(1/ε₁+1/ε₂−1). Geometry/
-        mesh knobs: `width_m` (1.0), `gap_m` (0.01), `plate_thickness_m` (0.01), `n_x`
+        radiating across an unmeshed vacuum gap open to a room at `t_surround_c`), runs
+        **ViewFactors then ElmerSolver**, and extracts the net exchange, compared with the
+        crossed-strings gray network of two finite strips (`oracle_ratio`). Geometry/mesh knobs: `width_m` (1.0), `gap_m` (0.01), `plate_thickness_m` (0.01), `n_x`
         (80), `k_plate` (400).
       * **Run a prepared `case_dir`** — a directory with its `.sif`+mesh+view factors;
         the handler runs ElmerSolver there (ViewFactors too if a *.dat is missing) and
@@ -19067,8 +20837,8 @@ def _h_thermal_radiation_submit(p):
     The background job runs ONLY the ViewFactors/ElmerSolver subprocesses (never touches
     FreeCAD). Returns the degradation dict, or {job_id, status, cache_hit}; poll
     job_result for {ok, returncode, solver, case_dir, stdout_tail} plus, for the plate
-    case, {flux_w_m2, q_net_w, two_plate_flux_w_m2, oracle_ratio, t1_c, t2_c,
-    emissivity_1, emissivity_2}."""
+    case, {flux_w_m2 (reaching plate 2), flux_out_1_w_m2, q_net_w, view_factor,
+    two_plate_flux_w_m2 (infinite plates), oracle_ratio, t_surround_c, ...}."""
 
     info = _require_solver("elmer")
     if not info["ok"]:                               # graceful degradation (verified)
@@ -19083,7 +20853,7 @@ def _h_thermal_radiation_submit(p):
             raise ValueError(f"case_dir {case_dir!r} is not a directory")
         sif = p.get("sif", "case.sif")
         import glob as _glob
-        key = jobs.content_key("thermal_radiation",
+        key = _solve_key(p, "thermal_radiation",
                                {"case_dir": os.path.abspath(case_dir), "sif": sif})
 
         def _work():
@@ -19106,8 +20876,7 @@ def _h_thermal_radiation_submit(p):
     if p.get("t1_c") is None or p.get("t2_c") is None:
         raise ValueError(
             "provide a prepared `case_dir`, or the two-plate params (t1_c, t2_c, and "
-            "optionally emissivity_1/emissivity_2) to build the radiation enclosure "
-            "case gated against the σ(T₁⁴−T₂⁴)/(1/ε₁+1/ε₂−1) oracle")
+            "optionally emissivity_1/emissivity_2) to build the radiation enclosure case")
 
     # --- build the two-plate diffuse-gray enclosure case from physical params -----
     plates = {
@@ -19120,8 +20889,9 @@ def _h_thermal_radiation_submit(p):
         "plate_thickness_m": float(p.get("plate_thickness_m", 0.01)),
         "n_x": int(p.get("n_x", 80)),
         "k_plate": float(p.get("k_plate", 400.0)),
+        "t_surround_c": float(p.get("t_surround_c", 25.0)),
     }
-    key = jobs.content_key("thermal_radiation", {"plates": plates})
+    key = _solve_key(p, "thermal_radiation", {"plates": plates})
 
     def _work():
         from ankusdrive.analysis import elmer as _elmer
@@ -19144,17 +20914,20 @@ def _h_thermal_radiation_submit(p):
             "stdout_tail": (proc.stdout or "")[-2000:],
         }
         orc = _thermal.radiation_exchange(
-            plates["t1_c"], plates["t2_c"], plates["emissivity_1"],
-            plates["emissivity_2"], area_1_m2=built["area_1_m2"],
-            area_2_m2=built["area_1_m2"])
+            plates["t1_c"], plates["t2_c"], plates["emissivity_1"], plates["emissivity_2"])
         out["two_plate_flux_w_m2"] = orc["two_plate_flux_w_m2"]
+        strips = _thermal.strip_exchange(
+            plates["t1_c"], plates["t2_c"], plates["emissivity_1"], plates["emissivity_2"],
+            plates["width_m"], plates["gap_m"], plates["t_surround_c"])
+        out["t_surround_c"] = plates["t_surround_c"]
+        out["view_factor"] = round(strips["view_factor"], 5)
         parsed = _elmer.parse_radiation_flux(cdir, built["scalars"], built["area_1_m2"])
         if parsed:
             out["q_net_w"] = round(parsed["q_net_w"], 6)
             out["flux_w_m2"] = round(parsed["flux_w_m2"], 6)
-            if orc["two_plate_flux_w_m2"] != 0:
-                out["oracle_ratio"] = round(
-                    parsed["flux_w_m2"] / orc["two_plate_flux_w_m2"], 5)
+            out["flux_out_1_w_m2"] = round(parsed["flux_out_1_w_m2"], 6)
+            if strips["flux_w_m2"] != 0:
+                out["oracle_ratio"] = round(parsed["flux_w_m2"] / strips["flux_w_m2"], 5)
         return out
 
     return jobs.submit("thermal_radiation", _work, key=key,
@@ -19183,24 +20956,14 @@ def _h_thermal_composite_wall(p):
 
 @handler("cht_channel_submit")
 def _h_cht_channel_submit(p):
-    """Conjugate heat transfer via Elmer, OFF the MCP channel — one solve spanning
-    a plug-flow fluid channel AND a conducting solid wall, coupled at their shared
-    interface (the P3 M6 frontier family). Degrades to {ok:false, reason, install}
-    when ElmerSolver is absent.
+    """Conjugate heat transfer via Elmer, OFF the MCP channel — one solve spanning a fluid
+    channel AND a conducting solid wall, coupled at their shared interface. Degrades to
+    {ok:false, reason, install} when ElmerSolver is absent.
 
-    Builds the two-body channel case (constant outer heat flux, inlet Dirichlet,
-    everything else adiabatic) whose gates are exact WITHOUT a Nusselt correlation:
-    the outlet bulk temperature follows the energy balance q″·L = ṁ·c_p·ΔT and the
-    solid-layer drop is q″·t/k. Params: `flux_w_m2`, `velocity_m_s`, `t_in_c`,
-    geometry (`length_m`, `fluid_height_m`, `solid_thickness_m`), fluid `k_fluid`/
-    `rho_fluid`/`cp_fluid`, `k_solid`, mesh (`nx`, `ny_fluid`, `ny_solid`). The
-    writer rejects cell Péclet > 25 (the stabilized-advection envelope). Also
-    accepts a prepared `case_dir`.
-
-    The background job runs ONLY the ElmerSolver subprocess. Returns the
-    degradation dict or {job_id, status, cache_hit}; poll job_result for {ok,
-    t_outlet_mean_c, t_out_exact_c, energy_balance_ratio (≈1), dt_solid_k,
-    dt_solid_exact_k, solid_drop_ratio (≈1), pe_cell, case_dir, stdout_tail}."""
+    Builds the two-body channel case (constant outer heat flux, inlet Dirichlet, everything
+    else adiabatic) whose outlet bulk temperature and solid-layer drop are known exactly,
+    without a Nusselt correlation; an answer more than 3 % off either is returned ok:false.
+    Also accepts a prepared `case_dir`. See mcp_server for the parameters and result."""
     info = _require_solver("elmer")
     if not info["ok"]:                               # graceful degradation (verified)
         return info
@@ -19214,7 +20977,7 @@ def _h_cht_channel_submit(p):
         if not os.path.isdir(case_dir):
             raise ValueError(f"case_dir {case_dir!r} is not a directory")
         sif = p.get("sif", "case.sif")
-        key = jobs.content_key("cht_channel",
+        key = _solve_key(p, "cht_channel",
                                {"case_dir": os.path.abspath(case_dir), "sif": sif})
 
         def _work_prepared():
@@ -19239,7 +21002,19 @@ def _h_cht_channel_submit(p):
     for k in ("nx", "ny_fluid", "ny_solid"):
         if p.get(k) is not None:
             params[k] = int(p[k])
-    key = jobs.content_key("cht_channel", {"channel": params})
+    params["profile"] = str(p.get("profile") or "laminar")
+    height = params.get("fluid_height_m", 0.005)
+    warnings = []
+    if p.get("mu_fluid") is not None:
+        re_dh = (2.0 * height * params.get("velocity_m_s", 0.001)
+                 * params.get("rho_fluid", 1000.0) / float(p["mu_fluid"]))
+        if re_dh > 2300.0:
+            raise ValueError(
+                f"Re = {re_dh:.3g} on the hydraulic diameter is turbulent and this channel is "
+                "laminar: get h from h_estimate(geometry='duct') and use thermal_composite_wall")
+    else:
+        warnings.append("laminar flow assumed: pass mu_fluid to have the Reynolds number checked")
+    key = _solve_key(p, "cht_channel", {"channel": params})
 
     def _work():
         cdir = _cases.new("elmer_cht")
@@ -19252,7 +21027,8 @@ def _h_cht_channel_submit(p):
             "returncode": proc.returncode,
             "solver": "elmer",
             "case_dir": cdir,
-            "pe_cell": built["pe_cell"],
+            "profile": params["profile"],
+            "warnings": warnings,
             "t_out_exact_c": orc["t_out_c"],
             "dt_solid_exact_k": orc["dt_solid_k"],
             "stdout_tail": (proc.stdout or "")[-2000:],
@@ -19260,13 +21036,21 @@ def _h_cht_channel_submit(p):
         parsed = _cht.parse_cht_scalars(cdir, built["scalars"])
         if parsed:
             out.update(parsed)
+            bulk = _cht.parse_cht_outlet_bulk(cdir, fluid_height_m=height,
+                                              profile=params["profile"])
+            out["t_outlet_mean_c"] = bulk if bulk is not None else parsed["t_outlet_mean_c"]
             t_in = params.get("t_in_c", 20.0)
             if orc["dt_out_k"] > 0:
                 out["energy_balance_ratio"] = round(
-                    (parsed["t_outlet_mean_c"] - t_in) / orc["dt_out_k"], 5)
+                    (out["t_outlet_mean_c"] - t_in) / orc["dt_out_k"], 5)
             if orc["dt_solid_k"] > 0:
                 out["solid_drop_ratio"] = round(
                     parsed["dt_solid_k"] / orc["dt_solid_k"], 5)
+            if any(abs(out.get(k, 1.0) - 1.0) > 0.03
+                   for k in ("energy_balance_ratio", "solid_drop_ratio")):
+                out["ok"] = False
+                out["reason"] = ("the solution misses the exact energy balance or wall drop by "
+                                 "more than 3 %: raise ny_fluid and nx")
         return out
 
     return jobs.submit("cht_channel", _work, key=key,
@@ -19298,7 +21082,7 @@ def _h_cht_graetz_submit(p):
         if not os.path.isdir(case_dir):
             raise ValueError(f"case_dir {case_dir!r} is not a directory")
         sif = p.get("sif", "case.sif")
-        key = jobs.content_key("cht_graetz",
+        key = _solve_key(p, "cht_graetz",
                                {"case_dir": os.path.abspath(case_dir), "sif": sif})
 
         def _work_prepared():
@@ -19321,7 +21105,7 @@ def _h_cht_graetz_submit(p):
     for k in ("nx", "ny", "max_iterations"):
         if p.get(k) is not None:
             params[k] = int(p[k])
-    key = jobs.content_key("cht_graetz", {"channel": params})
+    key = _solve_key(p, "cht_graetz", {"channel": params})
 
     def _work():
         cdir = _cases.new("elmer_graetz")
@@ -19357,6 +21141,86 @@ def _h_cht_graetz_submit(p):
 
 # --- acoustics + harmonic response (SIMULATION_NEXT B1/B2; Elmer-backed) --------
 
+def _acoustic_body_modes_submit(p):
+    """Eigenfrequencies of a CAD air volume (rigid walls, `open_faces` at p = 0)."""
+    missing = _missing_scipy()
+    if missing:
+        return missing
+    from ankusdrive import jobs
+    from ankusdrive.analysis import acoustics as _ac
+    _, shape = _shape_of(p["body"])
+    if not shape.Solids:
+        raise ValueError(f"{p['body']} has no solid: model the air itself (the inside of the box), not its walls")
+    c, n_modes = float(p.get("c_m_s", 343.0)), int(p.get("n_modes", 6))
+    if not 1 <= n_modes <= 50 or c <= 0:
+        raise ValueError("n_modes must be 1..50 and c_m_s > 0")
+    open_faces = sorted({int(str(f).replace("Face", "")) for f in p.get("open_faces") or []})
+    if any(not 1 <= f <= len(shape.Faces) for f in open_faces):
+        raise ValueError(f"open_faces out of range 1..{len(shape.Faces)}")
+    # five quadratic elements to the shortest wavelength asked for, read off the mode count
+    bb = shape.BoundBox
+    longest = max(bb.XLength, bb.YLength, bb.ZLength)
+    k = max((6 * math.pi ** 2 * (n_modes + 1) / shape.Volume) ** (1 / 3), math.pi * (n_modes + 1) / longest / 3)
+    edge = min(2 * math.pi / k / 5, longest / 6)
+    # a mesh much coarser than the radius of a pipe folds over; small fillets do not matter
+    round_area = {}
+    for f in shape.Faces:
+        r = getattr(f.Surface, "Radius", None)
+        if r:
+            round_area[round(r, 6)] = round_area.get(round(r, 6), 0.0) + f.Area
+    edge = min([edge] + [r for r, area in round_area.items() if area > 0.2 * shape.Area])
+    if p.get("char_length_mm"):
+        edge = float(p["char_length_mm"])
+    if shape.Volume * 8.5 / edge ** 3 > 25000:
+        raise ValueError(f"{n_modes} modes of this volume need elements of {edge:.3g} mm, over 25000 of them; "
+                         "ask for fewer modes or give a larger char_length_mm")
+    doc = _active_doc()
+    mesh = ObjectsFem.makeMeshGmsh(doc, "AirMesh")
+    try:
+        mesh.Shape = _shape_handle_to_obj(p["body"])
+        mesh.ElementOrder = "2nd"
+        # No sizing by curvature: 12 elements round a 3 mm fillet is a million nodes on a small box, and
+        # curved elements follow it without. The volume shows a mesh that folded or failed there.
+        mesh.MeshSizeFromCurvature = 0
+        mesh.HighOrderOptimize = "Optimization"
+        volume = 0.0
+        for edge in (edge, 0.7 * edge):
+            mesh.CharacteristicLengthMax = edge
+            doc.recompute()
+            try:
+                _create_fem_mesh(mesh)
+            except RuntimeError:
+                continue
+            fm = mesh.FemMesh
+            if fm.NodeCount > 60000:
+                raise ValueError(f"small features took the mesh to {fm.NodeCount} nodes (limit 60000): remove them "
+                                 "from the volume")
+            ids = {i: n for n, i in enumerate(fm.Nodes)}
+            nodes = [(v.x / 1e3, v.y / 1e3, v.z / 1e3) for v in fm.Nodes.values()]
+            tets = [[ids[i] for i in fm.getElementNodes(v)] for v in fm.Volumes]
+            volume = _ac.tet_volume(nodes, tets) * 1e9 / shape.Volume
+            if abs(volume - 1) < 0.01:
+                break
+        if abs(volume - 1) >= 0.01:
+            raise ValueError("no sound mesh of this volume came out: remove small features, or give another "
+                             "char_length_mm")
+        at_open = {ids[i] for f in open_faces for i in fm.getNodesByFace(shape.Faces[f - 1])}
+    finally:
+        doc.removeObject(mesh.Name)
+        doc.recompute()
+    if open_faces and not at_open:
+        raise RuntimeError("no mesh nodes were found on open_faces")
+
+    def _work():
+        t0 = time.time()
+        return {"ok": True, "kind": "body", "f_hz": [round(f, 4) for f in
+                                                     _ac.body_modes(nodes, tets, c, n_modes, at_open)],
+                "c_m_s": c, "nodes": len(nodes), "tets": len(tets), "element_mm": round(edge, 3),
+                "wall_s": round(time.time() - t0, 2)}
+
+    return jobs.submit("acoustic_fem", _work, key=_solve_key(p, "acoustic_fem", {}), meta={"kind": "body"})
+
+
 @handler("acoustic_fem_submit")
 def _h_acoustic_fem_submit(p):
     """Acoustic FEM via Elmer HelmholtzSolve, OFF the MCP channel (SIMULATION_NEXT
@@ -19367,8 +21231,16 @@ def _h_acoustic_fem_submit(p):
     rectangular cavity swept around the exact (mode_nx, mode_ny) eigenfrequency
     by a Wave Flux corner source; the in-phase corner-probe response flips sign
     through resonance -> f_solved_hz / f_exact_hz ~ 1 (<0.1% in practice). Also
-    accepts a prepared case_dir. Returns the degradation dict or {job_id, status,
-    cache_hit}; poll job_result."""
+    accepts a prepared case_dir. kind='body': eigenfrequencies of a CAD air volume, solved
+    here (no Elmer). Returns the degradation dict or {job_id, status, cache_hit}; poll
+    job_result."""
+    if p.get("kind") == "body" and not p.get("case_dir"):
+        if not p.get("body"):
+            raise ValueError("kind='body' needs `body`, the handle of the air volume")
+        return _acoustic_body_modes_submit(p)
+    unused = [k for k in ("body", "open_faces", "char_length_mm") if p.get(k) is not None]
+    if unused:
+        raise ValueError(f"only kind='body' reads {', '.join(unused)}")
     info = _require_solver("elmer")
     if not info["ok"]:                               # graceful degradation (verified)
         return info
@@ -19382,7 +21254,7 @@ def _h_acoustic_fem_submit(p):
         if not os.path.isdir(case_dir):
             raise ValueError(f"case_dir {case_dir!r} is not a directory")
         sif = p.get("sif", "case.sif")
-        key = jobs.content_key("acoustic_fem",
+        key = _solve_key(p, "acoustic_fem",
                                {"case_dir": os.path.abspath(case_dir), "sif": sif})
 
         def _work_prepared():
@@ -19405,7 +21277,7 @@ def _h_acoustic_fem_submit(p):
                   if p.get(k) is not None}
         if p.get("n_elements") is not None:
             params["n_elements"] = int(p["n_elements"])
-        key = jobs.content_key("acoustic_fem", {"duct": params})
+        key = _solve_key(p, "acoustic_fem", {"duct": params})
 
         def _work():
             cdir = _cases.new("elmer_ac_duct")
@@ -19429,7 +21301,12 @@ def _h_acoustic_fem_submit(p):
                 out["p_end_re"] = round(parsed["p_end_re"], 6)
                 out["p_mean_re"] = round(parsed["p_mean_re"], 6)
                 out["p_end_ratio"] = round(parsed["p_end_re"] / built["p_end_exact"], 6)
-                out["p_mean_ratio"] = round(parsed["p_mean_re"] / built["p_mean_exact"], 6)
+                if abs(built["p_mean_exact"]) > 1e-3:        # it vanishes at kl = m pi
+                    out["p_mean_ratio"] = round(parsed["p_mean_re"] / built["p_mean_exact"], 6)
+                out["n_elements"] = built["n_elements"]
+                if abs(out["p_end_ratio"] - 1.0) > 0.02:
+                    out["ok"] = False
+                    out["reason"] = "the solved end pressure is over 2 % from the exact one"
             return out
 
         return jobs.submit("acoustic_fem", _work, key=key,
@@ -19441,7 +21318,7 @@ def _h_acoustic_fem_submit(p):
         for k in ("nx", "ny", "mode_nx", "mode_ny", "n_steps"):
             if p.get(k) is not None:
                 params[k] = int(p[k])
-        key = jobs.content_key("acoustic_fem", {"cavity": params})
+        key = _solve_key(p, "acoustic_fem", {"cavity": params})
 
         def _work_cavity():
             cdir = _cases.new("elmer_ac_cav")
@@ -19464,16 +21341,19 @@ def _h_acoustic_fem_submit(p):
                 if f_est is not None:
                     out["f_solved_hz"] = round(f_est, 4)
                     out["mode_ratio"] = round(f_est / built["f_exact_hz"], 6)
+                    if abs(out["mode_ratio"] - 1.0) > 0.005:
+                        out["ok"] = False
+                        out["reason"] = "the resonance found is over 0.5 % from the mode asked for; raise nx and ny"
                 else:
                     out["ok"] = False
                     out["reason"] = ("no resonance sign-flip captured in the sweep "
-                                     "window — widen span_pct or check the mode")
+                                     "window: raise nx and ny")
             return out
 
         return jobs.submit("acoustic_fem", _work_cavity, key=key,
                            meta={"kind": "cavity"})
 
-    raise ValueError(f"unknown kind {kind!r}; choose 'duct' or 'cavity'")
+    raise ValueError(f"unknown kind {kind!r}; choose 'duct', 'cavity' or 'body'")
 
 
 @handler("harmonic_response")
@@ -19493,7 +21373,7 @@ def _h_harmonic_response_submit(p):
     """Harmonic forced response via Elmer StressSolve (Harmonic Analysis), OFF the
     MCP channel (SIMULATION_NEXT Tier B2). A plane-stress cantilever driven by a
     harmonic tip traction is swept through its first resonance; gates from the
-    in-phase response: f1_ratio (Re(H)=0 exactly at f_n, vs the Euler-Bernoulli
+    in-phase response, each enforced: f1_ratio (Re(H)=0 exactly at f_n, vs the Euler-Bernoulli
     beam_modal closed form), static_ratio (quasi-static point vs F·L³/3EI), and
     q_ratio (max|Re|/static vs Q/2 = 1/(4ζ), the SDOF light-damping identity).
     Degrades to {ok:false, reason, install} when ElmerSolver is absent. Also
@@ -19512,7 +21392,7 @@ def _h_harmonic_response_submit(p):
         if not os.path.isdir(case_dir):
             raise ValueError(f"case_dir {case_dir!r} is not a directory")
         sif = p.get("sif", "case.sif")
-        key = jobs.content_key("harmonic_response",
+        key = _solve_key(p, "harmonic_response",
                                {"case_dir": os.path.abspath(case_dir), "sif": sif})
 
         def _work_prepared():
@@ -19535,7 +21415,7 @@ def _h_harmonic_response_submit(p):
     for k in ("nx", "ny", "n_sweep"):
         if p.get(k) is not None:
             params[k] = int(p[k])
-    key = jobs.content_key("harmonic_response", {"beam": params})
+    key = _solve_key(p, "harmonic_response", {"beam": params})
 
     def _work():
         cdir = _cases.new("elmer_frf")
@@ -19567,6 +21447,10 @@ def _h_harmonic_response_submit(p):
             out["peak_over_static"] = round(peak / static, 4)
             out["q_ratio"] = round((peak / static) / (built["q_factor"] / 2.0), 5)
             out["frf"] = [[round(f, 3), t] for f, t in zip(built["freqs"], tips)]
+        bad = _vib.judge_harmonic_beam(out, built["slenderness"], built["span_pct"])
+        if out["ok"] and bad:
+            out.update({"ok": False, "reason": "; ".join(bad) + ". Widen span_pct (under 100) if the "
+                        "resonance lies outside it, or refine nx and ny"})
         return out
 
     return jobs.submit("harmonic_response", _work, key=key,
@@ -19585,8 +21469,7 @@ def _h_em_skin_depth(p):
     from ankusdrive.analysis import em as _em
     return _em.skin_depth(float(p["frequency_hz"]),
                           conductivity_s_m=p.get("conductivity_s_m"),
-                          mu_r=float(p.get("mu_r", 1.0)),
-                          conductor=p.get("conductor"))
+                          mu_r=p.get("mu_r"), conductor=p.get("conductor"))
 
 
 @handler("em_dc_resistance")
@@ -19604,76 +21487,24 @@ def _h_em_dc_resistance(p):
 
 @handler("em_field")
 def _h_em_field(p):
-    """Exact magnetostatic field of the two canonical sources: kind='wire' is the
-    long straight wire B = μ₀·I/(2π·r) at `distance_mm`; kind='solenoid' is the
-    long-solenoid interior B = μ₀·μ_r·n·I with `turns_per_m`. Pure-Python, no
-    solver. Returns {b_t, b_mt, …}."""
+    """Magnetostatic field of the two canonical sources: kind='wire' is the long
+    straight wire B = μ₀·I/(2π·r) at `distance_mm`; kind='solenoid' the centre of a coil
+    (em.solenoid_field). Pure-Python, no solver. Returns {b_t, b_mt, …}."""
     from ankusdrive.analysis import em as _em
     kind = p.get("kind", "wire")
+    foreign = {"wire": ("turns_per_m", "length_mm", "radius_mm"), "solenoid": ("distance_mm",)}
+    given = [k for k in foreign.get(kind, ()) if p.get(k) is not None]
+    if kind == "wire" and p.get("mu_r", 1.0) != 1.0:
+        given.append("mu_r")
+    if given:
+        raise ValueError(f"kind {kind!r} does not use {given}")
     if kind == "wire":
         return _em.wire_field(float(p["current_a"]), float(p["distance_mm"]))
     if kind == "solenoid":
         return _em.solenoid_field(float(p["turns_per_m"]), float(p["current_a"]),
-                                  mu_r=float(p.get("mu_r", 1.0)))
+                                  mu_r=float(p.get("mu_r", 1.0)),
+                                  length_mm=p.get("length_mm"), radius_mm=p.get("radius_mm"))
     raise ValueError(f"kind must be 'wire' or 'solenoid', got {kind!r}")
-
-
-@handler("em_conduction_submit")
-def _h_em_conduction_submit(p):
-    """DC current conduction via Elmer's StatCurrentSolver, OFF the MCP channel —
-    the first half of the P3 M6 EM family. Degrades to {ok:false, reason, install}
-    when ElmerSolver is absent.
-
-    Builds a rectangular strip (`length_m` × `width_m`, unit depth) with
-    `voltage_v` across its ends, runs the solve, and reads the electrode current
-    (the diffusive flux of Potential × conductivity), the total Joule heating and
-    Elmer's own effective resistance — all three machine-exact against R = L/(σ·A)
-    (verified live to 1e-6). σ from `conductivity_s_m` or a `conductor` name.
-
-    Returns the degradation dict or {job_id, status, cache_hit}; poll job_result
-    for {ok, current_a, joule_w, effective_resistance_ohm, resistance_exact_ohm,
-    current_exact_a, resistance_ratio (≈1), case_dir, stdout_tail}."""
-    info = _require_solver("elmer")
-    if not info["ok"]:                               # graceful degradation (verified)
-        return info
-
-    from ankusdrive import jobs
-    from ankusdrive.analysis import em as _em
-    elmer_bin = info["path"]
-    params = {k: float(p[k]) for k in ("voltage_v", "length_m", "width_m",
-                                       "conductivity_s_m") if p.get(k) is not None}
-    for k in ("nx", "ny"):
-        if p.get(k) is not None:
-            params[k] = int(p[k])
-    if p.get("conductor") is not None:
-        params["conductor"] = str(p["conductor"])
-    key = jobs.content_key("em_conduction", {"strip": params})
-
-    def _work():
-        cdir = _cases.new("elmer_dc")
-        built = _em.write_dc_strip_case(cdir, **params)
-        proc = _run_solver("elmer", [elmer_bin, built["sif"]], cwd=cdir,
-                              capture_output=True, text=True)
-        orc = built["oracle"]
-        out = {
-            "ok": proc.returncode == 0,
-            "returncode": proc.returncode,
-            "solver": "elmer",
-            "case_dir": cdir,
-            "resistance_exact_ohm": orc["resistance_ohm"],
-            "current_exact_a": orc.get("current_a"),
-            "stdout_tail": (proc.stdout or "")[-2000:],
-        }
-        parsed = _em.parse_dc_scalars(cdir, built["scalars"])
-        if parsed:
-            out.update(parsed)
-            if parsed.get("effective_resistance_ohm") and orc["resistance_ohm"] > 0:
-                out["resistance_ratio"] = round(
-                    parsed["effective_resistance_ohm"] / orc["resistance_ohm"], 6)
-        return out
-
-    return jobs.submit("em_conduction", _work, key=key,
-                       meta={"mode": "strip", "voltage_v": params.get("voltage_v", 0.001)})
 
 
 @handler("em_induction_heating_submit")
@@ -19700,7 +21531,7 @@ def _h_em_induction_heating_submit(p):
         if not os.path.isdir(case_dir):
             raise ValueError(f"case_dir {case_dir!r} is not a directory")
         sif = p.get("sif", "case.sif")
-        key = jobs.content_key("em_induction_heating",
+        key = _solve_key(p, "em_induction_heating",
                                {"case_dir": os.path.abspath(case_dir), "sif": sif})
 
         def _work_prepared():
@@ -19719,7 +21550,7 @@ def _h_em_induction_heating_submit(p):
                            meta={"case_dir": case_dir})
 
     params = {k: float(p[k]) for k in (
-        "frequency_hz", "conductivity_s_m", "mu_r", "a_surface",
+        "frequency_hz", "conductivity_s_m", "mu_r", "a_surface", "h_surface_a_m",
         "density_kg_m3", "cp_j_kgk", "k_thermal", "heat_duration_s",
         "depths") if p.get(k) is not None}
     if p.get("conductor") is not None:
@@ -19727,7 +21558,7 @@ def _h_em_induction_heating_submit(p):
     for k in ("n_steps", "nx", "ny"):
         if p.get(k) is not None:
             params[k] = int(p[k])
-    key = jobs.content_key("em_induction_heating", {"slab": params})
+    key = _solve_key(p, "em_induction_heating", {"slab": params})
 
     def _work():
         cdir = _cases.new("elmer_indheat")
@@ -19743,11 +21574,15 @@ def _h_em_induction_heating_submit(p):
             "p_total_exact_w_m": round(built["p_total_w_m"], 4),
             "dt_mean_exact_k": round(built["dt_mean_exact_k"], 5),
             "heat_duration_s": built["heat_duration_s"],
+            "properties": built["properties"],
+            **({"warnings": built["oracle"]["warnings"]} if "warnings" in built["oracle"] else {}),
             "stdout_tail": (proc.stdout or "")[-2000:],
         }
         parsed = _em.parse_induction_scalars(cdir, built["scalars"])
         if parsed:
             out["t_mean_final_k"] = round(parsed["t_mean_final_k"], 5)
+            if parsed["t_surface_final_k"] is not None:
+                out["t_surface_final_k"] = round(parsed["t_surface_final_k"], 5)
             if parsed["eddy_power_w_m"] is not None:
                 out["eddy_power_w_m"] = round(parsed["eddy_power_w_m"], 4)
                 out["joule_power_ratio"] = round(
@@ -19790,7 +21625,7 @@ def _h_em_induction_submit(p):
             params[k] = int(p[k])
     if p.get("conductor") is not None:
         params["conductor"] = str(p["conductor"])
-    key = jobs.content_key("em_induction", {"skin": params})
+    key = _solve_key(p, "em_induction", {"skin": params})
 
     def _work():
         cdir = _cases.new("elmer_skin")
@@ -19805,6 +21640,8 @@ def _h_em_induction_submit(p):
             "case_dir": cdir,
             "skin_depth_exact_m": delta,
             "frequency_hz": built["oracle"]["angular_frequency_rad_s"] / (2 * 3.141592653589793),
+            "mu_r": built["oracle"]["mu_r"],
+            **({"warnings": built["oracle"]["warnings"]} if "warnings" in built["oracle"] else {}),
             "stdout_tail": (proc.stdout or "")[-2000:],
         }
         pts = _em.parse_line_profile(cdir, built["line_file"])
@@ -19827,7 +21664,53 @@ def _h_em_induction_submit(p):
 
 # --- CFD (family 6 P2; OpenFOAM/SU2-backed) -----------------------------------
 
-def _run_foam(case_dir, argv_list, env_bashrc, unset_sigfpe=False):
+def _case_code_allowed():
+    """A solver case can hold code. It runs only where the install lets an agent run code at all."""
+    from ankusdrive import script_policy
+    try:
+        return script_policy.current()
+    except ValueError:
+        return False
+
+
+def _foam_env(case_dir):
+    """The environment OpenFOAM's programs run in, or {} without OpenFOAM."""
+    import subprocess
+
+    from ankusdrive import solvers
+    bashrc = solvers.openfoam_bashrc()
+    if not bashrc:
+        return {}
+    r = subprocess.run(solvers.bash_argv(f"source '{bashrc}' >/dev/null 2>&1\nenv -0", case_dir), cwd=case_dir, stdin=subprocess.DEVNULL,
+                       capture_output=True, timeout=60)
+    return dict(v.split("=", 1) for v in r.stdout.decode("utf-8", "replace").split("\0") if "=" in v)
+
+
+def _refuse_case_code(solver, case_dir, deck=None, steps=()):
+    """ValueError when a caller's case would run code of its own and the install does not allow it."""
+    if _case_code_allowed():
+        return
+    from ankusdrive import ccx_code, elmer_code, foam_code, su2_code
+    code = elmer_code.in_deck(case_dir, deck) if solver == "elmer" else \
+        foam_code.in_commands(case_dir, steps) or foam_code.in_case(case_dir, _foam_env(case_dir)) if solver == "openfoam" else \
+        ccx_code.in_deck(case_dir, deck) if solver == "calculix" and deck else \
+        su2_code.in_deck(case_dir, deck) if solver == "su2" and deck else None
+    if code:
+        from ankusdrive import script_policy
+        raise ValueError(f"the case holds code: {code}. This install does not run code an agent supplies. "
+                         + script_policy.enable_hint())
+
+
+# OpenFOAM's own switch against cases that run commands or compile code (systemCall, #calc, coded
+# conditions), set where a case cannot set it back: a site directory in front of the install's.
+_FOAM_NO_CODE = """site=$(mktemp -d) && trap 'rm -rf "$site"' EXIT && mkdir "$site/etc" || exit 1
+cp -r "${WM_PROJECT_SITE:-$WM_PROJECT_DIR/site}/etc/." "$site/etc/" 2>/dev/null
+echo 'InfoSwitches { allowSystemOperations 0; }' >> "$site/etc/controlDict" || exit 1
+export WM_PROJECT_SITE="$site"
+"""
+
+
+def _run_foam(case_dir, argv_list, env_bashrc, unset_sigfpe=False, timeout=None, untrusted=False):
     """Run a sequence of OpenFOAM apps (each an argv list) in ``case_dir``, sourcing
     ``env_bashrc`` first so WM_PROJECT_DIR/FOAM_ETC are exported — without that the
     foam apps abort with "Could not find mandatory etc entry 'controlDict'". Apps run
@@ -19850,8 +21733,11 @@ def _run_foam(case_dir, argv_list, env_bashrc, unset_sigfpe=False):
     and a file in the case dir is also the first thing anyone debugging a failed solve
     asks for. ``set -o pipefail`` keeps the tee from masking a solver failure: without
     it the pipeline's status is tee's, so a crashed app would report success and the
-    chain would keep going."""
+    chain would keep going.
+
+    ``timeout`` seconds stop the whole chain and raise ``subprocess.TimeoutExpired``."""
     _cases.snapshot(case_dir)              # the deck, before the first app writes into it
+    import shlex
     import subprocess
 
     from ankusdrive import solvers
@@ -19875,6 +21761,20 @@ def _run_foam(case_dir, argv_list, env_bashrc, unset_sigfpe=False):
     script += (f"source '{env_bashrc}' >/dev/null 2>&1\n" if env_bashrc else "")
     if unset_sigfpe:
         script += "unset FOAM_SIGFPE\n"
+    if untrusted:
+        # the case and its commands came from the caller: OpenFOAM's own programs only. PATH puts
+        # $FOAM_USER_APPBIN and the site bin ahead of the installation's $FOAM_APPBIN, and a caller
+        # can plant a program there (foam_code._foreign_libdirs treats those dirs as its own), so the
+        # name must RESOLVE to $FOAM_APPBIN — not merely exist there while PATH runs another.
+        script += "".join(
+            f'[ "$(command -v "{app}" 2>/dev/null)" = "$FOAM_APPBIN/{app}" ] || '
+            f'{{ echo "{app} is not an OpenFOAM program"; exit 126; }}\n'
+            for app in dict.fromkeys(str(a[0]) for a in argv_list))
+        script += "" if _case_code_allowed() else _FOAM_NO_CODE
+    if timeout is not None:
+        # Killing the bash started here leaves its pipeline running, and in WSL or a VM only the
+        # launcher is ours to kill. coreutils' timeout ends the whole group from the inside.
+        chain = f"timeout -k 5 {timeout:.3f} bash -o pipefail -c {shlex.quote(chain)}"
     script += chain
     # case_dir lets the macOS branch cd into the VM-mounted case (issue #193); Linux/
     # Windows ignore it and use the subprocess cwd (WSL auto-maps it to /mnt/<drive>).
@@ -19885,16 +21785,45 @@ def _run_foam(case_dir, argv_list, env_bashrc, unset_sigfpe=False):
     # that — the solve then silently swallows the caller's next request and every
     # subsequent job_status times out while the solve itself completes fine. Verified
     # live on macOS (bash -c on Linux never reads stdin, which is why it hid there).
-    proc = subprocess.run(solvers.bash_argv(script, case_dir), cwd=case_dir,
-                          stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    t0 = time.monotonic()
+    proc = subprocess.run(solvers.bash_argv(script, case_dir), cwd=case_dir, stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, timeout=None if timeout is None else timeout + 60)
+    if timeout is not None and proc.returncode in (124, 137) and time.monotonic() - t0 >= timeout:
+        raise subprocess.TimeoutExpired(chain, timeout)
     tail = solvers.clean_wsl_text((proc.stdout or "") + (proc.stderr or ""))
     return proc.returncode, tail[-2000:]
 
 
+def _foam_mesh_then_solve(case_dir, cmds, env_bashrc, check):
+    """Run the meshing steps of ``cmds`` and checkMesh, ask ``check()`` what is wrong with the
+    mesh, and run the solver (the last step) only if nothing is. Returns (returncode, tail,
+    problem or None)."""
+    rc, tail = _run_foam(case_dir, [*cmds[:-1], ["checkMesh"]], env_bashrc)
+    problem = check() if rc == 0 else None
+    if rc == 0 and not problem:
+        rc, tail = _run_foam(case_dir, [cmds[-1]], env_bashrc)
+    return rc, tail, problem
+
+
+def _regime_reason(reynolds, turbulence):
+    """Why the turbulence model does not fit an internal flow at this Re, or None."""
+    if turbulence == "laminar" and reynolds > 2300:
+        return (f"Re = {reynolds:.3g} is turbulent but the solve is laminar, which understates "
+                "a pipe's pressure drop several times over: pass turbulence='kOmegaSST'")
+    if turbulence != "laminar" and reynolds < 2300:
+        return f"Re = {reynolds:.3g} is laminar but the solve is kOmegaSST: use 'laminar'"
+    return None
+
+
 def _cfd_audit(case_dir, env_bashrc, *, app="simpleFoam", wall_treatment=None,
-               want_yplus=False):
+               want_yplus=False, settled_pct=None, viscous_share=1.0, reasons=()):
     """The trust block for a finished steady CFD solve (issue #225): did it converge,
     is the mesh sound, and — for a wall-modelled case — is y+ where the model needs it.
+
+    ``settled_pct`` is how far the reported quantity still moved over the last fifth of the
+    run: under 0.5 % it stands in for the residual target, which a bluff body's wake often
+    never meets. ``viscous_share`` is wall friction's part of the reported force: under a
+    tenth, y+ out of its band cannot spoil it. ``reasons`` are the caller's own.
 
     Runs ``checkMesh`` (and optionally the ``yPlus`` post-process) as a SEPARATE pass
     after the solve, deliberately: checkMesh reads the mesh, which still exists, and
@@ -19903,8 +21832,8 @@ def _cfd_audit(case_dir, env_bashrc, *, app="simpleFoam", wall_treatment=None,
     up must never turn a good solve into a failed job — so every step is guarded and a
     missing piece comes back as None rather than an exception.
 
-    Returns {trusted, reasons, converged, iterations, final_residuals, max_residual,
-    mesh, y_plus}. ``trusted`` is the AND of every check that could be evaluated, and
+    Returns {trusted, reasons, converged, settled_pct, iterations, final_residuals,
+    max_residual, mesh, y_plus}. ``trusted`` is the AND of every check that could be evaluated, and
     ``reasons`` names each one that failed, so a caller can quote the number with a
     caveat instead of either trusting it blindly or throwing it away."""
     from ankusdrive.analysis import openfoam as _of
@@ -19926,8 +21855,10 @@ def _cfd_audit(case_dir, env_bashrc, *, app="simpleFoam", wall_treatment=None,
         except Exception:                            # noqa: BLE001
             pass
 
-    reasons = []
-    if res and res["converged"] is False:
+    reasons = [why for why in reasons if why]
+    p_residual = (res or {}).get("final_residuals", {}).get("p", 1.0)
+    settled = settled_pct is not None and settled_pct < 0.5 and p_residual < 1e-2
+    if res and res["converged"] is False and not settled:
         reasons.append(
             f"the solve stopped at its {res['iterations']}-iteration cap without "
             "meeting residualControl — it is NOT a converged steady solution, and the "
@@ -19937,12 +21868,13 @@ def _cfd_audit(case_dir, env_bashrc, *, app="simpleFoam", wall_treatment=None,
             f"checkMesh failed {mesh['failed_checks']} check(s) "
             f"(max non-orthogonality {mesh['max_non_orthogonality_deg']}, max skewness "
             f"{mesh['max_skewness']})")
-    if yp and yp["in_band"] is False:
+    if yp and yp["in_band"] is False and viscous_share > 0.1:
         reasons.extend(yp["warnings"])
     return {
-        "trusted": not reasons and bool(res and res["converged"]),
+        "trusted": not reasons and bool(settled or (res and res["converged"])),
         "reasons": reasons,
         "converged": (res["converged"] if res else None),
+        "settled_pct": settled_pct,
         "iterations": (res["iterations"] if res else None),
         "final_residuals": (res["final_residuals"] if res else None),
         "max_residual": (res["max_residual"] if res else None),
@@ -19967,7 +21899,6 @@ def _openfoam_submit(p, kind):
         if not info_su2["ok"]:
             return info                               # report the primary solver's hint
         info = info_su2
-    import shutil
 
     from ankusdrive import jobs, solvers
     case_dir = p.get("case_dir")
@@ -19976,24 +21907,49 @@ def _openfoam_submit(p, kind):
             f"cfd_{kind}_flow_submit needs a prepared CFD `case_dir` (or, for internal "
             "flow, pipe params to build the straight-pipe validation case).")
     app = p.get("application") or os.path.basename(info["path"])
-    solver_bin = info["path"] if not p.get("application") else (shutil.which(app) or app)
     env_bashrc = solvers.openfoam_bashrc() if is_openfoam else None
-    key = jobs.content_key(f"cfd_{kind}_flow",
+    if is_openfoam:
+        steps = _deck_foam_steps(case_dir, [app] if p.get("application") else None)[-1:]
+        app = steps[0][0]
+        _refuse_case_code("openfoam", case_dir, steps=steps)
+
+        def has(*rel):
+            return os.path.exists(os.path.join(case_dir, *rel))
+
+        if not has("constant", "polyMesh"):          # never re-mesh a meshed case
+            if has("system", "snappyHexMeshDict"):   # blockMesh alone would leave the body out
+                raise ValueError(
+                    "the case has a snappyHexMeshDict and no mesh: mesh it first, or name every "
+                    "step with solve_deck_submit(solver='openfoam', commands=[...])")
+            if has("system", "blockMeshDict") and app != "blockMesh":
+                steps.insert(0, ["blockMesh"])
+    su2_argv = None
+    if not is_openfoam and p.get("application"):
+        import shlex
+        su2_argv = shlex.split(str(p["application"]), posix=(os.name == "posix"))
+        if not su2_argv or not re.fullmatch(r"SU2_\w+(\.exe)?", su2_argv[0]):
+            raise ValueError("application must be one of SU2's own programs, such as 'SU2_CFD flow.cfg'")
+    if not is_openfoam:                              # SU2: its config stays in the case and names no file outside it
+        from ankusdrive.foam_code import _inside
+        cfg = su2_argv[1] if su2_argv and len(su2_argv) > 1 else solvers.su2_case_config(case_dir)
+        if cfg:
+            if not _inside(os.path.join(case_dir, cfg), case_dir):
+                raise ValueError(f"the SU2 config {cfg!r} is outside case_dir")
+            _refuse_case_code("su2", case_dir, cfg)
+    key = _solve_key(p, f"cfd_{kind}_flow",
                            {"case_dir": os.path.abspath(case_dir), "app": app})
 
     def _work():
         if is_openfoam:
-            rc, tail = _run_foam(case_dir, [[solver_bin]], env_bashrc)
+            rc, tail = _run_foam(case_dir, steps, env_bashrc, untrusted=True)
         else:
             # SU2: direct subprocess, no bash. SU2_CFD wants its .cfg as an
             # argument; an `application` may carry it inline ("SU2_CFD flow.cfg"),
             # otherwise resolve the case's config file.
-            import shlex
-            if p.get("application"):
-                argv = shlex.split(str(p["application"]), posix=(os.name == "posix"))
-                argv[0] = shutil.which(argv[0]) or argv[0]
+            if su2_argv:
+                argv = [_sibling_bin(info["path"], su2_argv[0], "su2"), *su2_argv[1:]]
             else:
-                argv = [solver_bin]
+                argv = [info["path"]]
                 cfg = solvers.su2_case_config(case_dir)
                 if cfg:
                     argv.append(cfg)
@@ -20011,6 +21967,146 @@ def _openfoam_submit(p, kind):
 
     return jobs.submit(f"cfd_{kind}_flow", _work, key=key,
                        meta={"case_dir": case_dir, "kind": kind, "application": app})
+
+
+def _deck_foam_steps(case_dir, commands):
+    """[[app, arg, ...], ...] for an OpenFOAM case: the caller's commands, or blockMesh (when
+    the case has a dictionary for it) and then controlDict's application. They reach a shell
+    line, so only plain application names and plain arguments pass."""
+    import shlex
+    if not commands:
+        control = os.path.join(case_dir, "system", "controlDict")
+        with open(control, encoding="utf-8", errors="replace") as fh:
+            app = re.search(r"^\s*application\s+(\w+)\s*;", fh.read(), re.M)
+        if not app:
+            raise ValueError("system/controlDict names no application: pass commands=[...]")
+        mesh = os.path.isfile(os.path.join(case_dir, "system", "blockMeshDict"))
+        commands = (["blockMesh"] if mesh else []) + [app.group(1)]
+    steps = [shlex.split(c) if isinstance(c, str) else [str(a) for a in c] for c in commands]
+    for step in steps:
+        if not step or not re.fullmatch(r"[A-Za-z]\w*", step[0]) or \
+                not all(re.fullmatch(r"[\w./:=,+-]+", a) for a in step[1:]):
+            raise ValueError(f"not a plain OpenFOAM command: {' '.join(step)!r}")
+    return steps
+
+
+@handler("solve_deck_submit")
+def _h_solve_deck_submit(p):
+    """Run a solver deck the caller wrote, off the MCP channel. See mcp_server."""
+    from ankusdrive import jobs, solvers
+    solver, case_dir = p.get("solver"), os.path.abspath(p.get("case_dir") or "")
+    if solver not in ("calculix", "elmer", "openfoam", "su2"):
+        raise ValueError("solver must be 'calculix', 'elmer', 'openfoam' or 'su2'")
+    info = _require_solver(solver)
+    if not info["ok"]:
+        return info
+    if not p.get("case_dir") or not os.path.isdir(case_dir):
+        raise ValueError(f"case_dir {p.get('case_dir')!r} is not a directory")
+
+    def inside(name):
+        full = os.path.realpath(os.path.join(case_dir, name))
+        if os.path.commonpath([full, os.path.realpath(case_dir)]) != os.path.realpath(case_dir):
+            raise ValueError(f"{name!r} is outside case_dir")
+        return full
+
+    deck, ext = p.get("input"), {"calculix": ".inp", "elmer": ".sif", "su2": ".cfg"}.get(solver)
+    if ext and not deck:
+        found = sorted(n for n in os.listdir(case_dir) if n.lower().endswith(ext))
+        if len(found) != 1:
+            raise ValueError(f"case_dir has {len(found)} {ext} files {found[:8]}: name one with input=")
+        deck = found[0]
+    if deck and not os.path.isfile(inside(deck)):
+        raise ValueError(f"no {deck!r} in case_dir")
+    wanted = list(p.get("read") or [])
+    for name in wanted:
+        inside(name)
+    mesh, grid = p.get("mesh"), None
+    if mesh:
+        kinds = {".unv": "8", ".msh": "14"}
+        kind = kinds.get(os.path.splitext(mesh)[1].lower())
+        if solver != "elmer" or kind is None:
+            raise ValueError("mesh= converts a .unv or .msh file for elmer only")
+        inside(mesh)
+        grid = [_sibling_bin(info["path"], "ElmerGrid", "elmer"), kind, "2", mesh, "-autoclean", "-out", "mesh"]
+    steps = _deck_foam_steps(case_dir, p.get("commands")) if solver == "openfoam" else []
+    _refuse_case_code(solver, case_dir, deck, steps)
+    bashrc = solvers.openfoam_bashrc() if solver == "openfoam" else None
+    threads, timeout = _fem_omp_threads(), float(p.get("timeout_s", 3600))
+    if timeout <= 0:
+        raise ValueError("timeout_s must be > 0")
+
+    def _work():
+        import subprocess
+        t0 = time.time()
+        env = _ccx_deck.environment(threads)
+        try:
+            if solver == "openfoam":
+                rc, log = _run_foam(case_dir, steps, bashrc, timeout=timeout, untrusted=True)
+            elif solver == "su2":
+                _cases.snapshot(case_dir)
+                rc, log = solvers.run_argvs(case_dir, [[info["path"], deck]], timeout=timeout)
+            else:
+                argvs = [[info["path"], "-i", os.path.splitext(deck)[0]]] if solver == "calculix" else \
+                    [a for a in (grid, [info["path"], deck]) if a]
+                rc, log = 0, ""
+                for argv in argvs:
+                    r = _run_solver(solver, argv, cwd=case_dir, env=env, capture_output=True, text=True,
+                                    errors="replace", timeout=max(1.0, timeout - (time.time() - t0)))
+                    rc, log = r.returncode, log + (r.stdout or "") + (r.stderr or "")
+                    if rc:
+                        break
+        except subprocess.TimeoutExpired:
+            rc, log = None, f"stopped after timeout_s={timeout:g}"
+        full = log
+        if solver == "openfoam":                         # _run_foam returns a tail; the logs are on disk
+            logs = []
+            for n in sorted(os.listdir(case_dir)):
+                p_ = os.path.join(case_dir, n)
+                try:                                     # only this run's logs; an earlier run's log.*
+                    if n.startswith("log.") and os.path.getmtime(p_) >= t0 - 1:   # would mark a good run failed
+                        with open(p_, encoding="utf-8", errors="replace") as fh:
+                            logs.append(fh.read())
+                except OSError:                          # a vanished or dangling log: skip it
+                    continue
+            full = "".join(logs) or log
+        if solver == "openfoam" and rc and not full.strip():
+            full = log
+        errors = [ln.strip()[:300] for ln in full.splitlines()
+                  if re.search(r"\*ERROR|ERROR:|FOAM FATAL|^Error |diverg", ln)][:12]
+        text = {}
+        for name in wanted:
+            path = inside(name)
+            try:
+                # only what this run wrote: returning a file that was already there would hand back
+                # any readable file on the host (an .ssh key, a .env) that case_dir happened to hold.
+                if os.path.getmtime(path) < t0 - 1:
+                    text[name] = "not written by this run"
+                    continue
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    text[name] = fh.read(20_000)
+            except OSError as e:
+                text[name] = f"unreadable: {e.strerror}"
+        made, seen = {}, 0
+        for root, _dirs, names in os.walk(case_dir):
+            for n in names:
+                if len(made) >= 60 or seen >= 5000:  # bound the matches AND the walk: case_dir may be a
+                    break                            # home directory or project root, which we do not stat whole
+                seen += 1
+                f = os.path.join(root, n)
+                try:                                 # a dangling symlink must not crash the finished job
+                    if os.path.getmtime(f) >= t0 - 1:
+                        made[os.path.relpath(f, case_dir)] = os.path.getsize(f)
+                except OSError:
+                    continue
+            if len(made) >= 60 or seen >= 5000:
+                break
+        # a fixed-form solver can stop on an error and still exit 0
+        return {"ok": rc == 0 and not any("*ERROR" in e or "FOAM FATAL" in e for e in errors),
+                "returncode": rc, "solver": solver, "case_dir": case_dir, "errors": errors,
+                "wall_s": round(time.time() - t0, 2), "written": made, "text": text, "stdout_tail": log[-2000:]}
+
+    return jobs.submit("solve_deck", _work, key=_solve_key(p, "solve_deck", {"deck": deck}),
+                       meta={"solver": solver, "case_dir": case_dir})
 
 
 def _is_rans(p) -> bool:
@@ -20031,6 +22127,7 @@ def _cfd_pipe_rans_submit(p):
         return info
     from ankusdrive import jobs, solvers
     from ankusdrive.analysis import cfd as _cfd
+    from ankusdrive.analysis import openfoam as _of0
 
     diameter_mm = float(p.get("diameter_mm", 50.0))
     D = diameter_mm / 1000.0
@@ -20047,14 +22144,15 @@ def _cfd_pipe_rans_submit(p):
         velocity = (float(p["flow_rate_lpm"]) / 1000.0 / 60.0) / area
     velocity = float(velocity)
     n_axial = int(p.get("n_axial", 100))
-    n_radial = int(p.get("n_radial", 24))
+    n_radial = int(p.get("n_radial") or _of0.pipe_rans_radial_cells(
+        diameter_m=D, velocity_m_s=velocity, nu_m2_s=nu))
     end_time = int(p.get("end_time", 2000))
 
     oracle = _cfd.pipe_pressure_drop(
         diameter_mm=diameter_mm, length_mm=length_mm, velocity_m_s=velocity,
         mu_pa_s=mu, rho_kg_m3=rho)
     env_bashrc = solvers.openfoam_bashrc()
-    key = jobs.content_key("cfd_internal_flow", {"pipe_rans": {
+    key = _solve_key(p, "cfd_internal_flow", {"pipe_rans": {
         "D": D, "L": L, "U": velocity, "nu": nu, "rho": rho,
         "na": n_axial, "nr": n_radial, "et": end_time}})
 
@@ -20136,7 +22234,7 @@ def _cfd_pipe_submit(p):
     hp = _cfd.pipe_pressure_drop(diameter_mm=diameter_mm, length_mm=length_mm,
                                  velocity_m_s=velocity, mu_pa_s=mu, rho_kg_m3=rho)
     env_bashrc = solvers.openfoam_bashrc()
-    key = jobs.content_key("cfd_internal_flow", {"pipe": {
+    key = _solve_key(p, "cfd_internal_flow", {"pipe": {
         "D": D, "L": L, "U": velocity, "nu": nu, "rho": rho,
         "na": n_axial, "nr": n_radial, "et": end_time}})
 
@@ -20149,10 +22247,12 @@ def _cfd_pipe_submit(p):
         rc, tail = _run_foam(cdir, [["blockMesh"], ["simpleFoam"]], env_bashrc)
         out = {
             "ok": rc == 0,
-            "trust": _cfd_audit(cdir, env_bashrc),
+            "trust": _cfd_audit(cdir, env_bashrc, reasons=[
+                _regime_reason(built["reynolds"], "laminar")]),
             "returncode": rc,
             "solver": "openfoam",
             "kind": "internal",
+            "turbulence": "laminar",
             "case_dir": cdir,
             "reynolds": round(built["reynolds"], 3),
             "regime": hp["regime"],
@@ -20174,14 +22274,39 @@ def _cfd_pipe_submit(p):
                              "length_mm": length_mm})
 
 
+def _into_body(shape, face, depth):
+    """(a point ``depth`` mm inside ``shape`` behind ``face``, the unit vector pointing in).
+    Starts from points ON the face, since an annulus has its centre of mass in the hole, and
+    takes the one that ends up farthest from the walls."""
+    u0, u1, v0, v1 = face.ParameterRange
+    eps = max(shape.BoundBox.DiagonalLength * 1e-4, 1e-3)
+    best = None
+    for i in (0.5, 0.31, 0.71, 0.13, 0.87):
+        for j in (0.5, 0.29, 0.73, 0.11, 0.89):
+            u, v = u0 + i * (u1 - u0), v0 + j * (v1 - v0)
+            if not face.isPartOfDomain(u, v):
+                continue
+            on, n = face.valueAt(u, v), face.normalAt(u, v)
+            if not shape.isInside(on + n * eps, 1e-7, False):
+                n = n * -1.0
+            point = on + n * depth
+            if not shape.isInside(point, 1e-7, False):
+                continue
+            room = min(e.distToShape(Part.Vertex(point))[0] for e in face.Edges)
+            if best is None or room > best[0]:
+                best = (room, point, n)
+    if best is None:
+        raise ValueError("no point just behind the inlet face lies inside the body: is `body` "
+                         "the fluid volume, as one closed solid?")
+    return best[1], best[2]
+
+
 def _cfd_body_submit(p):
-    """Geometry-driven internal flow — the P3 M4 bridge. Tessellates a FreeCAD
-    solid's faces into a multi-region STL on the MAIN thread (`inlet_face` /
-    `outlet_face` are 1-based face indices; every other face becomes the no-slip
-    `walls` patch), then blockMesh + snappyHexMesh + simpleFoam in the background.
-    The inlet velocity points along the inlet face's INWARD normal (probed against
-    the solid, so face orientation can't flip it). Degrades cleanly when no CFD
-    solver resolves."""
+    """Internal flow through a FreeCAD solid that IS the fluid volume. Tessellates its faces
+    into a multi-region STL on the MAIN thread (`inlet_face` and `outlet_face`, 1-based, the
+    latter also a list; every other face is a no-slip wall), then blockMesh + snappyHexMesh +
+    simpleFoam in the background. The mesh must fill the body's own volume before the flow is
+    solved: a seed point outside the body meshes the box around it instead."""
     info = _require_solver("openfoam")
     if not info["ok"]:                               # graceful degradation (verified)
         return info
@@ -20190,23 +22315,32 @@ def _cfd_body_submit(p):
     from ankusdrive.analysis import cfd as _cfd
     from ankusdrive.analysis import meshbridge as _mb
 
-    obj = _shape_handle_to_obj(p["body"])
-    faces = obj.Shape.Faces
-    inlet_i = p.get("inlet_face")
-    outlet_i = p.get("outlet_face")
-    if inlet_i is None or outlet_i is None:
+    shape = _shape_handle_to_obj(p["body"]).Shape
+    faces = shape.Faces
+    outlet_ref = p.get("outlet_face")
+    outlets = [int(v) for v in (outlet_ref if isinstance(outlet_ref, (list, tuple))
+                                else [outlet_ref] if outlet_ref is not None else [])]
+    if p.get("inlet_face") is None or not outlets:
         raise ValueError("inlet_face and outlet_face (1-based face indices of "
                          "`body`) are required for the geometry bridge")
-    inlet_i, outlet_i = int(inlet_i), int(outlet_i)
-    if not (1 <= inlet_i <= len(faces) and 1 <= outlet_i <= len(faces)) \
-            or inlet_i == outlet_i:
+    inlet_i = int(p["inlet_face"])
+    if not all(1 <= i <= len(faces) for i in (inlet_i, *outlets)) \
+            or len({inlet_i, *outlets}) != 1 + len(outlets):
         raise ValueError(f"inlet/outlet must be distinct face indices in 1..{len(faces)}")
-    if p.get("velocity_m_s") is None:
-        raise ValueError("velocity_m_s is required")
-    velocity = float(p["velocity_m_s"])
+    outlet_names = {i: "outlet" if len(outlets) == 1 else f"outlet_{i}" for i in outlets}
+    area = faces[inlet_i - 1].Area * 1e-6
+    if p.get("velocity_m_s") is not None:
+        velocity = float(p["velocity_m_s"])
+    elif p.get("flow_rate_lpm") is not None:
+        velocity = float(p["flow_rate_lpm"]) / 6e4 / area
+    else:
+        raise ValueError("velocity_m_s or flow_rate_lpm is required")
+    if velocity <= 0:
+        raise ValueError("the inlet velocity must be > 0 (it points into the body)")
     mu, rho = _cfd._fluid_props(p.get("fluid", "water-20c"),
                                 p.get("mu_pa_s"), p.get("rho_kg_m3"))
     nu = mu / rho
+    turbulence = "kOmegaSST" if _is_rans(p) else "laminar"
     stl_tol = float(p.get("stl_tolerance_mm", 0.2))
     end_time = int(p.get("end_time", 3000))
 
@@ -20215,38 +22349,38 @@ def _cfd_body_submit(p):
         return [tuple((pts[i].x * 1e-3, pts[i].y * 1e-3, pts[i].z * 1e-3)
                       for i in tri) for tri in tris]
 
-    regions = {
-        "inlet": face_tris(faces[inlet_i - 1]),
-        "outlet": face_tris(faces[outlet_i - 1]),
-        "walls": [t for j, f in enumerate(faces, start=1)
-                  if j not in (inlet_i, outlet_i) for t in face_tris(f)],
-    }
-    stl_text = _mb.ascii_stl_regions(regions)
+    regions = {"inlet": face_tris(faces[inlet_i - 1]),
+               **{name: face_tris(faces[i - 1]) for i, name in outlet_names.items()},
+               "walls": [t for j, f in enumerate(faces, start=1)
+                         if j != inlet_i and j not in outlet_names for t in face_tris(f)]}
 
-    # inward inlet direction, orientation-proof: probe a point just off the face
-    # centre along the surface normal — if it lies inside the solid the normal
-    # already points inward, else flip it.
-    fin = faces[inlet_i - 1]
-    u0, u1, v0, v1 = fin.ParameterRange
-    n = fin.normalAt(0.5 * (u0 + u1), 0.5 * (v0 + v1))
-    c = fin.CenterOfMass
-    eps = max(obj.Shape.BoundBox.DiagonalLength * 1e-4, 1e-3)
-    probe = App.Vector(c.x + n.x * eps, c.y + n.y * eps, c.z + n.z * eps)
-    sgn = 1.0 if obj.Shape.isInside(probe, 1e-7, True) else -1.0
-    vel_vec = (sgn * n.x * velocity, sgn * n.y * velocity, sgn * n.z * velocity)
+    # hydraulic diameters 4A/P of the openings
+    port_dh = {i: 4e-3 * faces[i - 1].Area / faces[i - 1].Length for i in (inlet_i, *outlets)}
+    port_area = {i: faces[i - 1].Area * 1e-6 for i in port_dh}
 
-    bb = obj.Shape.BoundBox
-    bbox_min = (bb.XMin * 1e-3, bb.YMin * 1e-3, bb.ZMin * 1e-3)
-    bbox_max = (bb.XMax * 1e-3, bb.YMax * 1e-3, bb.ZMax * 1e-3)
-    loc = p.get("location_in_mesh_mm")
+    bb = shape.BoundBox
     base_cell = p.get("base_cell_mm")
+    cell = (float(base_cell) * 1e-3 if base_cell
+            else min(bb.XLength * 1e-3, bb.YLength * 1e-3, bb.ZLength * 1e-3,
+                     *port_dh.values()) / 8.0)
+    loc = p.get("location_in_mesh_mm")
+    across = min(port_dh.values()) / (0.5 * cell)    # interior cells are one level finer
+    # 0.61 cells in, so that the seed cannot sit on a face of the background grid
+    seed, inward = _into_body(shape, faces[inlet_i - 1], 610.0 * cell)
+    if loc:
+        seed = App.Vector(*(float(v) for v in loc))
+        if not shape.isInside(seed, 1e-7, False):
+            raise ValueError(f"location_in_mesh_mm {loc} is outside the body: leave it out and "
+                             "a point behind the inlet is used")
     case_dir = _cases.new("foam_body")
-    _mb.write_snappy_internal_case(
-        case_dir, stl_text=stl_text, bbox_min_m=bbox_min, bbox_max_m=bbox_max,
-        inlet_velocity_m_s=vel_vec, nu_m2_s=nu,
-        location_in_mesh_m=(tuple(float(v) * 1e-3 for v in loc) if loc else None),
-        base_cell_m=(float(base_cell) * 1e-3 if base_cell else None),
-        end_time=end_time)
+    built = _mb.write_snappy_internal_case(
+        case_dir, stl_text=_mb.ascii_stl_regions(regions),
+        bbox_min_m=(bb.XMin * 1e-3, bb.YMin * 1e-3, bb.ZMin * 1e-3),
+        bbox_max_m=(bb.XMax * 1e-3, bb.YMax * 1e-3, bb.ZMax * 1e-3),
+        inlet_velocity_m_s=tuple(v * velocity for v in inward), nu_m2_s=nu,
+        location_in_mesh_m=tuple(v * 1e-3 for v in seed), base_cell_m=cell,
+        end_time=end_time, outlets=tuple(outlet_names.values()), turbulence=turbulence,
+        hydraulic_diameter_m=port_dh[inlet_i])
     env_bashrc = solvers.openfoam_bashrc()
 
     # optional Hagen–Poiseuille reference when the caller names the equivalent pipe
@@ -20255,39 +22389,80 @@ def _cfd_body_submit(p):
         hp = _cfd.pipe_pressure_drop(
             diameter_mm=float(p["diameter_mm"]), length_mm=float(p["length_mm"]),
             velocity_m_s=velocity, mu_pa_s=mu, rho_kg_m3=rho)
-
-    key = jobs.content_key("cfd_internal_flow", {"body": {
-        "volume": round(obj.Shape.Volume, 6), "area": round(obj.Shape.Area, 6),
-        "inlet": inlet_i, "outlet": outlet_i, "U": velocity, "nu": nu, "rho": rho,
-        "stl_tol": stl_tol, "cell": base_cell or 0, "loc": loc, "et": end_time}})
+    body_volume = shape.Volume * 1e-9
+    key = _solve_key(p, "cfd_internal_flow", {"body": {"nu": nu, "rho": rho, "U": velocity}})
 
     def _work():
         from ankusdrive.analysis import openfoam as _of
-        rc, tail = _run_foam(case_dir, _mb.snappy_mesh_cmds(), env_bashrc)
+
+        def check():
+            volume = (_of.parse_checkmesh(case_dir) or {}).get("volume_m3") or 0.0
+            missing = [name for name in ("inlet", *outlet_names.values())
+                       if not _of.patch_faces(case_dir).get(name)]
+            if missing:
+                return f"the mesh has no faces on {', '.join(missing)}: lower base_cell_mm"
+            if abs(volume / body_volume - 1.0) > 0.1:
+                return (f"the mesh fills {volume * 1e9:.4g} mm3 but the body {body_volume * 1e9:.4g} "
+                        "mm3: lower base_cell_mm so that the narrowest passage has several cells "
+                        "across, and check that `body` is one closed solid")
+            return None
+
+        rc, tail, problem = _foam_mesh_then_solve(case_dir, built["cmds"], env_bashrc, check)
         out = {
-            "ok": rc == 0,
-            "trust": _cfd_audit(case_dir, env_bashrc),
+            "ok": rc == 0 and not problem,
             "returncode": rc,
             "solver": "openfoam",
             "kind": "internal",
             "mode": "body",
+            "turbulence": turbulence,
             "case_dir": case_dir,
             "stdout_tail": tail,
         }
-        parsed = _of.parse_pressure_drop(case_dir, rho_kg_m3=rho)
-        if parsed:
-            out["pressure_drop_pa"] = round(parsed["dp_developed_pa"], 6)
-            out["pressure_drop_inlet_pa"] = round(parsed["dp_inlet_pa"], 6)
-            out["n_cells"] = parsed["n_cells"]
-            if hp and hp["hagen_poiseuille_pa"] > 0:
-                out["hagen_poiseuille_pa"] = hp["hagen_poiseuille_pa"]
-                out["hp_ratio"] = round(
-                    parsed["dp_developed_pa"] / hp["hagen_poiseuille_pa"], 4)
+        if rc or problem:
+            return {**out, "reason": problem or "meshing or the solve failed: see stdout_tail"}
+        ports = _of.parse_ports(case_dir, rho_kg_m3=rho, inlet="inlet",
+                                outlets=list(outlet_names.values()))
+        off = ports and abs(ports["imbalance_pct"]) > 1.0
+        speed = {inlet_i: velocity}
+        if ports:
+            speed.update({i: abs(ports["outlets"][name]["flow_m3_s"]) / port_area[i]
+                          for i, name in outlet_names.items()})
+        reynolds = max(v * port_dh[i] / nu for i, v in speed.items())
+        cells_across = across
+        # a throat between the openings: its width goes as 1/sqrt(speed) and its Re as
+        # sqrt(speed), and the peak of a developed profile is twice its mean
+        fast = max(speed, key=speed.get)
+        squeeze = ((ports and ports["peak_speed_m_s"]) or 0.0) / (2.0 * speed[fast])
+        if squeeze > 1.5:
+            reynolds = max(reynolds, speed[fast] * port_dh[fast] / nu * squeeze ** 0.5)
+            cells_across = min(across, port_dh[fast] / (0.5 * cell) / squeeze ** 0.5)
+        out["reynolds"] = round(reynolds, 3)
+        out["trust"] = _cfd_audit(
+            case_dir, env_bashrc, want_yplus=turbulence != "laminar",
+            wall_treatment="wall_function", settled_pct=ports and ports["settled_pct"],
+            reasons=[_regime_reason(reynolds, turbulence),
+                     f"only {cells_across:.2g} cells across the narrowest passage: lower base_cell_mm"
+                     if cells_across < 4.0 else None,
+                     f"outflow differs from inflow by {ports['imbalance_pct']:.2g} %" if off else None])
+        if not ports:
+            out["ok"] = False
+            out["reason"] = "the solve ended without a flow from the inlet to the outlets"
+            return out
+        out["pressure_drop_pa"] = round(ports["static_drop_pa"], 6)
+        out["total_pressure_loss_pa"] = round(ports["total_loss_pa"], 6)
+        out["flow_rate_lpm"] = round(ports["flow_m3_s"] * 6e4, 6)
+        out["outlets"] = [{"face": i,
+                           "flow_rate_lpm": round(ports["outlets"][name]["flow_m3_s"] * 6e4, 6),
+                           "flow_fraction": round(ports["outlets"][name]["flow_fraction"], 5)}
+                          for i, name in outlet_names.items()]
+        out["n_cells"] = (out["trust"]["mesh"] or {}).get("n_cells")
+        if hp and hp["hagen_poiseuille_pa"] > 0:
+            out["hagen_poiseuille_pa"] = hp["hagen_poiseuille_pa"]
+            out["hp_ratio"] = round(ports["static_drop_pa"] / hp["hagen_poiseuille_pa"], 4)
         return out
 
     return jobs.submit("cfd_internal_flow", _work, key=key,
-                       meta={"mode": "body", "inlet_face": inlet_i,
-                             "outlet_face": outlet_i})
+                       meta={"mode": "body", "inlet_face": inlet_i, "outlet_face": outlet_ref})
 
 
 @handler("cfd_internal_flow_submit")
@@ -20310,18 +22485,10 @@ def _h_cfd_internal_flow_submit(p):
         Hagen–Poiseuille reference — the kickoff's exact CFD gate (`hp_ratio` ~ 1).
       * **Solve a real FreeCAD solid (the P3 M4 geometry bridge)** — pass a `body`
         handle, `inlet_face`/`outlet_face` (1-based face indices; the rest become
-        no-slip walls), `velocity_m_s` and the fluid. The solid's faces tessellate
-        into a multi-region STL on the main thread; blockMesh + snappyHexMesh +
-        simpleFoam run in the background. Use `pressure_drop_pa` (the developed-
-        profile 2·mean(p)); pass `diameter_mm`+`length_mm` too for an `hp_ratio`
-        reference. Optional: `base_cell_mm`, `location_in_mesh_mm` (for non-convex
-        solids), `stl_tolerance_mm`.
+        no-slip walls), `velocity_m_s` and the fluid: see `_cfd_body_submit`.
       * **Run a prepared OpenFOAM `case_dir`** containing its own mesh + dictionaries.
 
-    Returns the degradation dict, or {job_id, status, cache_hit}; poll job_result. For
-    the pipe/body cases: {ok, returncode, pressure_drop_pa (developed),
-    pressure_drop_inlet_pa, hagen_poiseuille_pa?, hp_ratio?, n_cells, case_dir}. For a
-    prepared case: {ok, returncode, solver, application, case_dir, kind, stdout_tail}."""
+    Returns the degradation dict, or {job_id, status, cache_hit}; poll job_result."""
     if p.get("body"):                                # --- geometry bridge (M4) ---
         return _cfd_body_submit(p)
     if p.get("case_dir"):
@@ -20385,7 +22552,7 @@ def _cfd_channel_su2_submit(p):
         rho_kg_m3=rho, mu_pa_s=mu,
         nx=int(p.get("nx", 40)), ny=int(p.get("ny", 40)),
         max_iter=int(p.get("max_iterations", 3000)))
-    key = jobs.content_key("cfd_channel_su2", {k: built[k] for k in (
+    key = _solve_key(p, "cfd_channel_su2", {k: built[k] for k in (
         "height_mm", "length_mm", "velocity_m_s", "rho_kg_m3", "mu_pa_s",
         "n_cells")})
 
@@ -20464,7 +22631,7 @@ def _cfd_flat_plate_rans_submit(p):
         length_mm=plate_length_mm, velocity_m_s=velocity,
         width_mm=thickness_m * 1000.0, mu_pa_s=mu, rho_kg_m3=rho)
     env_bashrc = solvers.openfoam_bashrc()
-    key = jobs.content_key("cfd_external_flow", {"plate_rans": {
+    key = _solve_key(p, "cfd_external_flow", {"plate_rans": {
         "L": L, "U": velocity, "nu": nu, "rho": rho, "nxp": nx_plate, "ny": n_y,
         "gy": grading_y, "H": height_m, "et": end_time}})
 
@@ -20554,7 +22721,7 @@ def _cfd_flat_plate_submit(p):
     bl = _cfd.flat_plate_drag(length_mm=plate_length_mm, velocity_m_s=velocity,
                               width_mm=thickness_m * 1000.0, mu_pa_s=mu, rho_kg_m3=rho)
     env_bashrc = solvers.openfoam_bashrc()
-    key = jobs.content_key("cfd_external_flow", {"plate": {
+    key = _solve_key(p, "cfd_external_flow", {"plate": {
         "L": L, "U": velocity, "nu": nu, "rho": rho, "nxp": nx_plate, "ny": n_y,
         "gy": grading_y, "H": height_m, "et": end_time}})
 
@@ -20678,9 +22845,19 @@ def _tunnel_inputs(p):
     }
 
 
-def _tunnel_write(inp, case_dir, *, base_cell_m=None):
+def _tunnel_mesh_problem(case_dir):
+    """What is wrong with a wind-tunnel mesh before it is solved, or None."""
+    from ankusdrive.analysis import openfoam as _of
+    if _of.patch_faces(case_dir).get("walls"):
+        return None
+    return ("the mesh has no cell on the body's surface, so there is no force to compute: "
+            "lower base_cell_mm to half the body's smallest dimension")
+
+
+def _tunnel_write(inp, case_dir, *, base_cell_m=None, body_refine=None):
     """Write one wind-tunnel case from :func:`_tunnel_inputs`. ``base_cell_m`` overrides
-    the caller's cell size — the one knob a mesh-independence study varies."""
+    the caller's cell size — the one knob a mesh-independence study varies, at a fixed
+    ``body_refine``."""
     from ankusdrive.analysis import meshbridge as _mb
     p = inp["p"]
     cell = base_cell_m
@@ -20696,7 +22873,7 @@ def _tunnel_write(inp, case_dir, *, base_cell_m=None):
         downstream_factor=float(p.get("downstream_factor", 10.0)),
         lateral_factor=float(p.get("lateral_factor", 5.0)),
         surface_refine=tuple(p.get("surface_refine", (2, 3))),
-        wake_refine=int(p.get("wake_refine", 1)),
+        wake_refine=int(p.get("wake_refine", 1)), body_refine=body_refine,
         end_time=inp["end_time"], turbulence=inp["turbulence"])
 
 
@@ -20734,28 +22911,31 @@ def _cfd_external_body_submit(p):
     dom = built["domain"]
     warnings.extend(dom["warnings"])
     env_bashrc = solvers.openfoam_bashrc()
-    obj, bbox_min, bbox_max = inp["obj"], inp["bbox_min"], inp["bbox_max"]
-    stl_tol, end_time = inp["stl_tol"], inp["end_time"]
 
-    key = jobs.content_key("cfd_external_flow", {"tunnel": {
-        "volume": round(obj.Shape.Volume, 6), "area": round(obj.Shape.Area, 6),
-        "bbox": [round(v, 9) for v in (*bbox_min, *bbox_max)],
-        "U": velocity, "dir": [round(v, 9) for v in dhat], "nu": nu, "rho": rho,
-        "A": round(frontal, 12), "stl_tol": stl_tol, "cell": dom["base_cell_m"],
-        "refine": list(p.get("surface_refine", (2, 3))),
-        "wake": int(p.get("wake_refine", 1)), "turb": turbulence, "et": end_time,
-        "dom": [float(p.get("upstream_factor", 5.0)),
-                float(p.get("downstream_factor", 10.0)),
-                float(p.get("lateral_factor", 5.0))]}})
+    key = _solve_key(p, "cfd_external_flow", {"tunnel": {"nu": nu, "rho": rho}})
 
     def _work():
-        from ankusdrive.analysis import meshbridge as _mb2
         from ankusdrive.analysis import openfoam as _of
-        rc, tail = _run_foam(case_dir, _mb2.snappy_mesh_cmds(), env_bashrc)
+        rc, tail, problem = _foam_mesh_then_solve(
+            case_dir, built["cmds"], env_bashrc, lambda: _tunnel_mesh_problem(case_dir))
+        if problem:
+            return {"ok": False, "reason": problem, "returncode": rc, "solver": "openfoam",
+                    "kind": "external", "mode": "body", "case_dir": case_dir,
+                    "base_cell_m": dom["base_cell_m"], "warnings": warnings}
+        parsed = _of.parse_forces(
+            case_dir, velocity_m_s=velocity, rho_kg_m3=rho,
+            reference_area_m2=frontal, reference_length_m=ref_len,
+            flow_direction=dhat) or {}
+        drag = abs(parsed.get("drag_force_n") or 0.0)
+        viscous_share = abs(parsed["drag_viscous_n"]) / drag if drag else 1.0
+        gated = _cfd_gate.solve_gate(
+            turbulence, "external_body", reynolds=reynolds, viscous_share=viscous_share,
+            lift_to_drag=parsed["lift_force_n"] / drag if drag else None)
         out = {
             "ok": rc == 0,
             "trust": _cfd_audit(
-                case_dir, env_bashrc, want_yplus=True,
+                case_dir, env_bashrc, want_yplus=True, viscous_share=viscous_share,
+                settled_pct=parsed.get("force_settled_pct"), reasons=inp["warnings"],
                 wall_treatment=("wall_function" if turbulence != "laminar"
                                 else "resolved")),
             "returncode": rc,
@@ -20772,14 +22952,10 @@ def _cfd_external_body_submit(p):
             "blockage_ratio": round(dom["blockage_ratio"], 6),
             "base_cell_m": dom["base_cell_m"],
             "converged": _of.solve_converged(tail),
-            "gated": gate["gated"],
-            "warnings": list(warnings),
+            "gated": gated["gated"],
+            "warnings": warnings + ([gated["reason"]] if gate["gated"] and gated["reason"] else []),
             "stdout_tail": tail,
         }
-        parsed = _of.parse_forces(
-            case_dir, velocity_m_s=velocity, rho_kg_m3=rho,
-            reference_area_m2=frontal, reference_length_m=ref_len,
-            flow_direction=dhat)
         if parsed:
             out.update({
                 "cd": round(parsed["cd"], 6) if parsed["cd"] is not None else None,
@@ -20793,14 +22969,9 @@ def _cfd_external_body_submit(p):
                 "moment_total_nm": (list(parsed["moment_total_nm"])
                                     if parsed["moment_total_nm"] else None),
                 "force_drift_pct": parsed["force_drift_pct"],
+                "force_settled_pct": parsed["force_settled_pct"],
                 "n_force_samples": parsed["n_samples"],
             })
-            # a mesh that never saw the body still converges and reports ~0 force
-            if abs(parsed["drag_force_n"]) < 1e-12 * max(1.0, frontal):
-                out["ok"] = False
-                out["warnings"] = out["warnings"] + [
-                    "drag is numerically zero — the body was almost certainly not "
-                    "meshed into the domain (check base_cell_mm against the body size)"]
         else:
             out["ok"] = False
             out["warnings"] = out["warnings"] + [
@@ -20923,22 +23094,27 @@ def _h_cfd_mesh_independence_submit(p):
     if is_body:
         inp = _tunnel_inputs(p)
         metric = p.get("metric", "cd")
+        allowed = ("cd", "cl", "cm", "drag_force_n", "lift_force_n", "drag_pressure_n",
+                   "drag_viscous_n")
+        if metric not in allowed:
+            raise ValueError(f"metric must be one of {allowed}")
         # the coarsest level (multiplier 1.0) resolves the caller's own cell size;
         # every finer level is that size divided down, so all levels share one STL
         coarsest = _tunnel_write(inp, _cases.new("foam_mesh_probe"))
         cell0 = coarsest["domain"]["base_cell_m"]
+        near = coarsest["domain"]["body_refine"]     # the same at every level
         base_end = inp["end_time"]
         for label, mult in ladder:
             cdir = _cases.new(f"foam_mesh_{label}")
             cell = cell0 * mult
             inp = dict(inp, end_time=_level_end_time(base_end, mult))
-            _tunnel_write(inp, cdir, base_cell_m=cell)
+            built = _tunnel_write(inp, cdir, base_cell_m=cell, body_refine=near)
             cases.append({"label": label, "case_dir": cdir, "cell_size_m": cell,
-                          "end_time": inp["end_time"]})
+                          "end_time": inp["end_time"], "cmds": built["cmds"]})
         family, rho = "external_body", inp["rho"]
         velocity, frontal, dhat = inp["velocity"], inp["frontal"], inp["dhat"]
-        key_body = {"vol": round(inp["obj"].Shape.Volume, 6), "U": velocity,
-                    "A": round(frontal, 12), "turb": inp["turbulence"]}
+        rans, reason = inp["turbulence"] != "laminar", (inp["warnings"] or [None])[0]
+        key_body = {"nu": inp["nu"], "rho": rho}
     else:
         import math as _math
         diameter_mm, length_mm = float(p["diameter_mm"]), float(p["length_mm"])
@@ -20953,48 +23129,68 @@ def _h_cfd_mesh_independence_submit(p):
             velocity = (float(p["flow_rate_lpm"]) / 1000.0 / 60.0) / (
                 _math.pi * D * D / 4.0)
         velocity = float(velocity)
-        n_axial0, n_radial0 = int(p.get("n_axial", 120)), int(p.get("n_radial", 15))
         end_time = int(p.get("end_time", 4000))
         metric = p.get("metric", "pressure_drop_pa")
+        if metric != "pressure_drop_pa":
+            raise ValueError("the pipe study's metric is 'pressure_drop_pa'")
         from ankusdrive.analysis import openfoam as _of0
+        rans = _is_rans(p)
+        reynolds = velocity * D / nu
+        reason = _regime_reason(reynolds, "kOmegaSST" if rans else "laminar")
+        n_axial0 = int(p.get("n_axial") or (100 if rans else 120))
+        # with wall functions the FINEST mesh is the one that must keep y+ above 30
+        n_radial0 = int(p.get("n_radial") or (round(_of0.pipe_rans_radial_cells(
+            diameter_m=D, velocity_m_s=velocity, nu_m2_s=nu, most=60) * ladder[0][1])
+            if rans else 15))
         for label, mult in ladder:
             cdir = _cases.new(f"foam_mesh_{label}")
             na = max(8, int(round(n_axial0 / mult)))    # mult <= 1 -> finer
             nr = max(3, int(round(n_radial0 / mult)))
             et = _level_end_time(end_time, mult)
-            _of0.write_pipe_case(cdir, diameter_m=D, length_m=L,
-                                 velocity_m_s=velocity, nu_m2_s=nu, n_axial=na,
-                                 n_radial=nr, end_time=et)
+            write = _of0.write_pipe_rans_case if rans else _of0.write_pipe_case
+            write(cdir, diameter_m=D, length_m=L, velocity_m_s=velocity, nu_m2_s=nu,
+                  n_axial=na, n_radial=nr, end_time=et)
             cases.append({"label": label, "case_dir": cdir, "end_time": et,
-                          "cell_size_m": L / na, "n_axial": na, "n_radial": nr})
+                          "cell_size_m": L / na, "n_axial": na, "n_radial": nr,
+                          "cmds": [["blockMesh"], ["simpleFoam"]]})
         family = "internal_pipe"
         hp = _cfd.pipe_pressure_drop(diameter_mm=diameter_mm, length_mm=length_mm,
                                      velocity_m_s=velocity, mu_pa_s=mu, rho_kg_m3=rho)
-        key_body = {"D": D, "L": L, "U": velocity, "na": n_axial0, "nr": n_radial0}
+        key_body = {"nu": nu, "rho": rho}
 
-    key = jobs.content_key("cfd_mesh_independence", {
+    key = _solve_key(p, "cfd_mesh_independence", {
         "family": family, "metric": metric, "ladder": [m for _, m in ladder],
         **key_body})
 
     def _work():
-        from ankusdrive.analysis import meshbridge as _mb2
         from ankusdrive.analysis import openfoam as _of
         from ankusdrive.analysis import verification as _ver
         out = {"ok": True, "family": family, "metric": metric, "levels": [],
-               "warnings": []}
+               "turbulence": "kOmegaSST" if rans else "laminar",
+               "warnings": [reason] if reason else []}
         for case in cases:
-            cmds = (_mb2.snappy_mesh_cmds() if family == "external_body"
-                    else [["blockMesh"], ["simpleFoam"]])
-            rc, tail = _run_foam(case["case_dir"], cmds, env_bashrc)
+            rc, tail, problem = _foam_mesh_then_solve(
+                case["case_dir"], case["cmds"], env_bashrc,
+                lambda c=case: (_tunnel_mesh_problem(c["case_dir"])
+                                if family == "external_body" else None))
+            if problem:
+                out["warnings"].append(f"level {case['label']}: {problem}")
             res = _of.parse_residuals(case["case_dir"])
-            value = n_cells = None
-            if rc == 0 and family == "external_body":
+            value = n_cells = settled = None
+            if rc == 0 and not problem and family == "external_body":
                 parsed = _of.parse_forces(
                     case["case_dir"], velocity_m_s=velocity, rho_kg_m3=rho,
-                    reference_area_m2=frontal, flow_direction=dhat)
+                    reference_area_m2=frontal, reference_length_m=inp["ref_len"],
+                    flow_direction=dhat)
                 if parsed:
-                    value = parsed.get(metric, parsed.get("drag_force_n"))
-            elif rc == 0:
+                    value, settled = parsed[metric], parsed["force_settled_pct"]
+            elif rc == 0 and rans:
+                parsed = _of.parse_pipe_rans_dpdx(
+                    case["case_dir"], n_axial=case["n_axial"], n_radial=case["n_radial"],
+                    length_m=L, rho_kg_m3=rho)
+                if parsed:
+                    value, n_cells = parsed["dpdx_pa_m"] * L, parsed["n_cells"]
+            elif rc == 0 and not problem:
                 parsed = _of.parse_pressure_drop(case["case_dir"], rho_kg_m3=rho)
                 if parsed:
                     value = parsed["dp_developed_pa"]
@@ -21014,7 +23210,7 @@ def _h_cfd_mesh_independence_submit(p):
                 out["warnings"].append(
                     f"level {case['label']} produced no {metric} (returncode {rc}) — "
                     "the study cannot be completed without it")
-            elif (res or {}).get("converged") is False:
+            elif (res or {}).get("converged") is False and (settled is None or settled > 0.5):
                 out["warnings"].append(
                     f"level {case['label']} hit its iteration cap without converging; "
                     "an unconverged level makes the extrapolation meaningless")
@@ -21033,6 +23229,7 @@ def _h_cfd_mesh_independence_submit(p):
                 out["warnings"].append(f"grid convergence could not be computed: {e}")
         if family == "internal_pipe":
             out["hagen_poiseuille_pa"] = hp["hagen_poiseuille_pa"]
+            out["correlation_pa"] = hp["pressure_drop_pa"]
         return out
 
     return jobs.submit("cfd_mesh_independence", _work, key=key,
@@ -21113,7 +23310,7 @@ def _molding_openinjmoldsim_submit(p, of_bin):
     env_bashrc = solvers.openinjmoldsim_bashrc()
     nx, ny = int(p.get("nx", 60)), int(p.get("ny", 8))
     length_m = float(p.get("length_mm", 20.0)) / 1000.0
-    key = jobs.content_key("molding_fill",
+    key = _solve_key(p, "molding_fill",
                            {"oims": os.path.abspath(case_dir), "bin": of_bin})
 
     def _work():
@@ -21126,15 +23323,46 @@ def _molding_openinjmoldsim_submit(p, of_bin):
                "case_dir": case_dir, "stdout_tail": tail}
         parsed = _mf.parse_fill(case_dir, nx=nx, ny=ny, length_m=length_m)
         if parsed:
+            full = float(p.get("fill_fraction_pass", 0.97))
+            parsed["fill_time_s"] = _mf.solved_fill_time(case_dir, nx=nx, ny=ny, length_m=length_m, fraction=full)
             out["fill"] = parsed
             out["gate"] = _mf.fill_gate(
-                parsed, expected_fill_time_s=float(p.get("ramp_time_s", 0.12)),
-                machine_max_pressure_pa=float(p.get("machine_max_pressure_pa", 1.8e8)),
-                fill_fraction_pass=float(p.get("fill_fraction_pass", 0.97)))
+                parsed, fill_fraction_pass=full,
+                machine_max_pressure_pa=float(p.get("machine_max_pressure_pa", 1.8e8)))
         return out
 
     return jobs.submit("molding_fill", _work, key=key,
                        meta={"backend": "openInjMoldSim", "case_dir": case_dir})
+
+
+def _molding_lubrication_submit(p):
+    """The fill from the front equation of a thin plaque: milliseconds, against the better part
+    of an hour for the two-phase solve, and the same physics while the walls do not freeze it."""
+    from ankusdrive import jobs
+    from ankusdrive.analysis import molding_fill as _mf
+    length, wall = float(p.get("length_mm", 20.0)) / 1e3, float(p.get("wall_thickness_mm", 1.0)) / 1e3
+    melt_c, mold_c = float(p.get("melt_temp_c", 220.0)), float(p.get("mold_temp_c", 60.0))
+    peak = float(p.get("peak_pressure_mpa", 2.0)) * 1e6
+    resin, stop_c = p.get("resin", "PS"), 100.0               # no-flow temperature of the solve below
+    # the front must arrive before the wall's middle has cooled to the no-flow temperature
+    freeze = None
+    if mold_c < stop_c < melt_c:
+        freeze = wall ** 2 / (math.pi ** 2 * 0.18 / (1000 * 1900)) * math.log(
+            4 / math.pi * (melt_c - mold_c) / (stop_c - mold_c))
+    limit = min((v for v in (freeze, p.get("end_time_s") and float(p["end_time_s"])) if v), default=None)
+    fill = _mf.lubrication_fill(resin=resin, length_m=length, height_m=wall, melt_temp_k=melt_c + 273.15,
+                                peak_pressure_pa=peak, end_time_s=limit)
+    fill.update(front_x_frac=fill["filled_fraction"], last_to_fill_x_frac=1.0, max_pressure_pa=peak)
+    gate = _mf.fill_gate(fill, machine_max_pressure_pa=float(p.get("machine_max_pressure_pa", 1.8e8)),
+                         fill_fraction_pass=float(p.get("fill_fraction_pass", 0.97)))
+    gate["fidelity"] = "correlation"
+    out = {"ok": True, "backend": "lubrication front equation, Cross-WLF, isothermal",
+           "resin": resin, "length_mm": length * 1e3, "wall_thickness_mm": wall * 1e3,
+           "peak_pressure_mpa": peak / 1e6, "flow_length_ratio": round(length / wall, 2),
+           "freeze_time_s": freeze and round(freeze, 4), "fill": fill, "gate": gate,
+           "next": "application='openInjMoldSim' adds wall cooling and compression, 20 min or more"}
+    return jobs.submit("molding_fill", lambda: out, key=_solve_key(p, "molding_fill", {"quick": True}),
+                       meta={"backend": "lubrication"})
 
 
 def _molding_openinjmoldsim_build_and_run(p, of_bin):
@@ -21161,6 +23389,10 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
     machine_pmax = float(p.get("machine_max_pressure_pa", 1.8e8))
     fill_pass = float(p.get("fill_fraction_pass", 0.97))
     fill_end = float(p.get("fill_end", 0.98))
+    from ankusdrive.analysis import molding_fill as _mf1
+    expected = _mf1.lubrication_fill(resin=resin, length_m=length_m, height_m=height_m, melt_temp_k=melt_k,
+                                     peak_pressure_pa=peak_pa)["fill_time_s"]
+    end_time_s = float(p.get("end_time_s", max(0.6, 2.5 * expected)))   # 0.6 s cut a slow fill short
     # stages: "fill" (default — short-shot/fill gate only) or "fill_pack" (also run the
     # packing/cooling continuation for shrinkage / sink / cooling time — issue #113).
     stages = p.get("stages", "fill")
@@ -21200,7 +23432,7 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
                      if _card.get("mold_shrinkage_pct") else None)
     except Exception:
         _shr_band = None
-    key = jobs.content_key("molding_fill", {"oims_gen": {
+    key = _solve_key(p, "molding_fill", {"oims_gen": {
         "L": length_m, "H": height_m, "D": depth_m, "nx": nx, "ny": ny,
         "resin": resin, "peak": peak_pa, "melt": melt_k, "mold": mold_k,
         "h": wall_h, "stages": stages, "npack": n_pack, "cool": cool_window_s,
@@ -21212,7 +23444,7 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
         built = _mf.write_openinjmoldsim_case(
             cdir, resin=resin, length_m=length_m, height_m=height_m,
             depth_m=depth_m, nx=nx, ny=ny, peak_pressure_pa=peak_pa,
-            melt_temp_k=melt_k, mold_temp_k=mold_k, wall_h_w_m2k=wall_h,
+            melt_temp_k=melt_k, mold_temp_k=mold_k, wall_h_w_m2k=wall_h, end_time_s=end_time_s,
             split_walls=asym_cool)  # split y=0/y=H patches for asymmetric pack cooling
         rc, tail = _run_foam(
             cdir, [["blockMesh"], ["setFields"],
@@ -21229,9 +23461,10 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
         }
         parsed = _mf.parse_fill(cdir, nx=nx, ny=ny, length_m=length_m)
         if parsed:
+            parsed["fill_time_s"] = _mf.solved_fill_time(cdir, nx=nx, ny=ny, length_m=length_m, fraction=fill_pass)
             out["fill"] = parsed
             out["gate"] = _mf.fill_gate(
-                parsed, expected_fill_time_s=built["expected_fill_time_s"],
+                parsed, expected_fill_time_s=expected,
                 machine_max_pressure_pa=machine_pmax, fill_fraction_pass=fill_pass)
 
         # --- packing / cooling continuation (issue #113) ---------------------
@@ -21306,8 +23539,10 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
                     }
         return out
 
+    # 3 us steps at some 15 ms each on one core
     return jobs.submit("molding_fill", _work, key=key,
                        meta={"backend": "openInjMoldSim (generated)",
+                             "expected_fill_time_s": expected, "expected_run_min": round(expected / 3e-6 * 0.015 / 60),
                              "resin": resin, "length_mm": length_m * 1000.0,
                              "stages": stages})
 
@@ -21339,12 +23574,42 @@ def _h_molding_fill_submit(p):
     max_pressure_pa, pressure_ok, warnings}, expected_fill_time_s, stdout_tail}."""
     from ankusdrive import solvers
 
+    app, stages = p.get("application"), p.get("stages", "fill")
+    if stages not in ("fill", "fill_pack"):
+        raise ValueError(f"unknown stages {stages!r}; choose 'fill' or 'fill_pack'")
+    if not p.get("case_dir") and app not in (None, "openInjMoldSim", "interFoam"):
+        raise ValueError(f"unknown application {app!r}; choose 'openInjMoldSim' or 'interFoam'")
+    pack = [k for k in ("pack_phases", "cool_window_s", "eject_temp_c", "pack_wall_h_w_m2k", "pack_wall_h_low_w_m2k",
+                        "pack_wall_h_high_w_m2k", "hold_pressure_pa", "room_temp_c") if p.get(k) is not None]
+    if pack and stages != "fill_pack":
+        raise ValueError(f"only stages='fill_pack' reads {', '.join(pack)}")
+    vof_only = [k for k in ("inject_velocity_m_s", "flow_rate_cm3_s", "gate_height_mm", "melt_rho_kg_m3",
+                            "melt_nu_m2_s", "carreau") if p.get(k) is not None]
+    if vof_only and app is None and not p.get("case_dir"):
+        app = "interFoam"                                    # a velocity-driven fill was described
+    if app != "interFoam" and vof_only:
+        raise ValueError(f"{', '.join(vof_only)} only drive application='interFoam'; the resin solves are driven "
+                         "by peak_pressure_mpa")
+    if app == "interFoam":
+        unused = [k for k in ("resin", "peak_pressure_mpa", "melt_temp_c", "mold_temp_c", "wall_h_w_m2k", "stages")
+                  if p.get(k) is not None]
+        if unused:
+            raise ValueError(f"{', '.join(unused)} are not used by the velocity-driven interFoam fill: leave them "
+                             "out, or drop the velocity and melt_nu inputs to run the resin")
+    if app is None and not p.get("case_dir") and stages == "fill" and p.get("wall_h_w_m2k") is None:
+        mesh = [k for k in ("nx", "ny", "fill_end") if p.get(k) is not None]
+        if mesh:
+            raise ValueError(f"the front equation has no mesh for {', '.join(mesh)}: leave them out, or ask for the "
+                             "two-phase solve with application='openInjMoldSim'")
+        return _molding_lubrication_submit(p)
     oims = solvers.openinjmoldsim_bin()
-    if oims and not p.get("application"):
+    if not oims and (app == "openInjMoldSim" or (app is None and not p.get("case_dir"))):
+        return {"ok": False, "solver": "openInjMoldSim", "reason": "solver not installed",
+                "install": "tools/build_openinjmoldsim.sh"}
+    if oims and app in (None, "openInjMoldSim"):
         # Headline GPL solver is built and resolvable: run THAT (OF7-org). With a
         # prepared OF7 case_dir, run it directly; otherwise generate the case from
         # the cavity/process params and run blockMesh→setFields→openInjMoldSim.
-        # (An explicit `application` forces the interFoam-prepared path below.)
         if p.get("case_dir") and os.path.isdir(p["case_dir"]):
             return _molding_openinjmoldsim_submit(p, oims)
         if not p.get("case_dir"):
@@ -21365,12 +23630,14 @@ def _h_molding_fill_submit(p):
         case_dir = p["case_dir"]
         if not os.path.isdir(case_dir):
             raise ValueError(f"molding_fill_submit case_dir not found: {case_dir}")
-        app = p.get("application", "interFoam")
-        key = jobs.content_key("molding_fill",
+        steps = _deck_foam_steps(case_dir, [p.get("application", "interFoam")])[-1:]
+        app = steps[0][0]                                # a plain OpenFOAM program, nothing a shell reads
+        _refuse_case_code("openfoam", case_dir, steps=steps)   # and no case code unless run_script is on
+        key = _solve_key(p, "molding_fill",
                                {"prepared": os.path.abspath(case_dir), "app": app})
 
         def _work_prepared():
-            rc, tail = _run_foam(case_dir, [[app]], env_bashrc)
+            rc, tail = _run_foam(case_dir, steps, env_bashrc, untrusted=True)
             return {"ok": rc == 0, "returncode": rc, "solver": "openfoam",
                     "backend": f"interFoam VOF (prepared case, {app})",
                     "application": app, "case_dir": case_dir, "stdout_tail": tail}
@@ -21384,24 +23651,21 @@ def _h_molding_fill_submit(p):
     depth_m = float(p.get("depth_mm", 1.0)) / 1000.0
     nx = int(p.get("nx", 120))
     ny = int(p.get("ny", 8))
+    gate_m = float(p.get("gate_height_mm", height_m * 500.0)) / 1000.0
     U = p.get("inject_velocity_m_s")
     if U is None:
         q = p.get("flow_rate_cm3_s")
-        if q is not None:
-            gate_area_m2 = (p.get("gate_height_mm", height_m * 1000.0) / 1000.0) * depth_m
-            U = (float(q) * 1e-6) / gate_area_m2 if gate_area_m2 > 0 else 0.5
-        else:
-            U = 0.5
+        U = 0.5 if q is None else float(q) * 1e-6 / (gate_m * depth_m)
     U = float(U)
-    end_time_s = float(p.get("end_time_s", max(4.0 * length_m / U, 0.05)))
+    end_time_s = float(p.get("end_time_s", max(2.0 * length_m * height_m / (gate_m * U), 0.05)))
     melt_rho = float(p.get("melt_rho_kg_m3", 900.0))
     melt_nu = float(p.get("melt_nu_m2_s", 1.0e-3))
     carreau = p.get("carreau")
     machine_pmax = float(p.get("machine_max_pressure_pa", 1.8e8))
     fill_pass = float(p.get("fill_fraction_pass", 0.97))
 
-    key = jobs.content_key("molding_fill", {"cavity": {
-        "L": length_m, "H": height_m, "D": depth_m, "nx": nx, "ny": ny, "U": U,
+    key = _solve_key(p, "molding_fill", {"cavity": {
+        "L": length_m, "H": height_m, "D": depth_m, "nx": nx, "ny": ny, "U": U, "gate": gate_m,
         "et": end_time_s, "rho": melt_rho, "nu": melt_nu, "carreau": carreau}})
 
     def _work():
@@ -21409,8 +23673,8 @@ def _h_molding_fill_submit(p):
         cdir = _cases.new("foam_mold_fill")
         built = _mf.write_cavity_case(
             cdir, length_m=length_m, height_m=height_m, depth_m=depth_m,
-            nx=nx, ny=ny, inject_velocity_m_s=U, end_time_s=end_time_s,
-            melt_rho_kg_m3=melt_rho, melt_nu_m2_s=melt_nu, carreau=carreau)
+            nx=nx, ny=ny, inject_velocity_m_s=U, gate_height_m=gate_m, end_time_s=end_time_s,
+            write_interval_s=end_time_s / 40, melt_rho_kg_m3=melt_rho, melt_nu_m2_s=melt_nu, carreau=carreau)
         rc, tail = _run_foam(cdir, [["blockMesh"], ["interFoam"]], env_bashrc)
         out = {
             "ok": rc == 0,
@@ -21428,6 +23692,7 @@ def _h_molding_fill_submit(p):
         parsed = _mf.parse_fill(cdir, nx=nx, ny=ny, length_m=length_m,
                                 melt_rho_kg_m3=melt_rho)
         if parsed:
+            parsed["fill_time_s"] = _mf.solved_fill_time(cdir, nx=nx, ny=ny, length_m=length_m, fraction=fill_pass)
             out["fill"] = parsed
             out["gate"] = _mf.fill_gate(
                 parsed, expected_fill_time_s=built["expected_fill_time_s"],
@@ -22758,7 +25023,7 @@ def _sheet_holes(model, shape):
     coordinates, so they land in the flat pattern and in the hole-to-bend screen.
 
     A hole is a cylindrical face whose axis is normal to some flat region, whose
-    axial extent is the sheet thickness, and whose centre falls inside that region.
+    axial extent is the sheet itself, and whose centre falls inside that region.
     OCC often splits a full bore into two half-cylinders, so hits are deduped by
     (region, centre, diameter) rather than counted per face."""
     from ankusdrive import sheetmetal as sm
@@ -22770,18 +25035,18 @@ def _sheet_holes(model, shape):
         surf = face.Surface
         axis = (surf.Axis.x, surf.Axis.y, surf.Axis.z)
         centre = (surf.Center.x, surf.Center.y, surf.Center.z)
-        bb = face.BoundBox
+        v0, v1 = face.ParameterRange[2:]
         for region in model["regions"]:
             n = tuple(region["n_3"])
-            if abs(sm._d3(sm._n3(axis), n)) < 1.0 - 1e-6:
-                continue
-            depth = abs(bb.XLength * n[0]) + abs(bb.YLength * n[1]) \
-                + abs(bb.ZLength * n[2])
-            if abs(depth - t) > 1e-4:
+            along = sm._d3(sm._n3(axis), n)
+            if abs(along) < 1.0 - 1e-6:
                 continue
             d = sm._s3(centre, tuple(region["origin3"]))
             q = (sm._d3(d, tuple(region["e1_3"])), sm._d3(d, tuple(region["e2_3"])))
-            if abs(sm._d3(d, n)) > t + 1e-4:
+            # surf.Center is where the drill was placed, not where the hole is: only
+            # the face's own span along the axis says which sheet it goes through.
+            ends = sorted(sm._d3(d, n) + v * along for v in (v0, v1))
+            if abs(ends[0]) > 1e-4 or abs(ends[1] - t) > 1e-4:
                 continue
             if not _point_in_polygon(q, [tuple(v) for v in region["polygon"]]):
                 continue
@@ -22845,7 +25110,12 @@ def _sheet_recovered(handle, p):
 
 
 def _sheet_flat(handle, p):
-    """Develop a sheet part, folding in any holes read off its solid."""
+    """Develop a sheet part, folding in any holes read off its solid.
+
+    The feature model knows bends and the solid knows cuts. When the round holes found
+    do not account for all the material cut from the folded part (a slot, a notch, a
+    countersink, a hole through a bend), the solid is developed instead: a flat pattern
+    short of a cut is a wrong blank."""
     from ankusdrive import sheetmetal as sm
     if handle not in _sheet_models:
         return _sheet_recovered(handle, p)
@@ -22853,6 +25123,13 @@ def _sheet_flat(handle, p):
     _, shape = _shape_of(handle)
     model = json.loads(json.dumps(model))
     model["holes"] = _sheet_holes(model, shape)
+    cut = _sheet_build(sm.build_recipes(model)).Volume - shape.Volume
+    drilled = sum(math.pi * (h["diameter_mm"] / 2.0) ** 2 for h in model["holes"]) \
+        * model["thickness"]
+    if abs(cut - drilled) > max(1e-6 * shape.Volume, 1e-3):
+        return _sheet_recovered(handle, {
+            "thickness_mm": model["thickness"], "material": model.get("material"),
+            "k_factor": p.get("k_factor"), "bend_table": p.get("bend_table")})
     return model, sm.unfold(model, k=p.get("k_factor"),
                             bend_table=p.get("bend_table"))
 
@@ -23078,7 +25355,7 @@ def _sheet_interferences(model):
 def _h_sheet_check(p):
     """Press-brake manufacturability screen for a sheet part.
 
-    Four rules, each with the number it came from:
+    Rules, each with the number it came from:
 
       min_bend_radius   — inside radius below the material's minimum (a corpus
                           value per material, e.g. 3t for 6061-T6, 1t for A36)
@@ -23086,7 +25363,11 @@ def _h_sheet_check(p):
       min_flange_length — an outer leg under 4t + R has no die shoulder to sit on
                           and dives into the vee.
       hole_to_bend      — a hole whose EDGE is nearer the bend tangent than 2t + R
-                          draws into an oval. Holes are read off the real solid.
+                          draws into an oval; a slot or cut-out the same. Read off the
+                          real solid.
+      hole_min_diameter, hole_to_edge, hole_to_hole — under 1t the punch breaks or
+                          the web between cuts distorts.
+      bend_relief       — a bend that ends part-way along an edge tears there.
       refold_collision  — two features that occupy the same space once folded,
                           found by actually intersecting them, not by a rule.
 
@@ -23102,18 +25383,30 @@ def _h_sheet_check(p):
     fidelity='correlation' with band_pct=None: these are press-brake rules of thumb,
     thresholds for ranking and gating rather than measured predictions.
 
-    Returns {ok, findings, fail_count, rules, min_bend_radius_mm, flat_size,
-    blank_area_mm2, k_factors, thickness_mm, material, fidelity, band_pct}."""
+    Returns {ok, findings, fail_count, rules, not_checked, min_bend_radius_mm,
+    flat_size, blank_area_mm2, k_factors, thickness_mm, material, fidelity, band_pct}."""
+    return _sheet_screen(p["handle"], p)
+
+
+def _sheet_screen(handle, p):
     from ankusdrive import sheetmetal as sm
-    model, flat = _sheet_flat(p["handle"], p)
+    model, flat = _sheet_flat(handle, p)
     kw = {}
     for key in ("min_flange_t", "hole_to_bend_t"):
         if p.get(key) is not None:
             kw[key] = float(p[key])
     if model.get("recovered"):
-        # No feature model to refold, and the solid is already the folded part: a
-        # real self-collision would have failed to build it.
-        result = sm.check(model, flat=flat, interferences=[], **kw)
+        if not flat["bends"] and min(flat["flat_size"]) < 2 * flat["thickness"]:
+            raise ValueError(
+                f"{handle!r} is not a sheet part: it has no bend and is "
+                f"{flat['thickness']:g} mm thick against a "
+                f"{min(flat['flat_size']):g} mm outline. cnc_machinability_check "
+                "screens a solid block")
+        # An imported part has no feature model to refold, and its solid is already
+        # the folded part: a real self-collision would have failed to build it.
+        result = sm.check(model, flat=flat, interferences=(
+            _sheet_interferences(_sheet_model(handle))
+            if handle in _sheet_models else []), **kw)
         result["source"] = flat["source"]
         result["volume_gate"] = flat["volume_gate"]
         return result

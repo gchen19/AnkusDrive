@@ -80,11 +80,11 @@ BOUNDED_TOOLS = {
     "acoustic_fem_submit", "acoustic_radiation_submit", "async_demo_submit",
     "cfd_external_flow_submit", "cfd_internal_flow_submit",
     "cfd_mesh_independence_submit", "cht_channel_submit",
-    "cht_graetz_submit", "dem_flow_submit", "dem_pack_submit", "em_conduction_submit",
+    "cht_graetz_submit", "dem_flow_submit", "dem_pack_submit", "body_conduction_submit",
     "em_fullwave_submit", "em_induction_heating_submit", "em_induction_submit",
     "fsi_pressure_plate_submit", "harmonic_response_submit", "impact_dynamics_submit", "mechanism_simulate_submit",
     "molding_fill_submit", "molding_warpage_submit", "render_photoreal_submit",
-    "slice_gcode_submit", "thermal_radiation_submit", "thermal_transient_submit",
+    "slice_gcode_submit", "solve_deck_submit", "thermal_radiation_submit", "thermal_transient_submit",
     "topology_optimize_submit",
     # DOE studies (issue #227). The study layer's OWN contribution is exact and
     # proven so in tests/test_study.py: a grid is deterministic by construction and
@@ -179,7 +179,7 @@ NOT_YET_CLASSIFIED = {
     'family_materialize', 'family_validate', 'fem_add_constraint',
     'fem_buckling', 'fem_buckling_results', 'fem_cantilever_demo', 'fem_mesh',
     'fem_mesh_refinement', 'fem_modal', 'fem_modal_results', 'fem_new_analysis',
-    'fem_result_probe', 'fem_results', 'fem_run', 'fem_run_submit', 'fem_set_material',
+    'fem_result_probe', 'fem_results', 'fem_run', 'fem_run_submit', 'fem_set_material', 'fem_solve',
     'fem_set_nonlinear_material', 'fem_set_solver', 'fem_thermal_results', 'fillet_edges',
     'fit_page', 'fluid_props', 'get_interface', 'get_object', 'granular_screen',
     'harmonic_response',
@@ -259,8 +259,8 @@ ANALYSIS_SWEEP = [
     ("fit_check", dict(hole={"nominal": 20.0, "plus": 0.021, "minus": 0.0},
                        shaft={"nominal": 20.0, "plus": -0.007, "minus": -0.020})),
     ("tolerance_stackup", dict(
-        chain=[{"nominal": 10, "plus": 0.1, "minus": 0.1},
-               {"nominal": 5, "plus": 0.05, "minus": 0.05}],
+        chain=[{"nominal": 10, "plus": 0.1, "minus": -0.1},
+               {"nominal": 5, "plus": 0.05, "minus": -0.05}],
         method="montecarlo", samples=5000)),
     ("gdt_check", dict(control="position", zone=0.25, offset={"x": 0.1, "y": 0.0})),
     # --- tolerance <-> cost coupling ---

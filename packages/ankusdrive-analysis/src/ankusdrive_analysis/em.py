@@ -8,15 +8,11 @@ solvers with **exact** closed-form anchors:
     DC conduction   R = L/(σ·A)  (and Joule P = V²/R)            — exact
     skin effect     δ = √(2/(ω·μ·σ));  A(x) = A₀·e^(−x/δ)·e^(−i·x/δ) — exact
     long wire       B(r) = μ₀·I/(2π·r)                            — exact (Ampère)
-    solenoid        B = μ₀·μ_r·n·I                                — exact (interior)
+    solenoid        B = μ₀·n·I·L/√(L²+4R²)                        — exact (air, centre)
 
-Two Elmer gates, both validated live to <0.2 %:
+DC conduction on real geometry is ``meshbridge.body_field_sif``. The Elmer gate here,
+validated live to <0.2 %:
 
-* **DC strip** (``StatCurrentSolver``): a rectangular conductor with a voltage
-  across its ends. The electrode's ``diffusive flux`` of Potential (coefficient =
-  Electric Conductivity) is the total current — machine-exact against V/R — and
-  the solver's own ``res: effective resistance`` reproduces L/(σ·A) to machine
-  precision.
 * **Skin-effect slab** (``MagnetoDynamics2DHarmonic``): a conductor half-space
   driven by the vector potential at its surface; the solved complex A(x) must
   decay with e-folding length δ in BOTH magnitude and phase (measured 0.999 /
@@ -94,18 +90,39 @@ def _conductivity(conductivity_s_m, conductor: str | None) -> float:
     return sigma
 
 
+def _permeability(mu_r, conductor: str | None) -> tuple[float, str | None]:
+    """(μ_r, warning): the explicit value, else the named conductor's card, else 1. Leaving
+    a steel at 1 makes its skin depth ten times too deep."""
+    if mu_r is not None:
+        if mu_r <= 0:
+            raise ValueError("mu_r must be > 0")
+        return float(mu_r), None
+    card = 1.0
+    if conductor:
+        from . import materials
+        try:
+            card = materials.numeric(materials.get(conductor), "relative_permeability") or 1.0
+        except materials.MaterialNotFound:
+            pass
+    if card <= 1.0:
+        return 1.0, None
+    return card, (f"mu_r {card:g} is {conductor}'s low-field value; it falls toward 1 as the steel "
+                  "saturates (strong induction heating), which deepens the skin. Pass mu_r if known")
+
+
 def skin_depth(frequency_hz: float, conductivity_s_m: float | None = None,
-               mu_r: float = 1.0, conductor: str | None = None) -> dict:
+               mu_r: float | None = None, conductor: str | None = None) -> dict:
     """Exact AC skin depth δ = √(2/(ω·μ₀·μ_r·σ)) and the derived surface measures.
 
     ``surface_resistance_ohm`` is R_s = 1/(σ·δ) (the per-square AC sheet
     resistance); fields and current density decay e^(−x/δ) into the conductor, so
     ~95 % of the induced Joule heat deposits within 1.5·δ (the induction-heating
     rule of thumb). Returns {skin_depth_m, skin_depth_mm, surface_resistance_ohm,
-    angular_frequency_rad_s, conductivity_s_m, mu_r}. Raises ValueError on
-    non-positive frequency/σ/μ_r."""
-    if frequency_hz <= 0 or mu_r <= 0:
-        raise ValueError("frequency_hz and mu_r must be > 0")
+    angular_frequency_rad_s, conductivity_s_m, mu_r}, and ``warnings`` when μ_r came from
+    a ferromagnetic card. Raises ValueError on non-positive frequency/σ/μ_r."""
+    if frequency_hz <= 0:
+        raise ValueError("frequency_hz must be > 0")
+    mu_r, note = _permeability(mu_r, conductor)
     sigma = _conductivity(conductivity_s_m, conductor)
     omega = 2.0 * math.pi * frequency_hz
     delta = math.sqrt(2.0 / (omega * MU_0 * mu_r * sigma))
@@ -116,6 +133,7 @@ def skin_depth(frequency_hz: float, conductivity_s_m: float | None = None,
         "angular_frequency_rad_s": omega,
         "conductivity_s_m": sigma,
         "mu_r": mu_r,
+        **({"warnings": [note]} if note else {}),
     }
 
 
@@ -124,7 +142,7 @@ def dc_resistance(length_mm: float, area_mm2: float,
                   conductor: str | None = None,
                   voltage_v: float | None = None) -> dict:
     """Exact DC resistance of a uniform conductor, R = L/(σ·A) — the closed-form
-    anchor the Elmer ``StatCurrentSolver`` gate reproduces to machine precision.
+    anchor of the body-mode ``StatCurrentSolver`` solve.
 
     With ``voltage_v`` the Ohm/Joule pair is included: I = V/R, P = V·I. Returns
     {resistance_ohm, conductivity_s_m, length_m, area_m2, current_a?, joule_w?}.
@@ -159,18 +177,51 @@ def wire_field(current_a: float, distance_mm: float) -> dict:
             "current_a": current_a, "distance_m": r}
 
 
-def solenoid_field(turns_per_m: float, current_a: float, mu_r: float = 1.0) -> dict:
-    """Exact interior field of a long solenoid: B = μ₀·μ_r·n·I (uniform; the
-    classic magnetostatic anchor). Returns {b_t, b_mt, turns_per_m, current_a,
-    mu_r}. Raises ValueError on non-positive n/μ_r."""
+def _rod_demagnetising_factor(aspect: float) -> float:
+    """Axial demagnetising factor of a rod, taken as the spheroid of the same length/diameter."""
+    m = aspect
+    if abs(m - 1.0) < 1e-3:
+        return 1.0 / 3.0
+    if m > 1.0:
+        q = math.sqrt(m * m - 1.0)
+        return (m / q * math.log(m + q) - 1.0) / (m * m - 1.0)
+    q = math.sqrt(1.0 - m * m)
+    return (1.0 - m / q * math.acos(m)) / (1.0 - m * m)
+
+
+def solenoid_field(turns_per_m: float, current_a: float, mu_r: float = 1.0,
+                   length_mm: float | None = None, radius_mm: float | None = None) -> dict:
+    """Field at the centre of a solenoid. In air, exact: μ₀·n·I·L/√(L² + 4R²), or μ₀·n·I for a
+    long one when the size is not given.
+
+    With ``mu_r`` > 1 a core fills the bore. A long or closed core multiplies the field by
+    μ_r; an open rod of the coil's own size only by μ_r/(1 + N(μ_r − 1)), N its
+    demagnetising factor (an estimate, spheroid model). Iron stops near 1.6 T, so a linear
+    answer above that is refused. Returns {b_t, b_mt, turns_per_m, current_a, mu_r}."""
     if turns_per_m <= 0 or mu_r <= 0:
         raise ValueError("turns_per_m and mu_r must be > 0")
-    b = MU_0 * mu_r * turns_per_m * current_a
-    return {"b_t": b, "b_mt": round(b * 1000.0, 9),
-            "turns_per_m": turns_per_m, "current_a": current_a, "mu_r": mu_r}
+    if (length_mm is None) != (radius_mm is None):
+        raise ValueError("a short coil needs both length_mm and radius_mm")
+    b, gain = MU_0 * turns_per_m * current_a, mu_r
+    if length_mm is not None:
+        if length_mm <= 0 or radius_mm <= 0:
+            raise ValueError("length_mm and radius_mm must be > 0")
+        b *= length_mm / math.hypot(length_mm, 2.0 * radius_mm)
+        gain = mu_r / (1.0 + _rod_demagnetising_factor(length_mm / (2.0 * radius_mm)) * (mu_r - 1.0))
+    b *= gain
+    if mu_r > 1.0 and abs(b) > 1.6:
+        raise ValueError(f"a linear core would carry {abs(b):.3g} T, but iron saturates near 1.6 to 2 T, "
+                         "so this formula has no answer here; lower the ampere-turns or use a B-H curve")
+    out = {"b_t": b, "b_mt": round(b * 1000.0, 9),
+           "turns_per_m": turns_per_m, "current_a": current_a, "mu_r": mu_r}
+    if length_mm is None:
+        out["warnings"] = ["infinitely long coil assumed; pass length_mm and radius_mm for a real one"]
+    elif mu_r > 1.0:
+        out["core_gain"] = gain
+    return out
 
 
-# --- shared rectangle mesh (DC strip + skin slab) --------------------------------
+# --- rectangle mesh of the skin slab --------------------------------
 
 def rect_mesh_files(nx: int, ny: int, length_m: float, width_m: float) -> dict:
     """Native Elmer 2-D rectangle mesh, nx×ny quads over [0,L]×[0,W]. Boundary
@@ -211,137 +262,6 @@ def rect_mesh_files(nx: int, ny: int, length_m: float, width_m: float) -> dict:
         "mesh.boundary": "".join(
             f"{b[0]} {b[1]} {b[2]} 0 202 {b[3]} {b[4]}\n" for b in bnd),
     }
-
-
-# --- DC conduction case ----------------------------------------------------------
-
-def dc_strip_sif(*, conductivity_s_m: float, voltage_v: float,
-                 mesh_name: str = "strip", scalars: str = "dc.dat") -> str:
-    """The ``.sif`` deck for the DC strip: ``StatCurrentSolver`` with ``voltage_v``
-    on tag 1 and ground on tag 2; SaveScalars writes the electrode's diffusive flux
-    of Potential × Electric Conductivity (= the total current) plus the solver's
-    own Joule heating / effective resistance scalars. Parse with
-    :func:`parse_dc_scalars`."""
-    if conductivity_s_m <= 0:
-        raise ValueError("conductivity_s_m must be > 0")
-    return f"""Header
-  Mesh DB "." "{mesh_name}"
-End
-Simulation
-  Coordinate System = Cartesian 2D
-  Simulation Type = Steady State
-  Steady State Max Iterations = 1
-  Output Intervals = 0
-End
-Body 1
-  Equation = 1
-  Material = 1
-End
-Material 1
-  Electric Conductivity = {conductivity_s_m:.10g}
-End
-Equation 1
-  Active Solvers(2) = 1 2
-End
-Solver 1
-  Equation = Static Current Conduction
-  Procedure = "StatCurrentSolve" "StatCurrentSolver"
-  Variable = Potential
-  Calculate Joule Heating = True
-  Linear System Solver = Direct
-  Linear System Direct Method = UMFPACK
-  Steady State Convergence Tolerance = 1.0e-9
-End
-Solver 2
-  Equation = SaveScalars
-  Procedure = "SaveData" "SaveScalars"
-  Filename = "{scalars}"
-  Variable 1 = Potential
-  Operator 1 = diffusive flux
-  Coefficient 1 = Electric Conductivity
-  Mask Name 1 = electrodemask
-End
-Boundary Condition 1
-  Target Boundaries(1) = 1
-  Potential = {voltage_v:.10g}
-  electrodemask = Logical True
-End
-Boundary Condition 2
-  Target Boundaries(1) = 2
-  Potential = 0.0
-End
-"""
-
-
-def write_dc_strip_case(
-    case_dir: str,
-    *,
-    voltage_v: float = 0.001,
-    length_m: float = 0.1,
-    width_m: float = 0.02,
-    conductivity_s_m: float | None = None,
-    conductor: str | None = "copper",
-    nx: int = 40,
-    ny: int = 8,
-    mesh_name: str = "strip",
-    scalars: str = "dc.dat",
-) -> dict:
-    """Write a complete, runnable DC-strip case under ``case_dir`` and return it
-    next to its exact oracle (unit depth, so A = width_m·1). Returns {case_dir,
-    sif, mesh_name, scalars, oracle: {resistance_ohm, current_a, joule_w, …}}."""
-    sigma = _conductivity(conductivity_s_m, conductor)
-    mesh_dir = os.path.join(case_dir, mesh_name)
-    os.makedirs(mesh_dir, exist_ok=True)
-    for fname, text in rect_mesh_files(nx, ny, length_m, width_m).items():
-        with open(os.path.join(mesh_dir, fname), "w", encoding="utf-8") as f:
-            f.write(text)
-    with open(os.path.join(case_dir, "case.sif"), "w", encoding="utf-8") as f:
-        f.write(dc_strip_sif(conductivity_s_m=sigma, voltage_v=voltage_v,
-                             mesh_name=mesh_name, scalars=scalars))
-    with open(os.path.join(case_dir, "ELMERSOLVER_STARTINFO"), "w", encoding="utf-8") as f:
-        f.write("case.sif\n")
-    return {
-        "case_dir": case_dir,
-        "sif": "case.sif",
-        "mesh_name": mesh_name,
-        "scalars": scalars,
-        "oracle": dc_resistance(length_m * 1000.0, width_m * 1e6,
-                                conductivity_s_m=sigma, voltage_v=voltage_v),
-    }
-
-
-def parse_dc_scalars(case_dir: str, scalars: str = "dc.dat") -> dict | None:
-    """Read the DC-strip SaveScalars output, resolving columns BY NAME from the
-    ``.names`` sidecar (StatCurrentSolver appends its own ``res:`` scalars, so
-    fixed positions would be fragile). Returns {current_a (electrode flux),
-    joule_w, effective_resistance_ohm} (missing entries omitted), or None when
-    the files are absent/unreadable."""
-    data_path = os.path.join(case_dir, scalars)
-    names_path = data_path + ".names"
-    if not (os.path.isfile(data_path) and os.path.isfile(names_path)):
-        return None
-    cols = {}
-    for line in open(names_path, encoding="utf-8"):
-        line = line.strip()
-        if ":" in line and line.split(":")[0].strip().isdigit():
-            idx, name = line.split(":", 1)
-            cols[name.strip().lower()] = int(idx) - 1
-    rows = [r for r in open(data_path, encoding="utf-8").read().splitlines() if r.strip()]
-    if not rows:
-        return None
-    vals = [float(v) for v in rows[-1].split()]
-    out = {}
-    for name, idx in cols.items():
-        if idx >= len(vals):
-            continue
-        # prefix-match: StatCurrentSolver also emits "min/max diffusive flux"
-        if name.startswith("diffusive flux"):
-            out["current_a"] = abs(vals[idx])
-        elif "total joule heating" in name:
-            out["joule_w"] = vals[idx]
-        elif "effective resistance" in name:
-            out["effective_resistance_ohm"] = vals[idx]
-    return out or None
 
 
 # --- AC skin-effect case ----------------------------------------------------------
@@ -413,7 +333,7 @@ def write_skin_effect_case(
     frequency_hz: float = 50.0,
     conductivity_s_m: float | None = None,
     conductor: str | None = "copper",
-    mu_r: float = 1.0,
+    mu_r: float | None = None,
     depths: float = 5.3,
     nx: int = 100,
     ny: int = 2,
@@ -424,8 +344,8 @@ def write_skin_effect_case(
     ``depths`` skin depths deep (the far-end truncation error is e^(−depths), 0.5 %
     at the default 5.3) with ~``nx/depths`` cells per δ. Returns {case_dir, sif,
     mesh_name, line_file, length_m, oracle: skin_depth(...)}."""
-    sigma = _conductivity(conductivity_s_m, conductor)
-    orc = skin_depth(frequency_hz, conductivity_s_m=sigma, mu_r=mu_r)
+    orc = skin_depth(frequency_hz, conductivity_s_m, mu_r, conductor)
+    sigma, mu_r = orc["conductivity_s_m"], orc["mu_r"]
     if depths < 3.0:
         raise ValueError("depths < 3 — the far-end truncation would pollute the fit")
     length_m = depths * orc["skin_depth_m"]
@@ -535,11 +455,12 @@ def write_induction_heating_case(
     frequency_hz: float = 1.0e4,
     conductivity_s_m: float | None = None,
     conductor: str | None = "copper",
-    mu_r: float = 1.0,
-    a_surface: float = 1.0e-3,
-    density_kg_m3: float = 8960.0,
-    cp_j_kgk: float = 385.0,
-    k_thermal: float = 400.0,
+    mu_r: float | None = None,
+    a_surface: float | None = None,
+    h_surface_a_m: float | None = None,
+    density_kg_m3: float | None = None,
+    cp_j_kgk: float | None = None,
+    k_thermal: float | None = None,
     heat_duration_s: float = 0.01,
     n_steps: int = 20,
     depths: float = 5.3,
@@ -551,16 +472,34 @@ def write_induction_heating_case(
     """Write the coupled induction-heating slab: the same ``depths``-deep
     geometry as the skin-effect case, plus MagnetoDynamicsCalcFields (Joule
     heating) and a transient adiabatic HeatSolver driven through the Body Force
-    ``Joule Heat = True`` idiom. Returns {case_dir, sif, mesh_name, scalars,
-    length_m, width_m, oracle:{skin...}, p_area_w_m2, p_total_w_m,
-    dt_mean_exact_k, heat_duration_s}. Raises ValueError on non-positive
+    ``Joule Heat = True`` idiom. The drive is the surface field ``h_surface_a_m``
+    (peak A/m; for a coil, its ampere-turns per metre) or vector potential ``a_surface``
+    (Wb/m, default 1e-3). Properties not given come from the conductor's card. Returns
+    {case_dir, sif, mesh_name, scalars, length_m, width_m, oracle:{skin...}, p_area_w_m2,
+    p_total_w_m, dt_mean_exact_k, heat_duration_s, properties}. Raises ValueError on non-positive
     inputs or a slab too shallow for the closed form."""
-    sigma = _conductivity(conductivity_s_m, conductor)
+    from . import materials
+    card = materials.get(conductor) if conductor else {}
+    props = {"density_kg_m3": density_kg_m3, "cp_j_kgk": cp_j_kgk, "k_thermal": k_thermal}
+    for name, field in (("density_kg_m3", "Density"), ("cp_j_kgk", "specific_heat"),
+                        ("k_thermal", "thermal_conductivity")):
+        if props[name] is None and field in card:
+            props[name] = materials.parse_quantity(card[field])[0]
+        if props[name] is None:
+            raise ValueError(f"give {name}: {conductor!r} does not carry it")
+    density_kg_m3, cp_j_kgk, k_thermal = props.values()
     if min(density_kg_m3, cp_j_kgk, k_thermal, heat_duration_s) <= 0 or n_steps < 2:
         raise ValueError("thermal properties, duration and n_steps must be positive")
     if depths < 4.0:
         raise ValueError("depths < 4 — the closed-form P'' assumes a deep slab")
-    orc = skin_depth(frequency_hz, conductivity_s_m=sigma, mu_r=mu_r)
+    orc = skin_depth(frequency_hz, conductivity_s_m, mu_r, conductor)
+    sigma, mu_r = orc["conductivity_s_m"], orc["mu_r"]
+    if a_surface is not None and h_surface_a_m is not None:
+        raise ValueError("give a_surface or h_surface_a_m, not both")
+    if h_surface_a_m is not None:          # H0 = A0 sqrt(2) / (mu delta)
+        a_surface = h_surface_a_m * MU_0 * mu_r * orc["skin_depth_m"] / math.sqrt(2.0)
+    elif a_surface is None:
+        a_surface = 1.0e-3
     length_m = depths * orc["skin_depth_m"]
     width_m = length_m / 25.0
     p_area = induction_heating_power(frequency_hz, sigma, mu_r, a_surface)
@@ -639,6 +578,8 @@ Solver 4
   Filename = "{scalars}"
   Variable 1 = Temperature
   Operator 1 = "mean"
+  Variable 2 = Temperature
+  Operator 2 = "max"
 End
 Boundary Condition 1
   Target Boundaries(1) = 1
@@ -667,13 +608,15 @@ End
         "p_total_w_m": p_total,
         "dt_mean_exact_k": dt_exact,
         "heat_duration_s": heat_duration_s,
+        "properties": {"conductivity_s_m": sigma, "mu_r": mu_r, **props},
     }
 
 
 def parse_induction_scalars(case_dir: str, scalars: str = "induct.dat") -> dict | None:
     """Last SaveScalars row, with columns located via the ``.names`` sidecar
     (CalcFields appends its 'res:' globals after the requested variables, so
-    positions are not fixed). Returns {t_mean_final_k, eddy_power_w_m} or None
+    positions are not fixed). Returns {t_mean_final_k, t_surface_final_k,
+    eddy_power_w_m}, rises above the start, or None
     when the file/columns are absent."""
     path = os.path.join(case_dir, scalars)
     if not os.path.exists(path):
@@ -692,7 +635,9 @@ def parse_induction_scalars(case_dir: str, scalars: str = "induct.dat") -> dict 
     last = [float(v) for v in rows[-1]]
     t_idx = cols.get("mean: temperature", 0)
     p_idx = cols.get("res: eddy current power")
+    peak = cols.get("max: temperature")
     out = {"t_mean_final_k": last[t_idx] if t_idx < len(last) else None,
+           "t_surface_final_k": last[peak] if peak is not None and peak < len(last) else None,
            "eddy_power_w_m": (last[p_idx] if p_idx is not None
                               and p_idx < len(last) else None)}
     if out["t_mean_final_k"] is None:

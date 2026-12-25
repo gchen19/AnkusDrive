@@ -228,8 +228,8 @@ def test_search_paths():
 
 
 def test_host_side():
-    preset = ws.worker_env_additions({ws.ENV: "/somewhere"})
-    _check("an explicit ANKUSDRIVE_ANALYSIS_PATH is left alone", preset == {}, str(preset))
+    preset = ws.worker_env_additions({ws.ENV: "/somewhere", ws.HOST_PYTHON_ENV: "/py"})
+    _check("explicit settings are left alone", preset == {}, str(preset))
     sys.path.insert(0, MEMBER_SRC)
     try:
         sys.modules.pop("ankusdrive_analysis", None)
@@ -238,8 +238,8 @@ def test_host_side():
                parent == os.path.abspath(MEMBER_SRC)
                and "ankusdrive_analysis" not in sys.modules, str(parent))
         add = ws.worker_env_additions({})
-        _check("the host hands that location to the worker",
-               add == {ws.ENV: os.path.abspath(MEMBER_SRC)}, str(add))
+        _check("the host hands that location and its interpreter to the worker",
+               add == {ws.ENV: os.path.abspath(MEMBER_SRC), ws.HOST_PYTHON_ENV: sys.executable}, str(add))
     finally:
         sys.path.remove(MEMBER_SRC)
 

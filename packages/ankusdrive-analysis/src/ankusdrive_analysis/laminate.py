@@ -27,7 +27,7 @@ linear path already has) is gated against: from just an ordered stack
   cross-check. ``delta_T = 0`` or zero CTE-mismatch → zero curl.
 * **First-ply failure** — under an applied moment / in-plane force the strain
   field ε(y) = ε₀ + κ·y gives each layer's extreme-fibre stress
-  σ_i = E_i·(ε₀ + κ·y_max,i); the layer with the smallest margin to its yield
+  σ_i = E_i·(ε₀ + κ·y_max,i − α_i·ΔT); the layer with the smallest margin to its yield
   governs, and the load is scaled linearly to first yield.
 
 Lengths mm, stresses/moduli MPa, forces N, moments N·mm, temperatures K (ΔT),
@@ -59,6 +59,11 @@ def _from_card(card, accessor):
         return None
 
 
+_LAYER_KEYS = {"material", "name", "thickness", "thickness_mm", "E", "youngs_mpa", "youngs_gpa",
+               "nu", "poisson", "yield_mpa", "yield", "cte", "cte_per_k", "density_kg_m3", "rho",
+               "thermal_conductivity_w_mk", "k"}
+
+
 def _resolve_layer(layer: dict, index: int) -> dict:
     """Resolve one stack entry into explicit floats. A layer is a mapping with a
     `thickness` (or `thickness_mm`) and either a `material` name (looked up in the
@@ -67,6 +72,12 @@ def _resolve_layer(layer: dict, index: int) -> dict:
     `thermal_conductivity_w_mk`/`k`. Explicit values always override the card."""
     if not isinstance(layer, dict):
         raise ValueError(f"layer {index} must be a mapping, got {type(layer).__name__}")
+
+    unknown = sorted(set(layer) - _LAYER_KEYS)
+    if unknown:
+        raise ValueError(
+            f"layer {index}: {unknown} not understood. Layers are isotropic, so a ply's E2, G12 or "
+            f"angle cannot be used; a layer takes {sorted(_LAYER_KEYS)}")
 
     name = _pick(layer, "material")
     card = None
@@ -165,8 +176,9 @@ def laminate_properties(
     `nu`/`poisson`, `yield_mpa`, `cte`/`cte_per_k`, `density_kg_m3`,
     `thermal_conductivity_w_mk`). `width_mm` scales EI / first-ply (per-unit-width
     ABD is width-independent). With `delta_T` (K) the bimetal thermal curvature is
-    computed; with `force_n` (in-plane, total across the width) and/or `moment_nmm`
-    (about the neutral axis) the first-ply failure margin is returned.
+    computed; with it, `force_n` (in-plane, total across the width) or `moment_nmm`
+    (about the neutral axis) the layer stresses, thermal ones included, and the first-ply
+    margin to yield are returned. Layers are isotropic.
 
     Computes: in-plane modulus (Voigt rule-of-mixtures parallel, Reuss series
     through-thickness); transformed-section neutral axis, EI_eff, flexural modulus
@@ -266,7 +278,7 @@ def laminate_properties(
         k_inplane = sum(lyr["thermal_conductivity_w_mk"] * lyr["thickness_mm"] for lyr in res) / h
 
     # --- bimetal thermal curvature (transformed-section, general N-layer) -----
-    thermal_kappa = radius = timoshenko_kappa = None
+    thermal_kappa = radius = timoshenko_kappa = eps_base = None
     if delta_T is not None:
         dT = float(delta_T)
         if any(lyr["cte_per_k"] is None for lyr in res):
@@ -281,17 +293,18 @@ def laminate_properties(
                             * (lyr["z1"] ** 2 - lyr["z0"] ** 2) / 2.0 for lyr in res)
             det = A_ax * D_ax - B_ax * B_ax
             thermal_kappa = (A_ax * M_th - B_ax * N_th) / det
+            eps_base = (D_ax * N_th - B_ax * M_th) / det
             radius = (1.0 / thermal_kappa) if abs(thermal_kappa) > 1e-300 else None
             if len(res) == 2:
                 timoshenko_kappa = _timoshenko_curvature(res[0], res[1], dT)
 
-    # --- first-ply failure under applied force/moment -------------------------
+    # --- first-ply failure under applied force/moment and delta_T --------------
     applied_f = float(force_n) if force_n is not None else None
     applied_m = float(moment_nmm) if moment_nmm is not None else None
     layer_stresses = None
     first_ply = None
     kappa_applied = eps0 = None
-    if applied_f is not None or applied_m is not None:
+    if applied_f is not None or applied_m is not None or eps_base is not None:
         f = applied_f or 0.0
         m = applied_m or 0.0
         # About the modulus-weighted neutral axis the coupling vanishes:
@@ -300,10 +313,15 @@ def laminate_properties(
         kappa_applied = m / ei_eff
         layer_stresses = []
         governing = None
+        lf = float("inf")                 # multiple of F and M, not of delta_T, to first yield
         for lyr in res:
             edges = [lyr["z0"] - na, lyr["z1"] - na]      # fibre offsets from NA
-            sig_lo = lyr["E_mpa"] * (eps0 + kappa_applied * edges[0])
-            sig_hi = lyr["E_mpa"] * (eps0 + kappa_applied * edges[1])
+            load = [lyr["E_mpa"] * (eps0 + kappa_applied * e) for e in edges]
+            heat = [0.0, 0.0]
+            if eps_base is not None:
+                heat = [lyr["E_mpa"] * (eps_base + thermal_kappa * lyr[z] - lyr["cte_per_k"] * float(delta_T))
+                        for z in ("z0", "z1")]
+            sig_lo, sig_hi = load[0] + heat[0], load[1] + heat[1]
             sig_ext = sig_lo if abs(sig_lo) >= abs(sig_hi) else sig_hi
             entry = {
                 "index": lyr["index"],
@@ -314,8 +332,12 @@ def laminate_properties(
                 "yield_mpa": lyr["yield_mpa"],
                 "margin": None,
             }
+            if lyr["yield_mpa"] is not None:
+                for s, t in zip(load, heat):
+                    if s:
+                        lf = min(lf, max((lyr["yield_mpa"] - (t if s > 0 else -t)) / abs(s), 0.0))
             if lyr["yield_mpa"] is not None and abs(sig_ext) > 0:
-                margin = lyr["yield_mpa"] / abs(sig_ext)   # load multiple to yield
+                margin = lyr["yield_mpa"] / abs(sig_ext)
                 entry["margin"] = round(margin, 6)
                 if governing is None or margin < governing["margin_raw"]:
                     governing = {"layer": lyr, "sigma": sig_ext, "margin_raw": margin}
@@ -324,26 +346,26 @@ def laminate_properties(
         if governing is None:
             warnings.append("no layer carries a yield strength — first-ply margin skipped")
         else:
-            lf = governing["margin_raw"]
+            margin = governing["margin_raw"]
             first_ply = {
                 "governing_layer": governing["layer"]["index"],
                 "governing_material": governing["layer"]["material"],
                 "sigma_mpa": round(governing["sigma"], 4),
                 "yield_mpa": governing["layer"]["yield_mpa"],
-                "margin": round(lf, 6),
-                "load_factor_to_yield": round(lf, 6),
+                "margin": round(margin, 6),
+                "load_factor_to_yield": round(lf, 6) if lf < float("inf") else None,
                 "force_to_first_yield_n": (round(applied_f * lf, 4)
                                            if applied_f else None),
                 "moment_to_first_yield_nmm": (round(applied_m * lf, 4)
                                               if applied_m else None),
-                "yields": lf <= 1.0,
+                "yields": margin <= 1.0,
             }
-            if lf <= 1.0:
+            if margin <= 1.0:
                 warnings.append(
                     f"first-ply yield: layer {first_ply['governing_layer']} "
                     f"({first_ply['governing_material'] or 'custom'}) at σ="
                     f"{first_ply['sigma_mpa']:.1f} MPa exceeds σ_y="
-                    f"{first_ply['yield_mpa']} MPa (load factor {lf:.3f})")
+                    f"{first_ply['yield_mpa']} MPa (margin {margin:.3f})")
 
     if any(lyr["nu_assumed"] for lyr in res):
         warnings.append("a layer's Poisson ratio defaulted to 0.30 (none given)")
