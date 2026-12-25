@@ -6,9 +6,11 @@ the text of the deck or of the .dat. Units are FreeCAD's: mm, N, tonne, s, K. No
 import, so this is tested on its own."""
 from __future__ import annotations
 
+import math
 import os
 import re
 import subprocess
+import tempfile
 
 import numpy as np
 
@@ -46,6 +48,8 @@ def read(text):
         if key == "NODE" and "NSET" in par:
             for w in data:
                 nodes[int(w[0])] = [float(x) for x in w[1:4]]
+        elif key == "ELEMENT" and par.get("TYPE", "").upper() == "SPRING1":
+            continue                                # a spring to ground, see ccx_joint
         elif key == "ELEMENT":
             solid = solid and par.get("TYPE", "").upper() in ("C3D4", "C3D10")
             flat = [int(x) for w in data for x in w]
@@ -72,6 +76,49 @@ def read(text):
             loads[key] += data
     return {"nodes": nodes, "elems": elems, "elsets": elsets, "nsets": nsets, "surfaces": surfaces,
             "density": density, "sections": sections, "loads": loads, "solid": solid and bool(elems)}
+
+
+def whole_forces(text, newtons):
+    """Make each force load add up to what was asked, `newtons` in the deck's order. FreeCAD shares
+    a force out by the area of flat facets, so on a face with round edges up to 1% went missing."""
+    head, title, rest = text.partition("** constraints force node loads\n")
+    block, end, tail = rest.partition("\n****")
+    cards = re.split(r"(?m)^(?=\*CLOAD)", block)
+    if len(cards) != len(newtons) + 1:
+        return text
+    for i, want in enumerate(newtons, 1):
+        lines = [ln.split(",") for ln in cards[i].split("\n")]
+        total = [sum(float(w[2]) for w in lines if len(w) == 3 and w[1] == axis) for axis in "123"]
+        size = math.hypot(*total)
+        if size > 0:
+            cards[i] = "\n".join(",".join(w if len(w) != 3 else [w[0], w[1], f"{float(w[2]) * want / size:.13G}"])
+                                 for w in lines)
+    return head + title + "".join(cards) + end + tail
+
+
+def keep_parts(text, elems, sets, refs):
+    """Take the other part's nodes and faces out of the supports and loads of a deck whose parts
+    touch but share no nodes. FreeCAD finds them by where they are, so fixing the rim of one
+    plate also fixed the plate it lies on, and a load on a joint face went on both sides.
+
+    `sets` is {node set: nodes of the parts it belongs on}; `refs` the same by (object, 'FaceN'),
+    as in the comments FreeCAD writes above each face's loads."""
+    out, card, on = [], None, None
+    for line in text.split("\n"):
+        if line.startswith("**"):
+            m = re.search(r"([^\s:.]+)[:.]((?:Face|Edge|Vertex)\d+)\s*$", line)
+            on = refs.get((m[1], m[2])) if m else None
+        elif line.startswith("*"):
+            card = line[1:].split(",")[0].strip().upper()
+            if card == "NSET":
+                on = sets.get(line.partition("NSET=")[2].strip())
+        elif on is not None and line.split(",")[0].strip().isdigit():
+            i = int(line.split(",")[0])
+            if card in ("NSET", "CLOAD") and i not in on or card in (
+                    "DLOAD", "DFLUX", "FILM", "RADIATE") and not on.issuperset(elems.get(i, ())):
+                continue
+        out.append(line)
+    return "\n".join(out)
 
 
 def shared_contact_nodes(deck):
@@ -121,8 +168,9 @@ def applied_loads(deck):
         for i, f in zip(ids, forces):
             out[i] = out.get(i, 0.0) + f
 
-    # a rigid body's rotation node takes its moment on axes 1 to 3
-    turning = {n for name, ns in deck["nsets"].items() if name.endswith("_ROTNODE") for n in ns}
+    # a rigid body's rotation node takes its moment on axes 1 to 3; a bolt's node takes its preload
+    turning = {n for name, ns in deck["nsets"].items()
+               if name.endswith("_ROTNODE") or name.startswith("ADPULL_") for n in ns}
     for w in deck["loads"]["CLOAD"]:
         dof = int(w[1])
         if dof <= 3 and int(w[0]) not in turning:
@@ -200,13 +248,14 @@ def print_forces(text, supports):
     return head + add + end + tail
 
 
-def balance(deck, dat, supports):
+def balance(deck, dat, supports, springs=None, others=None):
     """What the supports push back with, against what was applied.
 
-    `supports` is {constraint name: [held axes]}. Returns {applied_force_n, reaction_force_n,
-    reactions_n: {support: [x, y, z]}, unbalanced_n, scale_n, noise_n}. unbalanced_n is the sum of ccx's internal forces over the whole
-    mesh, which is zero in any solve that is in equilibrium: a contact spring that pushes
-    one side only shows up there."""
+    `supports` is {constraint name: [held axes]}, `springs` {constraint name: force on the part}, and
+    others(nodal forces, loads) gives {node: force} of what else acts on a supported node. Returns
+    {applied_force_n, reaction_force_n, reactions_n: {support: [x, y, z]}, unbalanced_n, scale_n,
+    noise_n}. unbalanced_n is the sum of ccx's internal forces over the whole mesh, which is zero in
+    any solve that is in equilibrium: a contact spring that pushes one side only shows up there."""
     every, own = _force_tables(dat)
     if every is None:
         return None
@@ -214,9 +263,13 @@ def balance(deck, dat, supports):
     # ccx prints internal force: the reaction, plus the load on that same node
     true = {n: f - load.get(n, 0.0) for n, f in own.items()}
     zero = np.zeros(3)
+    for n, f in (others(own, load) if others else {}).items():
+        true[n] = true[n] - f
     per = {s: np.array([sum(true[n][i] for n in deck["nsets"].get(s.upper(), ()) if n in true)
                         if i in axes else 0.0 for i in range(3)]) for s, axes in supports.items()}
-    total, applied = sum(true.values(), zero), sum(load.values(), zero)
+    per.update({s: np.array(f) for s, f in (springs or {}).items()})
+    total = sum((np.array(f) for f in (springs or {}).values()), sum(true.values(), zero))
+    applied = sum(load.values(), zero)
     scale = max(np.linalg.norm(applied), max((np.linalg.norm(f) for f in per.values()), default=0.0))
     return {"applied_force_n": applied.tolist(), "reaction_force_n": total.tolist(),
             "reactions_n": {s: f.tolist() for s, f in per.items()},
@@ -296,6 +349,49 @@ def run(ccx, inp, omp_threads):
     return {"returncode": proc.returncode, "stdout": proc.stdout or "", "stderr": proc.stderr or ""}
 
 
+def _hinged_column(k):
+    """The deck of a rigid 40 mm column on a hinge, 1 N on top and a spring to hold it there:
+    it falls over at 40 k newtons."""
+    ids, bricks = {}, []
+    corner = ((0, 0), (2, 0), (2, 2), (0, 2))
+    side = ((1, 0), (2, 1), (1, 2), (0, 1))
+    for z in (0, 2, 4, 6):
+        at = [(*c, z + up) for level in (corner, side) for up in (0, 2) for c in level] + [(*c, z + 1) for c in corner]
+        bricks.append([ids.setdefault(p, len(ids) + 1) for p in at])
+    top = [ids[0, y, 8] for y in range(3)]
+    return ("*NODE\n" + "".join(f"{n},{5 * x},{5 * y},{5 * z}\n" for (x, y, z), n in ids.items())
+            + "*ELEMENT, TYPE=C3D20, ELSET=E1\n"
+            + "".join(f"{i}," + ",".join(map(str, b[:12])) + ",\n" + ",".join(map(str, b[12:])) + "\n"
+                      for i, b in enumerate(bricks, 1))
+            + f"*ELEMENT, TYPE=SPRING1, ELSET=S\n9,{top[0]}\n*SPRING, ELSET=S\n1\n{k}\n"
+            "*MATERIAL, NAME=M\n*ELASTIC\n1E9,0\n*SOLID SECTION, ELSET=E1, MATERIAL=M\n*BOUNDARY\n"
+            + "".join(f"{n},2,2\n" for n in ids.values())
+            + "".join(f"{n},1,3\n" for (x, _y, z), n in ids.items() if x == z == 0)
+            + "*STEP\n*BUCKLE\n3\n*CLOAD\n" + "".join(f"{n},3,-{w}\n" for n, w in zip(top, ("0.1666667", "0.6666667", "0.1666667")))
+            + "*NODE FILE\nU\n*END STEP\n")
+
+
+def _springs_in_buckling(text, ccx):
+    """The deck with its springs as this ccx needs them in *BUCKLE. 2.21 and 2.23 put a SPRING1's
+    stiffness in twice there, and only there, so a sprung column read up to 55% too strong. A
+    column with a known answer says how often the installed one counts it."""
+    if "*SPRING" not in text:
+        return text
+    with tempfile.TemporaryDirectory(prefix="ankusdrive_spring_") as d:
+        inp = os.path.join(d, "column.inp")
+        with open(inp, "w", encoding="utf-8") as f:
+            f.write(_hinged_column(1.0))
+        run(ccx, inp, 1)
+        found = [r[0] for r in tables(read_dat(inp)).get("BUCKLINGFACTOROUTPUT", {}).values()]
+    times = min((x for x in found if x > 0), default=0.0) / 40.0
+    if not any(abs(times - n) < 0.01 for n in (1, 2)):
+        raise RuntimeError(f"this CalculiX counts a spring {times:.3g} times in a buckling step, so its answer "
+                           "for a sprung part cannot be used. Replace the springs by supports, or use "
+                           "CalculiX 2.21 or 2.23")
+    return re.sub(r"(?m)^(\*SPRING,[^\n]*\n1\n)(\S+)$",
+                  lambda m: f"{m[1]}{float(m[2]) / round(times):.12G}", text)
+
+
 def run_buckling(ccx, inp, omp_threads):
     """Solve *BUCKLE well below the critical load, and give the factors on the load asked for.
 
@@ -308,7 +404,8 @@ def run_buckling(ccx, inp, omp_threads):
     gives 1.18), so ask for three more than wanted.
     Adds `factors` to run()'s dict; the deck on disk is the one last solved."""
     with open(inp, encoding="utf-8") as f:
-        head, mark, tail = f.read().partition("*BUCKLE")
+        text = f.read()
+    head, mark, tail = _springs_in_buckling(text, ccx).partition("*BUCKLE")
     line, wanted, tail = re.split(r"(\d+)", tail, maxsplit=1)
     text = f"{head}{mark}{line}{int(wanted) + 3}{tail}"
     scale, sign = 1.0, 1.0

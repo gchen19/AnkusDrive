@@ -589,6 +589,10 @@ echo "== FEM answers against hand calculations (thermal, prestress, buckling, co
 python3 tests/test_fem_answers.py
 
 echo
+echo "== Bolt preload, bearing loads, springs and ties (deck edits always; joints against hand calculations with ccx) =="
+python3 tests/test_fem_joints.py
+
+echo
 echo "== Injection-molding warpage (#113: free-plate bow / deck / .frd parser / gate always; live ccx thermo-elastic solve under RUN_HEAVY_SOLVES=1) =="
 # The live half builds its own hex mesh in pure Python (no FreeCAD) and runs ccx; it
 # is gated like the other live solves, so heavy-solves.yml (whose paths filter already

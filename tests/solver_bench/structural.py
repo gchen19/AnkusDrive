@@ -322,6 +322,157 @@ def small_ball(m):
     return {"peak_mpa": r["peak_pressure_mpa"], "trusted": float(r["valid_range_ok"])}
 
 
+# --- joints -------------------------------------------------------------------
+
+class Joint:
+    """Bodies and fem_solve calls of an assembly."""
+
+    def __init__(self, m):
+        self.c = lambda tool, /, **a: ok(m.call(tool, **a))
+        self.c("new_document", name="bench")
+
+    def rod(self, r, h, z=0.0):
+        return self.c("add_primitive", kind="cylinder", r=r, h=h, placement=[0, 0, z])["handle"]
+
+    def ring(self, ro, ri, h, z=0.0):
+        return self.c("boolean_op", op="cut", base=self.rod(ro, h, z), tool=self.rod(ri, h, z))["handle"]
+
+    def face(self, body, z=None, r=None):
+        """The flat face at height z, or the round one of radius r."""
+        for f in rows(self.c("list_faces", handle=body)):
+            if r is not None and abs((f.get("radius") or 0) - r) < 1e-6 or z is not None and f.get("normal") \
+                    and abs(abs(f["normal"][2]) - 1) < 1e-6 and abs(f["centroid"][2] - z) < 1e-6:
+                return {"handle": body, "face": f["tag"]}
+        raise Failed(f"no such face on {body}: z={z} r={r}")
+
+    def solve(self, bodies, conditions, materials=STEEL, **a):
+        return self.c("fem_solve", bodies=bodies, materials=materials, conditions=[
+            {"kind": k, "refs": refs, **v} for k, refs, v in conditions], **a)["result"]
+
+
+def bolted_plates(m):
+    j = Joint(m)
+    top, low = j.ring(20, 5.5, 15, -15), j.ring(20, 5.5, 15, -30)
+    bolt = j.rod(5, 48, -38)
+    for part in (j.rod(8, 10, 0), j.rod(8, 8.4, -38.4)):
+        bolt = j.c("boolean_op", op="fuse", base=bolt, tool=part)["handle"]
+    got = j.solve([top, low, bolt], [
+        ("bolt_preload", [j.face(bolt, r=5)], {"force": 20000}), ("fixed", [j.face(low, r=20)], {}),
+        ("tie", [j.face(bolt, 0), j.face(top, 0)], {}), ("tie", [j.face(bolt, -30), j.face(low, -30)], {}),
+        ("force", [j.face(top, r=20)], {"force": 15000, "direction": [0, 0, 1]})], char_length=[6],
+        contacts=[{"a": j.face(top, -15), "b": j.face(low, -15), "friction": 0.15}])
+    return {"bolt_n": got["bolts"][0]["force_n"], "joint_n": got["contacts_n"]["Contact_1"]}
+
+
+def clamped_sleeves(m):
+    soft = dict(STEEL, PoissonRatio="0")
+    stiff = dict(soft, YoungsModulus="210000000 MPa")
+    out = {}
+    for name, load in (("closed", 8000), ("open", 16000)):
+        j = Joint(m)
+        low, top = j.ring(10, 6, 20), j.ring(10, 6, 20, 20)
+        rod, foot, head = j.rod(5, 40), j.rod(10, 5, -5), j.rod(10, 5, 40)
+        got = j.solve([low, top, rod, foot, head], [
+            *(("tie", [j.face(a, z), j.face(b, z)], {}) for a, b, z in (
+                (low, foot, 0), (rod, foot, 0), (top, head, 40), (rod, head, 40))),
+            ("bolt_preload", [j.face(rod, r=5)], {"force": 10000}), ("fixed", [j.face(foot, -5)], {}),
+            ("force", [j.face(head, 45)], {"force": load, "direction": [0, 0, 1]})],
+            [soft, soft, soft, stiff, stiff], char_length=[5],
+            contacts=[{"a": j.face(low, 20), "b": j.face(top, 20)}])
+        out[f"{name}_bolt_n"] = got["bolts"][0]["force_n"]
+        out[f"{name}_joint_n"] = got["contacts_n"]["Contact_1"]
+    return out
+
+
+def pin_in_ring(m):
+    j = Joint(m)
+    ring = j.ring(30, 10, 5)
+    r = j.c("fem_solve", bodies=ring, materials=STEEL, char_length=[4], conditions=[
+        {"kind": "fixed", "refs": [j.face(ring, r=30)]},
+        {"kind": "displacement", "refs": [j.face(ring, 0), j.face(ring, 5)], "z": 0},
+        {"kind": "bearing", "refs": [j.face(ring, r=10)], "force": 5000, "direction": [1, 0, 0]}],
+        probes=[{"point": [10, 0, 2.5], "field": "displacement"}, {"point": [15, 0, 2.5], "field": "vonmises"}])
+    return {"pressed_side_moves_um": 1000 * r["probes"][0]["displacement_mm"],
+            "vonmises_5_mm_in_mpa": r["probes"][1]["vonmises_mpa"]}
+
+
+def on_mounts(m):
+    j = Joint(m)
+    block = j.c("add_primitive", kind="box", w=100, d=20, h=20)["handle"]
+    r = j.solve(block, [("spring", [{"handle": block, "face": "Face5"}], {"stiffness": 1000}),
+                        ("displacement", [{"handle": block, "face": "Face1"}], {"x": 0}),
+                        ("displacement", [{"handle": block, "face": "Face3"}], {"y": 0})],
+                study="modal", n_modes=1, char_length=[10])
+    return {"bounce_hz": r["frequencies_hz"][0]}
+
+
+def glued_cantilever(m):
+    j = Joint(m)
+    a, b = (j.c("add_primitive", kind="box", w=50, d=10, h=10, placement=[x, 0, 0])["handle"] for x in (0, 50))
+    r = j.solve([a, b], [("tie", [{"handle": a, "face": "Face2"}, {"handle": b, "face": "Face1"}], {}),
+                         ("fixed", [{"handle": a, "face": "Face1"}], {}),
+                         ("force", [{"handle": b, "face": "Face2"}], {"force": 1000, "direction": [0, 0, -1]})],
+                char_length=[5])
+    return {"tip_mm": r["max_displacement_mm"]}
+
+
+def bolt_without_nut(m):
+    j = Joint(m)
+    plate = j.ring(20, 5.5, 15, -15)
+    bolt = j.c("boolean_op", op="fuse", base=j.rod(5, 25, -25), tool=j.rod(8, 6))["handle"]
+    return m.call("fem_solve", bodies=[plate, bolt], materials=STEEL, char_length=[6], conditions=[
+        {"kind": "bolt_preload", "refs": [j.face(bolt, r=5)], "force": 20000},
+        {"kind": "tie", "refs": [j.face(bolt, 0), j.face(plate, 0)]},
+        {"kind": "fixed", "refs": [j.face(plate, r=20)]}])
+
+
+def sprung_column(m):
+    j = Joint(m)
+    face = lambda n: [{"handle": col, "face": f"Face{n}"}]  # noqa: E731
+    col = j.c("add_primitive", kind="box", w=10, d=20, h=400)["handle"]
+    r = j.solve(col, [("fixed", face(5), {}), ("displacement", face(3), {"y": 0}),
+                      ("spring", face(6), {"stiffness": 25, "direction": [1, 0, 0]}),
+                      ("force", face(6), {"force": 1000, "direction": [0, 0, -1]})],
+                study="buckling", n_modes=1, char_length=[10])
+    return {"load_multiplier": r["buckling_factors"][0]}
+
+
+def load_beside_a_pad(m):
+    j = Joint(m)
+    plate = j.c("add_primitive", kind="box", w=60, d=60, h=10)["handle"]
+    pad = j.c("add_primitive", kind="box", w=30, d=30, h=20, placement=[15, 15, 10])["handle"]
+    r = j.solve([plate, pad], [("tie", [j.face(plate, 10), j.face(pad, 10)], {}), ("fixed", [j.face(plate, 0)], {}),
+                               ("force", [j.face(plate, 10)], {"force": 1000, "direction": [0, 0, -1]})], char_length=[6])
+    return {"support_n": r["reaction_force_n"][2]}
+
+
+def slipping_block(m):
+    """200 N of friction against 500 N, and a wall 1 mm ahead that the model has no contact for."""
+    j = Joint(m)
+    box = lambda w, h, at: j.c("add_primitive", kind="box", w=w, d=20, h=h, placement=at)["handle"]  # noqa: E731
+    base = j.c("boolean_op", op="fuse", base=box(60, 10, [0, 0, 0]), tool=box(5, 10, [41, 0, 10]))["handle"]
+    block = box(20, 10, [20, 0, 10])
+    return m.call("fem_solve", bodies=[base, block], materials=STEEL, char_length=[6], conditions=[
+        {"kind": "fixed", "refs": [j.face(base, 0)]},
+        {"kind": "force", "refs": [j.face(block, 20)], "force": 1000, "direction": [0, 0, -1]},
+        {"kind": "force", "refs": [{"handle": block, "face": "Face1"}], "force": 500, "direction": [1, 0, 0]},
+        {"kind": "spring", "refs": [{"handle": block, "face": "Face1"}], "stiffness": 50, "direction": [1, 0, 0]}],
+        contacts=[{"a": j.face(block, 10), "b": j.face(base, 10), "friction": 0.2}])
+
+
+def joint_without_contact(m):
+    j = Joint(m)
+    top, low, bolt = j.ring(20, 5.5, 15, -15), j.ring(20, 5.5, 15, -30), j.rod(5, 48, -38)
+    for part in (j.rod(8, 10, 0), j.rod(8, 8, -38)):
+        bolt = j.c("boolean_op", op="fuse", base=bolt, tool=part)["handle"]
+    r = m.call("fem_solve", bodies=[top, low, bolt], materials=STEEL, char_length=[8], conditions=[
+        {"kind": "bolt_preload", "refs": [j.face(bolt, r=5)], "force": 20000},
+        {"kind": "fixed", "refs": [j.face(low, r=20)]},
+        {"kind": "force", "refs": [j.face(top, r=20)], "force": 40000, "direction": [0, 0, 1]}])
+    got = ok(r)
+    return {"says_it_cannot_open": float("cannot open" in str(got.get("warnings")))}
+
+
 def case(id, problem, run, want, reference, needs=("calculix",)):
     return {"id": id, "family": "structural", "problem": problem, "needs": list(needs), "run": run,
             "want": want, "reference": reference}
@@ -390,4 +541,30 @@ CASES = [
          {"face_centre_vonmises_mpa": [416.0, "3%"]}, "Saint-Venant: tau = T / (0.2082 a^3), von Mises sqrt(3) tau"),
     case("STR-27-spinning-bar", "Root stress of a 200 mm steel bar spun about its end at 10000 rpm", spinning_bar,
          {"root_vonmises_mpa": [172.2, "2%"]}, "rho omega^2 L^2 / 2"),
+    case("STR-29-bolted-plates", "Two 15 mm plates on an M10 bolt at 20 kN are pulled apart at their rims with 15 kN: "
+         "bolt force, and what still clamps the joint?", bolted_plates,
+         {"bolt_n": [20355, "1%"], "joint_n": [5355, "3%"]},
+         "Own axisymmetric model: 9-node elements, node-to-node contact, 734 to 10418 nodes, moves 1 N"),
+    case("STR-30-bolt-load-share", "A 10 mm stud at 10 kN clamps two sleeves: its force under 8 kN and under 16 kN",
+         clamped_sleeves, {"closed_bolt_n": [12247, "0.5%"], "closed_joint_n": [4247, "2%"],
+                           "open_bolt_n": [16000, "0.5%"], "open_joint_n": [0, 50]},
+         "Springs in parallel: F + P Ab / (Ab + Am) until F / (1 - Ab / (Ab + Am)) = 13.9 kN, then P"),
+    case("STR-31-pin-in-hole", "A pin pushes a 20 mm hole in a held 5 mm thick ring with 5 kN: how far, what stress?",
+         pin_in_ring, {"pressed_side_moves_um": [2.8605, "1%"], "vonmises_5_mm_in_mpa": [37.86, "3%"]},
+         "Plane strain in NGSolve, order 5, cosine pressure over the pressed half"),
+    case("STR-32-block-on-mounts", "Bounce frequency of a 0.314 kg steel block on mounts of 1000 N/mm in all", on_mounts,
+         {"bounce_hz": [284.02, "0.5%"]}, "sqrt(k / m) / (2 pi)"),
+    case("STR-33-glued-cantilever", "Tip deflection of a 100x10x10 cantilever glued up from two halves, under 1 kN",
+         glued_cantilever, {"tip_mm": [1.920, "1.5%"]}, "P L^3 / (3 E I) + 1.2 P L / (G A)"),
+    case("STR-34-bolt-without-nut", "Preload of a bolt whose thread end is joined to nothing", bolt_without_nut,
+         "refuse", "Nothing there can take the 20 kN"),
+    case("STR-35-sprung-column", "Buckling load of a 10x20x400 steel column, fixed below, with a 25 N/mm side spring on top",
+         sprung_column, {"load_multiplier": [13.272, "1%"]}, "Beam-column: tan u = u - u^3 E I / (k L^3), P = E I u^2 / L^2"),
+    case("STR-36-load-beside-a-pad", "1 kN on the top face of a plate that has a glued-on pad: what reaches the support?",
+         load_beside_a_pad, {"support_n": [1000, "0.1%"]}, "Statics"),
+    case("STR-37-slides-into-a-wall", "Stress in a block that is pushed past its friction, 1 mm from a wall without contact",
+         slipping_block, "refuse", "It slides 6 mm in the model, through the wall"),
+    case("STR-38-bolted-joint-without-contact", "Plates on a bolt at 20 kN pulled apart with 40 kN, and no contact given: "
+         "does the answer say that it cannot open?", joint_without_contact, {"says_it_cannot_open": [1, 0]},
+         "The real bolt carries all 40 kN; the bonded model says far less"),
 ]

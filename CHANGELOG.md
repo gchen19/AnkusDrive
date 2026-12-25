@@ -63,6 +63,12 @@ refusals changed; read the "Changed" list before upgrading.
 - FEM: several bodies and materials in one mesh, bonded or in contact; gravity,
   centrifugal and remote loads; reactions; principal and component stresses;
   prestressed modes.
+- FEM: `fem_add_constraint` kinds `bolt_preload` (tightened first, then locked, so the bolt
+  force follows the load as in a real joint), `bearing` (a pin's push on a hole), `spring`
+  (elastic support) and `tie` (joins parts that contact keeps apart). Results give each
+  bolt's force before and after the load and the force across each contact. `fem_solve`
+  takes `contacts`, so a bolted joint is one call. A run in which a contact slips, or parts
+  end up inside each other, says so or is refused.
 - Topology optimisation of a real part (`body`, `fixed_faces`, loads in newtons, load
   cases). Integer, step and list variables in `optimize_submit`.
 - `dfm_check` screens a part for FDM, SLA and SLS: overhangs, bridges, supports, sealed
@@ -114,6 +120,9 @@ refusals changed; read the "Changed" list before upgrading.
   thermal loads were left out of static runs, and tension out of modal ones; contact broke
   equilibrium on the CalculiX 2.23 that FreeCAD 1.1 bundles, and is solved another way there
   now; mode shapes were reported as stress.
+- **Parts that touch in contact.** A support or load on one part also held or loaded the
+  other where their edges meet, so a contact could miss a third of its force. A force on a
+  face with round edges came out up to 1% short.
 - **CalculiX's threads.** Its multi-threaded equation solver gave a wrong stress field in 9 of
   700 identical runs, with exit code 0. It now runs on one thread. Set
   `CCX_NPROC_EQUATION_SOLVER` if your build uses another solver.
