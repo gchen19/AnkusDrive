@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import math
 
-from . import fem_trust, materials
+from . import fem_trust, materials, plausibility
 
 # theoretical effective-length factors
 _K_FACTORS = {
@@ -35,17 +35,16 @@ def _section(width_mm, height_mm, diameter_mm, area_mm2, i_min_mm4):
     always picks the WEAK axis, so a rectangle uses I = w·h³/12 with h the
     thinner dimension."""
     if area_mm2 is not None or i_min_mm4 is not None:
-        if not (area_mm2 and i_min_mm4) or min(area_mm2, i_min_mm4) <= 0:
+        if not (area_mm2 and i_min_mm4):
             raise ValueError("explicit section needs positive area_mm2 AND i_min_mm4")
+        plausibility.positive(area_mm2=area_mm2, i_min_mm4=i_min_mm4)
         return float(area_mm2), float(i_min_mm4)
     if diameter_mm is not None:
-        if diameter_mm <= 0:
-            raise ValueError("diameter_mm must be > 0")
+        plausibility.positive(diameter_mm=diameter_mm)
         a = math.pi * diameter_mm ** 2 / 4.0
         return a, math.pi * diameter_mm ** 4 / 64.0
     if width_mm and height_mm:
-        if min(width_mm, height_mm) <= 0:
-            raise ValueError("width_mm and height_mm must be > 0")
+        plausibility.positive(width_mm=width_mm, height_mm=height_mm)
         thick, thin = max(width_mm, height_mm), min(width_mm, height_mm)
         return thick * thin, thick * thin ** 3 / 12.0
     raise ValueError(
@@ -54,8 +53,7 @@ def _section(width_mm, height_mm, diameter_mm, area_mm2, i_min_mm4):
 
 def _resolve(explicit, material, accessor, what):
     if explicit is not None:
-        if explicit <= 0:
-            raise ValueError(f"{what} must be > 0")
+        plausibility.positive(**{what: explicit})
         return float(explicit)
     if material:
         try:
@@ -100,8 +98,7 @@ def beam_buckling(
     governing, sigma_cr_mpa, p_cr_n, area_mm2, i_min_mm4, radius_gyration_mm,
     safety_factor, fidelity, band_pct, valid_range_ok, warnings, escalate_to}.
     Raises ValueError on a bad end condition, section, or material."""
-    if length_mm <= 0:
-        raise ValueError("length_mm must be > 0")
+    plausibility.positive(length_mm=length_mm, load_n=load_n)
     if end_condition not in _K_FACTORS:
         raise ValueError(
             f"unknown end_condition {end_condition!r}; choose from "
@@ -116,6 +113,7 @@ def beam_buckling(
     lam_t = math.sqrt(2.0 * math.pi ** 2 * e_mpa / sy)
 
     warnings: list[str] = fem_trust.given_doubts(material, youngs_gpa=youngs_gpa, yield_mpa=yield_mpa)
+    warnings += fem_trust.size_doubts(length_mm=length_mm, width_mm=width_mm, height_mm=height_mm, diameter_mm=diameter_mm)
     if lam >= lam_t:
         governing = "euler"
         sigma_cr = math.pi ** 2 * e_mpa / lam ** 2
@@ -127,11 +125,14 @@ def beam_buckling(
                 f"slenderness {lam:.1f} < 10 — this is plain compression, not a "
                 "column; sigma_cr ~ yield")
     p_cr = sigma_cr * area
+    # not a limit on slenderness: Euler is exact for a 1 mm strip 1 m long (3460)
+    if p_cr < 1e-6 * 9.81 * area * length_mm:          # 1000 kg/m3, less than any structural solid
+        warnings.append(
+            f"slenderness {lam:.3g}: it buckles under less than its own weight, so it is a wire ({r_gyr:.2g} mm radius of "
+            f"gyration, {length_mm:g} mm long), not a column (those stay under 200). Check that the section is in mm")
 
     sf = None
     if load_n is not None:
-        if load_n <= 0:
-            raise ValueError("load_n must be > 0")
         sf = p_cr / load_n
 
     return {

@@ -21,8 +21,9 @@ import numpy as np
 from . import plausibility
 
 # Elastic strain no known solid of that stiffness carries over a section: metallic glass and drawn
-# wire reach 2 %; under 40 GPa (plastics, rubber) small-strain elasticity itself ends near 10 %.
+# wire reach 2 %, plastics under 10 %. Rubber stretches further than its modulus holds: at 20 % it is 16 % softer.
 STIFF_MPA, STIFF_STRAIN, SOFT_STRAIN = 40000.0, 0.02, 0.10
+RUBBER_MPA, RUBBER_STRAIN = 100.0, 0.20
 YIELDED_SHARE = 0.10        # of the volume past yield is no local peak (a cantilever at 1.7 x yield)
 LARGE_ROTATION = 0.15       # rad: a cantilever bent by a tenth of its length
 LOCKED_SHARE = 0.05         # of the strain energy: the error of the deflection
@@ -31,8 +32,11 @@ MAX_G = 1e5                 # a gun launch is 2e4 g
 SHANK_MPA = 2000.0          # above any bolt steel (class 14.9 proves at 1300)
 # what a name says of a metal: MPa and kg/m3
 _FAMILY = (("steel", 210000.0, 7850.0), ("alu", 70000.0, 2700.0), ("titanium", 114000.0, 4430.0))
+MELTS_C = (("steel", 1540.0), ("alu", 660.0), ("titanium", 1670.0), ("copper", 1085.0), ("brass", 940.0))
+# a name with one of these is of another solid than the metal in it: alumina, titanium carbide
+_COMPOUND = ("alumina", "aluminide", "oxide", "nitride", "carbide", "boride", "silicate", "filled", "foam")
 # names of a metal and not of a grade: steel yields anywhere from 200 to 2000 MPa
-_ONLY_A_METAL = {"steel", "carbonsteel", "copper", "coppergeneric", "cu", "brass", "cartridgebrass"}
+_ONLY_A_METAL = {"steel", "carbonsteel", "aluminum", "aluminium", "copper", "coppergeneric", "cu", "brass", "cartridgebrass"}
 
 
 # --- the inputs ------------------------------------------------------------------
@@ -46,16 +50,22 @@ def named_card(name):
         return None
 
 
-def _named_doubts(props, name, inertia, stand_in):
+def _metal(name, table):
+    """The row of ``table`` for the metal this name holds, or None."""
+    name = str(name).lower()
+    return None if any(w in name for w in _COMPOUND) else next((row for row in table if row[0] in name), None)
+
+
+def _named_doubts(props, name, used, stand_in):
     """Where the card is at odds with what it is called."""
     from . import materials
     e, rho = None if stand_in else props.get("youngs_mpa"), props.get("density_kg_m3")
     card = named_card(name)
     if card:
-        known = {k: materials.numeric(card, k) for k in ("youngs_mpa", "density_kg_m3", "yield_mpa")}
+        known = {k: materials.numeric(card, k) for k in ("youngs_mpa", "density_kg_m3", "yield_mpa", "cte_per_k")}
         source = card["name"]
     else:
-        source, *two = next((f for f in _FAMILY if f[0] in str(name).lower()), (None, None, None))
+        source, *two = _metal(name, _FAMILY) or (None, None, None)
         known = dict(zip(("youngs_mpa", "density_kg_m3"), two))
         # steel wool and aluminium foam are neither as stiff nor as dense: only one of the two off is a slip
         if source and all(v and not 0.5 <= v / k <= 2 for v, k in zip((e, rho), two)):
@@ -65,19 +75,43 @@ def _named_doubts(props, name, inertia, stand_in):
            f"YoungsModulus = {e:.3g} MPa is not physical for {source}, which has {stiff:.3g} MPa: check the unit, or name the "
            "material it belongs to",
            plausibility.far_from("yield strength", props.get("yield_mpa"), known.get("yield_mpa"), source, "MPa")]
-    return out + [plausibility.far_from("Density", rho, known.get("density_kg_m3"), source, "kg/m3")] * inertia
+    return out + [plausibility.far_from("Density", rho, known.get("density_kg_m3"), source, "kg/m3")] * ("inertia" in used) + [
+        plausibility.far_from("ThermalExpansionCoefficient", props.get("cte_per_k"), known.get("cte_per_k"), source, "1/K")] * (
+        "heat" in used)
+
+
+def check_poisson(nu, name="poisson", below=0.5000001):
+    """Raise for a Poisson's ratio no isotropic solid has. A closed form takes 0.5 (rubber), a solver does not."""
+    if nu is not None and not -1.0 < nu < below:
+        raise ValueError(f"{name} = {nu:g} is not physical: an isotropic solid is between -1 and 0.5. "
+                         "Steel is 0.3; for rubber give 0.49")
+
+
+def _pair_doubts(e, rho, sy):
+    """Why one solid cannot have these together, though each alone is in its band."""
+    if not e:
+        return []
+    out = plausibility.solid("this material", e, rho or 0.0, sy)
+    if rho and rho > 4000.0 and e < 1.0:             # tungsten-filled rubber is as dense, and over 1 MPa
+        out.append(f"a modulus of {e:.3g} MPa with a density of {rho:.3g} kg/m3: something as dense as a metal is not as soft "
+                   "as a gel. Check the unit: steel is 210000 MPa (210 GPa) and 7850 kg/m3")
+    if sy and e >= STIFF_MPA and sy > 0.07 * e:      # glass fibre breaks at 5.6 %
+        out.append(f"a yield strength of {sy:.3g} MPa is {sy / e:.0%} of the modulus: no metal passes 2 %. "
+                   "Check the unit: mild steel yields at 250 MPa")
+    if sy and sy < 1e-5 * e:                         # concrete in tension cracks at 6e-5, pure annealed lead yields at 3e-4
+        out.append(f"a yield strength of {sy:.3g} MPa is {sy / e:.1g} of the modulus: every solid holds more. "
+                   "Check the unit: mild steel yields at 250 MPa, not at 0.25")
+    return out
 
 
 def check_card(props):
     """Raise ``ValueError`` for a card value that means nothing at all. ``props`` holds numbers:
     youngs_mpa, poisson, yield_mpa, uts_mpa, density_kg_m3, ..., each optional."""
-    e, nu = props.get("youngs_mpa"), props.get("poisson")
+    e = props.get("youngs_mpa")
     low, high = plausibility.BANDS["youngs_mpa"][:2]
     if e is not None and not low <= e <= 1e3 * high:          # up to there it may stand for something rigid
         plausibility.require("youngs_mpa", e, "YoungsModulus")
-    if nu is not None and not -1.0 < nu < 0.5:
-        raise ValueError(f"PoissonRatio = {nu:g} is not physical: an isotropic solid is between -1 and 0.5. "
-                         "Steel is 0.3; for rubber give 0.49")
+    check_poisson(props.get("poisson"), "PoissonRatio", below=0.5)
     for key, name in (("yield_mpa", "yield strength"), ("uts_mpa", "ultimate strength")):
         plausibility.require("strength_mpa", props.get(key), name)
 
@@ -99,28 +133,35 @@ def card_doubts(props, name="", used=("inertia", "heat"), others=()):
             ("cte_per_k", "ThermalExpansionCoefficient"))]
     if any(out):
         return [w for w in out if w]
-    out = _named_doubts(props, name, "inertia" in used, stand_in)
-    if not any(out) and e and rho and rho > 4000.0 and e < 1000.0:
-        # lead is 16000 MPa
-        out.append(f"YoungsModulus = {e:.3g} MPa with a density of {rho:.3g} kg/m3: something as dense as a metal is "
-                   "not as soft as rubber. Check the unit: steel is 210000 MPa (210 GPa) and 7850 kg/m3")
-    sy = props.get("yield_mpa")
-    if e and sy and e >= STIFF_MPA and sy > 0.05 * e:
-        out.append(f"a yield strength of {sy:.3g} MPa is {sy / e:.0%} of the modulus: no metal passes 2 %. "
-                   "Check the unit: mild steel yields at 250 MPa")
+    out = _named_doubts(props, name, used, stand_in)
+    if not any(out) and not stand_in:
+        out += _pair_doubts(e, rho, props.get("yield_mpa"))
+    return [w for w in out if w]
+
+
+def curve_doubts(points, props, name=""):
+    """Why a yield curve [[MPa, plastic strain], ...] cannot be that of the material it is put on."""
+    e, first = props.get("youngs_mpa"), points[0][0]
+    out = [plausibility.far_from("the first yield stress", first, strength(props, name)["limit_mpa"], str(name), "MPa")
+           if strength(props, name)["kind"] == "yield" else None, *_pair_doubts(e, None, first)]
+    if points[-1][1] > 2.0:                          # wire drawn through many dies
+        out.append(f"a plastic strain of {points[-1][1]:.3g} at the end of the yield curve is not physical: no metal is stretched to "
+                   "over 2 (200 %). Strains are fractions: 20 % is 0.2")
     return [w for w in out if w]
 
 
 def strength(props, name=""):
     """What the stress in this material is held against: {limit_mpa, kind, source}. ``kind`` is
-    'yield', 'ultimate' (no yield on the card: brittle, so tension decides) or 'strain' (no strength
-    at all: only what no solid of that stiffness survives)."""
+    'yield', 'ultimate' (no yield on the card: brittle, so tension decides), or with no strength at all
+    'strain' (what no solid of that stiffness survives) or 'stretch' (where rubber stops being linear)."""
     from . import materials
-    e, card, source = props.get("youngs_mpa") or 0.0, named_card(name), str(name or "the material")
+    e, card, source = props.get("youngs_mpa") or 0.0, named_card(name) if name else None, str(name or "the material")
     known = card and materials.numeric(card, "youngs_mpa")
     if known and not known / 2 <= e <= 2 * known:       # the name is of something else
         card = None
-    strain = {"limit_mpa": (STIFF_STRAIN if e >= STIFF_MPA else SOFT_STRAIN) * e or math.inf, "kind": "strain", "source": source}
+    most, what = (STIFF_STRAIN, "strain") if e >= STIFF_MPA else (SOFT_STRAIN, "strain") if e >= RUBBER_MPA else (
+        RUBBER_STRAIN, "stretch")
+    strain = {"limit_mpa": most * e or math.inf, "kind": what, "source": source}
     for key, kind in (("yield_mpa", "yield"), ("uts_mpa", "ultimate")):
         given, known = props.get(key), materials.numeric(card, key) if card else None
         if given or known:
@@ -130,17 +171,30 @@ def strength(props, name=""):
     return strain
 
 
+def _says(limit):
+    """``strength``'s limit in words."""
+    mpa, source = f"{limit['limit_mpa']:.4g} MPa", limit["source"]
+    return {"yield": f"{source} yields at {mpa}", "ultimate": f"{source} breaks at {mpa} in tension",
+            "strain": f"no solid of this stiffness carries more than {mpa} (no strength is known for {source})",
+            "stretch": f"rubber is linear up to about {RUBBER_STRAIN:.0%} strain, here {mpa}"}[limit["kind"]]
+
+
 _GIVEN = {"youngs_gpa": ("youngs_mpa", 1e3, "MPa"), "youngs_mpa": ("youngs_mpa", 1.0, "MPa"),
           "youngs_pa": ("youngs_mpa", 1e-6, "MPa"), "yield_mpa": ("strength_mpa", 1.0, "MPa"),
           "density_kg_m3": ("density_kg_m3", 1.0, "kg/m3")}
 
 
+def size_doubts(**mm):
+    """Why these lengths, None for one not given, are of no part."""
+    return [w for w in (plausibility.outside("size_mm", v, k) for k, v in mm.items()) if w]
+
+
 def given_doubts(material=None, names=None, **given):
-    """The same questions for the closed-form tools: why each value given (youngs_gpa=..., yield_mpa=...,
-    None for one that was not) is no real one, or not that of the ``material`` named beside it. ``names``
-    renames an argument for the message."""
+    """The same questions for the closed-form tools: why the values given (youngs_gpa=..., yield_mpa=...,
+    None for one that was not) are no real ones, or not those of the ``material`` named beside them.
+    ``names`` renames an argument for the message."""
     from . import materials
-    card, out = named_card(material) if material else None, []
+    card, out, si = named_card(material) if material else None, [], {}
     for key, value in given.items():
         if value is None:
             continue
@@ -150,7 +204,25 @@ def given_doubts(material=None, names=None, **given):
         known = card and materials.numeric(card, "youngs_mpa" if band == "youngs_mpa" else key)
         out.append(plausibility.outside(band, value * scale, what)
                    or plausibility.far_from(what, value * scale, known, str(material), unit))
-    return [w for w in out if w]
+        si[band] = value * scale
+    return [w for w in out if w] or _pair_doubts(si.get("youngs_mpa"), si.get("density_kg_m3"), si.get("strength_mpa"))
+
+
+def yield_strain(material, yield_mpa):
+    """``yield_mpa`` over the modulus of ``material``, or None without a card for it."""
+    from . import materials
+    e = materials.numeric(named_card(material) or {}, "youngs_mpa")
+    return yield_mpa / e if e else None
+
+
+def stress_doubt(mpa, e_mpa, material=None, yield_mpa=None):
+    """Why a closed form's elastic stress does not hold: past the strength of ``material``, or with none
+    known past what any solid of that stiffness carries."""
+    limit = strength({"youngs_mpa": e_mpa, "yield_mpa": yield_mpa}, material)
+    if mpa <= limit["limit_mpa"]:
+        return None
+    return (f"a stress of {mpa:.4g} MPa, and {_says(limit)}: neither this stress nor the deflection holds. Lower the load or "
+            "thicken the part" + ("; fem_set_nonlinear_material follows the plasticity" if limit["kind"] == "yield" else ""))
 
 
 def gravity_doubt(g):
@@ -160,6 +232,28 @@ def gravity_doubt(g):
                 f"{'m/s2' if g < 100 else 'mm/s2'}. For the part's own weight give [0, 0, -1]")
     if g > MAX_G:
         return f"gravity of {g:.3g} g is not physical: a gun launch is 2e4 g. direction counts in g, not mm/s2"
+    return None
+
+
+def heat_doubts(kelvins):
+    """Why these temperatures, a field or one a load gives, are of no solid part."""
+    k = np.asarray(kelvins, float)
+    return [w for w in (plausibility.outside("temperature_c", float(k.max()) - 273.15, "the temperature"),
+                        plausibility.outside("temperature_c", float(k.min()) - 273.15, "the temperature")) if w][:1]
+
+
+def too_hot(name, hottest_c, limit=None):
+    """Why the material is not what its card says when it is this hot: it has melted, or the strength
+    ``limit`` (``strength``'s) is the library's, of the cold material."""
+    from . import materials
+    melts = _metal(name, MELTS_C)
+    if melts and hottest_c > melts[1]:
+        return f"{name} reaches {hottest_c:.4g} C and melts at {melts[1]:g} C: lower the heat, or check its unit (W, or W/m2 of face)"
+    card = named_card(name)
+    good = card and materials.numeric(card, "service_temp_c")
+    if good and limit and hottest_c > good and limit["limit_mpa"] in (materials.numeric(card, "yield_mpa"), materials.numeric(card, "uts_mpa")):
+        return (f"{name} reaches {hottest_c:.4g} C and keeps its strength up to {good:g} C: the {limit['limit_mpa']:.4g} MPa this stress "
+                "is held against is the cold one's. Give the material the yield_strength and YoungsModulus it has at that temperature")
     return None
 
 
@@ -283,14 +377,12 @@ def _at(q):
 def past_strength(xyz, tets, s, limit):
     """(reason to distrust, plain warning) of a linear stress in one material, either None.
     ``limit`` is ``strength``'s."""
-    sy, kind, source = limit["limit_mpa"], limit["kind"], limit["source"]
+    sy, kind, says = limit["limit_mpa"], limit["kind"], _says(limit)
     value = measure(s, kind)
     ids = np.unique(tets)
     top = ids[int(value[ids].argmax())]
     if value[top] <= sy:
         return None, None
-    says = {"yield": f"{source} yields at {sy:.4g} MPa", "ultimate": f"{source} breaks at {sy:.4g} MPa in tension",
-            "strain": f"no solid of this stiffness carries more than {sy:.4g} MPa (no strength is known for {source})"}[kind]
     worst, where = 0.0, top
     for i in hot_spots(xyz, tets, np.where(value > sy, value, 0.0)):
         if value[i] <= sy:
@@ -304,17 +396,30 @@ def past_strength(xyz, tets, s, limit):
     share = float(v[value[tets[:, :4]].mean(axis=1) > sy].sum() / v.sum())
     if worst <= sy and share <= YIELDED_SHARE:
         return None, (f"Local yielding: the peak of {value[top]:.4g} MPa at {_at(xyz[top])} is over the strength "
-                      f"({says}), but the section there carries {worst:.4g} MPa and stays elastic. The peak itself "
-                      "is not real; it matters for fatigue" + (", and a brittle part cracks there if the corner is as "
-                                                               "sharp as in the model" if kind == "ultimate" else ""))
+                      f"({says}), but the section there carries {worst:.4g} MPa (membrane + bending), so it stays local. "
+                      "The real peak is lower; it matters for fatigue" + (
+                          ", and a brittle part cracks there if the corner is as sharp as in the model" if kind == "ultimate" else ""))
     what = (f"the section at {_at(xyz[where])} carries {worst:.4g} MPa (membrane + bending, without the local peak)"
             if worst > sy else f"{share:.0%} of the part is over it")
     then = {"yield": "it deforms plastically and a linear stress and deflection do not hold. Lower the load or thicken the "
                      "part; to follow the plasticity use fem_set_nonlinear_material (plastic_collapse for a plain beam)",
             "ultimate": "it breaks, and a linear stress is only a sign of by how much. Lower the load or thicken the part",
-            "strain": "the load, the modulus or a unit is wrong. Give the material its yield_strength for a real check"}[kind]
-    head = {"yield": "Past yield", "ultimate": "Past the ultimate strength", "strain": "Not physical"}[kind]
+            "strain": "the load, the modulus or a unit is wrong. Give the material its yield_strength for a real check",
+            "stretch": "its stiffness has changed. Lower the load, or measure YoungsModulus at this stretch and solve with "
+                       "large deflection"}[kind]
+    head = {"yield": "Past yield", "ultimate": "Past the ultimate strength", "strain": "Not physical", "stretch": "Large strain"}[kind]
     return f"{head}: {what} and {says}, so {then}", None
+
+
+def past_strength_shaken(rms_mpa, limit):
+    """(reason to distrust, plain warning) of a random von Mises stress, 1 sigma, either None. Shaking
+    crosses 1 sigma a third of the time and 3 sigma hardly; the peak of a mesh can be a local one."""
+    if 3.0 * rms_mpa <= limit["limit_mpa"]:
+        return None, None
+    if rms_mpa > limit["limit_mpa"]:
+        return (f"Past elastic: the 1-sigma stress is {rms_mpa:.4g} MPa and {_says(limit)}. Modes are elastic, so the real part "
+                "responds otherwise. Stiffen it, or lower the PSD"), None
+    return None, f"3-sigma is {3.0 * rms_mpa:.4g} MPa and {_says(limit)}"
 
 
 def inelastic_buckling(factor, applied_mpa, limit):
@@ -332,10 +437,9 @@ def inelastic_buckling(factor, applied_mpa, limit):
                 f"{johnson:.4g} x: use that, not the factor (beam_buckling does it for a straight column)")
     if critical <= sy:
         return None
-    return (f"Not elastic: at {abs(factor):.4g} x this load the section would carry {critical:.4g} MPa and "
-            + (f"{source} breaks at {sy:.4g} MPa" if kind == "ultimate" else f"no solid of this stiffness carries {sy:.4g} MPa")
-            + ", so it yields or is crushed before it buckles. Give the material its yield_strength, and size the part by "
-              "stress (fem_solve study='static', or beam_buckling for a straight column)")
+    return (f"Not elastic: at {abs(factor):.4g} x this load the section would carry {critical:.4g} MPa and {_says(limit)}"
+            ", so it yields or is crushed before it buckles. Give the material its yield_strength, and size the part by "
+            "stress (fem_solve study='static', or beam_buckling for a straight column)")
 
 
 # --- the movement ------------------------------------------------------------------
@@ -345,11 +449,17 @@ def _gradient(xyz, tets, move):
     return np.linalg.solve(q[:, 1:] - q[:, :1], u[:, 1:] - u[:, :1]).transpose(0, 2, 1)       # du_i / dx_j
 
 
+def _most(value, volume):
+    """The highest ``value`` of the tets, leaving out the highest 1 % of the volume: a corner or a point load."""
+    order = np.argsort(-value)
+    return float(value[order[np.searchsorted(np.cumsum(volume[order]), 0.01 * volume.sum())]])
+
+
 def rotation(xyz, tets, move):
     """The largest rotation of the material, rad, by the linear solution."""
     g = _gradient(xyz, tets, move)
     w = g - g.transpose(0, 2, 1)
-    return float(np.sqrt(w[:, 0, 1] ** 2 + w[:, 0, 2] ** 2 + w[:, 1, 2] ** 2).max()) / 2.0
+    return _most(np.sqrt(w[:, 0, 1] ** 2 + w[:, 0, 2] ** 2 + w[:, 1, 2] ** 2), volumes(xyz, tets)) / 2.0
 
 
 def _through(xyz, tets, p, d):
@@ -426,6 +536,22 @@ def large_deflection(xyz, tets, move, supports=()):
     return None
 
 
+def past_curve(xyz, tets, move, end, linear):
+    """Why a plastic solve does not hold: over 1 % of the part is strained past the ``end`` of its yield
+    curve, where the solver goes on at constant stress, or past what small strains (``linear``) allow."""
+    g, v = _gradient(xyz, tets, move), volumes(xyz, tets)
+    e = 0.5 * (g + g.transpose(0, 2, 1))
+    e = e - np.trace(e, axis1=1, axis2=2)[:, None, None] / 3.0 * np.eye(3)
+    most = _most(np.sqrt(2.0 / 3.0 * (e ** 2).sum(axis=(1, 2))), v)
+    if most > end:
+        return (f"Past the yield curve: over 1 % of the part is strained by more than {most:.0%} and the curve ends at a plastic strain of "
+                f"{end:.3g}. The real part necks or breaks there: lower the load, or give the curve further")
+    if linear and most > SOFT_STRAIN:
+        return (f"Large strain: over 1 % of the part is strained by more than {most:.0%}, and a small-strain solve is good to about "
+                "10 %. Set geometric_nonlinearity=true in fem_set_nonlinear_material")
+    return None
+
+
 def locking(xyz, tets, move):
     """The share of the strain energy that linear tets get wrong (the Zienkiewicz-Zhu estimate: each
     tet's constant strain against the strain smoothed over the nodes); None for quadratic ones."""
@@ -468,19 +594,24 @@ def judge(kind, deck, fields, cards, supports=None, linear=True, held=True, iner
 
     ``deck`` is ccx_deck.read's, ``fields`` ccx_deck.read_frd's list of {name: (node ids, values)} in the
     order ccx wrote them; of a buckling run, first the static answer under the loads as applied. ``cards`` is
-    {material: {props, name, plastic}}, ``supports`` {name: held axes}, ``linear`` whether the geometry is,
-    ``held`` whether the supports hold the part fully, ``doubts`` what is wrong with the loads."""
+    {material: {props, name, plastic: the last strain of its yield curve}}, ``supports`` {name: held axes},
+    ``linear`` whether the geometry is, ``held`` whether the supports hold the part fully, ``doubts`` what is wrong with the loads."""
     supports = supports or {}
     why, warnings, skipped = list(doubts), [], []
     used = ("inertia",) * bool(inertia) + ("heat",) * bool(heat)
     for name, card in cards.items():
         others = [c["props"].get("youngs_mpa") or 0.0 for n, c in cards.items() if n != name]
         why += [f"{card['name']}: {w}" for w in card_doubts(card["props"], card["name"], used, others)]
+    if heats := [f["NDTEMP"][1] for f in fields if "NDTEMP" in f]:
+        why += heat_doubts([v for h in heats for v in (h.min(), h.max())])
     if not deck["solid"]:
         skipped.append("stress and deflection: the checks need a mesh of solid tets")
     elif any("DISP" in f for f in fields):
         more, warned, unknown = _judge_fields(kind, deck, fields, cards, supports, linear, held, factors, modes)
         why, warnings, skipped = why + more, warnings + warned, skipped + unknown
+    elif heats:
+        hot = max(h.max() for h in heats) - 273.15
+        why += [w for w in (too_hot(c["name"], hot) for c in cards.values()) if w]
     why = list(dict.fromkeys(why))
     return {"trusted": not why, "reasons": why, **({"not_checked": skipped} if skipped else {})}, warnings
 
@@ -526,15 +657,18 @@ def _judge_fields(kind, deck, fields, cards, supports, linear, held, factors, mo
     for name, own in parts.items():
         card = cards.get(name) or {"props": {}, "name": name}
         if card.get("plastic"):
+            why.append(past_curve(xyz, own, moves[-1], card["plastic"], linear) if kind != "buckling" else None)
             continue
         limit = strength(card["props"], card["name"])
-        if limit["kind"] == "strain" and not (name in cards and _stand_in(name, cards)):
+        if limit["kind"] in ("strain", "stretch") and not (name in cards and _stand_in(name, cards)):
             skipped.append(f"yield: no yield_strength is known for {limit['source']}")
         if kind == "buckling":
             if factors:
                 spots = hot_spots(xyz, own, measure(s, "yield"), 12)
                 why.append(inelastic_buckling(factors[0], max(nominal(xyz, own, s, i) for i in spots), limit))
             continue
+        hot = [field(f, "NDTEMP", 1)[np.unique(own)].max() - 273.15 for f in fields if "NDTEMP" in f]
+        why.append(too_hot(card["name"], max(hot), limit) if hot else None)
         doubt, local = past_strength(xyz, own, s, limit)
         why.append(doubt)
         warnings += [local] if local else []

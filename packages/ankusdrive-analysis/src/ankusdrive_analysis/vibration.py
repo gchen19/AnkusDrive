@@ -32,7 +32,10 @@ import math
 import os
 import re
 
+from . import fem_trust, plausibility
+
 _HALF_PI = math.pi / 2.0
+TOP_Q = 1e7                         # a quartz crystal in a vacuum
 
 
 def _normalize_profile(psd_profile) -> list:
@@ -45,10 +48,11 @@ def _normalize_profile(psd_profile) -> list:
             f, w = bp["hz"], bp["g2_hz"]
         else:
             f, w = bp[0], bp[1]
-        f = float(f)
-        if f <= 0:
-            raise ValueError(f"PSD breakpoint frequency must be > 0 (got {f})")
-        pts.append((f, float(w)))
+        f, w = float(f), float(w)
+        plausibility.positive(**{"PSD breakpoint frequency": f})
+        if not 0.0 <= w < math.inf:
+            raise ValueError(f"a PSD level is in g2/Hz and cannot be {w}")
+        pts.append((f, w))
     if not pts:
         raise ValueError("psd_profile must have at least one breakpoint")
     pts.sort(key=lambda p: p[0])
@@ -84,10 +88,7 @@ def psd_at(psd_profile, f_hz: float) -> float:
 
 def miles_grms(f_n: float, w_g2_hz: float, q: float) -> float:
     """Miles' single-DOF RMS acceleration response (g): sqrt((π/2)·f_n·W·Q)."""
-    if f_n <= 0:
-        raise ValueError("f_n must be > 0")
-    if q <= 0:
-        raise ValueError("q (amplification) must be > 0")
+    plausibility.positive(f_n=f_n, q=q)
     return math.sqrt(_HALF_PI * f_n * max(w_g2_hz, 0.0) * q)
 
 
@@ -133,8 +134,8 @@ def beam_natural_frequencies(
     valid_range_ok}. Raises ValueError on bad geometry, unknown boundary, n_modes>5, or unresolved E/ρ."""
     if boundary not in _BEAM_BETA_L:
         raise ValueError(f"boundary must be one of {sorted(_BEAM_BETA_L)}")
-    if length_mm <= 0 or width_mm <= 0 or height_mm <= 0:
-        raise ValueError("length_mm, width_mm, height_mm must be > 0")
+    plausibility.positive(length_mm=length_mm, width_mm=width_mm, height_mm=height_mm, youngs_gpa=youngs_gpa,
+                          density_kg_m3=density_kg_m3)
     betas = _BEAM_BETA_L[boundary]
     if not 1 <= n_modes <= len(betas):
         raise ValueError(f"n_modes must be in 1..{len(betas)} for {boundary!r}")
@@ -147,13 +148,19 @@ def beam_natural_frequencies(
     I = b * h ** 3 / 12.0                                # m⁴ (bending in height)
     coeff = math.sqrt(E * I / (rho * A * L ** 4)) / (2.0 * math.pi)
     freqs = [round((bl * bl) * coeff, 4) for bl in betas[:n_modes]]
-    from . import fem_trust, plausibility
     doubts = fem_trust.given_doubts(material, youngs_gpa=youngs_gpa, density_kg_m3=density_kg_m3)
-    # shear and rotary inertia, first order: (beta h)^2 (1 + E / (k G)) / 24
-    lost = 0.17 * (betas[0] * height_mm / length_mm) ** 2
-    if lost > 0.05:
-        doubts.append(f"length / height = {length_mm / height_mm:.3g}: a beam this stocky also shears, which lowers the first "
-                      f"mode by about {min(lost, 0.99):.0%}, and the higher ones by more. Use fem_modal")
+    doubts += fem_trust.size_doubts(length_mm=length_mm, width_mm=width_mm, height_mm=height_mm)
+    # shear and rotary inertia lower mode n by the factor sqrt(1 + (beta_n h / L)^2 (1 + E / (k G)) / 12)
+    lost = [1.0 - 1.0 / math.sqrt(1.0 + 0.34 * (bl * height_mm / length_mm) ** 2) for bl in betas[:n_modes]]
+    if lost[0] > 0.05 or lost[-1] > 0.10:
+        doubts.append(f"length / height = {length_mm / height_mm:.3g}: a beam this stocky also shears, which lowers mode 1 by about "
+                      f"{lost[0]:.0%}" + (f" and mode {n_modes} by {lost[-1]:.0%}" if n_modes > 1 else "") + ". "
+                      + ("Use fem_modal" if lost[0] > 0.05 else "Ask for fewer n_modes, or use fem_modal"))
+    # a beam's own weight bends it by about 1.4 g / (2 pi f1)^2
+    sag = 1.4 * 9806.65 / (2.0 * math.pi * coeff * betas[0] ** 2) ** 2
+    if boundary != "free_free" and sag > 10.0 * length_mm:
+        doubts.append(f"length / height = {length_mm / height_mm:.3g}: its own weight would bend this beam by {sag / length_mm:.3g} times "
+                      "its length, so it hangs like a wire. Check that height_mm is in mm")
     return plausibility.disown({
         "boundary": boundary,
         "n_modes": n_modes,
@@ -211,13 +218,14 @@ def random_vibration(
 
     Returns ``{rms_g, first_mode_hz, dominant_mode_hz, q, psd_band_hz, miles_grms_g,
     modes: [{mode, frequency_hz, psd_g2_hz, contribution_g, in_band}],
-    rms_stress_mpa, three_sigma_stress_mpa, pass, warnings}``. Raises ValueError on empty
+    rms_stress_mpa, three_sigma_stress_mpa, pass, warnings, valid_range_ok}``. Raises ValueError on empty
     inputs or non-positive q."""
     freqs = [float(f) for f in (frequencies_hz or [])]
     if not freqs:
         raise ValueError("frequencies_hz must be non-empty (run fem_modal first)")
-    if q <= 0:
-        raise ValueError("q (amplification) must be > 0")
+    plausibility.positive(q=q, allowable_stress_mpa=allowable_stress_mpa)
+    if modal_stress_mpa_per_g is not None and not 0.0 <= modal_stress_mpa_per_g < math.inf:
+        raise ValueError(f"modal_stress_mpa_per_g is a von Mises stress per g and cannot be {modal_stress_mpa_per_g}")
     pts = _normalize_profile(psd_profile)
     band = [pts[0][0], pts[-1][0]]
 
@@ -265,7 +273,28 @@ def random_vibration(
         if allowable_stress_mpa is not None:
             out["pass"] = bool(three_sigma <= float(allowable_stress_mpa))
 
-    return out
+    doubts = shake_doubts(pts, q, out["three_sigma_stress_mpa"], allowable_stress_mpa)
+    if len(pts) > 1 and not any(m["in_band"] for m in modes):
+        doubts.append(f"no mode is inside the PSD's band of {band[0]:g} to {band[1]:g} Hz, so rms_g = 0 is not the answer: Miles' "
+                      "equation is for a resonance in the band. A part stiffer than the band rides along with the input's own g; "
+                      "pass the analysis and a direction for that")
+    return plausibility.disown(out, doubts)
+
+
+def shake_doubts(profile, q, three_sigma_mpa=None, allowable_mpa=None) -> list:
+    """Why a random-vibration question cannot be meant as given; ``profile`` as [(hz, g2/Hz), ...]."""
+    out = [plausibility.outside("strength_mpa", allowable_mpa, "allowable_stress_mpa")]
+    if not 0.5 <= q <= TOP_Q:
+        out.append(f"q = {q:.3g} is not physical: amplification at resonance runs from 0.5 (critically damped) to 1e7 (a "
+                   "quartz crystal in a vacuum). A bolted part has 5 to 50; from a damping ratio it is 1 / (2 zeta)")
+    top = max(w for _f, w in profile)
+    if top > 1000.0:                                  # rocket-engine components are tested at up to about 10
+        out.append(f"a PSD of {top:.3g} is not physical in g2/Hz: the harshest tests reach about 10. Check the unit: "
+                   "1 g2/Hz is 96.2 (m/s2)2/Hz")
+    if three_sigma_mpa and three_sigma_mpa > plausibility.BANDS["strength_mpa"][1]:
+        out.append(f"a 3-sigma stress of {three_sigma_mpa:.3g} MPa is more than any solid carries: check the unit of the "
+                   "modal stress (MPa per g) and of the PSD (g2/Hz)")
+    return [w for w in out if w]
 
 
 def base_shake(frequencies_hz, psd_profile, q: float) -> dict:
@@ -333,8 +362,9 @@ def harmonic_response(
     half_power_bandwidth_hz, frequency_ratio, amplification, phase_deg,
     amplitude_mm, fidelity, band_pct, valid_range_ok, warnings, escalate_to}.
     Raises ValueError on non-positive f_n / drive or ζ outside (0, 1)."""
-    if natural_frequency_hz <= 0:
-        raise ValueError("natural_frequency_hz must be > 0")
+    plausibility.positive(natural_frequency_hz=natural_frequency_hz, frequency_hz=frequency_hz)
+    if static_deflection_mm is not None and not math.isfinite(static_deflection_mm):
+        raise ValueError(f"static_deflection_mm must be a finite number, not {static_deflection_mm}")
     if not 0.0 < damping_ratio < 1.0:
         raise ValueError("damping_ratio must be in (0, 1)")
     fn, z = natural_frequency_hz, damping_ratio
@@ -345,6 +375,9 @@ def harmonic_response(
     else:
         q = f_peak = None
         warnings.append("ζ ≥ 1/√2 — overdamped response, no resonant peak")
+    if z < 0.5 / TOP_Q:
+        warnings.append(f"damping_ratio = {z:.3g} is not physical: a quartz crystal in a vacuum has 5e-8, bare metal 1e-4, "
+                        "a bolted part 0.01 to 0.1")
     out = {
         "natural_frequency_hz": round(fn, 4),
         "damping_ratio": z,
@@ -360,8 +393,6 @@ def harmonic_response(
         "escalate_to": "harmonic_response_submit",
     }
     if frequency_hz is not None:
-        if frequency_hz <= 0:
-            raise ValueError("frequency_hz must be > 0")
         r = frequency_hz / fn
         amp = 1.0 / math.sqrt((1.0 - r * r) ** 2 + (2.0 * z * r) ** 2)
         out["frequency_ratio"] = round(r, 6)
@@ -377,7 +408,6 @@ def harmonic_response(
 def check_harmonic_beam(youngs_pa: float = 200e9, density_kg_m3: float = 7850.0) -> None:
     """Raise before the sweep on a modulus or density no solid has: Elmer and beam theory would
     agree on the wrong resonance, and every gate pass."""
-    from . import fem_trust
     if doubts := fem_trust.given_doubts(youngs_pa=youngs_pa, density_kg_m3=density_kg_m3):
         raise ValueError("; ".join(doubts))
 

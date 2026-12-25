@@ -446,9 +446,10 @@ def static_twin(text):
 # --- the .frd and the .dat ----------------------------------------------------
 
 def read_frd(inp):
-    """[{"DISP": (node ids, values), "STRESS": (ids, xx yy zz xy xz yz)}, ...] of the .frd beside a
-    deck, one entry per step or mode, in the order written."""
+    """[{"DISP": (node ids, values), "STRESS": (ids, xx yy zz xy xz yz), "NDTEMP": (ids, K)}, ...] of
+    the .frd beside a deck, one entry per step or mode, in the order written."""
     path = os.path.splitext(inp)[0] + ".frd"
+    width = {"DISP": 3, "STRESS": 6, "NDTEMP": 1}
     out, name, at, ids, rows = [], None, None, [], []
     if not os.path.isfile(path):
         return out
@@ -457,9 +458,9 @@ def read_frd(inp):
             key = line[:3]
             if key == " -1" and name:
                 ids.append(int(line[3:13]))
-                rows.append([float(line[i:i + 12]) for i in range(13, 13 + 12 * (6 if name == "STRESS" else 3), 12)])
+                rows.append([float(line[i:i + 12]) for i in range(13, 13 + 12 * width[name], 12)])
             elif key == " -4":
-                name = line.split()[1] if line.split()[1] in ("DISP", "STRESS") else None
+                name = line.split()[1] if line.split()[1] in width else None
                 ids, rows = [], []
             elif key == " -3" and name:
                 values = np.array(rows)
@@ -469,7 +470,6 @@ def read_frd(inp):
                     out.append(at := {})
                 at[name], name = (np.array(ids), values), None
     return out
-
 
 
 def read_dat(inp):

@@ -5466,7 +5466,7 @@ def random_vibration(
 
     Returns {rms_g, first_mode_hz, dominant_mode_hz, q, psd_band_hz, miles_grms_g,
     modes: [{mode, frequency_hz, psd_g2_hz, contribution_g, in_band, participation?}],
-    rms_stress_mpa, three_sigma_stress_mpa, pass, warnings}, and for a part direction,
+    rms_stress_mpa, three_sigma_stress_mpa, pass, warnings, valid_range_ok}, and for a part direction,
     rms_g_at_mm, rms_stress_at_mm, input_rms_g, effective_mass_fraction."""
     params = {"psd_profile": psd_profile, "q": q}
     for k, v in (("analysis", analysis), ("frequencies_hz", frequencies_hz),

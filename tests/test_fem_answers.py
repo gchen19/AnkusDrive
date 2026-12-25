@@ -262,6 +262,10 @@ def test_large_deflection_is_a_turn_or_a_stretch():
     # free to draw in at the far end, it does not stretch
     roller = root + [(far[1][0], [2])]
     assert fem_trust.large_deflection(xyz, tets, move, roller) is None
+    # a corner that turns alone, as at the rim of a bonded gasket, is not the part
+    spin = xyz * 0.0
+    spin[0] = [0.0, 0.0, 2.0]
+    assert fem_trust.rotation(xyz, tets, spin) == 0.0
     # a part carried along by its supports has not deflected
     assert fem_trust.large_deflection(xyz, tets, move * 0 + [0, 0, 50.0], far) is None
 
@@ -298,11 +302,13 @@ def test_a_card_has_to_be_of_a_material():
         fem_trust.check_card({**steel, **good})
     doubts = fem_trust.card_doubts
     assert not doubts(steel, "Steel") and not doubts(steel, "Generic")
-    for card, name, say in (({"youngs_mpa": 210.0}, "Steel", "for Steel-A36"), ({"youngs_mpa": 210.0}, "Tool steel X", "for steel"), ({"youngs_mpa": 210.0}, "Generic", "dense as a metal"),
+    for card, name, say in (({"youngs_mpa": 210.0}, "Steel", "for Steel-A36"), ({"youngs_mpa": 210.0}, "Tool steel X", "for steel"), ({"youngs_mpa": 210.0}, "Generic", "nothing as dense"), ({"youngs_mpa": 0.21}, "Generic", "soft as a gel"),
+                            ({"yield_mpa": 0.25}, "X", "every solid holds more"),
                             ({"youngs_mpa": 70000.0, "density_kg_m3": 2.7}, "Alu", "Density"),
                             ({"youngs_mpa": 205.0}, "Steel-4140-QT", "for Steel-4140-QT"),
                             ({"yield_mpa": 0.655}, "Steel-4140-QT", "yield strength"), ({"yield_mpa": 25000.0}, "X", "modulus"),
-                            ({"youngs_mpa": 2.1e8}, "Steel", "not physical"), ({"cte_per_k": 12.0}, "Steel", "Expansion")):
+                            ({"youngs_mpa": 2.1e8}, "Steel", "not physical"), ({"cte_per_k": 12.0}, "Steel", "Expansion"),
+                            ({"cte_per_k": 12e-9}, "Steel", "Expansion")):
         assert any(say in w for w in doubts({**steel, **card}, name)), (card, name, doubts({**steel, **card}, name))
     # foam, rubber, filled rubber, and a thousand times stiffer stand-in beside a real part
     for card, name in (({"youngs_mpa": 1000.0, "density_kg_m3": 300.0}, "Aluminium foam"),
@@ -330,7 +336,40 @@ def test_strength_comes_from_the_card_then_from_its_name():
     for name, e in (("Steel", 210000.0), ("copper", 117000.0)):
         assert get({"youngs_mpa": e}, name)["kind"] == "strain" and "would yield at" in get({"youngs_mpa": e}, name)["source"], name
     assert get({"youngs_mpa": 200000.0}, "Mild-Steel")["limit_mpa"] == 250 and get({"youngs_mpa": 8000.0, "yield_mpa": 60.0})["limit_mpa"] == 60
-    assert get({"youngs_mpa": 5.0}, "NBR")["limit_mpa"] == 0.5
+    # rubber is not "past any strength" at a fifth of its modulus, only no longer linear
+    rubber = get({"youngs_mpa": 5.0}, "NBR")
+    assert rubber["limit_mpa"] == 1.0 and "rubber is linear up to about 20%" in fem_trust.stress_doubt(1.1, 5.0, "NBR"), rubber
+    assert fem_trust.stress_doubt(0.9, 5.0) is None and "breaks at 293" in fem_trust.stress_doubt(300, 124000, "CastIron-GrayClass40")
+
+
+def test_heat_a_part_does_not_survive():
+    assert not fem_trust.heat_doubts([4.0, 3000.0]) and "not physical" in fem_trust.heat_doubts([293.0, 1e6])[0]
+    assert "-600 C" in fem_trust.heat_doubts([-327.0, 293.0])[0]           # more heat taken out than there is
+    hot, limit = fem_trust.too_hot, fem_trust.strength
+    assert "melts at 660" in hot("Alu", 700) and not hot("Alu", 600) and "melts at 1540" in hot("Tool steel", 2000)
+    assert not hot("Alumina 99.5", 1500) and not hot("Titanium aluminide", 900)
+    al = {"youngs_mpa": 68900.0}
+    assert "the cold one's" in hot("AL6061-T6", 300, limit(al, "AL6061-T6")) and not hot("AL6061-T6", 150, limit(al, "AL6061-T6"))
+    assert not hot("AL6061-T6", 300, limit({**al, "yield_mpa": 60.0}, "AL6061-T6")) and not hot("AL6061-T6", 300)
+
+
+def test_a_yield_curve_is_of_its_material_and_long_enough():
+    steel = {"youngs_mpa": 210000.0, "yield_mpa": 250.0}
+    doubts = fem_trust.curve_doubts
+    assert not doubts([[250, 0], [450, 0.2]], steel, "S") and not doubts([[1900, 0], [2300, 0.05]], {"youngs_mpa": 210000.0}, "Steel")
+    assert "0.001 times" in doubts([[0.25, 0], [0.45, 0.2]], steel, "S")[0] and "20 % is 0.2" in doubts([[250, 0], [450, 20]], steel, "S")[0]
+    xyz, tets = _block((100, 10, 10), (20, 2, 2))
+
+    def pulled(e, end, linear):
+        return fem_trust.past_curve(xyz, tets, xyz * [e, -e / 2, -e / 2], end, linear)
+    assert not pulled(0.05, 0.2, True) and "Past the yield curve" in pulled(0.25, 0.2, False)
+    assert "geometric_nonlinearity" in pulled(0.15, 0.2, True) and not pulled(0.15, 0.2, False)
+
+
+def test_a_shaken_part_past_yield():
+    judge = fem_trust.past_strength_shaken
+    assert judge(80.0, STEEL_250) == (None, None) and "3-sigma is 360 MPa" in judge(120.0, STEEL_250)[1]
+    assert "Past elastic" in judge(260.0, STEEL_250)[0]
 
 
 def test_loads_no_part_carries():
@@ -347,19 +386,63 @@ def test_closed_forms_doubt_what_they_are_given():
     for call, say in (
             (lambda: buckling.beam_buckling(1000, diameter_mm=20, youngs_gpa=2.1e-7, yield_mpa=250), "youngs_gpa"),
             (lambda: nonlinear.plastic_collapse(100, 10, 10, yield_mpa=2.5e8), "yield_mpa"),
-            (lambda: nonlinear.elastica_deflection(200, 300, width_mm=10, height_mm=5, material="AL6061-T6"), "stays bent"),
+            (lambda: nonlinear.elastica_deflection(200, 300, width_mm=10, height_mm=5, material="AL6061-T6"), "yields at 276 MPa"),
             (lambda: nonlinear.hertz_contact(2000, 5, youngs1_gpa=210, poisson1=0.3), "hardest material"),
-            (lambda: plates.plate_check("circular", 20, 10000, diameter_mm=400, support="clamped", material="AL6061-T6"), "past the 276"),
+            (lambda: plates.plate_check("circular", 20, 10000, diameter_mm=400, support="clamped", material="AL6061-T6"), "yields at 276 MPa"),
             (lambda: vibration.beam_natural_frequencies(300, 20, 5, youngs_gpa=210, density_kg_m3=7.85), "density"),
             (lambda: vibration.beam_natural_frequencies(30, 10, 10, youngs_gpa=210, density_kg_m3=7850), "stocky"),
-            (lambda: laminate.laminate_properties([{"E": 210e9, "nu": 0.3, "thickness": 1}]), "layer 0: E")):
+            (lambda: laminate.laminate_properties([{"E": 210e9, "nu": 0.3, "thickness": 1}]), "layer 0: E"),
+            (lambda: buckling.beam_buckling(1000, diameter_mm=0.02, youngs_gpa=210, yield_mpa=250), "its own weight"),
+            (lambda: buckling.beam_buckling(1000, diameter_mm=20, youngs_gpa=0.21, yield_mpa=250), "half its modulus"),
+            (lambda: buckling.beam_buckling(1000, diameter_mm=20, youngs_gpa=210, yield_mpa=0.25), "every solid holds more"),
+            (lambda: buckling.beam_buckling(1e9, width_mm=1e8, height_mm=1e8, youngs_gpa=210, yield_mpa=250), "10 km"),
+            (lambda: nonlinear.plastic_collapse(100, 10, 0.01, yield_mpa=250), "before it yields"),
+            (lambda: nonlinear.plastic_collapse(1000, 10, 5, material="AL6061-T6"), "before it yields"),
+            (lambda: nonlinear.elastica_deflection(20000, 100, width_mm=10, height_mm=10, youngs_gpa=210), "no solid of this stiffness"),
+            (lambda: nonlinear.elastica_deflection(20, 20, width_mm=10, height_mm=10, youngs_gpa=210), "also shears"),
+            (lambda: nonlinear.hertz_contact(5000, 10, youngs1_gpa=210, poisson1=0.3, radius2_mm=-10.01), "fills its socket"),
+            (lambda: plates.plate_check("circular", 30, 6000, diameter_mm=500, material="CastIron-GrayClass40"), "breaks at 293 MPa"),
+            (lambda: vibration.beam_natural_frequencies(300, 20, 5, youngs_gpa=0.21, density_kg_m3=7850), "nothing as dense"),
+            (lambda: vibration.beam_natural_frequencies(300, 20, 0.005, youngs_gpa=210, density_kg_m3=7850), "own weight"),
+            (lambda: vibration.beam_natural_frequencies(80, 10, 10, youngs_gpa=210, density_kg_m3=7850), "fewer n_modes"),
+            (lambda: vibration.harmonic_response(100, 1e-9), "damping_ratio"),
+            (lambda: vibration.random_vibration([5000], [[20, 0.01], [2000, 0.01]]), "no mode is inside"),
+            (lambda: vibration.random_vibration([300], [[20, 1e4], [2000, 1e4]]), "g2/Hz"),
+            (lambda: vibration.random_vibration([300], [[20, 0.01], [2000, 0.01]], q=1e9), "q = 1e+09"),
+            (lambda: vibration.random_vibration([300], [[20, 0.01], [2000, 0.01]], modal_stress_mpa_per_g=1e6), "any solid carries"),
+            (lambda: laminate.laminate_properties([{"material": "AL6061-T6", "thickness": 1}], delta_T=2e4), "delta_T"),
+            (lambda: laminate.laminate_properties([{"E": 210000, "nu": 0.3, "thickness": 1}], force_n=1e6), "no solid of this stiffness")):
         r = call()
         assert r["valid_range_ok"] is False and say in " ".join(r["warnings"]), (say, r["warnings"])
     for r in (nonlinear.elastica_deflection(5, 300, width_mm=10, height_mm=2, material="AL6061-T6"),
               nonlinear.hertz_contact(500, 5, youngs1_gpa=210, poisson1=0.3), nonlinear.hertz_contact(500, 5, youngs1_gpa=310, poisson1=0.27),
               plates.plate_check("circular", 8, 50, diameter_mm=400, material="AL6061-T6"),
-              vibration.beam_natural_frequencies(100, 10, 10, youngs_gpa=210, density_kg_m3=7850)):
+              vibration.beam_natural_frequencies(100, 10, 10, youngs_gpa=210, density_kg_m3=7850),
+              # a 10 m boom in orbit has no weight; a strip, a 100:1 leaf, a ball in an open race, 6 bar on cast iron
+              vibration.beam_natural_frequencies(30000, 50, 50, "free_free", youngs_gpa=70, density_kg_m3=2700),
+              buckling.beam_buckling(300, width_mm=20, height_mm=0.5, youngs_gpa=193, yield_mpa=215),
+              nonlinear.plastic_collapse(500, 20, 5, yield_mpa=503), nonlinear.elastica_deflection(20, 50, width_mm=10, height_mm=10, youngs_gpa=210),
+              nonlinear.hertz_contact(500, 6, youngs1_gpa=208, poisson1=0.3, radius2_mm=-12.5),
+              plates.plate_check("circular", 30, 600, diameter_mm=500, material="CastIron-GrayClass40"),
+              vibration.harmonic_response(100, 1e-6), vibration.random_vibration([300], [[20, 1], [2000, 1]], q=50)):
         assert r["valid_range_ok"] and not r["warnings"], r
+    # what is no number has no answer
+    nan, inf = math.nan, math.inf
+    for call in (lambda x: buckling.beam_buckling(x, diameter_mm=20, youngs_gpa=210, yield_mpa=250),
+                 lambda x: buckling.beam_buckling(1000, diameter_mm=20, youngs_gpa=210, yield_mpa=250, load_n=x),
+                 lambda x: nonlinear.plastic_collapse(100, 10, x, yield_mpa=250), lambda x: nonlinear.elastica_deflection(x, 300, 70, 10, 2),
+                 lambda x: nonlinear.hertz_contact(50, 5, 210, 0.3, radius2_mm=x), lambda x: nonlinear.hertz_contact(50, 5, 210, x),
+                 lambda x: plates.plate_check("circular", 5, x, diameter_mm=300, youngs_gpa=210),
+                 lambda x: vibration.beam_natural_frequencies(300, x, 5, youngs_gpa=210, density_kg_m3=7850),
+                 lambda x: vibration.harmonic_response(100, 0.02, frequency_hz=x), lambda x: vibration.harmonic_response(100, 0.02, 50, x),
+                 lambda x: vibration.random_vibration([300], [[20, x], [2000, 0.01]]),
+                 lambda x: vibration.random_vibration([300], [[20, 0.01], [2000, 0.01]], 10, x),
+                 lambda x: laminate.laminate_properties([{"E": 210000, "nu": 0.3, "thickness": 1}], moment_nmm=x),
+                 lambda x: laminate.laminate_properties([{"E": 210000, "nu": x, "thickness": 1}])):
+        for x in (nan, inf, -inf):
+            _raises("", call, x)
+    _raises("not physical", nonlinear.hertz_contact, 50, 5, 210, 0.7)
+    _raises("PSD level", vibration.random_vibration, [300], [[20, -0.1], [2000, 0.01]])
     _raises("youngs_pa", vibration.check_harmonic_beam, 70)
     vibration.check_harmonic_beam(70e9, 2700)
 

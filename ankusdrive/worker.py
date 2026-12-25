@@ -14380,7 +14380,11 @@ _FEM_JOINT_KINDS = ("bolt_preload", "bearing", "spring", "tie")
 
 def _check_fem_constraint(c):
     """Refuse what this kind of constraint would ignore: a moment on a 'force' was dropped, and
-    the answer looked complete. Also a missing value, and a displacement that holds nothing."""
+    the answer looked complete. Also a missing value, one that is no number, and a displacement that
+    holds nothing."""
+    for k, v in c.items():
+        if any(isinstance(x, float) and not math.isfinite(x) for x in (v if isinstance(v, (list, tuple)) else [v])):
+            raise ValueError(f"{k} = {v} is not a finite number")
     kind = c.get("kind")
     name = f"heatflux {c.get('flux_type', 'DFlux')}" if kind == "heatflux" else kind
     if name not in _FEM_CONSTRAINT_ARGS:
@@ -14490,15 +14494,29 @@ def _fem_joints(analysis, kind=None):
     return [o for o in analysis.Group if _prop_has(o, "AnkusKind") and kind in (None, o.AnkusKind)]
 
 
+def _fem_curve_doubts(curve):
+    """Why this yield curve cannot be that of the material it is on."""
+    from ankusdrive.analysis import fem_trust
+    base = curve.LinearBaseMaterial
+    return fem_trust.curve_doubts([[float(v) for v in q.split(",")] for q in curve.YieldPoints],
+                                  _fem_card_numbers(base.Material), base.Material.get("Name") or base.Label)
+
+
 def _fem_load_doubts(c):
     """Why the load of one constraint cannot be meant: its pressure, or its force over the area it is on,
-    is past what any solid carries, or its gravity is 1 g in other units."""
+    is past what any solid carries, its gravity is 1 g in other units, or it is hotter than any solid."""
     from femtools.femutils import type_of_obj
-    from ankusdrive.analysis import fem_trust
+    from ankusdrive.analysis import fem_trust, plausibility
     kind = getattr(c, "AnkusKind", "") or type_of_obj(c).replace("Fem::Constraint", "").replace("Fem::Fem", "")
     faces = [obj.Shape.getElement(sub) for obj, subs in getattr(c, "References", []) for sub in subs if sub.startswith("Face")]
     if kind == "Pressure":
         return [w for w in [fem_trust.pressure_doubt(c.Pressure.getValueAs("MPa").Value, "pressure")] if w]
+    plain = lambda v: float(getattr(v, "Value", v))  # noqa: E731 - a quantity in one FreeCAD, a number in another
+    if kind in ("Temperature", "InitialTemperature"):
+        return fem_trust.heat_doubts([plain(getattr(c, "Temperature" if kind == "Temperature" else "initialTemperature"))])
+    if kind == "Heatflux" and c.ConstraintType != "DFlux":
+        film = plausibility.outside("film_coefficient_w_m2k", plain(c.FilmCoef), "film_coef")
+        return fem_trust.heat_doubts([plain(c.AmbientTemp)]) + ([film] if film and c.ConstraintType == "Convection" else [])
     if kind == "SelfWeight":
         g = c.GravityAcceleration.getValueAs("mm/s^2").Value / 9806.65
         return [w for w in [fem_trust.gravity_doubt(round(g, 9))] if w]
@@ -14521,6 +14539,7 @@ def _h_fem_add_constraint(p):
     Temperatures are °C (or a string with a unit, '298 K') and are stored as kelvin, which is
     what FreeCAD's writer hands ccx (with absolute zero at 0, so radiation needs it)."""
     from ankusdrive import units
+    from ankusdrive.analysis import plausibility
     doc = _active_doc()
     analysis = _resolve_analysis(p["analysis"])
     kind = p["kind"]
@@ -14539,7 +14558,8 @@ def _h_fem_add_constraint(p):
         # bare float would be applied 1000× too small. Route through the units
         # layer, which converts to the property's base mN in one place and rejects
         # a wrong-dimension input (e.g. a pressure unit) rather than mis-scaling.
-        c.Force = units.freecad_force(p["force"])
+        force = units.quantity(p["force"], "force").magnitude("N")
+        c.Force = units.freecad_force(abs(force))   # the deck writer drops its sign
         if isinstance(p.get("direction"), (list, tuple)):
             c.Direction, c.Reversed = _fem_line(doc, (0, 0, 0), p["direction"]), False
             doc.recompute()
@@ -14551,9 +14571,10 @@ def _h_fem_add_constraint(p):
             if "direction" in p:
                 c.Direction = _fem_edge_or_face(p["direction"])
             c.Reversed = bool(p.get("reversed", False))
+        if force < 0:
+            c.Reversed = not c.Reversed
         doc.recompute()
-        extra = {"direction_vector": list(c.DirectionVector),
-                 "total_force_n": units.quantity(p["force"], "force").magnitude("N")}
+        extra = {"direction_vector": list(c.DirectionVector), "total_force_n": abs(force)}
     elif kind == "pressure":
         c = ObjectsFem.makeConstraintPressure(doc, p.get("name", "Pressure"))
         c.References = refs
@@ -14585,6 +14606,7 @@ def _h_fem_add_constraint(p):
             c.DFlux = float(p["flux"])
         elif sub == "Convection":
             c.AmbientTemp = units.kelvin(p["ambient_temp"])
+            plausibility.positive(film_coef=p["film_coef"])
             c.FilmCoef = float(p["film_coef"])
         elif sub == "Radiation":
             c.AmbientTemp = units.kelvin(p["ambient_temp"])
@@ -14656,7 +14678,6 @@ def _h_fem_add_constraint(p):
     out = {"handle": h, "name": c.Name, "kind": kind, **extra}
     if note:
         out["warnings"] = [note]
-    from ankusdrive.analysis import plausibility
     doubts = _fem_load_doubts(c)
     return plausibility.disown(out, doubts) if doubts else out
 
@@ -15265,15 +15286,17 @@ def _fem_prepare(p):
     if not fea.inp_file_name:
         raise RuntimeError("CalculiX input file was not written")
     joints = _fem_edit_deck(fea, analysis, kind, loads_deck, supports)
-    curved = {o.LinearBaseMaterial for o in analysis.Group if type_of_obj(o) == "Fem::MaterialMechanicalNonlinear"}
+    curved = {o.LinearBaseMaterial: float(o.YieldPoints[-1].split(",")[1]) for o in analysis.Group
+              if type_of_obj(o) == "Fem::MaterialMechanicalNonlinear"}
     with open(fea.inp_file_name, encoding="utf-8") as f:
         deck = f.read()
     return {
         "deck": deck,
         "cards": {o.Name.upper(): {"props": _fem_card_numbers(o.Material), "name": o.Material.get("Name") or o.Label,
-                                   "plastic": o in curved}
+                                   "plastic": curved.get(o)}
                   for o in analysis.Group if type_of_obj(o) == "Fem::MaterialCommon"},
-        "load_doubts": [w for o in analysis.Group if "Constraint" in type_of_obj(o) for w in _fem_load_doubts(o)],
+        "load_doubts": [w for o in analysis.Group if "Constraint" in type_of_obj(o) for w in _fem_load_doubts(o)]
+                       + [w for o in analysis.Group if type_of_obj(o) == "Fem::MaterialMechanicalNonlinear" for w in _fem_curve_doubts(o)],
         "linear": solver.GeometricalNonlinearity in ("linear", False),
         "inertia": "*DENSITY" in deck,
         "fea": fea,
@@ -15477,7 +15500,8 @@ def _fem_judge(state, run):
                 fields = _ccx_deck.read_frd(still) + [{"DISP": f["DISP"]} for f in fields if "DISP" in f]
         return fem_trust.judge(
             state["analysis_type"], deck, fields, state["cards"], state["supports"], linear=state["linear"],
-            held=not state["loose"], inertia=state["inertia"], heat=state["analysis_type"] == "thermomech",
+            held=not (state["loose"] or (state["joints"] or {}).get("loose")), inertia=state["inertia"],
+            heat=state["analysis_type"] == "thermomech",
             doubts=state["load_doubts"], factors=run.get("factors", ()), modes=run.get("modes", ()))
     except Exception as e:  # noqa: BLE001 - the solve stands on its own; say that nobody checked it
         return {"trusted": False, "reasons": [f"the checks on this result did not run ({type(e).__name__}: {e}), so nothing "
@@ -16102,6 +16126,13 @@ def _h_random_vibration(p):
     if share < 0.8:
         warnings.append(f"these modes carry {share:.0%} of the mass along {p['direction']}: ask "
                         "fem_modal for more modes if the PSD reaches past the last one")
+    from ankusdrive.analysis import fem_trust, plausibility
+    past = None
+    cards = [(_fem_card_numbers(o.Material), o.Material.get("Name") or o.Label) for o in analysis.Group
+             if o.isDerivedFrom("App::MaterialObject")]
+    if len(cards) == 1:
+        past, high = fem_trust.past_strength_shaken(rms, fem_trust.strength(*cards[0]))
+        warnings += [high] if high else []
     out.update({
         "direction": p["direction"],
         "rms_g": round(float(g[top]), 4),
@@ -16113,10 +16144,11 @@ def _h_random_vibration(p):
         "rms_stress_at_mm": [round(c, 3) for c in femmesh.Nodes[ids[hot]]],
         "three_sigma_stress_mpa": round(3.0 * rms, 4),
         "pass": None if allowable is None else bool(3.0 * rms <= float(allowable)),
-        "warnings": warnings,
+        "warnings": warnings, "valid_range_ok": True,
     })
-    from ankusdrive.analysis import plausibility
-    return plausibility.disown(out, (run.get("trust") or {}).get("reasons") or [])
+    return plausibility.disown(out, [
+        past, *((run.get("trust") or {}).get("reasons") or []), *vibration.shake_doubts(
+            [(b["hz"], b["g2_hz"]) if isinstance(b, dict) else b for b in p["psd_profile"]], q, 3.0 * rms, allowable)])
 
 
 @handler("beam_modal")
@@ -16260,8 +16292,8 @@ def _h_fem_set_nonlinear_material(p):
         if len(pt) != 2:
             raise ValueError(f"yield_points[{i}] must be [stress_mpa, plastic_strain]")
         stress, eps = float(pt[0]), float(pt[1])
-        if stress <= 0:
-            raise ValueError(f"yield_points[{i}] stress must be > 0")
+        if not math.isfinite(eps):
+            raise ValueError(f"yield_points[{i}] plastic_strain must be a number, not {eps}")
         plausibility.require("strength_mpa", stress, "yield_mpa" if not p.get("yield_points") else f"yield_points[{i}] stress")
         if i == 0 and eps != 0.0:
             raise ValueError("first yield point must be at plastic_strain 0 (initial yield)")
@@ -16308,7 +16340,7 @@ def _h_fem_set_nonlinear_material(p):
 
     doc.recompute()
     h = _register("nonlinear_material", nlmat)
-    return {
+    out = {
         "handle": h,
         "name": nlmat.Name,
         "hardening": hardening,
@@ -16318,6 +16350,8 @@ def _h_fem_set_nonlinear_material(p):
         "solver_geometric_nonlinear": geo_nl,
         "ramp_increments": ramp,
     }
+    doubts = _fem_curve_doubts(nlmat)
+    return plausibility.disown(out, doubts) if doubts else out
 
 
 @handler("fem_buckling")
