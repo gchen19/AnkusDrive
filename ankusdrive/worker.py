@@ -18095,7 +18095,7 @@ def _h_cnc_time_estimate(p):
     roughing_min, finishing_min, cutting_min, setup_min_total, removed_volume_mm3,
     stock_volume_mm3, removal_fraction, machined_area_mm2, setups, material_class,
     mrr_cm3_min, finish_cm2_min, utilisation, tolerance, fidelity, band_pct, basis,
-    warnings} plus {bbox_mm, part_volume_mm3, setups_basis, next}."""
+    warnings, valid_range_ok} plus {bbox_mm, part_volume_mm3, setups_basis, next}."""
     from ankusdrive.analysis import machining
     p = dict(p)
     handle = p.pop("model", None) or p.pop("handle", None)

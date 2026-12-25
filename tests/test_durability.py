@@ -169,6 +169,27 @@ def test_fatigue_strengths_are_of_one_material():
     _disowned(dur.fatigue_check(200, uts_mpa=310, endurance_mpa=290), "not of one material")
 
 
+def test_naming_the_strength_does_not_hide_the_yield():
+    al = {"stress_range_mpa": 60, "cycles": 1000, "material": "AL6061-T6"}
+    _disowned(dur.fatigue_check(mean_stress_mpa=255, uts_mpa=310, **al), "yield")
+    _stands(dur.fatigue_check(mean_stress_mpa=240, uts_mpa=310, **al))
+    # a strength on its own is of some other alloy: no yield is borrowed, and the endurance is said to be
+    r = dur.fatigue_check(200, mean_stress_mpa=230, cycles=1000, uts_mpa=572)
+    _stands(r)
+    assert "Steel-1045's, the default" in r["warnings"][0], r
+
+
+def test_stress_in_the_wrong_unit():
+    _disowned(dur.fatigue_check(4e8, uts_mpa=565, endurance_mpa=275), "MPa, not GPa or Pa")
+    _disowned(dur.creep_flag(50e6, 100, max_service_temp_c=400), "stress_mpa")
+    _disowned(dur.creep_flag(50, 300, max_service_temp_c=40000), "melting point")
+    _refused("max_service_temp_c", dur.creep_flag, 50, 300, max_service_temp_c=float("nan"))
+    _stands(dur.creep_flag(50, 1500, max_service_temp_c=2500))              # tungsten
+    for r in (dur.fatigue_check(0.4), dur.fracture_check(0.05, 1)):
+        _stands(r)
+        assert "GPa" in r["warnings"][0], r
+
+
 def test_fracture_where_k_does_not_decide():
     a36 = {"crack_len_mm": 0.5, "material": "Steel-A36"}
     _stands(dur.fracture_check(199, **a36))                 # 0.8 of 250 MPa is 200
@@ -181,6 +202,7 @@ def test_fracture_where_k_does_not_decide():
     _stands(dur.fracture_check(500, 0.5, fracture_toughness_mpa_sqrt_m=100))
     _refused("fracture_toughness", dur.fracture_check, 100, 1, fracture_toughness_mpa_sqrt_m=29e6)
     _disowned(dur.fracture_check(100, 1, geometry_factor=112), "geometry_factor")
+    _disowned(dur.fracture_check(100, 1, "AL6061-T6", fracture_toughness_mpa_sqrt_m=1.0), "fracture_toughness")
 
 
 def test_wear_where_archard_does_not_hold():
@@ -196,6 +218,8 @@ def test_wear_where_archard_does_not_hold():
     pair = {"material_pair": ["Steel-A36", "Steel-1045"]}
     _disowned(dur.wear_estimate(100, 1000, hardness_mpa=2.2, **pair), "hardness_mpa")       # GPa
     _stands(dur.wear_estimate(100, 1000, hardness_mpa=7500, **pair))                        # case hardened
+    _disowned(dur.wear_estimate(100, 1000, wear_coef=4.5e-14, hardness_mpa=2200), "m2/N")
+    _stands(dur.wear_estimate(100, 1000, wear_coef=1e-10, hardness_mpa=2200))               # full lubrication
     _refused("two names", dur.wear_estimate, 100, 1000, material_pair=["Steel-1045"])
 
 

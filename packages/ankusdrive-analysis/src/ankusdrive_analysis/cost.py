@@ -29,6 +29,8 @@ mass kg, cost USD — matching the rest of ``analysis/``. See
 """
 from __future__ import annotations
 
+import math
+
 from . import materials, plausibility, tolerance_cost
 
 
@@ -164,9 +166,14 @@ def cost_estimate(
     machining_cost, tooling_usd, density_basis, price_basis}}. Raises ValueError on
     a non-positive volume/quantity/machine time, an unknown process or tolerance
     class, or a material with no usable density/price."""
-    if volume_mm3 <= 0:
-        raise ValueError("volume_mm3 must be > 0")
-    if quantity < 1:
+    plausibility.positive(volume_mm3=volume_mm3, stock_volume_mm3=stock_volume_mm3, machine_time_hr=machine_time_hr)
+    for name, given in (("tooling_usd", tooling_usd), ("machine_rate_usd_hr", machine_rate_usd_hr), ("setup_min", setup_min),
+                        ("price_usd_kg", price_usd_kg or 0.0)):
+        if not 0.0 <= given < math.inf:
+            raise ValueError(f"{name} must be >= 0, not {given}")
+    if not 0.0 <= scrap_fraction <= 1.0:
+        raise ValueError(f"scrap_fraction = {scrap_fraction:g} is a fraction of the material bought, 0.1 for 10 %")
+    if not 1 <= quantity < math.inf:
         raise ValueError("quantity must be >= 1")
     if stock_volume_mm3 is not None and stock_volume_mm3 < volume_mm3:
         raise ValueError(f"stock_volume_mm3 ({stock_volume_mm3:g}) is smaller than the "
@@ -212,6 +219,9 @@ def cost_estimate(
         warnings.append("material_cost prices the net part, not the billet it is cut "
                         "from; pass stock_volume_mm3 (cnc_time_estimate returns it)")
 
+    if stock_volume_mm3 is not None and stock_volume_mm3 > 100.0 * volume_mm3:
+        warnings.append(f"the billet is {stock_volume_mm3 / volume_mm3:.3g} times the part: check that both volumes are in mm3")
+
     # --- process cost: machining time + amortized setup ---
     # The tolerance factor is computed either way so the breakdown always says what
     # the declared class would have cost, even when it is not the thing applied.
@@ -219,8 +229,6 @@ def cost_estimate(
     volume_cm3 = volume_mm3 / 1000.0
     base_time_hr = volume_cm3 * _PROCESS_HR_PER_CM3[proc]
     if machine_time_hr is not None:
-        if machine_time_hr <= 0:
-            raise ValueError("machine_time_hr must be > 0 when supplied")
         # A supplied time already reflects its own tolerance class (see docstring):
         # applying the factor again would double-charge for the same precision.
         machine_time_hr = float(machine_time_hr)

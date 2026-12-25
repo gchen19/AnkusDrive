@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import math
 
-from . import tolerance
+from . import plausibility, tolerance
 
 # --- the IT-grade axis --------------------------------------------------------
 #
@@ -324,7 +324,8 @@ def tolerance_cost_check(chain: list, process: str = "cnc") -> dict:
     ratios are defensible; the absolute index is not a cost and not a currency.
 
     Returns ``{process, links, n_links, total_cost_index, mean_cost_index,
-    flagged, pass, fidelity, band_pct, basis, escalate_to}``. Raises ValueError on
+    flagged, pass, fidelity, band_pct, basis, escalate_to, warnings, valid_range_ok}``.
+    valid_range_ok and pass are false for a tolerance as large as its dimension. Raises ValueError on
     an empty chain, an unknown process, or a malformed dimension."""
     if not chain:
         raise ValueError("chain must contain at least one dimension")
@@ -337,7 +338,7 @@ def tolerance_cost_check(chain: list, process: str = "cnc") -> dict:
                 "verdict": r["verdict"], "note": r["note"]}
                for r in links if r["verdict"] == SECONDARY]
 
-    return {
+    return plausibility.disown({
         "process": str(process).lower(),
         "links": links,
         "n_links": len(links),
@@ -354,7 +355,7 @@ def tolerance_cost_check(chain: list, process: str = "cnc") -> dict:
                   "dimensionless and normalised to 1.0 at natural capability — "
                   "compare schemes, never read it as money"),
         "escalate_to": "suggest_loosening",
-    }
+    }, tolerance.misread_bands(chain))
 
 
 # --- the loosen-to-save loop --------------------------------------------------
@@ -434,6 +435,8 @@ def suggest_loosening(
     if not chain:
         raise ValueError("chain must contain at least one dimension")
     _proc(process)
+    if why := tolerance.misread_bands(chain):
+        raise ValueError("; ".join(why))
 
     current = [dict(d) for d in chain]
     before = tolerance_cost_check(current, process)["total_cost_index"]

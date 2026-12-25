@@ -592,7 +592,12 @@ def test_press_fit_outside_elastic_theory():
 
 def test_chain_speed_teeth_and_units():
     _stands(me.chain_drive(17, 2700, chain_number="80"))
-    _disowned(me.chain_drive(17, 3400, chain_number="80"), "gall")
+    fast = me.chain_drive(17, 3400, chain_number="80")      # 1.25 times the limit, which newer tables raise
+    assert fast["valid_range_ok"] is True and "gall" in fast["warnings"][0], fast
+    _disowned(me.chain_drive(17, 4200, chain_number="80"), "gall")
+    _disowned(me.chain_drive(17, 1700, chain_number="60", k_r=29000), "k_r")
+    _stands(me.chain_drive(17, 1700, chain_number="41", k_r=3.4))
+    _refused("teeth_small", me.chain_drive, 10**7, 500, chain_number="60")
     _stands(me.chain_drive(17, 900, chain_number="160"))    # the last speed in makers' tables
     _disowned(me.chain_drive(17, 500, chain_number="60", power_w=7.5), "kW")
     _stands(me.chain_drive(17, 500, chain_number="60", power_w=75))
@@ -627,6 +632,70 @@ def test_weld_and_bolt_and_seal_units():
     _stands(me.seal_check(0.5, 0.385, 0.68))
     _disowned(me.seal_check(0.139, 0.108, 0.187), "0.139 in")
     _refused("max_gland_fill_pct", me.seal_check, 3.0, 2.4, 3.9, max_gland_fill_pct=0.9)
+
+
+def test_not_a_number_is_no_answer():
+    nan, seg = math.nan, [((0, 0), (0, 100)), ((60, 0), (60, 100))]
+    m10 = {"bolt_size": "M10", "property_class": "8.8"}
+    _refused("torque_nm", me.bolted_joint_check, **m10, torque_nm=nan)
+    _refused("finite", me.bolted_joint_check, **m10, preload_n=nan)
+    _refused("finite", me.bolted_joint_check, **m10, preload_n=25000, external_load_n=nan)
+    for force, point, where in (([0, nan], [30, 50], seg), ([0, -9], [nan, 50], seg), ([0, -9], [30, 50], [((0, nan), (0, 100))])):
+        _refused("finite", me.weld_group, where, force, point, leg_mm=6)
+    _refused("groove_width_mm", me.seal_check, 3.53, 2.75, math.inf)
+    _refused("hub_outer_dia_mm", me.press_fit_stress, 50, nan, 0.05, 40)
+
+
+def test_slips_through_the_other_arguments():
+    m10 = {"bolt_size": "M10", "property_class": "8.8"}
+    _refused("finer than any thread", me.bolted_joint_check, bolt_dia_mm=10, pitch_mm=0.0015, preload_n=30000)
+    _stands(me.bolted_joint_check(bolt_dia_mm=12, pitch_mm=0.25, preload_n=45000))          # a micrometer's thread
+    _disowned(me.bolted_joint_check(**m10, preload_n=25000, torque_nm=500), "torque_nm")
+    _stands(me.bolted_joint_check(**m10, preload_n=25000, torque_nm=40))
+    light = me.bolted_joint_check(**m10, torque_nm=50, external_load_n=8)
+    _stands(light)
+    assert "kN" in light["warnings"][0]
+
+    bearing = {"dynamic_load_c_n": 14000, "equivalent_load_p_n": 1500}
+    _disowned(me.bearing_life(**bearing, speed_rpm=1e7), "speed_rpm")
+    _stands(me.bearing_life(**bearing, speed_rpm=400000))
+
+    drive = {"large_pulley_dia_mm": 200, "center_distance_mm": 400, "small_pulley_rpm": 1450}
+    _disowned(me.belt_drive(5e6, 100, **drive), "more than any belt")
+    _stands(me.belt_drive(4e5, 100, **drive))               # 91 kN; the limit is 100
+    fast = {"large_pulley_dia_mm": 160, "center_distance_mm": 300, "small_pulley_rpm": 15000}
+    _disowned(me.belt_drive(5000, 80, belt_mass_kg_m=1e-4, **fast), "belt_mass_kg_m")
+    _stands(me.belt_drive(5000, 80, belt_mass_kg_m=0.01, **fast))
+
+    fit = {"shaft_dia_mm": 50, "hub_outer_dia_mm": 100, "interference_mm": 0.05}
+    _disowned(me.press_fit_stress(**fit, engagement_length_mm=0.04), "engagement_length_mm")
+    _stands(me.press_fit_stress(**fit, engagement_length_mm=0.5))
+
+    ring = {"cross_section_dia_mm": 3.53, "groove_depth_mm": 2.75}
+    _disowned(me.seal_check(**ring, groove_width_mm=4750), "groove_width_mm")
+    _stands(me.seal_check(**ring, groove_width_mm=8.7))     # with two back-up rings
+    _disowned(me.seal_check(3.53, 0.00275, 4.75), "groove_depth_mm")
+
+    wire = {"wire_dia_mm": 2, "coil_mean_dia_mm": 16, "active_coils": 10, "allowable_shear_mpa": 700}
+    _disowned(me.spring_check(**wire, force_n=50, free_length_mm=40000), "height per coil")
+    _disowned(me.spring_check(**{**wire, "active_coils": 1e6}, force_n=50), "active coils")
+    _disowned(me.spring_check(**{**wire, "allowable_shear_mpa": 0.5}, force_n=50), "allowable_shear_mpa")
+    unit = me.spring_check(**wire, force_n=0.05)
+    _stands(unit, rate_n_mm=3.88)
+    assert "kN" in unit["warnings"][0]
+
+
+def test_gear_far_from_its_load():
+    big = {"module_mm": 3, "teeth": 20, "face_width_mm": 30}
+    _disowned(me.gear_rating(**big, tangential_force_n=5000, allowable_bending_mpa=0.2), "the tooth carries")
+    _disowned(me.gear_rating(**big, tangential_force_n=5000, allowable_bending_mpa=2000), "past any gear steel")
+    # overloaded tenfold is a design that fails, and is answered as one
+    r = me.gear_rating(**big, tangential_force_n=61000, allowable_bending_mpa=200)
+    assert r["valid_range_ok"] is True and r["pass"] is False, r
+    # an encoder's gear is sized by the cutter
+    small = me.gear_rating(0.5, 20, 5, tangential_force_n=0.2)
+    _stands(small)
+    assert "not kN" in small["warnings"][0]
 
 
 # --- runner -------------------------------------------------------------------

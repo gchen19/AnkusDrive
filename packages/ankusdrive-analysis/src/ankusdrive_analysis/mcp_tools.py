@@ -1329,7 +1329,8 @@ def slice_estimate(
     stock the filament length is computed against.
 
     Returns {mass_g, filament_g, deposited_volume_mm3, layer_count, print_time_min,
-    infill_fraction, fidelity, band_pct, warnings}. Errors on a material with no density and no override, a
+    infill_fraction, fidelity, band_pct, warnings, valid_range_ok (false: volume, box, area and nozzle
+    contradict each other)}. Errors on a material with no density and no override, a
     negative volume, a bbox shorter than [x,y,z], or a non-positive layer height."""
     return _run("slice_estimate", volume_mm3=volume_mm3, bbox_mm=bbox_mm,
                  material=material, infill_fraction=infill_fraction,

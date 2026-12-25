@@ -31,6 +31,8 @@ import math
 import random
 import statistics
 
+from . import plausibility
+
 
 # --- dimension parsing --------------------------------------------------------
 
@@ -60,10 +62,25 @@ def _devs(dim: dict) -> tuple[float, float, float, int]:
             f"plus and minus are both {plus:+g}: deviations are signed, so that is a "
             f"zero-width band. For ±{abs(plus):g} pass tol={abs(plus):g} or "
             f"plus=+{abs(plus):g}, minus=-{abs(plus):g}")
+    if not all(map(math.isfinite, (nominal, plus, minus))):
+        raise ValueError(f"{dim.get('name', nominal)}: nominal and tolerances must be finite numbers")
     direction = int(dim.get("direction", 1))
     if direction not in (1, -1):
         raise ValueError(f"direction must be +1 or -1, got {direction}")
     return nominal, plus, minus, direction
+
+
+def misread_bands(chain: list) -> list:
+    """Why a tolerance in ``chain`` looks like micrometres in a millimetre field: more than half of its
+    dimension each way and over 5 mm, coarser than sand castings and flame cuts are held to."""
+    out = []
+    for i, dim in enumerate(chain):
+        nominal, plus, minus, _ = _devs(dim)
+        half = (plus - minus) / 2.0
+        if half > 5.0 and nominal and half >= 0.5 * abs(nominal):
+            out.append(f"{dim.get('name') or f'link {i + 1}'}: +/-{half:g} on a dimension of {nominal:g} is no tolerance: it has the "
+                       "unit of the dimension, mm and not um (0.05, not 50)")
+    return out
 
 
 def _interval(dim: dict) -> tuple[float, float, float]:
@@ -101,7 +118,8 @@ def stackup(
     bare call still reports a meaningful capability vs. the conservative envelope).
 
     Returns {nominal, units_note, worstcase:{min,max,spread}, rss:{sigma,min_3s,
-    max_3s} (rss/mc only), montecarlo:{mean,std,cpk,pct_in_spec,spec} (mc only)}.
+    max_3s} (rss/mc only), montecarlo:{mean,std,cpk,pct_in_spec,spec} (mc only),
+    warnings, valid_range_ok}; the last is false for a tolerance as large as its dimension.
     Raises ValueError on an empty chain or an unknown method."""
     if not chain:
         raise ValueError("chain must contain at least one dimension")
@@ -122,6 +140,7 @@ def stackup(
             "spread": round(wc_max - wc_min, 6),
         },
     }
+    plausibility.disown(out, misread_bands(chain))
     if method == "worstcase":
         return out
 
@@ -339,7 +358,8 @@ def fit_class(basic_size: float, fit: str = "H7/g6") -> dict:
     ``interference_mm`` from that band to size contact pressure / torque).
 
     Returns {basic_size, fit, hole:{upper_dev,lower_dev,min,max}, shaft:{...},
-    ...fit_check fields, interference:{...} (transition/interference only)}.
+    ...fit_check fields, interference:{...} (transition/interference only), warnings,
+    valid_range_ok (false when the tolerance is over a tenth of the size)}.
     Non-H holes and unknown letters raise NotImplementedError naming the
     supported set; out-of-table sizes raise ValueError."""
     idx = _band_index(basic_size)
@@ -399,7 +419,9 @@ def fit_class(basic_size: float, fit: str = "H7/g6") -> dict:
                 "use max(0, min_mm) as the lower bound for a guaranteed press fit"
             ),
         }
-    return result
+    return plausibility.disown(result, [] if hole_es <= 0.1 * basic_size else [
+        f"a {hole_code} tolerance is {hole_es * 1000:g} um, {hole_es / basic_size:.0%} of a {basic_size:g} mm size: check that "
+        "basic_size is in mm"])
 
 
 # --- 3b. ISO 2768-1 general tolerances (linear dimensions) ---------------------

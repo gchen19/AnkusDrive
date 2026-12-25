@@ -107,13 +107,34 @@ def slice_estimate(
     print time, monotonically.
 
     Returns {mass_g, filament_g, deposited_volume_mm3, layer_count,
-    print_time_min, infill_fraction, fidelity, band_pct, warnings}."""
-    if volume_mm3 < 0:
+    print_time_min, infill_fraction, fidelity, band_pct, warnings, valid_range_ok};
+    the last is false when volume, box, area and nozzle cannot belong to one print."""
+    plausibility.positive(layer_height_mm=layer_height_mm, nozzle_mm=nozzle_mm, print_speed_mm_s=print_speed_mm_s,
+                          area_mm2=area_mm2)
+    if not 0.0 <= volume_mm3 < math.inf:
         raise ValueError("volume_mm3 must be >= 0")
     if not bbox_mm or len(bbox_mm) < 3:
         raise ValueError("bbox_mm must be [x, y, z] in mm")
-    if layer_height_mm <= 0:
-        raise ValueError("layer_height_mm must be > 0")
+    for side in bbox_mm[:3]:
+        plausibility.positive(bbox_mm=side)
+    why = []
+    if volume_mm3 > 1.01 * bbox_mm[0] * bbox_mm[1] * bbox_mm[2]:
+        why.append(f"a part of {volume_mm3:.4g} mm3 does not fit in its own bounding box, {bbox_mm} mm: check that both are in mm")
+    if area_mm2 is not None:
+        # a sphere has the least surface for its volume
+        if area_mm2 ** 3 < 0.97 * 36.0 * math.pi * volume_mm3 ** 2:
+            why.append(f"area_mm2 = {area_mm2:.4g} cannot enclose {volume_mm3:.4g} mm3: check that both are in mm")
+        elif 0.0 < 2.0 * volume_mm3 / area_mm2 < 0.01:
+            why.append(f"{volume_mm3:.4g} mm3 behind {area_mm2:.4g} mm2 of surface is a wall of "
+                       f"{2000.0 * volume_mm3 / area_mm2:.2g} um: check that volume_mm3 is mm3, not cm3")
+    if layer_height_mm < 0.01 or nozzle_mm > 25.0 or max(bbox_mm[:3]) > 20000.0:
+        why.append(f"layers of {layer_height_mm:g} mm from a {nozzle_mm:g} mm nozzle over {bbox_mm} mm are no filament print: "
+                   "check that each is in mm (0.2 and 0.4 usually)")
+    elif layer_height_mm > nozzle_mm:
+        why.append(f"layer_height_mm = {layer_height_mm:g} is more than the {nozzle_mm:g} mm nozzle, so the layers do not touch: it "
+                   "is mm, 0.2 usually")
+    if not 0.1 <= print_speed_mm_s <= 2000.0:       # the fastest hobby machines reach 1000
+        why.append(f"print_speed_mm_s = {print_speed_mm_s:g} is no print speed: it is mm/s, not mm/min or m/s, 50 to 300 usually")
     if not (0.0 <= wall_fraction <= 1.0):
         raise ValueError("wall_fraction must be in [0, 1]")
     if not (0.0 <= infill_fraction <= 1.0):
@@ -139,8 +160,6 @@ def slice_estimate(
     # deposited material: solid perimeter walls + infilled interior.
     warnings = []
     if area_mm2 is not None:
-        if area_mm2 <= 0:
-            raise ValueError("area_mm2 must be > 0")
         shell = min(volume_mm3, area_mm2 * 3 * 1.125 * nozzle_mm)
     else:
         shell = volume_mm3 * wall_fraction
@@ -161,7 +180,7 @@ def slice_estimate(
     print_time_min = (paced / volumetric_flow / 60.0
                       if volumetric_flow > 0 else float("inf"))
 
-    return {
+    return plausibility.disown({
         "mass_g": round(mass_g, 3),
         "filament_g": round(filament_g, 3),
         "deposited_volume_mm3": round(deposited_volume_mm3, 2),
@@ -172,7 +191,7 @@ def slice_estimate(
         "fidelity": "correlation",
         "band_pct": 65.0 if area_mm2 is not None else 100.0,
         "warnings": warnings,
-    }
+    }, why)
 
 
 # --- external-CLI upgrade (Sprint 4 follow-on): PrusaSlicer on a real STL ------

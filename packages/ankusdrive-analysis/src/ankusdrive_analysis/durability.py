@@ -55,6 +55,14 @@ def _category(material: str | None):
         return None
 
 
+def _misread(sf: float, name: str, why: list, soft: list) -> None:
+    """Say that a safety factor 500 times off 1 looks like a stress in the wrong unit. A part can be that
+    lightly loaded, so there it is a warning; nothing is designed to be that overloaded."""
+    if math.isfinite(sf) and not 1.0 / 500.0 < sf < 500.0:
+        (soft if sf > 1.0 else why).append(
+            f"a safety factor of {sf:.3g} is far from any design. Check the unit: {name} in MPa, not GPa or Pa")
+
+
 # --- 1. fatigue ---------------------------------------------------------------
 
 def fatigue_check(
@@ -93,12 +101,13 @@ def fatigue_check(
                          "5e8 for aluminium")
     if not 0.0 < s1000_fraction <= 1.0:
         raise ValueError(f"s1000_fraction = {s1000_fraction:g} is a fraction of the ultimate strength, such as 0.9")
-    P.positive(cycles=cycles)
+    if not 1.0 <= cycles < math.inf:
+        raise ValueError(f"cycles = {cycles} is a count, at least 1")
     P.require("strength_mpa", uts_mpa, "uts_mpa")
     P.require("strength_mpa", endurance_mpa, "endurance_mpa")
     sa = stress_range_mpa / 2.0
     sm = mean_stress_mpa
-    why = []
+    why, soft = [], []
 
     uts = uts_mpa if uts_mpa is not None else _mat_value(material, "uts_mpa")
     if not uts:
@@ -117,22 +126,27 @@ def fatigue_check(
         why.append(f"the endurance limit of {se:.3g} MPa is {material}'s, whose ultimate strength is "
                    f"{_mat_value(material, 'uts_mpa'):.3g} MPa and not {uts:.3g}: name the material, or pass endurance_mpa "
                    "with uts_mpa")
-    elif se >= s1000_fraction * uts:
+    elif basis == "material" and uts_mpa is not None and material == _DEFAULT_MATERIAL:
+        soft.append(f"the endurance limit of {se:.3g} MPa is {material}'s, the default: name the material, or pass endurance_mpa")
+    if se >= s1000_fraction * uts:
         why.append(f"an endurance limit of {se:.3g} MPa is over the strength at 1000 cycles, {s1000_fraction * uts:.3g} MPa: they "
                    "are not of one material (steel's is about half its ultimate strength)")
     # Stress-life is for nominal stresses that stay elastic (Langer's line)
-    y = _mat_value(material, "yield_mpa") if uts_mpa is None else None
+    card_uts = _mat_value(material, "uts_mpa")
+    named = material != _DEFAULT_MATERIAL and card_uts and uts_mpa and abs(uts_mpa / card_uts - 1.0) <= 0.1
+    y = _mat_value(material, "yield_mpa") if uts_mpa is None or named else None
     if y and abs(sm) + sa > y:
         why.append(f"the peak stress of {abs(sm) + sa:.3g} MPa is past {material}'s yield of {y:.3g} MPa: the part yields in the "
                    "first cycle, which this stress-life method does not see. Lower the stress, or use strain life")
 
     goodman_denom = sa / se + max(sm, 0.0) / uts
     sf = (1.0 / goodman_denom) if goodman_denom > 0 else float("inf")
+    _misread(sf, "stress_range_mpa and mean_stress_mpa", why, soft)
 
     # static-overload screen: a tensile mean (or peak) at/above UTS fails outright.
     if sm >= uts or (sm + sa) >= uts:
         return P.disown(_fatigue_result(sa, sm, se, uts, None, min(sf, 0.99), 0.0, cycles,
-                                        False, "static_overload", basis), why)
+                                        False, "static_overload", basis, soft), why)
 
     # equivalent fully-reversed amplitude (Goodman) -> S-N line.
     s_ar = sa / (1.0 - sm / uts) if sm < uts else float("inf")
@@ -141,7 +155,7 @@ def fatigue_check(
         # below the endurance limit: infinite life. (A line that rises has no life to read off.)
         return P.disown(_fatigue_result(sa, sm, se, uts, s_ar, sf, None, cycles,
                                         s_ar <= se, "infinite_life" if s_ar <= se else "fully_reversed_fatigue",
-                                        basis), why)
+                                        basis, soft), why)
 
     b = math.log10(se / s1000) / math.log10(endurance_cycles / 1e3)
     log_n = 3.0 + (math.log10(s_ar) - math.log10(s1000)) / b
@@ -152,10 +166,10 @@ def fatigue_check(
                    "extension. Use strain life")
     ok = life >= cycles
     mode = "goodman_mean_stress" if sm > 0 else "fully_reversed_fatigue"
-    return P.disown(_fatigue_result(sa, sm, se, uts, s_ar, sf, life, cycles, ok, mode, basis), why)
+    return P.disown(_fatigue_result(sa, sm, se, uts, s_ar, sf, life, cycles, ok, mode, basis, soft), why)
 
 
-def _fatigue_result(sa, sm, se, uts, s_ar, sf, life, cycles, ok, mode, basis):
+def _fatigue_result(sa, sm, se, uts, s_ar, sf, life, cycles, ok, mode, basis, soft):
     return {
         "stress_amplitude_mpa": round(sa, 2),
         "mean_stress_mpa": round(sm, 2),
@@ -168,6 +182,7 @@ def _fatigue_result(sa, sm, se, uts, s_ar, sf, life, cycles, ok, mode, basis):
         "pass": ok,
         "governing_mode": mode,
         "endurance_basis": basis,
+        "warnings": soft,
     }
 
 
@@ -203,7 +218,10 @@ def fracture_check(
         raise ValueError(
             f"no fracture toughness for {material!r}; pass fracture_toughness_mpa_sqrt_m"
         )
-    why = []
+    why, soft = [], []
+    if material != _DEFAULT_MATERIAL:
+        why.append(P.far_from("fracture_toughness_mpa_sqrt_m", fracture_toughness_mpa_sqrt_m,
+                              _mat_value(material, "fracture_mpa_sqrt_m"), material, "MPa.sqrt(m)"))
     # A toughness given on its own says nothing of the default card's yield
     y = (_mat_value(material, "yield_mpa")
          if fracture_toughness_mpa_sqrt_m is None or material != _DEFAULT_MATERIAL else None)
@@ -222,6 +240,7 @@ def fracture_check(
     a_m = crack_len_mm / 1000.0
     k = geometry_factor * stress_mpa * math.sqrt(math.pi * a_m)
     sf = kic / k if k > 0 else float("inf")
+    _misread(sf, "stress_mpa", why, soft)
     a_c_m = (kic / (geometry_factor * stress_mpa)) ** 2 / math.pi if stress_mpa > 0 else float("inf")
     return P.disown({
         "k_applied_mpa_sqrt_m": round(k, 3),
@@ -231,6 +250,7 @@ def fracture_check(
         "margin": (round(sf - 1.0, 3) if math.isfinite(sf) else None),
         "critical_crack_mm": (round(a_c_m * 1000.0, 3) if math.isfinite(a_c_m) else None),
         "pass": k < kic,
+        "warnings": soft,
     }, why)
 
 
@@ -286,6 +306,9 @@ def wear_estimate(
     if wear_coef is not None and wear_coef > 0.1:
         why.append(f"wear_coef = {wear_coef:.3g} is past the worst seizing metals (0.01 to 0.03): K is dimensionless, 1e-8 to "
                    "1e-2, and not mm3/N/m")
+    elif wear_coef is not None and wear_coef < 1e-11:       # full lubrication ends near 1e-10
+        why.append(f"wear_coef = {wear_coef:.3g} is under any that was measured, 1e-10 with full lubrication: K is dimensionless, "
+                   "and a rate in m2/N has to be multiplied by the hardness in Pa")
     cats = [(_category(m) or "?") for m in (material_pair or [])]
 
     if wear_coef is not None:
@@ -361,7 +384,12 @@ def creep_flag(
         raise ValueError(
             f"no service temperature for {material!r}; pass max_service_temp_c"
         )
-    why = []
+    if not math.isfinite(t_svc):
+        raise ValueError(f"max_service_temp_c = {max_service_temp_c} must be finite")
+    why = [P.outside("strength_mpa", max(abs(stress_mpa), 1.0), "stress_mpa")]
+    if max(temp_c, t_svc) > 4000.0:
+        why.append(f"{max(temp_c, t_svc):.4g} C is past the melting point of every solid (tantalum hafnium carbide, 3900): check "
+                   "temp_c and max_service_temp_c")
     y = (_mat_value(material, "yield_mpa")
          if max_service_temp_c is None or material != _DEFAULT_MATERIAL else None)
     if y and abs(stress_mpa) >= y:

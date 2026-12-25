@@ -64,7 +64,8 @@ def positive(**values) -> None:
             raise ValueError(f"{name} must be > 0, not {value}")
 
 
-def far_from(name: str, value, reference, source: str, unit: str = "", factor: float = 10.0) -> str | None:
+def far_from(name: str, value, reference, source: str, unit: str = "", factor: float = 10.0,
+             fix: str = "check the unit, or name the material it belongs to") -> str | None:
     """Why ``value`` contradicts ``reference``, the figure of what the caller named (``source``,
     such as "Copper"): more than ``factor`` times above or below it. None when they agree."""
     if value is None or not reference:
@@ -73,8 +74,7 @@ def far_from(name: str, value, reference, source: str, unit: str = "", factor: f
     if 1.0 / factor <= ratio <= factor:
         return None
     unit = unit and f" {unit}"
-    return (f"{name} = {float(value):.3g}{unit} is {ratio:.2g} times the {float(reference):.3g}{unit} of {source}: "
-            "check the unit, or name the material it belongs to")
+    return (f"{name} = {float(value):.3g}{unit} is {ratio:.2g} times the {float(reference):.3g}{unit} of {source}: {fix}")
 
 
 def fluid(mu_pa_s, rho_kg_m3, mu_name: str = "mu_pa_s", rho_name: str = "rho_kg_m3") -> list:

@@ -4001,7 +4001,8 @@ def tolerance_stackup(
     method: worstcase | rss | montecarlo (each adds a deeper block). Half-bands
     are read as 3-sigma; cpk/pct_in_spec use spec_min/spec_max if given, else the
     worst-case bounds. Returns {nominal, worstcase:{min,max,spread},
-    rss:{sigma,min_3s,max_3s}, montecarlo:{mean,std,cpk,pct_in_spec,spec}}.
+    rss:{sigma,min_3s,max_3s}, montecarlo:{mean,std,cpk,pct_in_spec,spec}, warnings,
+    valid_range_ok (false: a tolerance as large as its dimension)}.
 
     Instead of a hand-built chain, pass a live `handle` (+ `axis`, '+z'/'-x'/… or
     [x,y,z]) and the chain is derived off the solid: planar step faces
@@ -4043,7 +4044,7 @@ def fit_class(basic_size: float, fit: str = "H7/g6") -> dict:
     H with shaft letters e to h (clearance), js, k, m, n (transition) and p, r, s
     (interference). Returns {basic_size, fit,
     hole:{upper_dev,lower_dev,min,max}, shaft:{...}, fit_class, min_clearance,
-    max_clearance, prob_interference}. Errors on an out-of-table size (>500 mm) or
+    max_clearance, prob_interference, warnings, valid_range_ok}. Errors on an out-of-table size (>500 mm) or
     an unsupported code (a non-H hole, or another shaft letter)."""
     return _call("fit_class", basic_size=basic_size, fit=fit)
 
@@ -5849,7 +5850,7 @@ def tolerance_cost_check(
     index is dimensionless and is not money. Returns {process, links:[{name,
     nominal_mm, band_mm, it_grade, cost_index, verdict, cheapest_operation,
     natural_it, note}], n_links, total_cost_index, mean_cost_index, flagged, pass,
-    fidelity, band_pct, basis, escalate_to}."""
+    fidelity, band_pct, basis, escalate_to, warnings, valid_range_ok}."""
     params: dict = {"process": process}
     if chain is not None:
         params["chain"] = chain
@@ -6044,7 +6045,7 @@ def cnc_time_estimate(
     cutting_min, setup_min_total, removed_volume_mm3, stock_volume_mm3,
     removal_fraction, machined_area_mm2, setups, setups_basis, material_class,
     material_basis, mrr_cm3_min, finish_cm2_min, utilisation, tolerance, bbox_mm,
-    part_volume_mm3, setup_axes, fidelity, band_pct, basis, warnings, next}."""
+    part_volume_mm3, setup_axes, fidelity, band_pct, basis, warnings, valid_range_ok, next}."""
     params: dict = {"model": model, "material": material,
                     "stock_allowance_mm": stock_allowance_mm,
                     "setup_min": setup_min, "utilisation": utilisation}
