@@ -1,7 +1,10 @@
 """Does an Elmer deck, as submitted, bring code of its own?
 
 A deck can hold Lua, call MATC functions that write files, name a shared library, and name
-commands that Elmer hands to a shell. This reads the deck the way Elmer's ``ReadAndTrim`` does:
+commands that Elmer hands to a shell. It can also name a mesh, restart, results directory or
+output file; one that resolved outside the case would read or overwrite a file there, so those
+are held inside the case, as foam_code, su2_code and ccx_code hold the other solvers' decks.
+This reads the deck the way Elmer's ``ReadAndTrim`` does:
 ``!`` ends a line, quoted or not, except where the line continues an earlier one, and there it
 ends nothing. MATC's results are pasted into the deck before it is understood, so what MATC text
 may hold, and where it may land, is limited; otherwise it could spell out any of the rest.
@@ -33,6 +36,22 @@ _SHELL = re.compile(r"\b(?:mesh\s+db|mesh\s+input\s+file|mesh\s*=|directory|open
 _KEYS = ("procedure", "before linsolve", "after linsolve", "matrix vector proc", "umat subroutine", "viscosity function",
          "heat conductivity function", "glen enhancement factor function", "bulk element procedure", "mesh command",
          "boundary element procedure", "control procedure", "mesh conversion command", "mesh db", "mesh input file")
+# keywords whose value is a file Elmer reads or writes: a mesh to read, a restart, a results dir, a
+# result/post/scalars file to write. An output that escaped the case would overwrite a file outside it.
+_OUTPATH = re.compile(r"^\s*(?:output\s+file(?:\s+name)?|post\s+file|restart\s+file|output\s+directory|"
+                      r"results\s+directory|file\s*name|mesh\s+db)\b", re.I)
+
+
+def _out_targets(rest):
+    """The file names a path keyword's value holds: the quoted strings, or the one bare token with a
+    `File`/`String`/... type word dropped (`Mesh DB "." "x"` gives two; `Filename = f.dat` gives one)."""
+    rest = rest.strip()
+    if rest.startswith("="):
+        rest = rest[1:]
+    quoted = re.findall(r'"([^"]*)"', rest)
+    if quoted:
+        return quoted
+    return re.sub(r"^\s*(?:File|String|Real|Integer|Logical)\b", "", rest, flags=re.I).split()[:1]
 
 
 def _lines(text):
@@ -137,6 +156,11 @@ def in_deck(case_dir, deck):
             sif_in = re.match(r"\s*solver\s+input\s+file\s*=(.*)", line, re.I)
             if sif_in and re.search(r"[^\w .,/\\:+=@~\"-]", sif_in[1]):   # it reaches ViewFactors' shell line
                 return f"a Solver Input File that reaches a shell in {name}: {sif_in[1].strip()[:80]}"
+            outpath = _OUTPATH.match(line)                    # a mesh, restart, results dir or output file
+            if outpath:                                       # must stay in the case, like SU2's file names
+                for target in _out_targets(line[outpath.end():]):
+                    if target and "$" not in target and not _inside(os.path.join(case_dir, target), case_dir):
+                        return f"a path outside the case ({target}) on {outpath.group().strip()} in {name}"
             for m in _SOURCE.finditer(line):
                 if (away := follow(m[1], True)):
                     return away

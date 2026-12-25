@@ -88,7 +88,8 @@ refusals changed; read the "Changed" list before upgrading.
   names them: another `-case`, an include, a linked folder, or a plain library name the linker
   would resolve from a user library directory) are off unless `ANKUSDRIVE_ALLOW_RUN_SCRIPT`
   is on. The same for Elmer (MATC file calls, Lua, a library a deck names, a shell command a deck
-  reaches through `Mesh Command` or `Solver Input File`). An SU2 config may name files — a mesh, a
+  reaches through `Mesh Command` or `Solver Input File`, and a mesh, restart, results directory or
+  output file it points outside the case). An SU2 config may name files — a mesh, a
   restart, results, `CONFIG_LIST` sub-configs — only inside the case; like CalculiX, SU2 loads no
   deck-supplied code of its own. `application` used to run any program.
 - PyBullet is gone; the `mbd` extra installs MuJoCo, which has wheels for every platform.

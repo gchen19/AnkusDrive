@@ -317,15 +317,28 @@ def test_elmer_decks_run_nothing_of_their_own():
                     f'Matrix Vector Proc = String "{own} f"', f'Procedure = String {own} f', f'Procedure\n  File "{own}" "f"',
                     'Procedure = File "lib$n$/x" "f"', f'$ n="{own}"', f'$ a="Proc"\n$a$edure = File "{own}" "f"',
                     '$ a="Mesh Com"\n $ b="mand"\n $a$$b$ = String "id"', '$ a="Mesh Command"\n x = 1; $a$ = String "id"',
-                    'Mesh Command = String "id"', "Mesh  \\\n Command = id", 'Mesh [ Command = "id"', 'Mesh Input File = "x; id"'):
+                    'Mesh Command = String "id"', "Mesh  \\\n Command = id", 'Mesh [ Command = "id"', 'Mesh Input File = "x; id"',
+                    # output/read paths that leave the case (Elmer would write or read there)
+                    'Output File = "/etc/evil.result"', 'Post File = "../out.vtu"', 'Results Directory "/tmp"',
+                    'Restart File = "../prev.result"', 'Output Directory = "/etc"', 'Filename = "/etc/x.dat"',
+                    'Mesh DB "/etc" "mesh"', 'Mesh DB ".." "mesh"', 'Output File Name = "../elsewhere"'):
             Path(case, "c.sif").write_text(SIF + bad + "\n", encoding="utf-8")
             assert elmer_code.in_deck(str(case), "c.sif"), bad
         for fine in ("", "! see item #3, or the mesh command; $x", 'include path ""\ninclude fine.sif', '$ source("fine.m")',
                      '$ t="tet"\n Mesh DB "." "mesh_$t$"\n File = "out$t$.dat"', '$ fprintf(stderr, "case 1\\n")',
-                     '$ C.1.name.1 = "i_component(1)"', '$ load = 5\n Density = Real MATC "load*tx(0)"', 'Name = "Mesh & Flow"'):
+                     '$ C.1.name.1 = "i_component(1)"', '$ load = 5\n Density = Real MATC "load*tx(0)"', 'Name = "Mesh & Flow"',
+                     # output/read paths that stay in the case (every form the real Elmer decks use)
+                     'Output File = "case.result"', 'Post File = "case.vtu"', 'Results Directory "results"', 'Results Directory ""',
+                     'Output File Name = case', 'Mesh DB "." "sub/mesh"', 'Filename = scalars.dat'):
             Path(case, "c.sif").write_text(SIF + fine + "\n", encoding="utf-8")
             assert elmer_code.in_deck(str(case), "c.sif") is None, (fine, elmer_code.in_deck(str(case), "c.sif"))
         assert elmer_code.in_deck(str(case), "c.sif;id"), "a file name for the shell"
+        try:
+            os.symlink(Path(t, "outside.result"), Path(case, "res.link"))      # a link out of the case
+            Path(case, "c.sif").write_text(SIF + 'Output File = "res.link"\n', encoding="utf-8")
+            assert elmer_code.in_deck(str(case), "c.sif"), "an output path that leaves the case by a link"
+        except OSError:
+            pass
         Path(case, "zz").write_bytes(b"\x7fELF")
         assert elmer_code.in_deck(str(case), "c.sif"), "a library in the case"
 
