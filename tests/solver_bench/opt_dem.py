@@ -316,8 +316,8 @@ def bar(force_n, size=(60, 10, 20), axis=2, trust=False, **a):
                 ends[round(face["centroid"][0])] = face["tag"]
         f = [0.0, 0.0, 0.0]
         f[axis] = -force_n
-        r = m.job("topology_optimize_submit", timeout=200, body=b, fixed_faces=[ends[0]], max_iter=12,
-                  loads=[{"face": ends[size[0]], "force_n": f}], **{"cell_mm": 2.5, "keep_fraction": 0.3, **a})
+        r = m.job("topology_optimize_submit", timeout=200, body=b, fixed_faces=[ends[0]],
+                  loads=[{"face": ends[size[0]], "force_n": f}], **{"cell_mm": 2.5, "keep_fraction": 0.3, "max_iter": 12, **a})
         if not trust:
             return r
         r = _res(r)
@@ -338,10 +338,26 @@ def leaf_spring(m):
     return r if "__error__" in r else {"p_cr_n": r["p_cr_n"], "stands_behind_it": _stands(r)}
 
 
+def ruler(m):
+    r = m.call("beam_buckling", length_mm=1000, width_mm=30, height_mm=1, youngs_gpa=210, yield_mpa=355)
+    return r if "__error__" in r else {"p_cr_n": r["p_cr_n"], "stands_behind_it": _stands(r)}
+
+
+def fine_sand(m):
+    r = m.call("granular_screen", problem="beverloo", outlet_m=0.1, particle_d_m=2e-4, bulk_density_kg_m3=1500)
+    return r if "__error__" in r else {"flow_kg_s": r["mass_flow_kg_s"], "stands_behind_it": _stands(r)}
+
+
 def hopper_search(m):
     r = _res(_hopper_search(m, 0.02, 0.06))
     return r if "__error__" in r else {"outlet_m": r["best_value"], "stands_behind_it": _stands(r),
                                        "claims_proof_inside_the_scatter": int(r["proven"])}
+
+
+def default_packing(m):
+    r = _res(m.job("dem_pack_submit", timeout=300))
+    return r if "__error__" in r or not r.get("ok") else {
+        "bulk_fraction": r["packing_fraction_bulk"], "stands_behind_it": _stands(r)}
 
 
 def rough_grains(m):
@@ -455,11 +471,17 @@ CASES = [
                  young_pa=1e6, density=2.6, settle_steps=2000, flow_steps=6000), "density = 2.6 .*unit",
              "no solid grain weighs 2.6 kg/m3, and the mass flow goes with the density", ["dem"]),
     _invalid("topo_realpart_overstress", REGIME, "Stiffest 30 % of a 60x10x20 steel bar carrying 60 kN at its tip.",
-             bar(60000, youngs_gpa=210), "past the yield strength",
+             bar(60000, youngs_gpa=210), "past the strength of every solid",
              "bending alone is 6 F L / (b h^2) = 5400 MPa in the full bar; the strongest steel yields near 2400"),
     _invalid("topo_over_the_given_yield", REGIME, "The same bar in S235 carrying 3 kN.",
              bar(3000, youngs_gpa=210, yield_mpa=235), "past yield",
              "270 MPa of bending in the full bar, more in 30 % of it, against a yield of 235"),
+    _invalid("topo_layout_not_formed_yet", REGIME, "The same bar in S355 under 2 kN, a quarter kept, after one iteration.",
+             bar(2000, youngs_gpa=210, yield_mpa=355, keep_fraction=0.25, max_iter=1), "past yield",
+             "180 MPa in the full bar, 720 with a quarter of it spread evenly; it reported 0 MPa"),
+    _invalid("topo_modulus_against_yield", UNIT, "A steel bar of yield 355 MPa whose modulus was typed as 2.1 GPa.",
+             bar(100, youngs_gpa=2.1, yield_mpa=355), "yield_mpa = 355 .*modulus",
+             "no solid but rubber stretches 17 % before it yields; the deflection is 100 times too large"),
     _invalid("topo_strip_past_small_deflection", REGIME, "Stiffest 40 % of a 100x20x5 nylon strip, 40 N across it.",
              bar(40, size=(100, 20, 5), keep_fraction=0.4, youngs_gpa=2.7), "deflect",
              "the full strip sags F L^3/(3 E I) = 24 mm of its 100 mm and 40 % of it more: not small-deflection theory"),
@@ -484,6 +506,13 @@ CASES = [
     _invalid("dem_pack_real_glass_never_settles", REGIME, "Packing of beads with the real modulus of glass, 7e10 Pa.",
              dem("dem_pack_submit", n_spheres=150, radius_m=0.004, box_m=[0.05, 0.05], young_pa=7e10, steps=2000),
              "still moving", "2000 steps of about 1e-6 s are 2 ms, and the grains need 0.1 s to fall", ["dem"]),
+    _invalid("dem_pack_box_in_mm", UNIT, "Packing of beads in a 60 mm box, typed as 60 into box_m.",
+             dem("dem_pack_submit", n_spheres=150, radius_m=0.004, box_m=[60, 60], young_pa=1e6, steps=8000),
+             "deep on the floor", "150 beads on 3600 m2 are no bed", ["dem"]),
+    _invalid("dem_flow_grains_still_falling", REGIME, "Discharge of 80 micron beads, the outlet opened while they fall.",
+             dem("dem_flow_submit", n_spheres=300, radius_m=4e-5, box_m=[0.0008, 0.0008, 0.005], outlet_m=0.0005,
+                 young_pa=1e6, settle_steps=2000, flow_steps=6000), "still moving",
+             "2000 steps are 1 ms, and a fall of 5 mm takes 32; it passed as settled, at 0.03 solid", ["dem"]),
     _invalid("gran_repose_friction_in_degrees", UNIT, "Repose angle at a friction 'coefficient' of 26 (degrees).",
              screen("repose", friction_coeff=26), "friction_coeff = 26.*degrees", "tan 26 = 0.49; atan(26) = 88 degrees",
              fast=True),
@@ -500,12 +529,24 @@ CASES = [
              screen(outlet_m=0.2, particle_d_m=15e-6, bulk_density_kg_m3=1200), "cohes",
              "under about 50 micron adhesion outweighs gravity (Geldart C): cement arches and floods, Beverloo has neither",
              fast=True),
+    _invalid("gran_flour_held_by_air", REGIME, "Flow of 120 micron flour from a 300 mm outlet.",
+             screen(outlet_m=0.3, particle_d_m=1.2e-4, bulk_density_kg_m3=600), "air drag",
+             "a 120 micron grain of 1000 kg/m3 falls at 0.35 m/s at most, and Beverloo has them leave at 1.3", fast=True),
+    _invalid("gran_exponent_flow_units", UNIT, "Flow exponent from 0.3 kg/s and 700 (g/s).",
+             screen("beverloo_exponent", outlet1_m=0.036, flow1_kg_s=0.3, outlet2_m=0.048, flow2_kg_s=700, particle_d_m=0.004),
+             "exponent of 23.*unit", "0.7 kg/s gives 2.5; no flow goes as the 23rd power of its outlet", fast=True),
+    _invalid("gran_exponent_of_jamming_outlets", REGIME, "Flow exponent of 7 mm grains through 36 and 48 mm.",
+             screen("beverloo_exponent", outlet1_m=0.036, flow1_kg_s=0.2, outlet2_m=0.048, flow2_kg_s=0.55, particle_d_m=0.007),
+             "outlet1/grain = 5.1", "holes under 6 grains wide arch, and beverloo itself disowns them", fast=True),
     _invalid("gran_exponent_from_two_like_outlets", REGIME, "Flow exponent from outlets of 36 and 36.5 mm.",
              screen("beverloo_exponent", outlet1_m=0.036, flow1_kg_s=0.310, outlet2_m=0.0365, flow2_kg_s=0.3209),
              "apart", "2.5 by luck: 1 % of error in one flow moves it by 0.7, more than the whole 2.2-2.8 band", fast=True),
     _invalid("gran_repose_pair_in_radians", UNIT, "Do two piles steepen with friction, their angles in radians?",
              screen("repose_monotone", mu_low=0.3, repose_low_deg=0.40, mu_high=0.6, repose_high_deg=0.55), "radians",
              "no dry pile lies at half a degree: glass beads stand at 22", fast=True),
+    _invalid("gran_repose_one_in_radians", UNIT, "The same, with only the first angle in radians.",
+             screen("repose_monotone", mu_low=0.3, repose_low_deg=0.40, mu_high=0.6, repose_high_deg=30), "0.4 degrees.*radians",
+             "0.40 is 23 degrees; the step came out as 29.6 instead of 7", fast=True),
     _invalid("gran_beverloo_grain_mm", UNIT, "A 6 mm grain typed as 6 into particle_d_m.",
              screen(outlet_m=0.036, particle_d_m=6, bulk_density_kg_m3=1402), "particle_d_m = 6 .*unit",
              "a 6 m grain does not pass a 36 mm hole", fast=True),
@@ -523,10 +564,19 @@ CASES = [
     _case("buckling_leaf_spring", "Buckling load of a 0.1 mm leaf, 10 mm long.", leaf_spring,
           {"p_cr_n": [4 * math.pi ** 2 * 190e3 * (5 * 0.1 ** 3 / 12) / 100, "0.5%"], "stands_behind_it": [1, 0]},
           "Euler, clamped ends: a real flexure, thin but not slender"),
+    _case("buckling_steel_ruler", "Buckling load of a 1 mm strip, 1 m long.", ruler,
+          {"p_cr_n": [math.pi ** 2 * 210e3 * 30 / 12 / 1e6, "0.2%"], "stands_behind_it": [1, 0]},
+          "Euler, exact at slenderness 3460: the strip weighs 2.3 N against 5.2"),
+    _case("gran_fine_sand", "Flow of 0.2 mm sand from a 100 mm outlet.", fine_sand,
+          {"flow_kg_s": [0.58 * 1500 * math.sqrt(9.81) * (0.1 - 1.4 * 2e-4) ** 2.5, "0.1%"], "stands_behind_it": [1, 0]},
+          "Beverloo by hand; air drag is 0.43 of a grain's weight, just inside the limit"),
     _case("opt_hopper_outlet", "Smallest outlet that passes 0.3 kg/s of 3 mm grains.", hopper_search,
           {"outlet_m": [(0.3 / (0.58 * 1402 * math.sqrt(9.81))) ** 0.4 + 1.4 * 0.003, "1%"], "stands_behind_it": [1, 0],
            "claims_proof_inside_the_scatter": [0, 0]},
           "Beverloo inverted by hand; the winner sits on the limit, inside the scatter of the correlation"),
+    _case("dem_pack_by_default", "Packing of 8 mm glass beads in a 60 mm box, as dem_pack_submit does it unasked.",
+          default_packing, {"bulk_fraction": [0.574, 0.025], "stands_behind_it": [1, 0]},
+          "beads of friction 0.5 jam at 0.574; four times the steps give 0.566 against 0.563", ["dem"]),
     _case("dem_rough_grains", "Packing of grains with a 45 degree contact friction.", rough_grains,
           {"whole_bed_fraction": [0.52, 0.06], "stands_behind_it": [1, 0]},
           "frictional beds jam at 0.55 to 0.58 in bulk, and walls loosen a box 6 grains wide", ["dem"]),

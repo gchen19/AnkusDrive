@@ -652,6 +652,20 @@ def test_a_metric_that_is_absent_or_null_is_not_a_pass():
         assert any("hub_outer_dia_mm" in m for m in got["warnings"]), got["warnings"]
 
 
+def test_a_metric_that_is_nan_is_not_measured():
+    """NaN breaks no limit and beats no score, so it was a feasible winner."""
+    from ankusdrive import Worker
+
+    nan = {"tool": "beam_buckling", "metric": "safety_factor", "conditions": {
+        "length_mm": 1500, "diameter_mm": "$w", "youngs_gpa": 210, "yield_mpa": 250, "load_n": float("nan")}}
+    with Worker() as w:
+        got = _await(w, w.call("optimize_submit", variables=[{"name": "w", "min": 10, "max": 60}], objective=nan,
+                               budget={"max_evals": 5})["job_id"])
+        assert not got["ok"] and not got["valid_range_ok"], got["warnings"]
+        table = w.call("study_submit", variables=[{"name": "w", "values": [10, 20]}], responses=[{"name": "v", **nan}])
+        assert table["n_failed"] == 2 and table["valid_range_ok"] is False, table["warnings"]
+
+
 def test_a_winner_its_own_tool_disowns_is_not_proven():
     """The outlet in mm for m: every hopper passes 0.3 kg/s, and the smallest was proven."""
     from ankusdrive import Worker

@@ -221,16 +221,22 @@ def test_beverloo_disowns_what_no_hopper_holds():
     for change, word in (({"outlet_m": 36}, "outlet_m = 36"), ({"outlet_m": 3.1}, "wider"),
                          ({"bulk_density_kg_m3": 1.4}, "bulk_density_kg_m3 = 1.4"),
                          ({"bulk_density_kg_m3": 1.4e6}, "unit"), ({"particle_d_m": 6}, "boulder"),
-                         ({"particle_d_m": 4e-5}, "cohesive"),
+                         ({"particle_d_m": 4e-5}, "cohesive"), ({"particle_d_m": 6e-5}, "air drag"),
+                         ({"outlet_m": 0.3, "particle_d_m": 3e-3, "bulk_density_kg_m3": 15}, "air drag"),
                          ({"bulk_density_kg_m3": 7800, "material": "Steel-A36"}, "Steel-A36"),
                          ({"bulk_density_kg_m3": 300, "material": "Steel-A36"}, "Steel-A36")):
         assert _doubt(g.beverloo_discharge(**{**ok, **change}), word), change
-    for change in ({}, {"outlet_m": 3.0, "particle_d_m": 0.4}, {"particle_d_m": 6e-5}, {"bulk_density_kg_m3": 12},
+    for change in ({}, {"outlet_m": 3.0, "particle_d_m": 0.4}, {"particle_d_m": 3e-4},
+                   {"outlet_m": 0.1, "particle_d_m": 2e-4}, {"outlet_m": 0.00254, "particle_d_m": 1e-4, "bulk_density_kg_m3": 3000},
+                   {"bulk_density_kg_m3": 12},
                    {"bulk_density_kg_m3": 11000}, {"bulk_density_kg_m3": 4700, "material": "Steel-A36"}):
         assert not _doubt(g.beverloo_discharge(**{**ok, **change})), change
     pair = dict(outlet1_m=0.036, flow1_kg_s=0.3, particle_d_m=0.004)
     assert _doubt(g.beverloo_exponent(**pair, outlet2_m=0.038, flow2_kg_s=0.36), "apart")
     assert _doubt(g.beverloo_exponent(**pair, outlet2_m=48, flow2_kg_s=9e6), "outlet2_m = 48")
+    assert _doubt(g.beverloo_exponent(**pair, outlet2_m=0.048, flow2_kg_s=700), "same unit")
+    assert _doubt(g.beverloo_exponent(**{**pair, "particle_d_m": 0.007}, outlet2_m=0.048, flow2_kg_s=0.7), "outlet1/grain")
+    assert not _doubt(g.beverloo_exponent(0.036, 0.3, 0.048, 0.3 * (48 / 36) ** 1.5))      # a slot: out of band, but a flow
     assert not _doubt(g.beverloo_exponent(**pair, outlet2_m=0.048, flow2_kg_s=0.7))
 
 
@@ -242,10 +248,28 @@ def test_friction_is_a_coefficient_of_real_grains():
         assert not _doubt(g.angle_of_repose(mu)) and not _doubt(g.packing_fraction("poured", friction_coeff=mu)), mu
     assert not _doubt(g.angle_of_repose(0.6, saturation=0.8))
     assert _doubt(g.repose_increases_with_friction(0.3, 0.40, 0.6, 0.55), "radians")
+    assert _doubt(g.repose_increases_with_friction(0.3, 0.40, 0.6, 30), "0.4 degrees")
     assert _doubt(g.repose_increases_with_friction(0.3, 22, 0.6, 95), "90")
+    assert _doubt(g.packing_fraction(friction_coeff=26), "not an angle")
     assert _doubt(g.repose_increases_with_friction(17, 22, 31, 30), "mu_high = 31")
     assert not _doubt(g.repose_increases_with_friction(0.3, 22, 0.6, 30))
     assert not _doubt(g.repose_increases_with_friction(0.0, 0.0, 0.05, 1.5))      # nearly frictionless beads do lie flat
+
+
+def test_nan_is_refused():
+    """NaN passes every comparison, and came back as a trusted NaN."""
+    nan, flow = float("nan"), dict(outlet_m=0.036, particle_d_m=0.006, bulk_density_kg_m3=1400)
+    for call in (*(lambda k=k: g.beverloo_discharge(**{**flow, k: nan}) for k in flow),
+                 lambda: g.beverloo_discharge(**flow, g_m_s2=nan), lambda: g.beverloo_exponent(0.036, nan, 0.048, 0.7),
+                 lambda: g.angle_of_repose(nan), lambda: g.packing_fraction("poured", friction_coeff=nan),
+                 lambda: g.packing_fraction(coordination=nan), lambda: g.repose_increases_with_friction(nan, 22, 0.6, 30),
+                 lambda: g.angle_of_repose(float("inf"))):
+        try:
+            got = call()
+        except ValueError as e:
+            assert "finite" in str(e), e
+        else:
+            raise AssertionError(f"accepted: {got}")
 
 
 _BED = dict(n_spheres=900, radius_m=0.003, box_m=[0.05, 0.05, 0.2], friction_deg=26, young_pa=1e6, density=2600)
@@ -256,6 +280,7 @@ def test_dem_grains_must_stay_grains():
     heavy grains needs a stiffer modulus than a shallow light one."""
     for change in ({}, {"young_pa": 1e7}, {"young_pa": 7e10}, {"friction_deg": 0}, {"friction_deg": 50},
                    {"density": 7850}, {"density": 30}, {"n_spheres": 20000}, {"n_spheres": 100, "young_pa": 1e5},
+                   {"n_spheres": 200000, "friction_deg": 0},                 # no deeper than the box
                    {"radius_m": 0.2, "box_m": [3, 3, 9], "young_pa": 1e8}):
         assert g.dem_doubts({**_BED, **change}) == [], (change, g.dem_doubts({**_BED, **change}))
     for change, word in (({"young_pa": 5e4}, "overlap"), ({"friction_deg": 80}, "friction_deg = 80 degrees"),
@@ -270,6 +295,17 @@ def test_dem_grains_must_stay_grains():
         assert "overlap" in str(e) and "young_pa = 210" in str(e), e
     else:
         raise AssertionError("grains that pass through each other were let through")
+
+
+def test_a_bed_must_have_come_to_rest():
+    nan = float("nan")
+    for unbalanced, solid in ((nan, 0.5), (0.06, 0.5), (1.1, 0.2), (0.015, 0.07)):       # the last is a cloud in free fall
+        why, notes = g.bed_motion(unbalanced, solid, 0.005, "steps")
+        assert "still moving" in why[0] and "`steps`" in why[0] and not notes, (unbalanced, solid)
+    # the default bed after its 30000 steps: 0.5632 against 0.5664 once at rest
+    why, notes = g.bed_motion(0.0078, 0.516, 0.005, "steps")
+    assert not why and "all but settled" in notes[0]
+    assert g.bed_motion(0.004, 0.45, 0.005, "steps") == ([], [])
 
 
 # --- live YADE solves (skip when the yade executable is absent) ----------------

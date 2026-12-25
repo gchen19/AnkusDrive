@@ -126,12 +126,12 @@ def beam_buckling(
             warnings.append(
                 f"slenderness {lam:.1f} < 10 — this is plain compression, not a "
                 "column; sigma_cr ~ yield")
-    # columns stay under 200 (AISC E2); five times that is wire, which its own weight bends
-    if lam > 1000.0:
-        warnings.append(
-            f"slenderness {lam:.3g} > 1000: this section ({r_gyr:.2g} mm radius of gyration) is a wire over "
-            f"{length_mm:g} mm, not a column (those stay under 200). Check that the section is in mm")
     p_cr = sigma_cr * area
+    # not a limit on slenderness: Euler is exact for a 1 mm strip 1 m long (3460)
+    if p_cr < 1e-6 * 9.81 * area * length_mm:          # 1000 kg/m3, less than any structural solid
+        warnings.append(
+            f"slenderness {lam:.3g}: it buckles under less than its own weight, so it is a wire ({r_gyr:.2g} mm radius of "
+            f"gyration, {length_mm:g} mm long), not a column (those stay under 200). Check that the section is in mm")
 
     sf = None
     if load_n is not None:

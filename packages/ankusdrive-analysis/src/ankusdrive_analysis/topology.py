@@ -410,6 +410,7 @@ def _simp(grid, fixed, cases, weights, keep_fraction, penal, rmin, max_iter, tol
     free_cells = ~(void | solid)
     if free_cells.any():
         x[free_cells] = (target - solid.sum()) / free_cells.sum()
+    start = x[free_cells].min(initial=1.0)
     first = backend = None
     change, it, solved = 1.0, 0, x
     while it < max_iter and change > tol:
@@ -476,7 +477,7 @@ def _simp(grid, fixed, cases, weights, keep_fraction, penal, rmin, max_iter, tol
         # a cell of density x carries its load in a fraction x of its volume, so the material
         # there is at x^p·E0·strain / x. This holds still when the grid is refined (180, 234 and
         # 224 MPa on 4, 8 and 12 cells of depth); the bare E0·strain does not (686, 355, 261).
-        on = solved >= 0.3
+        on = solved >= min(0.3, start)                 # before the layout forms, all of it is gray
         peak = (_von_mises(Ue[on], cell_mm) * solved[on, None] ** (penal - 1)).max(initial=0.0)
         stress = {"max_von_mises_mpa": float(f"{peak * scale:.4g}")}
     return {
@@ -645,7 +646,8 @@ def surface_facets(inside):
 
 def part_material(material=None, youngs_mpa=None, yield_mpa=None):
     """(E, strength, doubts) of a part in MPa: what the caller gave, else the card of
-    ``material``. ``doubts`` are the values that no material, or not that one, can have."""
+    ``material``. ``doubts`` are the values, or the pair, that no material, or not that one,
+    can have."""
     card = materials.get(material) if material else None
     doubts = []
     out = []
@@ -655,6 +657,11 @@ def part_material(material=None, youngs_mpa=None, yield_mpa=None):
         doubts += [plausibility.outside(band, given, name)
                    or plausibility.far_from(name, given, ref, material, "MPa")]
         out.append(ref if given is None else float(given))
+    e, sy = out
+    # damp nylon and LDPE yield at 6 % of their modulus; under 200 MPa it may be a rubber
+    if e and sy and e >= 200 and sy > 0.1 * e and not any(doubts):
+        doubts.append(f"yield_mpa = {sy:g} is {100 * sy / e:.2g} % of the modulus, {e:g} MPa: no solid but rubber is that "
+                      "springy (steel 0.1 to 1 %, plastics 2 to 6 %). Check the units: steel is 210 GPa and 250 MPa")
     return (*out, [w for w in doubts if w])
 
 
@@ -672,15 +679,18 @@ def _part_limits(r, size, youngs_mpa, yield_mpa):
         r["strength"] = (f"not checked: {peak:g} MPa in the most stressed cell; give yield_mpa or material "
                          "to compare it")
         r["warnings"].append("strength was " + r["strength"])
-        # the strongest solids: carbon fibre 7000 MPa; metals and glasses stay elastic to 2 %
-        # strain at most (bulk metallic glass; the best steel 1.3 %), plastics to 5 % (LDPE)
+        # carbon fibre breaks at 7000 MPa; in bulk, metals and glasses stay elastic to 2 % strain
+        # at most (bulk metallic glass; the best steel 1.3 %)
         top = plausibility.BANDS["strength_mpa"][1]
-        if youngs_mpa:
-            top = min(top, (0.02 if youngs_mpa >= 20e3 else 0.05) * youngs_mpa)
+        if youngs_mpa and youngs_mpa >= 20e3:
+            top = min(top, 0.02 * youngs_mpa)
         if peak > top:
-            why.append(f"{peak:g} MPa in the most stressed cell is past the yield strength of every material"
+            why.append(f"{peak:g} MPa in the most stressed cell is past the strength of every solid"
                        + (f" of {youngs_mpa / 1000:g} GPa" if youngs_mpa else "") + f" (at most about {top:.0f} MPa): "
                        "the part breaks. Check force_n, in newtons, or give the part more material")
+    if youngs_mpa and peak > 0.1 * youngs_mpa:         # linear and true stress differ by a tenth
+        why.append(f"the most stressed cell strains by {100 * peak / youngs_mpa:.2g} %: small-strain theory holds to about "
+                   "10 %. Check force_n and youngs_gpa, or give the part more material")
     sag = max(r.get("deflection_mm") or [0.0])
     if sag > 0.2 * max(size):                          # a cantilever's linear sag is then 4 % off
         why.append(f"it deflects {sag:g} mm, over a fifth of the part's {max(size):g} mm: small-deflection theory "
@@ -698,8 +708,8 @@ def simp_topology_part(inside, cell_mm, fixed_nodes, load_cases, *, keep_fractio
     part, not of its bounding box. With ``youngs_mpa`` the compliance is in N·mm and
     ``deflection_mm`` gives, per load case, the mean deflection under the loads.
     ``valid_range_ok`` is false past ``yield_mpa``, past any strength such a material can have,
-    past small deflections, and for the ``doubts`` of :func:`part_material`. Without a strength
-    the layout stands, since it does not depend on one, and ``strength`` says so."""
+    past small strains and deflections, and for the ``doubts`` of :func:`part_material`. Without
+    a strength the layout stands, since it does not depend on one, and ``strength`` says so."""
     nelz, nelx, nely = inside.shape
     grid = _Grid(nelx, nely, nelz, cell_mm)
     fixed, F, w = _problem(grid, None, None, None, fixed_nodes, load_cases)

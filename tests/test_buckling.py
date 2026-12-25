@@ -69,9 +69,12 @@ def test_a_wire_is_no_column():
     # metres in the mm fields: 1.5 m long, 0.04 mm square
     r = bk.beam_buckling(1500, width_mm=0.04, height_mm=0.04, youngs_gpa=210, yield_mpa=250)
     assert r["valid_range_ok"] is False and "slenderness" in r["warnings"][0], r
-    # a slender rod, and a leaf that is thin but short
-    assert bk.beam_buckling(1500, diameter_mm=8, youngs_gpa=210, yield_mpa=250)["valid_range_ok"]
-    assert bk.beam_buckling(10, width_mm=5, height_mm=0.05, youngs_gpa=190, yield_mpa=1100)["valid_range_ok"]
+    # a slender rod, a leaf that is thin but short, a steel ruler, a whip antenna, a nylon rod
+    for length, section, e, sy in ((1500, {"diameter_mm": 8}, 210, 250), (10, {"width_mm": 5, "height_mm": 0.05}, 190, 1100),
+                                   (1000, {"width_mm": 30, "height_mm": 1}, 210, 355), (2000, {"diameter_mm": 3}, 200, 1500),
+                                   (1000, {"diameter_mm": 3}, 2.7, 70)):
+        r = bk.beam_buckling(length, **section, youngs_gpa=e, yield_mpa=sy)
+        assert r["valid_range_ok"], (section, r["warnings"])
 
 
 def test_weak_axis_drives_rectangles():

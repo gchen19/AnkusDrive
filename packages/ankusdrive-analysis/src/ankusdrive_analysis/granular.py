@@ -58,6 +58,12 @@ RANDOM_BAND = (0.60, 0.66)
 FRICTION_MAX = 1.2
 
 
+def _finite(**values) -> None:
+    """Refuse NaN and infinity: every comparison below lets NaN through."""
+    if bad := [k for k, v in values.items() if v is not None and not math.isfinite(v)]:
+        raise ValueError(f"{', '.join(bad)} must be a finite number")
+
+
 def grain_doubts(particle_d_m, name: str = "particle_d_m") -> list:
     """Why grains of this diameter are not the free-flowing solid these models are about."""
     d = float(particle_d_m)
@@ -78,6 +84,21 @@ def outlet_doubts(outlet_m, name: str = "outlet_m") -> list:
             f"3 m). Check the unit: 36 mm is 0.036 m"]
 
 
+def air_doubts(outlet_m, particle_d_m, bulk_density_kg_m3, mass_flow_kg_s) -> list:
+    """Why air holds this flow back: neither Beverloo nor the DEM here has any.
+
+    The drag on one grain falling at the outlet's mean speed, over its weight, with
+    Cd = 20 Re^(-2/3) (Re 1 to 100) and grains filling 0.6 of the bed. At a half the flow is
+    about 20 % under Beverloo's, which is all of Beverloo's own scatter."""
+    v = mass_flow_kg_s / (bulk_density_kg_m3 * math.pi / 4.0 * outlet_m ** 2)
+    drag = (15.0 * 1.2 ** (1 / 3) * 1.8e-5 ** (2 / 3) * v ** (4 / 3)
+            / (bulk_density_kg_m3 / 0.6 * 9.81 * particle_d_m ** (5 / 3)))
+    if not drag > 0.5:
+        return []
+    return [f"air drag is {drag:.2g} of the weight of a {1000 * particle_d_m:.3g} mm grain at this outlet's {v:.2g} m/s: air "
+            "holds back grains so fine or light, and the real flow is over 20 % less. Measure it, or aerate the outlet"]
+
+
 def friction_doubts(friction_coeff, name: str = "friction_coeff", angle_deg=None) -> list:
     """Why no pair of dry grains slides at this friction coefficient (or ``angle_deg``)."""
     if not float(friction_coeff) > FRICTION_MAX:
@@ -96,10 +117,13 @@ def contact_overlap(young_pa: float, radius_m: float, density: float, n_spheres:
 
     A YADE contact of two equal spheres has stiffness E·d/2, and one under a pressure p carries
     about p·d², so the overlap is 2p/E of a diameter. p is the bed's weight, less what friction
-    hangs on the walls (Janssen, stress ratio 0.5). In five settled YADE beds of 2e4 to 1e6 Pa the
-    mean pair overlapped by 0.2 to 0.9 of this and the deepest by 1.5 to 5 times it."""
+    hangs on the walls (Janssen, stress ratio 0.5). A box with a height holds no more than that
+    much bed. In five settled YADE beds of 2e4 to 1e6 Pa the mean pair overlapped by 0.2 to 0.9
+    of this and the deepest by 1.5 to 5 times it."""
     area = float(box_m[0]) * float(box_m[1])
     weight = density * 9.81 * n_spheres * 4.0 / 3.0 * math.pi * radius_m ** 3 / area
+    if len(box_m) > 2:
+        weight = min(weight, density * PHI_RCP * 9.81 * box_m[2])
     hung = density * 0.6 * 9.81 * area / (2 * (box_m[0] + box_m[1]) * friction_coeff * 0.5) if friction_coeff else math.inf
     p = weight if math.isinf(hung) else hung * -math.expm1(-weight / hung)
     return 2.0 * p / young_pa
@@ -125,6 +149,21 @@ def dem_doubts(problem: dict) -> list:
             raise ValueError(msg)
         why.append(msg)
     return [w for w in why if w]
+
+
+def bed_motion(unbalanced, solid_fraction, quiet: float, steps: str) -> tuple:
+    """(doubts, notes) on whether a DEM bed had come to rest, from YADE's unbalanced force ratio
+    at the last step and the whole bed's solid fraction. ``steps`` is the argument to raise.
+
+    In settled beds stopped early, the fraction was within 0.004 of its final value below a
+    ratio of 0.05, and 0.01 short at 0.09. Over ``quiet`` that is still worth a note. Grains in
+    free fall can read as balanced too, but no bed is under 0.35 solid."""
+    if solid_fraction < 0.35 or not unbalanced < 0.05:             # NaN when no grain touches another yet
+        return [f"the bed was still moving (unbalanced force {unbalanced:.2g}, {solid_fraction:.2f} solid): raise `{steps}`"], []
+    if unbalanced >= quiet:
+        return [], [f"the bed was all but settled (unbalanced force {unbalanced:.2g}); raise `{steps}` for the last 0.004 of "
+                    "its solid fraction"]
+    return [], []
 
 
 def _resolve(explicit, material, accessor, what):
@@ -178,6 +217,7 @@ def packing_fraction(
     cohesion. Returns {regime,
     packing_fraction, void_fraction, band, expected_coordination, coordination,
     coordination_ok, fidelity, band_pct, valid_range_ok, warnings, escalate_to}."""
+    _finite(coordination=coordination, friction_coeff=friction_coeff)
     r = regime.lower()
     if r in ("random_close", "rcp", "close"):
         phi, band, z_exp, label = PHI_RCP, RANDOM_BAND, 6.0, "random_close"
@@ -194,7 +234,7 @@ def packing_fraction(
         raise ValueError(
             "regime must be 'random_close', 'random_loose', 'poured', or 'fcc'/'hcp'")
 
-    warnings = friction_doubts(friction_coeff) if label == "poured" else []
+    warnings = friction_doubts(friction_coeff or 0.0)
     coord_ok = None
     if coordination is not None:
         if coordination < 0:
@@ -271,6 +311,14 @@ def pack_band_gate(packing_fraction, packing_fraction_bulk, band):
 
 # --- Beverloo hopper discharge ------------------------------------------------
 
+def _narrow(outlet_m, particle_d_m, name: str = "outlet") -> list:
+    ratio = outlet_m / particle_d_m
+    if ratio >= 6.0 - 1e-9:
+        return []
+    return [f"{name}/grain = {ratio:.1f} < 6 — orifice too narrow; flow can "
+            "arch/jam and Beverloo over-predicts (use dem_flow_submit)"]
+
+
 def beverloo_discharge(
     outlet_m: float,
     particle_d_m: float,
@@ -293,16 +341,19 @@ def beverloo_discharge(
     ``flow_exponent`` = 2.5 is the gate a two-outlet DEM sweep must reproduce
     (log-log slope of W vs D).
 
-    Valid while the outlet clears several grains (D ≳ 6·d) and is well below the
+    Valid while the outlet clears several grains (D ≳ 6·d), air does not hold the grains
+    back (fine or light ones, :func:`air_doubts`) and the outlet is well below the
     hopper width (no Janssen wall jamming); outside that the empty-annulus
     correction breaks and the flow can arch/jam — escalate to ``dem_flow_submit``.
     Returns {outlet_m, particle_d_m, effective_outlet_m, bulk_density_kg_m3,
     mass_flow_kg_s, flow_exponent, discharge_coeff, shape_factor, fidelity,
     band, band_pct, valid_range_ok, warnings, escalate_to}."""
+    _finite(outlet_m=outlet_m, particle_d_m=particle_d_m, bulk_density_kg_m3=bulk_density_kg_m3,
+            discharge_coeff=discharge_coeff, shape_factor=shape_factor, g_m_s2=g_m_s2)
     if outlet_m <= 0 or particle_d_m <= 0:
         raise ValueError("outlet_m and particle_d_m must be > 0")
-    if discharge_coeff <= 0 or shape_factor < 0:
-        raise ValueError("discharge_coeff must be > 0 and shape_factor >= 0")
+    if discharge_coeff <= 0 or shape_factor < 0 or g_m_s2 <= 0:
+        raise ValueError("discharge_coeff and g_m_s2 must be > 0 and shape_factor >= 0")
     rho = _resolve(bulk_density_kg_m3, material, "density_kg_m3",
                    "bulk_density_kg_m3")
     # if pulled from a card it is the SOLID density; bulk ≈ φ·solid (RCP ~0.64)
@@ -319,11 +370,7 @@ def beverloo_discharge(
             if not 0.05 < rho / solid < 0.9:
                 warnings.append(f"bulk_density_kg_m3 = {rho:.4g} is {rho / solid:.2g} of the {solid:.4g} kg/m3 of solid "
                                 f"{material}; a poured bed is about 0.6. Check the unit, or give one of the two")
-    d_over_d = outlet_m / particle_d_m
-    if d_over_d < 6.0 - 1e-9:
-        warnings.append(
-            f"outlet/grain = {d_over_d:.1f} < 6 — orifice too narrow; flow can "
-            "arch/jam and Beverloo over-predicts (use dem_flow_submit)")
+    warnings += _narrow(outlet_m, particle_d_m)
     if eff <= 0:
         warnings.append(
             "effective outlet (D − k·d) <= 0 — the empty annulus closes the "
@@ -331,6 +378,7 @@ def beverloo_discharge(
         mass_flow = 0.0
     else:
         mass_flow = discharge_coeff * rho * math.sqrt(g_m_s2) * eff ** 2.5
+        warnings = warnings or air_doubts(outlet_m, particle_d_m, rho, mass_flow)
 
     return {
         "outlet_m": round(float(outlet_m), 6),
@@ -368,8 +416,10 @@ def beverloo_exponent(
     physics gate. Set ``particle_d_m`` to apply the (D − k·d) correction; leave 0
     to use the raw outlets. Returns {exponent, band, in_band, torricelli_exponent,
     fidelity, valid_range_ok, warnings}."""
-    if min(outlet1_m, outlet2_m, flow1_kg_s, flow2_kg_s) <= 0:
-        raise ValueError("outlets and flows must be > 0")
+    _finite(outlet1_m=outlet1_m, flow1_kg_s=flow1_kg_s, outlet2_m=outlet2_m, flow2_kg_s=flow2_kg_s,
+            particle_d_m=particle_d_m, shape_factor=shape_factor)
+    if min(outlet1_m, outlet2_m, flow1_kg_s, flow2_kg_s) <= 0 or particle_d_m < 0:
+        raise ValueError("outlets and flows must be > 0, and particle_d_m >= 0")
     if outlet1_m == outlet2_m:
         raise ValueError("need two distinct outlet sizes")
     d1 = outlet1_m - shape_factor * particle_d_m
@@ -380,11 +430,15 @@ def beverloo_exponent(
     band = (2.2, 2.8)
     warnings = [*outlet_doubts(outlet1_m, "outlet1_m"), *outlet_doubts(outlet2_m, "outlet2_m")]
     if particle_d_m:
-        warnings += grain_doubts(particle_d_m)
+        warnings += [*grain_doubts(particle_d_m), *_narrow(outlet1_m, particle_d_m, "outlet1"),
+                     *_narrow(outlet2_m, particle_d_m, "outlet2")]
     # a rate is known to about 3 %, and over ln(D2/D1) = 0.1 that is the whole ±0.3 band
     if abs(math.log(d2 / d1)) < 0.1:
         warnings.append(f"the two outlets are only {100 * abs(d2 / d1 - 1):.2g} % apart: 3 % of error in a flow moves the "
                         f"exponent by {0.03 / abs(math.log(d2 / d1)):.1g}. Take outlets a factor 1.3 or more apart")
+    elif not 1.0 <= n <= 5.0:              # a slot 1.5, a fluid 2, a hole 2.5; near jamming, uncorrected, 4
+        warnings.append(f"an exponent of {n:.3g} is no steady flow of any kind (a slot 1.5, a fluid 2, grains 2.5): check "
+                        "that both outlets and both flows are in the same unit, and that neither run jammed")
     return {
         "exponent": round(n, 4),
         "band": list(band),
@@ -418,6 +472,7 @@ def angle_of_repose(
     near 40–45°. Cohesion (wet/fine powders) can exceed this — escalate to
     ``dem_pack_submit``. Returns {friction_coeff, repose_deg, band,
     fidelity, band_pct, valid_range_ok, warnings, escalate_to}."""
+    _finite(friction_coeff=friction_coeff)
     if friction_coeff < 0:
         raise ValueError("friction_coeff must be >= 0")
     if not (0.0 < saturation <= 1.5):
@@ -453,15 +508,16 @@ def repose_increases_with_friction(
     This is the strongest, assumption-free granular gate: regardless of the exact
     correlation, raising inter-particle friction can only steepen (never flatten)
     a poured pile. A DEM run that violates it is wrong."""
-    if mu_high <= mu_low:
-        raise ValueError("need mu_high > mu_low")
+    _finite(mu_low=mu_low, repose_low_deg=repose_low_deg, mu_high=mu_high, repose_high_deg=repose_high_deg)
+    if not 0 <= mu_low < mu_high:
+        raise ValueError("need mu_high > mu_low >= 0")
     warnings = friction_doubts(mu_high, "mu_high")
-    steep, flat = max(repose_low_deg, repose_high_deg), min(repose_low_deg, repose_high_deg)
-    if flat < 0 or steep >= 90:
+    if min(repose_low_deg, repose_high_deg) < 0 or max(repose_low_deg, repose_high_deg) >= 90:
         warnings.append(f"repose angles run from 0 to under 90 degrees, got {repose_low_deg:g} and {repose_high_deg:g}")
-    elif mu_high >= 0.1 and steep < 1.6:               # pi/2: no such pile lies this flat
-        warnings.append(f"repose angles of {repose_low_deg:g} and {repose_high_deg:g} degrees are flat ground: they look "
-                        "like radians. Dry piles stand at 20 to 45 degrees")
+    # up to pi/2 it is an angle in radians: grains of this friction do not lie so flat
+    elif flat := [f"{q:g}" for mu, q in ((mu_low, repose_low_deg), (mu_high, repose_high_deg)) if mu >= 0.1 and q < 1.6]:
+        warnings.append(f"a repose angle of {' and '.join(flat)} degrees is flat ground: it looks like radians. Dry piles "
+                        "stand at 20 to 45 degrees")
     delta = repose_high_deg - repose_low_deg
     return {
         "monotone": delta > 0,

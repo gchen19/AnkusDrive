@@ -167,8 +167,12 @@ def test_a_layout_past_yield_is_disowned():
     steel = {"youngs_mpa": 210e3}
     fine = _bar(500, **steel, yield_mpa=355)
     assert fine["valid_range_ok"] and "not checked" not in fine["strength"] and fine["safety_factor"] > 1.5, fine["strength"]
-    for kw, word in (({"newtons": 3000, "yield_mpa": 235}, "past yield"), ({"newtons": 60000}, "every material of 210 GPa"),
-                     ({"newtons": 1e6, "youngs_mpa": None}, "every material (at most about 7000 MPa)")):
+    for kw, word in (({"newtons": 3000, "yield_mpa": 235}, "past yield"), ({"newtons": 60000}, "every solid of 210 GPa"),
+                     ({"newtons": 1e6, "youngs_mpa": None}, "every solid (at most about 7000 MPa)"),
+                     # one iteration leaves every cell at 0.25, where no cell counted as stressed
+                     ({"newtons": 2000, "keep": 0.25, "max_iter": 1, "yield_mpa": 355}, "past yield"),
+                     # the caller's strength does not make 1200 MPa a small strain of a plastic
+                     ({"newtons": 5000, "youngs_mpa": 2100, "yield_mpa": 2500}, "small-strain")):
         r = _bar(**{**steel, **kw})
         assert r["valid_range_ok"] is False and any(word in w for w in r["warnings"]), (kw, r["warnings"])
     # the layout does not depend on a strength, so not knowing one is said and no more
@@ -193,6 +197,17 @@ def test_the_material_of_a_part():
     for args, word in ((("Steel-A36", 210.0), "Steel-A36"), ((None, 2.1e8), "youngs_mpa"), ((None, None, 2.5e8), "yield_mpa")):
         doubts = topo.part_material(*args)[2]
         assert len(doubts) == 1 and word in doubts[0], (args, doubts)
+    # the pair can be wrong where each could be right: GPa into MPa, or a slipped digit
+    for e, sy in ((210, 355), (2100, 355)):
+        assert "of the modulus" in topo.part_material(None, e, sy)[2][0], (e, sy)
+    for e, sy in ((200e3, 2400), (96e3, 1900), (70e3, 4000), (2700, 70), (1100, 60), (200, 12), (5, 20), (30e3, 3)):
+        assert not topo.part_material(None, e, sy)[2], (e, sy)
+
+
+def test_a_rubber_part_has_no_yield_strain():
+    r = {"max_von_mises_mpa": 0.4, "deflection_mm": [3.0], "warnings": []}
+    assert topo._part_limits(r, (60, 60, 60), 5.0, None) == []         # 8 % strain
+    assert "small-strain" in topo._part_limits({**r, "max_von_mises_mpa": 0.8}, (60, 60, 60), 5.0, 20.0)[0]
 
 
 def test_solid_voxels_close_edge_contacts_and_hold_the_volume():

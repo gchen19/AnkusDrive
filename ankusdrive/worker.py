@@ -6562,7 +6562,7 @@ def _study_cell(resp, payload):
                 "install": payload.get("install")}
     metric = resp.get("metric")
     value = _pf._get_path(payload, metric) if metric else payload
-    if value is None:
+    if value is None or value != value:              # NaN is no measurement either
         return {"ok": False, "value": None,
                 "detail": f"the tool produced no {metric!r} to record"}
     cell = {"ok": True, "value": value}
@@ -6747,6 +6747,8 @@ def _h_study_submit(p):
             out["objective"] = objective
         chose = [best["response"], *(objective.get("limits") or {})] if best else ()
         reasons, notes = _st.disowned_points(rows, best, chose)
+        if not n_measured:
+            reasons.append("no point could be measured, so there is no answer: see each response's `detail`")
         out["warnings"] = [*out.get("warnings", []), *notes]
         return plausibility.disown(out, reasons)
 
@@ -7008,6 +7010,8 @@ def _h_optimize_submit(p):
                                     f"{', '.join(sorted(holder))}")
             raise RuntimeError(f"{src['tool']} gives {metric} = null here, so it cannot be "
                                "judged (is an input it needs missing?)")
+        if value != value:                           # NaN breaks no limit and beats no score
+            raise RuntimeError(f"{src['tool']} gives {metric} = NaN here: check its inputs")
         # a block may override the band it inherits from the tool: a pipe correlation
         # reports band_pct=10 for its FRICTION FACTOR, but the bulk velocity it also
         # returns is exact kinematics and should not be tarred with it
@@ -19789,12 +19793,12 @@ def _dem_problem(p, **defaults):
         v = p.get(k, d)
         if k == "box_m":
             v = [float(x) for x in v]
-            if len(v) != len(d) or min(v) <= 0:
+            if len(v) != len(d) or not all(0 < x < math.inf for x in v):
                 raise ValueError(f"box_m must be {len(d)} positive lengths in m, got {v}")
         else:
             v = type(d)(v)
-            if v < 0 or (v == 0 and k != "friction_deg"):
-                raise ValueError(f"{k} must be > 0, got {v}")
+            if not 0 <= v < math.inf or (v == 0 and k != "friction_deg"):
+                raise ValueError(f"{k} must be > 0 and finite, got {v}")
         out[k] = v
     if out["friction_deg"] >= 90:
         raise ValueError("friction_deg must be < 90")
@@ -19838,14 +19842,17 @@ def _h_dem_pack_submit(p):
             res.update(granular.pack_band_gate(
                 res["packing_fraction"], bulk, oracle["band"]))
             res["backend"] = "YADE (subprocess-isolated, GPL-3.0)"
-            notes, why = _dem_warnings(res, problem), list(doubts)
-            if not res["max_unbalanced"] < 0.005:      # NaN when no grain touches another yet
-                why.append("the bed was still moving at the last step: raise `steps`")
-            if bulk is None:
-                notes.append("the bed is too small to have a wall-free middle: "
-                             "in_band judges the looser whole bed")
-            res["warnings"] = notes
-            plausibility.disown(res, why)
+            layers = res["settled_height_m"] / (2 * problem["radius_m"])
+            if layers < 3:
+                why, notes = [f"the grains lie {layers:.1f} deep on the floor, which is no bed to measure: raise n_spheres, "
+                              f"or narrow box_m (in m; it is {problem['box_m']})"], []
+            else:
+                why, notes = granular.bed_motion(res["max_unbalanced"], res["packing_fraction"], 0.005, "steps")
+                if bulk is None:
+                    notes.append("the bed is too small to have a wall-free middle: "
+                                 "in_band judges the looser whole bed")
+            res["warnings"] = _dem_warnings(res, problem) + notes
+            plausibility.disown(res, doubts + why)
         return res
 
     out = jobs.submit("dem_pack", _work, key=key,
@@ -19880,12 +19887,13 @@ def _h_dem_flow_submit(p):
                          f"{problem['box_m'][:2]}: there is no floor left to hold a bed")
     if outlet <= grain:
         raise ValueError(f"outlet_m {outlet:g} does not pass a grain of diameter {grain:g} m")
-    doubts += granular.outlet_doubts(outlet)
 
     def beverloo(rho_bulk):
         return granular.beverloo_discharge(outlet, grain, bulk_density_kg_m3=rho_bulk)
 
     oracle = beverloo(problem["density"] * 0.6)
+    doubts += granular.outlet_doubts(outlet) or granular.air_doubts(
+        outlet, grain, oracle["bulk_density_kg_m3"], oracle["mass_flow_kg_s"])
     if yade_exe is None:
         return {**_dem_unavailable(), "oracle": oracle}
     timeout = int(p.get("timeout", 900))
@@ -19896,7 +19904,9 @@ def _h_dem_flow_submit(p):
         if not res.get("ok"):
             return {**res, "oracle": oracle}
         res["oracle"] = ref = beverloo(res["bulk_density_kg_m3"])
-        notes, why = _dem_warnings(res, problem), list(doubts)
+        why, notes = granular.bed_motion(res["settled_unbalanced"], res["bulk_density_kg_m3"] / problem["density"],
+                                         0.02, "settle_steps")
+        why, notes = doubts + why, _dem_warnings(res, problem) + notes
         ratio = res["mass_flow_kg_s"] / ref["mass_flow_kg_s"] if ref["mass_flow_kg_s"] else None
         res["ratio_to_beverloo"] = None if ratio is None else round(ratio, 4)
         if res["jammed"]:
@@ -19908,8 +19918,6 @@ def _h_dem_flow_submit(p):
         elif ratio is not None and not 0.7 <= ratio <= 1.3:
             why.append(f"the flow is {ratio:.2f} of Beverloo's: outside the scatter of real "
                        "hoppers, so check the bed height and the outlet against the box")
-        if not res["settled_unbalanced"] < 0.02:       # NaN when no grain touches another yet
-            why.append("the bed was still moving when the outlet opened: raise settle_steps")
         if res["bed_height_m"] < 1.5 * outlet:
             why.append(f"the bed is only {res['bed_height_m']:g} m deep over a {outlet:g} m "
                        "outlet: too shallow for a steady rate, raise n_spheres")
@@ -20677,7 +20685,7 @@ def _h_topology_optimize_submit(p):
 
         return jobs.submit("topology_optimize", _work, meta=facts,
                            key=_solve_key(p, "topology_optimize", {
-                               **common, **{k: kw[k] for k in ("youngs_mpa", "yield_mpa")}}))
+                               **common, **{k: kw[k] for k in ("youngs_mpa", "yield_mpa", "doubts")}}))
 
     for bad in ("fixed_faces", "cell_mm", "youngs_gpa", "yield_mpa", "material"):
         if p.get(bad) is not None:
