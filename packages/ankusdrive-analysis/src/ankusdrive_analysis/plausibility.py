@@ -15,11 +15,14 @@ those the caller gave a second opinion on: a named material, or a named fluid.
 """
 from __future__ import annotations
 
+import math
+
 # quantity: (lowest, highest, unit, what sits at the ends, an everyday value)
 BANDS = {
     "youngs_mpa": (0.01, 1.3e6, "MPa", "soft gel to diamond", "steel is 210000 MPa"),
     "shear_modulus_mpa": (0.003, 5.5e5, "MPa", "soft gel to diamond", "steel is 79300 MPa"),
     "strength_mpa": (0.01, 7000.0, "MPa", "foam to carbon fibre", "mild steel yields at 250 MPa"),
+    "pressure_mpa": (0.0, 7000.0, "MPa", "none to the strength of carbon fibre", "1 bar is 0.1 MPa, 1 atm 101325 Pa"),
     "density_kg_m3": (10.0, 23000.0, "kg/m3", "foam to osmium", "steel is 7850 kg/m3"),
     "bulk_density_kg_m3": (10.0, 15000.0, "kg/m3", "foam beads to tungsten powder", "dry sand is 1600 kg/m3"),
     "fluid_density_kg_m3": (0.01, 14000.0, "kg/m3", "a thin gas to mercury", "water is 998 kg/m3, air 1.2"),
@@ -30,6 +33,11 @@ BANDS = {
     "relative_permittivity": (1.0, 1e5, "", "vacuum to barium titanate", "it is relative to vacuum: FR4 is 4.4"),
     "refractive_index": (1.0, 4.2, "", "vacuum to germanium", "window glass is 1.52"),
     "cte_per_k": (-2e-5, 1e-3, "1/K", "shrinking ceramics to soft rubber", "steel is 1.2e-5 /K, nylon 8e-5"),
+    "temperature_c": (-273.15, 4000.0, "C", "absolute zero to the melting point of hafnium carbide, the last solid to go",
+                      "heat goes in as W, or W/m2 of face"),
+    "film_coefficient_w_m2k": (1e-3, 3e5, "W/m2K", "a near vacuum to steam condensing in drops",
+                               "still air gives 5 to 10 W/m2K, moving air 50, moving water 5000"),
+    "size_mm": (1e-5, 1e7, "mm", "a 10 nm coating to 10 km of rock", "1 m is 1000 mm, 1 um 0.001"),
 }
 
 
@@ -50,6 +58,14 @@ def require(quantity: str, value, name: str | None = None) -> None:
     """Raise ``ValueError`` with ``outside``'s message if there is one."""
     if why := outside(quantity, value, name):
         raise ValueError(why)
+
+
+def positive(**values) -> None:
+    """Raise ``ValueError`` for the first of these arguments that is zero, negative or not finite.
+    None passes: it was not given."""
+    for name, value in values.items():
+        if value is not None and not 0.0 < float(value) < math.inf:
+            raise ValueError(f"{name} must be > 0, not {value}")
 
 
 def far_from(name: str, value, reference, source: str, unit: str = "", factor: float = 10.0) -> str | None:
@@ -90,6 +106,22 @@ def compressible(velocity_m_s, rho_kg_m3, sound_speed_m_s: float = 343.2) -> str
         return None
     return (f"Mach {mach:.2f}: the flow is compressible above Mach 0.3 and this model is incompressible, "
             "so pressure and drag are not to be relied on")
+
+
+def solid(name: str, youngs_mpa, density_kg_m3, yield_mpa=None) -> list:
+    """Why one solid cannot have this modulus with this density or this yield, or an empty list. Each may be
+    in its band and the pair still a unit slip: 210 for steel's 210 GPa is a fair plastic, until it weighs 7850 kg/m3."""
+    e, rho, why = float(youngs_mpa), float(density_kg_m3), []
+    # Ashby's chart: no metal or ceramic this dense is softer than 10 GPa, no plain polymer denser than PTFE's 2200. Rubber
+    # packed with ferrite or metal powder is both, but softer than 40 MPa; no structural metal's GPa is under 45, magnesium's
+    if 40 <= e < 1000 and rho > 2500:
+        why.append(f"{name} has a modulus of {e:.4g} MPa, which nothing as dense as {rho:.4g} kg/m3 has: check for GPa given as MPa "
+                   "(steel is 210000 MPa, 210 GPa) and the density (steel is 7850 kg/m3, 7.85 g/cm3)")
+    # drawn nylon fibre holds a fifth of its modulus; only rubber, under 100 MPa, holds more
+    if yield_mpa is not None and yield_mpa > 100 and yield_mpa > 0.5 * e:
+        why.append(f"{name} has a yield of {float(yield_mpa):.4g} MPa and a modulus of {e:.4g} MPa: no solid holds half its modulus. "
+                   "Check their units: steel has 250 MPa and 210000 MPa")
+    return why
 
 
 def disown(out: dict, why) -> dict:

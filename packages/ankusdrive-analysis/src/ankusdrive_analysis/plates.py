@@ -23,7 +23,7 @@ trips or the margin is thin. Lengths mm, pressure kPa, stresses MPa.
 """
 from __future__ import annotations
 
-from . import materials
+from . import fem_trust, materials, plausibility
 
 # (a/b, beta, alpha) for a uniformly loaded rectangular plate, nu = 0.3,
 # b = short side: sigma_max = beta*q*b^2/t^2, delta_max = alpha*q*b^4/(E*t^3).
@@ -111,17 +111,19 @@ def plate_check(
     deflection_max_mm, yield_safety_factor, thin_plate_ok, small_deflection_ok,
     fidelity, band_pct, valid_range_ok, warnings, escalate_to}. Raises
     ValueError on missing/non-positive dimensions or an unknown shape/support."""
-    if thickness_mm <= 0 or pressure_kpa <= 0:
-        raise ValueError("thickness_mm and pressure_kpa must be > 0")
+    plausibility.positive(thickness_mm=thickness_mm, pressure_kpa=pressure_kpa, a_mm=a_mm, b_mm=b_mm,
+                          diameter_mm=diameter_mm, youngs_gpa=youngs_gpa)
+    fem_trust.check_poisson(poisson)
     if support not in ("simply_supported", "clamped"):
         raise ValueError("support must be 'simply_supported' or 'clamped'")
     e_mpa = _youngs_mpa(youngs_gpa, material)
     q_mpa = pressure_kpa * 1e-3
     t = thickness_mm
-    warnings: list[str] = []
+    warnings: list[str] = fem_trust.given_doubts(material, youngs_gpa=youngs_gpa)
+    warnings += fem_trust.size_doubts(thickness_mm=thickness_mm, a_mm=a_mm, b_mm=b_mm, diameter_mm=diameter_mm)
 
     if shape == "rectangular":
-        if not (a_mm and b_mm) or min(a_mm, b_mm) <= 0:
+        if not (a_mm and b_mm):
             raise ValueError("rectangular needs positive a_mm and b_mm")
         short, long_ = min(a_mm, b_mm), max(a_mm, b_mm)
         ratio = long_ / short
@@ -135,7 +137,7 @@ def plate_check(
                 "rectangular coefficients are the ν=0.3 handbook table — "
                 f"requested ν={poisson:g} is not applied to them")
     elif shape == "circular":
-        if not diameter_mm or diameter_mm <= 0:
+        if not diameter_mm:
             raise ValueError("circular needs positive diameter_mm")
         if not 0.0 <= poisson < 0.5:
             raise ValueError("poisson must be in [0, 0.5)")
@@ -165,6 +167,8 @@ def plate_check(
 
     y = _yield_mpa(material)
     sf = (y / sigma) if (y and sigma > 0) else None
+    if why := fem_trust.stress_doubt(sigma, e_mpa, material, y):
+        warnings.append(f"the plate has {why}")
 
     return {
         "shape": shape,

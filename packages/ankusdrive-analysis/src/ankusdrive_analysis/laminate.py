@@ -39,7 +39,9 @@ layers, no edge effects) are stated in each return's ``warnings`` /
 """
 from __future__ import annotations
 
-from . import materials
+import math
+
+from . import fem_trust, materials, plausibility
 
 
 def _pick(d: dict, *keys):
@@ -88,8 +90,6 @@ def _resolve_layer(layer: dict, index: int) -> dict:
     if t is None:
         raise ValueError(f"layer {index} needs a thickness")
     t = float(t)
-    if t <= 0:
-        raise ValueError(f"layer {index} thickness must be > 0")
 
     e = _pick(layer, "E", "youngs_mpa")
     e_gpa = _pick(layer, "youngs_gpa")
@@ -100,14 +100,14 @@ def _resolve_layer(layer: dict, index: int) -> dict:
     if e is None:
         raise ValueError(f"layer {index} needs a modulus (E/youngs_mpa/youngs_gpa or a material)")
     e = float(e)
-    if e <= 0:
-        raise ValueError(f"layer {index} modulus must be > 0")
+    plausibility.positive(**{f"layer {index} thickness": t, f"layer {index} modulus": e})
 
     nu = _pick(layer, "nu", "poisson")
     if nu is None:
         nu = _from_card(card, "poisson")
     nu_assumed = nu is None
     nu = 0.3 if nu_assumed else float(nu)
+    fem_trust.check_poisson(nu, f"layer {index} nu")
 
     yld = _pick(layer, "yield_mpa", "yield")
     if yld is None:
@@ -121,6 +121,7 @@ def _resolve_layer(layer: dict, index: int) -> dict:
     kth = _pick(layer, "thermal_conductivity_w_mk", "k")
     if kth is None:
         kth = _from_card(card, "thermal_conductivity_w_mk")
+    plausibility.positive(**{f"layer {index} yield": yld, f"layer {index} density": rho, f"layer {index} conductivity": kth})
 
     return {
         "index": index,
@@ -203,11 +204,22 @@ def laminate_properties(
     first_ply, fidelity, band_pct, valid_range_ok, warnings, escalate_to}."""
     if not layers:
         raise ValueError("layers must be a non-empty list")
-    if width_mm <= 0:
-        raise ValueError("width_mm must be > 0")
+    plausibility.positive(width_mm=width_mm)
+    for name, value in (("delta_T", delta_T), ("force_n", force_n), ("moment_nmm", moment_nmm)):
+        if value is not None and not math.isfinite(value):
+            raise ValueError(f"{name} must be a finite number, not {value}")
     b = float(width_mm)
     res = [_resolve_layer(layer, i) for i, layer in enumerate(layers)]
-    warnings: list[str] = []
+    warnings: list[str] = [f"layer {lyr['index']}: {why}" for lyr in res for why in (
+        *fem_trust.given_doubts(lyr["material"], {"youngs_mpa": "E", "density_kg_m3": "density"}, youngs_mpa=lyr["E_mpa"],
+                                yield_mpa=lyr["yield_mpa"], density_kg_m3=lyr["density_kg_m3"]),
+        plausibility.outside("cte_per_k", lyr["cte_per_k"], "cte"),
+        plausibility.outside("conductivity_w_mk", lyr["thermal_conductivity_w_mk"], "thermal conductivity")) if why]
+
+    warnings += fem_trust.size_doubts(width_mm=width_mm, thickness=max(lyr["thickness_mm"] for lyr in res))
+    if delta_T is not None and abs(delta_T) > 4000.0:
+        warnings.append(f"delta_T = {delta_T:.4g} K is not physical: the last solid melts at 4000 C. It is a change of "
+                        "temperature in K, 60 from 20 to 80 C")
 
     h = sum(lyr["thickness_mm"] for lyr in res)            # total thickness
 
@@ -336,6 +348,8 @@ def laminate_properties(
                 for s, t in zip(load, heat):
                     if s:
                         lf = min(lf, max((lyr["yield_mpa"] - (t if s > 0 else -t)) / abs(s), 0.0))
+            elif why := fem_trust.stress_doubt(abs(sig_ext), lyr["E_mpa"], lyr["material"]):
+                warnings.append(f"layer {lyr['index']} has {why}")
             if lyr["yield_mpa"] is not None and abs(sig_ext) > 0:
                 margin = lyr["yield_mpa"] / abs(sig_ext)
                 entry["margin"] = round(margin, 6)

@@ -3481,7 +3481,7 @@ def fem_solve(
     probes: list of [x, y, z] or {handle, face}, each with an optional field.
 
     Returns {analysis, meshes, result (as fem_results, fem_modal_results or
-    fem_buckling_results), probes?, change_pct between the last two meshes, converged (true only
+    fem_buckling_results), trust (as in fem_run), probes?, change_pct between the last two meshes, converged (true only
     if every value is; warnings name those that are not), warnings?}."""
     params = {"bodies": bodies, "materials": materials, "conditions": conditions, "study": study,
               "n_modes": n_modes, "large_deflection": large_deflection}
@@ -3531,7 +3531,8 @@ def fem_set_material(
     material: at least {"Name": "Steel-Generic", "YoungsModulus": "210000 MPa",
     "PoissonRatio": "0.30", "Density": "7900 kg/m^3"}, or a whole material_get card. Values
     carry their unit. Calling again for the same solids replaces it. A thermal run also needs
-    "ThermalConductivity" ('167 W/m/K'), "SpecificHeat" ('896 J/kg/K') and "ThermalExpansionCoefficient" ('23.6e-6 1/K')."""
+    "ThermalConductivity" ('167 W/m/K'), "SpecificHeat" ('896 J/kg/K') and "ThermalExpansionCoefficient" ('23.6e-6 1/K').
+    "yield_strength" ('250 MPa') is what results are checked against."""
     params = {"analysis": analysis, "body": body, "material": material, "name": name}
     if solids is not None:
         params["solids"] = solids
@@ -3652,7 +3653,7 @@ def fem_modal_results(analysis: str | None = None, job_id: str | None = None) ->
     """Natural frequencies of a completed modal run.
     Pass `analysis`, or the `job_id` of a finished fem_run_submit.
     Returns {frequencies_hz, modes: [{mode, frequency_hz, max_displacement_mm}, ...],
-    prestressed, rigid_body_modes?}; max_displacement_mm is the mode shape's arbitrary scale."""
+    prestressed, rigid_body_modes?, trust}; max_displacement_mm is the mode shape's arbitrary scale."""
     return _call("fem_modal_results", **_fem_source(analysis, job_id))
 
 
@@ -3730,7 +3731,7 @@ def fem_buckling_results(analysis: str | None = None, job_id: str | None = None)
     """Buckling load multipliers of a completed buckling run.
     Pass `analysis`, or the `job_id` of a finished fem_run_submit.
     Returns {buckling_factors: lowest first, modes: [{mode, factor}, ...],
-    applied_force_n, note?}; negative: buckles only if the load is reversed."""
+    applied_force_n, note?, trust (false: it yields first)}; negative: buckles only if the load is reversed."""
     return _call("fem_buckling_results", **_fem_source(analysis, job_id))
 
 
@@ -3740,7 +3741,7 @@ def fem_thermal_results(
 ) -> dict:
     """Temperatures at the end of a completed thermal run.
     Pass `analysis`, or the `job_id` of a finished fem_run_submit.
-    Returns {temperatures_c: {min, max, mean}, top_n_hot_nodes: [...]}, plus {time_s,
+    Returns {temperatures_c: {min, max, mean}, top_n_hot_nodes: [...], trust}, plus {time_s,
     history: [{t_s, min, max, mean}]} for a transient."""
     return _call("fem_thermal_results", top_n=top_n, **_fem_source(analysis, job_id))
 
@@ -3819,7 +3820,8 @@ def fem_run(analysis: str, workdir: str | None = None) -> dict:
     Name a `workdir` to keep the .inp/.frd/.dat. Raises if ccx fails (with its *ERROR
     lines), if forces do not balance, or if fem_run_submit is still running on this analysis.
     Returns {workdir, status: 'ok', returncode, analysis_type, applied_force_n,
-    reaction_force_n, reactions_n, result_objects, analysis}."""
+    reaction_force_n, reactions_n, result_objects, analysis, trust: {trusted, reasons}}.
+    trusted false: past yield, large deflection or locked linear tets, and what to do."""
     params = {"analysis": analysis}
     if workdir is not None:
         params["workdir"] = workdir
@@ -3852,7 +3854,8 @@ def fem_results(analysis: str | None = None, top_n: int = 5, job_id: str | None 
     displacement_mm}, ...], applied_force_n, reaction_force_n, reactions_n: {support:
     [x, y, z]}, bolts?: [{name, preload_n, force_n (with the loads), shear_n}], contacts_n?:
     {contact: pressing force}}, and `warnings` when the mesh is too coarse at the peak to
-    trust the stress. Refused after a modal or buckling run (a mode shape's stress).
+    trust the stress; trust as in fem_run. Refused after a modal or buckling run (a mode
+    shape's stress).
     """
     return _call("fem_results", top_n=top_n, **_fem_source(analysis, job_id))
 
@@ -3880,7 +3883,7 @@ def fem_result_probe(
 
     Returns {mode:'point', method, distance_mm, vonmises_mpa?, principal_max_mpa?,
     displacement_mm?, displacement_vector?, temperature_c?, ...} or {mode:'face', node_count,
-    vonmises_mpa?: {min, max, mean}, ...}, with warnings? when not to trust it."""
+    vonmises_mpa?: {min, max, mean}, ...}, with trust, and warnings? when not to trust it."""
     params: dict = {"field": field, **_fem_source(analysis, job_id)}
     if point is not None:
         params["point"] = point
@@ -3901,7 +3904,7 @@ def fem_cantilever_demo(
     workdir: str | None = None,
 ) -> dict:
     """Run a built-in cantilever FEM demo in a new document that becomes active. mm, N. Returns {nodes, tets, max_displacement_mm,
-    max_vonmises_mpa, workdir}.
+    max_vonmises_mpa, workdir, trust}.
     """
     return _call(
         "fem_cantilever_demo",
@@ -5463,7 +5466,7 @@ def random_vibration(
 
     Returns {rms_g, first_mode_hz, dominant_mode_hz, q, psd_band_hz, miles_grms_g,
     modes: [{mode, frequency_hz, psd_g2_hz, contribution_g, in_band, participation?}],
-    rms_stress_mpa, three_sigma_stress_mpa, pass, warnings}, and for a part direction,
+    rms_stress_mpa, three_sigma_stress_mpa, pass, warnings, valid_range_ok}, and for a part direction,
     rms_g_at_mm, rms_stress_at_mm, input_rms_g, effective_mass_fraction."""
     params = {"psd_profile": psd_profile, "q": q}
     for k, v in (("analysis", analysis), ("frequencies_hz", frequencies_hz),

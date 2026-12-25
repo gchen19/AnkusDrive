@@ -34,14 +34,13 @@ from __future__ import annotations
 
 import math
 
-from . import materials
+from . import fem_trust, materials, plausibility
 
 
 def _resolve(explicit, material, accessor, what):
     """Take an explicit value, else pull `accessor` off a Materials-DB card."""
     if explicit is not None:
-        if explicit <= 0:
-            raise ValueError(f"{what} must be > 0")
+        plausibility.positive(**{what: explicit})
         return float(explicit)
     if material:
         try:
@@ -86,8 +85,7 @@ def plastic_collapse(
     yield_moment_nmm, plastic_moment_nmm, yield_load_n, collapse_load_n,
     applied_moment_nmm, margin_to_yield, margin_to_collapse, regime, fidelity,
     band_pct, valid_range_ok, warnings, escalate_to}."""
-    if min(length_mm, width_mm, height_mm) <= 0:
-        raise ValueError("length_mm, width_mm, height_mm must all be > 0")
+    plausibility.positive(length_mm=length_mm, width_mm=width_mm, height_mm=height_mm, load_n=load_n)
     if support not in ("cantilever", "simply_supported"):
         raise ValueError("support must be 'cantilever' or 'simply_supported'")
     sy = _resolve(yield_mpa, material, "yield_mpa", "yield_mpa")
@@ -103,18 +101,26 @@ def plastic_collapse(
     p_yield = m_yield / lever
     p_collapse = m_plastic / lever
 
-    warnings: list[str] = []
+    warnings: list[str] = fem_trust.given_doubts(material, yield_mpa=yield_mpa)
+    warnings += fem_trust.size_doubts(length_mm=length_mm, width_mm=width_mm, height_mm=height_mm)
     if h > L / 4.0:
         warnings.append(
             f"height {h:g} > L/4 — stocky beam, transverse shear is not "
             "negligible; plastic-hinge bending theory under-predicts capacity")
+    # its end turns by s_y L / (E h) before it yields; with no modulus known, 1/2000 is the least yield strain of a metal
+    strain = 1.0 / 2000.0
+    if material:
+        strain = fem_trust.yield_strain(material, sy) or strain
+    turn = strain * L / h * (1.0 if support == "cantilever" else 0.5)
+    if turn > 0.5:                                    # the lever is then 7 % shorter
+        warnings.append(
+            f"length / height = {L / h:.4g}: this strip bends by {math.degrees(turn):.0f} degrees before it yields, which "
+            "shortens the lever that this theory keeps. Check that height_mm is in mm, or use elastica_deflection")
 
     applied_moment = None
     margin_yield = margin_collapse = None
     regime = None
     if load_n is not None:
-        if load_n <= 0:
-            raise ValueError("load_n must be > 0")
         applied_moment = load_n * lever
         margin_yield = m_yield / applied_moment
         margin_collapse = m_plastic / applied_moment
@@ -218,19 +224,12 @@ def elastica_deflection(
     direction), tip_x_mm (along undeformed axis), axial_drawin_mm,
     linear_tip_mm, nonlinear_over_linear, youngs_mpa, I_mm4, fidelity,
     band_pct, valid_range_ok, warnings, escalate_to}."""
-    if load_n <= 0:
-        raise ValueError("load_n must be > 0")
-    if length_mm <= 0:
-        raise ValueError("length_mm must be > 0")
+    plausibility.positive(load_n=load_n, length_mm=length_mm, width_mm=width_mm, height_mm=height_mm, i_mm4=i_mm4)
     e_mpa = _resolve(youngs_gpa, material, "youngs_gpa", "youngs_gpa") * 1e3
 
     if i_mm4 is not None:
-        if i_mm4 <= 0:
-            raise ValueError("i_mm4 must be > 0")
         inertia = float(i_mm4)
     elif width_mm and height_mm:
-        if min(width_mm, height_mm) <= 0:
-            raise ValueError("width_mm and height_mm must be > 0")
         inertia = width_mm * height_mm ** 3 / 12.0
     else:
         raise ValueError("give a section: width_mm+height_mm or i_mm4")
@@ -238,7 +237,8 @@ def elastica_deflection(
     L = float(length_mm)
     alpha = load_n * L ** 2 / (e_mpa * inertia)
 
-    warnings: list[str] = []
+    warnings: list[str] = fem_trust.given_doubts(material, youngs_gpa=youngs_gpa)
+    warnings += fem_trust.size_doubts(length_mm=length_mm, width_mm=width_mm, height_mm=height_mm)
     theta0 = _theta0_from_alpha(alpha)
     if theta0 >= math.radians(80.0):
         warnings.append(
@@ -253,6 +253,14 @@ def elastica_deflection(
     tip_x = x_over_l * L                          # projection on undeformed axis
     axial_drawin = L - tip_x                       # how much the tip pulls back
     linear_tip = alpha / 3.0 * L                   # PL³/3EI
+    if height_mm and i_mm4 is None:
+        why = fem_trust.stress_doubt(load_n * tip_x * height_mm / 2.0 / inertia, e_mpa, material, _card_yield(material))
+        if why:
+            warnings.append(f"the elastica is elastic, and at the root it has {why}")
+        # shear adds 0.78 (h/L)^2 of the bending deflection
+        if L < 4.0 * height_mm:
+            warnings.append(f"length / height = {L / height_mm:.3g}: a beam this stocky also shears, which adds "
+                            f"{0.78 * (height_mm / L) ** 2:.0%} to its deflection. Use fem_solve")
 
     return {
         "alpha": round(alpha, 6),
@@ -277,7 +285,6 @@ def elastica_deflection(
 def _card_yield(material):
     if not material:
         return None
-    from . import materials
     try:
         return materials.numeric(materials.get(material), "yield_mpa")
     except KeyError:
@@ -315,10 +322,11 @@ def hertz_contact(
     Returns {e_star_mpa, effective_radius_mm, contact_radius_mm,
     peak_pressure_mpa, mean_pressure_mpa, approach_mm, a_over_R, fidelity,
     band_pct, valid_range_ok, warnings, escalate_to}."""
-    if load_n <= 0:
-        raise ValueError("load_n must be > 0")
-    if radius_mm <= 0:
-        raise ValueError("radius_mm must be > 0")
+    plausibility.positive(load_n=load_n, radius_mm=radius_mm, length_mm=length_mm)
+    if radius2_mm is not None and not math.isfinite(radius2_mm):
+        raise ValueError("radius2_mm must be finite (omit it for a flat)")
+    fem_trust.check_poisson(poisson1, "poisson1")
+    fem_trust.check_poisson(poisson2, "poisson2")
     e1 = _resolve(youngs1_gpa, material1, "youngs_gpa", "youngs1_gpa") * 1e3
     nu1 = _resolve(poisson1, material1, "poisson", "poisson1")
     # body 2 defaults to body 1 (e.g. a steel ball on a steel flat) when neither
@@ -350,24 +358,36 @@ def hertz_contact(
         p0 = 3.0 * load_n / (2.0 * math.pi * a ** 2)
         mean, approach = p0 * 2.0 / 3.0, a ** 2 / r_eff
     else:
-        if length_mm <= 0:
-            raise ValueError("length_mm must be > 0")
         a = math.sqrt(4.0 * load_n * r_eff / (math.pi * length_mm * e_star))
         p0 = 2.0 * load_n / (math.pi * a * length_mm)
         mean, approach = p0 * math.pi / 4.0, None
     a_over_r = a / r_eff
 
-    warnings: list[str] = []
+    warnings: list[str] = [
+        *fem_trust.given_doubts(material1, {"youngs_gpa": "youngs1_gpa"}, youngs_gpa=youngs1_gpa),
+        *fem_trust.given_doubts(material2, {"youngs_gpa": "youngs2_gpa"}, youngs_gpa=youngs2_gpa),
+        *fem_trust.size_doubts(radius_mm=radius_mm, radius2_mm=radius2_mm and abs(radius2_mm), length_mm=length_mm)]
     if a_over_r > 0.1:
         warnings.append(
             f"a/R = {a_over_r:.2f} > 0.1 — contact patch is not small vs the "
             "radius; half-space Hertz theory loses accuracy")
+    elif a > 0.3 * radius_mm:                         # in a socket the effective radius says nothing of it
+        warnings.append(
+            f"the patch is {a / radius_mm:.2f} of radius_mm: the ball nearly fills its socket and is no half-space, so "
+            "the real pressure differs. Solve it with contact_setup")
     yields = [_card_yield(m) for m in (material1, material2 or material1)]
     sy = min((y for y in yields if y), default=None)
     if sy and p0 > 1.6 * sy:
         warnings.append(
             f"peak pressure {p0:.0f} MPa is over 1.6 x yield ({sy:.0f} MPa): the softer body "
             "yields under the surface, so the real pressure is lower and a dent stays")
+    # with no yield known: ISO 76 rates bearing steel at 4200 to 4600 MPa, where a dent begins to show;
+    # stiffer bodies are ceramic or carbide, up to 1.6 x the strongest there is
+    hardest = 4600.0 if min(e1, e2) <= 250000.0 else 1.6 * 7000.0
+    if not sy and p0 > hardest:
+        warnings.append(
+            f"peak pressure {p0:.0f} MPa is over the {hardest:.0f} MPa that the hardest material of this stiffness has the "
+            "strength for: it yields, so the real pressure is lower. Name material1 to check its yield")
 
     return {
         "e_star_mpa": round(e_star, 4),
