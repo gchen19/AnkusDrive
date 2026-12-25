@@ -167,13 +167,30 @@ def _stop_participant(proc, workdir: str) -> None:
             pass
 
 
+def why_not_ok(rc_fluid, rc_solid, *, timeout_s, windows, unconverged, reached_end, balanced) -> str | None:
+    """Why a coupled run is no answer, and what to change. A return code of None is a solver stopped
+    at the deadline or for its partner's failure. None when both ended well."""
+    if rc_fluid or rc_solid:
+        return (f"the {'fluid' if rc_fluid else 'solid'} solver stopped after {windows} time windows, see "
+                f"{'fluid_log_tail' if rc_fluid else 'log_tail'}: the flap may have moved too far for the fluid's mesh")
+    if rc_fluid is None or rc_solid is None:
+        return f"stopped after {timeout_s} s, {windows} time windows in: raise time_window_s or lower end_time_s"
+    if unconverged:
+        return f"{unconverged} time windows did not converge in max_iterations: raise it or lower time_window_s"
+    if not reached_end:
+        return "the coupled run did not reach end_time_s, see log_tail"
+    if not balanced:
+        return "the load, the flap's inertia and the clamp's reaction do not balance, see force_balance: lower time_window_s"
+    return None
+
+
 def run_coupled_fsi(case_dir: str, *, timeout_s: int = 600) -> dict:
     """Run the partitioned preCICE OpenFOAM↔CalculiX solve in ``case_dir``:
     blockMesh, then ``pimpleFoam`` (Fluid) and ``ccx_preCICE`` (Solid)
     concurrently coupled over preCICE sockets. Parses the flap-tip watch-point
     log for the final tip displacement.
 
-    Returns ``{ok, returncode_fluid, returncode_solid, time_windows, tip_disp_m (at the
+    Returns ``{ok, reason (when not ok), returncode_fluid, returncode_solid, time_windows, tip_disp_m (at the
     end), tip_peak_m, tip_history, coupling_converged, unconverged_windows, force_balance,
     log_tail (Solid), fluid_log_tail}``. ``ok`` is true when both participants exit 0,
     every time window converged and the forces balance."""
@@ -288,10 +305,11 @@ def run_coupled_fsi(case_dir: str, *, timeout_s: int = 600) -> dict:
         with open(path, encoding="utf-8", errors="replace") as fh:
             return fh.read()[-1500:]
 
-    ok = (rc_fluid == 0 and rc_solid == 0 and converged
-          and (balance is None or balance["balanced"]))
+    reason = why_not_ok(rc_fluid, rc_solid, timeout_s=timeout_s, windows=windows, unconverged=unconverged, reached_end=converged,
+                        balanced=balance is None or balance["balanced"])
     return {
-        "ok": ok,
+        "ok": reason is None,
+        **({"reason": reason} if reason else {}),
         "returncode_fluid": rc_fluid,
         "returncode_solid": rc_solid,
         "time_windows": windows,

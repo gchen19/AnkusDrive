@@ -40,6 +40,14 @@ BANDS = {
     "film_coefficient_w_m2k": (1e-3, 3e5, "W/m2K", "a near vacuum to steam condensing in drops",
                                "still air gives 5 to 10 W/m2K, moving air 50, moving water 5000"),
     "size_mm": (1e-5, 1e7, "mm", "a 10 nm coating to 10 km of rock", "1 m is 1000 mm, 1 um 0.001"),
+    "sound_speed_m_s": (20.0, 5000.0, "m/s", "bubbly water to molten metal", "air is 343 m/s, water 1480"),
+    "molded_wall_mm": (0.05, 100.0, "mm", "a micro-molded film to a thick lens", "most walls are 1 to 4 mm"),
+    "melt_diffusivity_mm2_s": (0.03, 10.0, "mm2/s", "foamed resin to metal-filled feedstock",
+                               "a plain resin is 0.1 mm2/s, which is 1e-7 m2/s"),
+    "mold_temp_c": (-60.0, 300.0, "C", "chilled brine to a mould for PEEK film", "moulds run at 20 to 120 C"),
+    "injection_pressure_mpa": (0.01, 500.0, "MPa", "a pour to the strongest machine", "machines give 50 to 200 MPa"),
+    # water freezes at 0.96 GPa and 20 C; the strongest waterjet pumps reach 0.65
+    "flow_pressure_pa": (0.0, 1e9, "Pa", "still fluid to past the strongest waterjet pump", "a water main runs at 5e5 Pa"),
 }
 
 

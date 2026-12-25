@@ -200,6 +200,45 @@ def test_moldability_input_validation():
             raise AssertionError("expected ValueError")
 
 
+def test_screen_disowns_unit_slips():
+    ok = dict(wall_thickness_mm=2.0, material="ABS")
+    for kw in (ok, dict(ok, t_melt_c=300.0), dict(ok, wall_thickness_mm=0.3), dict(ok, alpha_mm2_s=0.12), dict(ok, flow_length_mm=200.0)):
+        assert mo.molding_screen(**kw)["valid_range_ok"] is True, (kw, mo.molding_screen(**kw)["warnings"])
+    for kw, word in ((dict(ok, t_melt_c=513.0), "kelvin"), (dict(ok, wall_thickness_mm=0.002), "wall_thickness_mm"),
+                     (dict(ok, alpha_mm2_s=9e-8), "alpha_mm2_s"), (dict(ok, flow_length_mm=0.4), "flow_length_mm")):
+        out = mo.molding_screen(**kw)
+        assert out["valid_range_ok"] is False and word in " ".join(out["warnings"]), (kw, out)
+
+
+def test_moldability_refuses_and_disowns():
+    ok = dict(nominal_mm=2.0, material="ABS")
+    for kw in (ok, dict(ok, alpha_per_k=1.0e-4), dict(ok, t_solidify_c=120.0)):
+        out = mo.moldability_screen(**kw)
+        assert out["valid_range_ok"] is True and out["pass"] is True, (kw, out)
+    for kw, word in ((dict(ok, t_solidify_c=368.0), "t_solidify_c"), (dict(ok, alpha_per_k=9e-6), "alpha_per_k")):
+        out = mo.moldability_screen(**kw)
+        assert out["valid_range_ok"] is False and out["pass"] is False and word in " ".join(out["warnings"]), (kw, out)
+    try:
+        mo.moldability_screen(nominal_mm=2.0, material="ABS", alpha_per_k=90.0)
+    except ValueError as e:
+        assert "alpha_per_k" in str(e)
+    else:
+        raise AssertionError("90 per kelvin was let through")
+
+
+def test_screens_refuse_what_is_no_number():
+    nan = float("nan")
+    for bad in (dict(t_ambient_c=nan), dict(t_solidify_c=nan), dict(warn_ratio=nan), dict(fail_ratio=0.0), dict(sink_factor=-1.5), dict(t_ambient_c=-300.0)):
+        try:
+            mo.moldability_screen(**{"nominal_mm": 2.0, "material": "ABS", **bad})
+        except ValueError:
+            continue
+        raise AssertionError(f"{bad} was let through")
+    for mold, ok in ((-20.0, True), (-196.0, False)):                             # chilled glycol, liquid nitrogen
+        out = mo.molding_screen(wall_thickness_mm=2.0, material="ABS", t_mold_c=mold)
+        assert out["valid_range_ok"] is ok and ok != ("t_mold_c" in " ".join(out["warnings"])), out
+
+
 # --- runner -------------------------------------------------------------------
 
 def _discover():

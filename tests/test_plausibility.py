@@ -87,6 +87,17 @@ def test_mach_and_contradictions():
     assert P.far_from("k", None, 398, "Copper") is None and P.far_from("k", 5, None, "Copper") is None
 
 
+def test_positive():
+    P.positive(a=1e-30, b=None)
+    for bad in (0.0, -1.0, float("nan"), float("inf")):
+        try:
+            P.positive(a=1.0, b=bad)
+        except ValueError as e:
+            assert "b must be > 0" in str(e)
+        else:
+            raise AssertionError(f"{bad} was let through")
+
+
 def test_disown():
     assert P.disown({"x": 1}, [None]) == {"x": 1, "warnings": [], "valid_range_ok": True}
     assert P.disown({"valid_range_ok": False}, []) == {"valid_range_ok": False, "warnings": []}

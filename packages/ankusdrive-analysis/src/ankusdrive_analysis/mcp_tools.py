@@ -1101,7 +1101,8 @@ def fsi_interface_balance(
     returns the reference analytic load (residual 0) the real solve closes on.
 
     Returns {area_mm2, reference_load_n, fluid_force_n, solid_reaction_n,
-    residual_n, relative_residual, balanced, fidelity, escalate_to}."""
+    residual_n, relative_residual, balanced, fidelity, valid_range_ok (false when a
+    force is ten times off pressure·area), warnings, escalate_to}."""
     params = {"pressure_pa": pressure_pa, "length_mm": length_mm,
               "width_mm": width_mm}
     for k, v in (("solid_reaction_n", solid_reaction_n),
@@ -1195,7 +1196,7 @@ def moldability_screen(
     escalate_to='molding_fill_submit'.
 
     Returns {thickness:{…}, shrinkage:{…}, material, pass, score, fidelity,
-    band_pct, warnings, escalate_to}."""
+    band_pct, valid_range_ok, warnings, escalate_to}."""
     params: dict[str, Any] = {"t_ambient_c": t_ambient_c, "sink_factor": sink_factor,
                               "warn_ratio": warn_ratio, "fail_ratio": fail_ratio}
     for k, v in (("wall_samples", wall_samples), ("nominal_mm", nominal_mm),
