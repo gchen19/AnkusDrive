@@ -1,7 +1,7 @@
 """Tool families an install can switch on and off (#377).
 
-Every registered tool costs the client context before the first call: all 283 come to
-~456k characters of ``tools/list`` (~114k tokens). Anthropic's directory policy asks
+Every registered tool costs the client context before the first call: all 295 come to
+~457k characters of ``tools/list`` (~114k tokens). Anthropic's directory policy asks
 MCP servers to be "frugal with their use of tokens", and most sessions use a fraction
 of the surface — a CAD session never needs the external-solver submits, and a
 simulation session never needs the PLM layer. So tools are grouped into families,

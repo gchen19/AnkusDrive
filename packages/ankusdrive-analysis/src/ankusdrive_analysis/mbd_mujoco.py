@@ -804,7 +804,9 @@ def validate(spec: dict) -> None:
                 raise ValueError(f"link {i}: its parents form a cycle; close loops with loop_closures")
             seen.add(j)
             j = int(links[j].get("parent", -1))
-    if all(lk.get("joint_type") == "fixed" for lk in links) and not (spec.get("base") or {}).get("mass_kg"):
+    if (all(lk.get("joint_type") == "fixed" for lk in links) and not (spec.get("base") or {}).get("mass_kg")
+            and not any(lk.get("flex") for lk in links)):
+        # a flexible link bends under fixed joints (a clamped cantilever), so it is not nothing moving
         raise ValueError("every joint is fixed: nothing can move")
     named = [lk["name"] for lk in links if lk.get("name")]
     if len(named) != len(set(named)):

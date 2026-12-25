@@ -14431,7 +14431,9 @@ def _fem_joint_check(p, refs):
     for obj, sub in refs:
         f = obj.Shape.getElement(sub)
         u0, u1, v0, v1 = f.ParameterRange
-        length = max(length, v1 - v0)
+        # the faces are co-axial segments of one hole; sum their axial spans so a bore split along
+        # its axis (either side of a groove) reports its whole bearing length, not the longest piece
+        length += v1 - v0
         for i in range(90):
             n = f.normalAt(u0 + (i + 0.5) * (u1 - u0) / 90, (v0 + v1) / 2) * -1.0
             seen.add(round(math.degrees(math.atan2(n.dot(axis.cross(way)), n.dot(way))) / 10.0))
