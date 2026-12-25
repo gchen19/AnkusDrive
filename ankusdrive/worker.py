@@ -6574,6 +6574,8 @@ def _study_cell(resp, payload):
                 cell[key] = payload[key]
         if isinstance(payload.get("trust"), dict):
             cell["converged"] = payload["trust"].get("converged", cell.get("converged"))
+    if why := _pf.disowned(payload):
+        cell.update(valid_range_ok=False, warnings=why)
     return cell
 
 
@@ -6616,12 +6618,15 @@ def _h_study_submit(p):
 
     Returns {ok, n_points, n_evaluated, n_cached, n_failed, sampling, variables,
     points: [{index, params, handle?, ok, responses: {name: {ok, value, band_pct?,
-    converged?, state?, job_id?, cache_hit?, detail?}}, warnings}],
-    responses: {name: {n, n_missing, min, max, mean, argmin, argmax}}, best?}."""
+    converged?, state?, job_id?, cache_hit?, detail?, valid_range_ok?}}, warnings}],
+    responses: {name: {n, n_missing, min, max, mean, argmin, argmax}}, best?,
+    valid_range_ok, warnings}. A cell with valid_range_ok false is a number its own tool
+    disowns; the study's is false when the answer rests on one."""
     import json as _json
     import time as _time
 
     from ankusdrive import jobs
+    from ankusdrive.analysis import plausibility
     from ankusdrive.analysis import study as _st
 
     variables = _st.validate_variables(p.get("variables"))
@@ -6740,7 +6745,10 @@ def _h_study_submit(p):
         if objective:
             out["best"] = best
             out["objective"] = objective
-        return out
+        chose = [best["response"], *(objective.get("limits") or {})] if best else ()
+        reasons, notes = _st.disowned_points(rows, best, chose)
+        out["warnings"] = [*out.get("warnings", []), *notes]
+        return plausibility.disown(out, reasons)
 
     if not pending:
         return _finish()
@@ -6834,6 +6842,10 @@ def _h_optimize_submit(p):
     True only when the final solver-tier check has every constraint at `pass` AND no
     margin swallowed by its own band.
 
+    A search is no better than what it searched with. When the tool behind the objective or a
+    constraint disowns its number at the winner (performance.disowned), so does this:
+    `valid_range_ok` is false, `proven` too, and `warnings` carry the tool's reasons.
+
     Runs in three phases: `screen` (search cheaply on each block's `screen` estimator),
     `solver` (polish from where the screen landed, using the real tool), then a final
     acceptance measurement of the winner. `tier='screen'` or `'solver'` runs just that
@@ -6865,13 +6877,14 @@ def _h_optimize_submit(p):
     best_params, best_value, objective, constraints: [{name, state, measured, limit,
     margin_pct, band_pct, detail}], phases: [{tier, n_evals, best_params, best_value,
     converged, reason}], history: [{i, tier, params, value, violation, feasible,
-    cached}], optimum, n_evals, n_cached, budget, warnings}."""
+    cached, disowned?}], optimum, n_evals, n_cached, budget, valid_range_ok, warnings}."""
     import time as _time
 
     from ankusdrive import jobs, mainthread
     from ankusdrive import recipes as _rc
     from ankusdrive.analysis import optimize as _opt
     from ankusdrive.analysis import performance as _pf
+    from ankusdrive.analysis import plausibility
     from ankusdrive.analysis import study as _st
 
     variables = _opt.validate_design_vars(p.get("variables"))
@@ -7033,7 +7046,8 @@ def _h_optimize_submit(p):
         cons_rows, violations = [], []
         try:
             what = "the objective"
-            obj_value, obj_band, _, _ = _measure_block(objective, params, use_screen, handle)
+            obj_value, obj_band, payload, _ = _measure_block(objective, params, use_screen, handle)
+            doubts = [(what, w) for w in _pf.disowned(payload)]
             for con in norm_cons:
                 what = f"constraint {con['name']!r}"
                 value, band, payload, no_band = _measure_block(con, params, use_screen, handle)
@@ -7043,6 +7057,7 @@ def _h_optimize_submit(p):
                     verdict["unverified"] = True
                 reasons = _pf.check_trust(payload if isinstance(payload, dict) else {},
                                           con.get("trust"))
+                doubts += [(what, w) for w in _pf.disowned(payload)]
                 if reasons and verdict["state"] == "pass":
                     verdict["state"] = "indeterminate"
                     verdict["trust_reasons"] = reasons
@@ -7060,7 +7075,7 @@ def _h_optimize_submit(p):
                "constraints": cons_rows,
                "feasible": all(v <= 0 for v in violations),
                "score": _opt.score(obj_value, objective["sense"], violations),
-               "cached": False}
+               "cached": False, "doubts": doubts}
         if handle is not None:
             row["handle"] = handle
         memo[key] = row
@@ -7084,7 +7099,8 @@ def _h_optimize_submit(p):
             history.append({"i": len(history), "tier": tier_name,
                             "params": row["params"], "value": row["value"],
                             "violation": row["score"][0] if row["score"] else None,
-                            "feasible": row["feasible"], "cached": row["cached"]})
+                            "feasible": row["feasible"], "cached": row["cached"],
+                            **({"disowned": True} if row.get("doubts") else {})})
             if row["score"] is None:
                 return None
             if best["row"] is None or row["score"] < best["row"]["score"]:
@@ -7194,7 +7210,7 @@ def _h_optimize_submit(p):
             out.update({"proven": False, "best_params": None, "best_value": None,
                         "constraints": []})
             warnings.append("no point could be measured — nothing was searched")
-            return out
+            return plausibility.disown(out, ["there is no answer: see the causes above"])
 
         # --- acceptance: prove the winner at the highest tier available -------------
         final = _evaluate(best_row["params"], use_screen=False)
@@ -7214,7 +7230,10 @@ def _h_optimize_submit(p):
         noisy = [c["name"] for c in final["constraints"]
                  if _opt.band_covers_margin(c.get("margin_pct"), c.get("band_pct"))]
         unverified = [c["name"] for c in final["constraints"] if c.get("unverified")]
-        out["proven"] = (not (undecided or failed or noisy or unverified)
+        by_reason = {}
+        for what, why in final.get("doubts", ()):
+            by_reason.setdefault(why, []).append(what)
+        out["proven"] = (not (undecided or failed or noisy or unverified or by_reason)
                          and bool(final["constraints"]))
         if failed:
             warnings.append(
@@ -7241,7 +7260,11 @@ def _h_optimize_submit(p):
             warnings.append(
                 "no constraints were declared, so there is nothing to prove — this run "
                 "optimized the objective but cannot report a spec as met")
-        return out
+        doubts = [f"at the winning point the tool behind {' and '.join(what)} disowns its number: {why}. Search "
+                  "where it holds, or measure with a tool that covers this" for why, what in by_reason.items()]
+        if "detail" in final:
+            doubts.append(f"the winning point could not be measured with the real tool: {final['detail']}")
+        return plausibility.disown(out, doubts)
 
     return jobs.submit("optimize", _work,
                        meta={"variables": names, "tier": tier,
@@ -19791,11 +19814,12 @@ def _h_dem_pack_submit(p):
     packing_fraction_bulk judged against it (whole-bed only when the bed has no bulk
     region; gated_on names which)."""
     from ankusdrive import jobs
-    from ankusdrive.analysis import granular
+    from ankusdrive.analysis import granular, plausibility
 
     yade_exe = _yade_exec()
     problem = _dem_problem(p, n_spheres=800, radius_m=0.004, box_m=[0.06, 0.06],
                            friction_deg=26.0, young_pa=1e7, density=2600.0, steps=30000)
+    doubts = granular.dem_doubts(problem)
     oracle = granular.packing_fraction(
         "poured", friction_coeff=math.tan(math.radians(problem["friction_deg"])))
     if yade_exe is None:
@@ -19814,12 +19838,14 @@ def _h_dem_pack_submit(p):
             res.update(granular.pack_band_gate(
                 res["packing_fraction"], bulk, oracle["band"]))
             res["backend"] = "YADE (subprocess-isolated, GPL-3.0)"
-            res["warnings"] = _dem_warnings(res, problem)
-            if res["max_unbalanced"] >= 0.005:
-                res["warnings"].append("the bed was still moving at the last step: raise `steps`")
+            notes, why = _dem_warnings(res, problem), list(doubts)
+            if not res["max_unbalanced"] < 0.005:      # NaN when no grain touches another yet
+                why.append("the bed was still moving at the last step: raise `steps`")
             if bulk is None:
-                res["warnings"].append("the bed is too small to have a wall-free middle: "
-                                       "in_band judges the looser whole bed")
+                notes.append("the bed is too small to have a wall-free middle: "
+                             "in_band judges the looser whole bed")
+            res["warnings"] = notes
+            plausibility.disown(res, why)
         return res
 
     out = jobs.submit("dem_pack", _work, key=key,
@@ -19841,18 +19867,20 @@ def _h_dem_flow_submit(p):
     Beverloo at the measured bulk density. YADE is GPL-3.0, run ONLY in a subprocess via
     dem_gpl_runner; degrades cleanly when no `yade` resolves."""
     from ankusdrive import jobs
-    from ankusdrive.analysis import granular
+    from ankusdrive.analysis import granular, plausibility
 
     yade_exe = _yade_exec()
     problem = _dem_problem(p, n_spheres=1500, radius_m=0.003, box_m=[0.10, 0.10, 0.20],
                            outlet_m=0.03, friction_deg=26.0, young_pa=1e7, density=2600.0,
                            settle_steps=20000, flow_steps=60000)
+    doubts = granular.dem_doubts(problem)
     outlet, grain = problem["outlet_m"], 2 * problem["radius_m"]
     if outlet >= min(problem["box_m"][:2]):
         raise ValueError(f"outlet_m {outlet:g} is not smaller than the box "
                          f"{problem['box_m'][:2]}: there is no floor left to hold a bed")
     if outlet <= grain:
         raise ValueError(f"outlet_m {outlet:g} does not pass a grain of diameter {grain:g} m")
+    doubts += granular.outlet_doubts(outlet)
 
     def beverloo(rho_bulk):
         return granular.beverloo_discharge(outlet, grain, bulk_density_kg_m3=rho_bulk)
@@ -19868,26 +19896,26 @@ def _h_dem_flow_submit(p):
         if not res.get("ok"):
             return {**res, "oracle": oracle}
         res["oracle"] = ref = beverloo(res["bulk_density_kg_m3"])
-        warn = _dem_warnings(res, problem)
+        notes, why = _dem_warnings(res, problem), list(doubts)
         ratio = res["mass_flow_kg_s"] / ref["mass_flow_kg_s"] if ref["mass_flow_kg_s"] else None
         res["ratio_to_beverloo"] = None if ratio is None else round(ratio, 4)
         if res["jammed"]:
-            warn.append(f"the outlet JAMMED after {res['n_discharged']} grains: no steady flow, "
-                        "so mass_flow_kg_s is 0. Use a wider outlet")
+            notes.append(f"the outlet JAMMED after {res['n_discharged']} grains: no steady flow, "
+                         "so mass_flow_kg_s is 0. Use a wider outlet")
         elif res["n_in_window"] < 100:
-            warn.append(f"the rate rests on {res['n_in_window']} grains: raise flow_steps or "
-                        "n_spheres")
+            why.append(f"the rate rests on {res['n_in_window']} grains: raise flow_steps or "
+                       "n_spheres")
         elif ratio is not None and not 0.7 <= ratio <= 1.3:
-            warn.append(f"the flow is {ratio:.2f} of Beverloo's: outside the scatter of real "
-                        "hoppers, so check the bed height and the outlet against the box")
-        if res["settled_unbalanced"] >= 0.02:
-            warn.append("the bed was still moving when the outlet opened: raise settle_steps")
+            why.append(f"the flow is {ratio:.2f} of Beverloo's: outside the scatter of real "
+                       "hoppers, so check the bed height and the outlet against the box")
+        if not res["settled_unbalanced"] < 0.02:       # NaN when no grain touches another yet
+            why.append("the bed was still moving when the outlet opened: raise settle_steps")
         if res["bed_height_m"] < 1.5 * outlet:
-            warn.append(f"the bed is only {res['bed_height_m']:g} m deep over a {outlet:g} m "
-                        "outlet: too shallow for a steady rate, raise n_spheres")
-        res["warnings"] = warn
+            why.append(f"the bed is only {res['bed_height_m']:g} m deep over a {outlet:g} m "
+                       "outlet: too shallow for a steady rate, raise n_spheres")
         res["backend"] = "YADE (subprocess-isolated, GPL-3.0)"
-        return res
+        res["warnings"] = notes
+        return plausibility.disown(res, why)
 
     out = jobs.submit("dem_flow", _work, key=key,
                       meta={"outlet_m": outlet, "kind": "flow"})
@@ -20513,7 +20541,7 @@ def _voxel_part(p):
         raise ValueError(f"{body!r} is not a solid")
     bb = shape.BoundBox
     size = (bb.XLength, bb.YLength, bb.ZLength)
-    for k in ("cell_mm", "youngs_gpa"):
+    for k in ("cell_mm", "youngs_gpa", "yield_mpa"):
         if p.get(k) is not None and not float(p[k]) > 0:
             raise ValueError(f"{k} must be > 0")
     cell = float(p.get("cell_mm") or (size[0] * size[1] * size[2] / 3000.0) ** (1 / 3))
@@ -20611,7 +20639,9 @@ def _voxel_part(p):
     kw = {"inside": inside, "cell_mm": tuple(c),
           "fixed_nodes": sorted({q for ref in p["fixed_faces"] for q in on_face(ref)}),
           "load_cases": load_cases, "keep_out": keep_out, "keep_in": keep_in,
-          "youngs_mpa": float(p["youngs_gpa"]) * 1000.0 if p.get("youngs_gpa") else None}
+          **dict(zip(("youngs_mpa", "yield_mpa", "doubts"), topo.part_material(
+              p.get("material"), float(p["youngs_gpa"]) * 1000.0 if p.get("youngs_gpa") else None,
+              float(p["yield_mpa"]) if p.get("yield_mpa") else None)))}
     return kw, facts
 
 
@@ -20646,9 +20676,10 @@ def _h_topology_optimize_submit(p):
             return r
 
         return jobs.submit("topology_optimize", _work, meta=facts,
-                           key=_solve_key(p, "topology_optimize", common))
+                           key=_solve_key(p, "topology_optimize", {
+                               **common, **{k: kw[k] for k in ("youngs_mpa", "yield_mpa")}}))
 
-    for bad in ("fixed_faces", "cell_mm", "youngs_gpa"):
+    for bad in ("fixed_faces", "cell_mm", "youngs_gpa", "yield_mpa", "material"):
         if p.get(bad) is not None:
             raise ValueError(f"{bad} needs `body`: a box domain has unit cells and E = 1")
     # 3-D DOFs grow as the product of three dims, so 3-D has its own smaller default grid
@@ -20766,7 +20797,7 @@ def _h_topology_to_solid(p):
             raise ValueError("placement must be [x, y, z] in mm")
         out.Placement.Base = App.Vector(*(float(c) for c in placement))
     doc.recompute()
-    warnings = []
+    warnings = list(run["warnings"]) if run.get("valid_range_ok") is False else []
     if vox["filled"] or vox["dropped"]:
         warnings.append(f"closed edge-only contacts between cells: {vox['filled']} filled, "
                         f"{vox['dropped']} removed")

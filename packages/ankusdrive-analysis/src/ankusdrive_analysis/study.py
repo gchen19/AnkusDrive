@@ -309,6 +309,27 @@ def summarize_responses(rows, response_names) -> dict:
     return out
 
 
+def disowned_points(rows, best=None, names=()) -> tuple:
+    """(reasons, notes) from the cells whose own tool disowned them (``valid_range_ok`` false).
+
+    The answer of a study is its best point when it was asked for one (``names`` are the
+    responses that chose it), else each column of its table. ``reasons`` say why that answer
+    does not stand: a disowned cell at the best point, or a column with no other cell.
+    ``notes`` name the disowned points the answer does not rest on."""
+    reasons, notes = [], []
+    for name in dict.fromkeys(n for row in rows for n in row["responses"]):
+        cells = {row["index"]: c for row in rows if (c := row["responses"].get(name)) and c.get("ok")}
+        bad = [i for i, c in cells.items() if c.get("valid_range_ok") is False]
+        if not bad:
+            continue
+        fatal = name in names and best["index"] in bad if best else len(bad) == len(cells)
+        first = best["index"] if best and fatal else bad[0]
+        text = (f"{name}: its tool disowns {len(bad)} of {len(cells)} points (point {first}"
+                f"{', the best one' if best and fatal else ''}: {'; '.join(cells[first]['warnings'])})")
+        (reasons if fatal else notes).append(text)
+    return reasons, notes
+
+
 def best_point(rows, objective) -> dict | None:
     """The row that best satisfies ``objective`` — ``{"response": "dp", "sense": "min"}``,
     among the rows that meet its ``limits`` — ``{"sf": {"min": 1.5}}`` — if it has any.

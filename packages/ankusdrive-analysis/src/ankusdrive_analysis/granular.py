@@ -43,7 +43,7 @@ import math
 
 import numpy as np
 
-from . import materials
+from . import materials, plausibility
 
 # Ordered (crystalline) and random packing limits for monodisperse hard spheres.
 PHI_FCC_HCP = math.pi / math.sqrt(18.0)   # 0.74048… — densest lattice (Kepler)
@@ -51,6 +51,79 @@ PHI_RCP = 0.6366                           # random close packing (Scott & Kilgo
 PHI_RLP = 0.555                            # random loose packing (frictional)
 # A poured monodisperse pile lands in the random band, never the crystal:
 RANDOM_BAND = (0.60, 0.66)
+
+
+# Rubber on rubber, the grippiest pair of dry grains, slides at about 1.2 (50 degrees);
+# minerals, glass and metals at 0.1 to 0.8.
+FRICTION_MAX = 1.2
+
+
+def grain_doubts(particle_d_m, name: str = "particle_d_m") -> list:
+    """Why grains of this diameter are not the free-flowing solid these models are about."""
+    d = float(particle_d_m)
+    if d < 50e-6:                                      # Geldart's group C, with a margin
+        return [f"{name} = {d:.3g} m: grains under about 50 micron are cohesive powder, which arches and floods; "
+                "this model has only gravity and friction. Check the unit (m), or test the powder in a shear cell"]
+    if d > 0.5:                                        # run-of-mine ore stops at about 0.5 m
+        return [f"{name} = {d:.3g} m is a boulder, not a grain. Check the unit: a 6 mm grain is 0.006 m"]
+    return []
+
+
+def outlet_doubts(outlet_m, name: str = "outlet_m") -> list:
+    """Why this is not a hopper outlet: silos have up to about 1 m, ore bins and mine draw
+    points up to about 3 m."""
+    if float(outlet_m) <= 3.0:
+        return []
+    return [f"{name} = {float(outlet_m):.3g} m is wider than any hopper outlet (silos 1 m, ore bins and draw points "
+            f"3 m). Check the unit: 36 mm is 0.036 m"]
+
+
+def friction_doubts(friction_coeff, name: str = "friction_coeff", angle_deg=None) -> list:
+    """Why no pair of dry grains slides at this friction coefficient (or ``angle_deg``)."""
+    if not float(friction_coeff) > FRICTION_MAX:
+        return []
+    if angle_deg is not None:
+        return [f"{name} = {float(angle_deg):g} degrees is a friction coefficient of {float(friction_coeff):.2g}: no dry "
+                "grains slide above about 50 degrees (1.2, rubber). It is the friction of one contact, not the "
+                "slope of a pile: glass is about 15, sand 30"]
+    return [f"{name} = {float(friction_coeff):g} is above the friction of any dry grains (1.2, rubber); a pile stops "
+            "steepening near 40-45 degrees well before. It is a coefficient, not an angle in degrees: 26 degrees is 0.49"]
+
+
+def contact_overlap(young_pa: float, radius_m: float, density: float, n_spheres: int, box_m,
+                    friction_coeff: float = 0.0) -> float:
+    """How far the bottom grains of a settled DEM bed overlap, as a fraction of their diameter.
+
+    A YADE contact of two equal spheres has stiffness E·d/2, and one under a pressure p carries
+    about p·d², so the overlap is 2p/E of a diameter. p is the bed's weight, less what friction
+    hangs on the walls (Janssen, stress ratio 0.5)."""
+    area = float(box_m[0]) * float(box_m[1])
+    weight = density * 9.81 * n_spheres * 4.0 / 3.0 * math.pi * radius_m ** 3 / area
+    hung = density * 0.6 * 9.81 * area / (2 * (box_m[0] + box_m[1]) * friction_coeff * 0.5) if friction_coeff else math.inf
+    p = weight if math.isinf(hung) else hung * -math.expm1(-weight / hung)
+    return 2.0 * p / young_pa
+
+
+def dem_doubts(problem: dict) -> list:
+    """Why a DEM bed is not one of real grains: their size, weight, friction or stiffness.
+    ``problem`` has radius_m, density, friction_deg, young_pa, n_spheres and box_m. Raises
+    ValueError when they are so soft that the bed collapses into itself."""
+    mu = math.tan(math.radians(problem["friction_deg"]))
+    why = [*grain_doubts(2 * problem["radius_m"], "grain diameter"),
+           plausibility.outside("density_kg_m3", problem["density"], "density"),
+           *friction_doubts(mu, "friction_deg", problem["friction_deg"])]
+    lap = contact_overlap(problem["young_pa"], problem["radius_m"], problem["density"], problem["n_spheres"],
+                          problem["box_m"], mu)
+    # Softening grains for speed is fair while they stay all but rigid. At 1 % of a diameter,
+    # the usual DEM limit, the bed is 3 % too dense: as much as the packing band is wide.
+    if lap > 0.01:
+        msg = (f"young_pa = {problem['young_pa']:.3g} Pa is too soft: the grains at the bottom overlap by {100 * lap:.2g} % "
+               f"of a diameter, and over 1 % they are no longer grains. Use at least {problem['young_pa'] * lap / 0.01:.1g} Pa "
+               "(1e6 to 1e7 is usual; real glass is 7e10)")
+        if lap > 0.1:
+            raise ValueError(msg)
+        why.append(msg)
+    return [w for w in why if w]
 
 
 def _resolve(explicit, material, accessor, what):
@@ -120,7 +193,7 @@ def packing_fraction(
         raise ValueError(
             "regime must be 'random_close', 'random_loose', 'poured', or 'fcc'/'hcp'")
 
-    warnings: list[str] = []
+    warnings = friction_doubts(friction_coeff) if label == "poured" else []
     coord_ok = None
     if coordination is not None:
         if coordination < 0:
@@ -236,7 +309,15 @@ def beverloo_discharge(
         rho *= PHI_RCP
 
     eff = outlet_m - shape_factor * particle_d_m
-    warnings: list[str] = []
+    warnings = [*outlet_doubts(outlet_m), *grain_doubts(particle_d_m)]
+    if bulk_density_kg_m3 is not None:
+        warnings += [w for w in [plausibility.outside("bulk_density_kg_m3", rho, "bulk_density_kg_m3")] if w]
+        if material and not warnings:
+            solid = _resolve(None, material, "density_kg_m3", "bulk_density_kg_m3")
+            # poured beds are 0.05 (fluffy powders) to 0.85 (graded gravel) solid
+            if not 0.05 < rho / solid < 0.9:
+                warnings.append(f"bulk_density_kg_m3 = {rho:.4g} is {rho / solid:.2g} of the {solid:.4g} kg/m3 of solid "
+                                f"{material}; a poured bed is about 0.6. Check the unit, or give one of the two")
     d_over_d = outlet_m / particle_d_m
     if d_over_d < 6.0 - 1e-9:
         warnings.append(
@@ -262,7 +343,7 @@ def beverloo_discharge(
         "fidelity": "correlation",
         # the gate is the EXPONENT, not the absolute flow: 2.5 ± 0.3
         "band": [2.2, 2.8],
-        "band_pct": None,
+        "band_pct": 20.0,                              # of the flow: C 0.55-0.65, k 1-2
         "valid_range_ok": not warnings,
         "warnings": warnings,
         "escalate_to": "dem_flow_submit",
@@ -296,14 +377,21 @@ def beverloo_exponent(
         raise ValueError("effective outlet (D − k·d) <= 0 for one point")
     n = math.log(flow2_kg_s / flow1_kg_s) / math.log(d2 / d1)
     band = (2.2, 2.8)
+    warnings = [*outlet_doubts(outlet1_m, "outlet1_m"), *outlet_doubts(outlet2_m, "outlet2_m")]
+    if particle_d_m:
+        warnings += grain_doubts(particle_d_m)
+    # a rate is known to about 3 %, and over ln(D2/D1) = 0.1 that is the whole ±0.3 band
+    if abs(math.log(d2 / d1)) < 0.1:
+        warnings.append(f"the two outlets are only {100 * abs(d2 / d1 - 1):.2g} % apart: 3 % of error in a flow moves the "
+                        f"exponent by {0.03 / abs(math.log(d2 / d1)):.1g}. Take outlets a factor 1.3 or more apart")
     return {
         "exponent": round(n, 4),
         "band": list(band),
         "in_band": band[0] <= n <= band[1],
         "torricelli_exponent": 2.0,
         "fidelity": "correlation",
-        "valid_range_ok": True,
-        "warnings": [],
+        "valid_range_ok": not warnings,
+        "warnings": warnings,
     }
 
 
@@ -336,11 +424,10 @@ def angle_of_repose(
     theta = math.degrees(math.atan(saturation * friction_coeff))
     # ±25% band (correlation, scatter is large in real piles)
     lo, hi = 0.75 * theta, min(1.25 * theta + 3.0, 60.0)
-    warnings: list[str] = []
-    if friction_coeff > 1.2:
-        warnings.append(
-            f"μ = {friction_coeff:g} > 1.2 — repose plateaus (~40–45°); the "
-            "atan correlation over-steepens (use dem_pack_submit)")
+    warnings = friction_doubts(friction_coeff)
+    if saturation < 0.5:                               # it is 0.8 to 1 for real grains
+        warnings.append(f"saturation = {saturation:g} is not physical: it is the share of the grains' friction that the "
+                        "pile shows, 0.8 to 1, not a moisture content. Damp grains stand steeper than any answer here")
     return {
         "friction_coeff": round(float(friction_coeff), 6),
         "repose_deg": round(theta, 4),
@@ -367,6 +454,13 @@ def repose_increases_with_friction(
     a poured pile. A DEM run that violates it is wrong."""
     if mu_high <= mu_low:
         raise ValueError("need mu_high > mu_low")
+    warnings = friction_doubts(mu_high, "mu_high")
+    steep, flat = max(repose_low_deg, repose_high_deg), min(repose_low_deg, repose_high_deg)
+    if flat < 0 or steep >= 90:
+        warnings.append(f"repose angles run from 0 to under 90 degrees, got {repose_low_deg:g} and {repose_high_deg:g}")
+    elif mu_high >= 0.1 and steep < 1.6:               # pi/2: no such pile lies this flat
+        warnings.append(f"repose angles of {repose_low_deg:g} and {repose_high_deg:g} degrees are flat ground: they look "
+                        "like radians. Dry piles stand at 20 to 45 degrees")
     delta = repose_high_deg - repose_low_deg
     return {
         "monotone": delta > 0,
@@ -374,6 +468,6 @@ def repose_increases_with_friction(
         "mu_low": round(float(mu_low), 6),
         "mu_high": round(float(mu_high), 6),
         "fidelity": "correlation",
-        "valid_range_ok": True,
-        "warnings": [],
+        "valid_range_ok": not warnings,
+        "warnings": warnings,
     }

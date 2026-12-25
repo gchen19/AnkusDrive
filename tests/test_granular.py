@@ -209,6 +209,69 @@ def test_oracle_negatives():
           "flat sweep not monotone; μ=1.5 plateau-flagged")
 
 
+def _doubt(r, word=None):
+    """Whether the answer is disowned, and for the right reason."""
+    assert r["valid_range_ok"] is not bool(r["warnings"]), r
+    assert not word or any(word in w for w in r["warnings"]), (word, r["warnings"])
+    return not r["valid_range_ok"]
+
+
+def test_beverloo_disowns_what_no_hopper_holds():
+    ok = dict(outlet_m=0.036, particle_d_m=0.006, bulk_density_kg_m3=1400)
+    for change, word in (({"outlet_m": 36}, "outlet_m = 36"), ({"outlet_m": 3.1}, "wider"),
+                         ({"bulk_density_kg_m3": 1.4}, "bulk_density_kg_m3 = 1.4"),
+                         ({"bulk_density_kg_m3": 1.4e6}, "unit"), ({"particle_d_m": 6}, "boulder"),
+                         ({"particle_d_m": 4e-5}, "cohesive"),
+                         ({"bulk_density_kg_m3": 7800, "material": "Steel-A36"}, "Steel-A36"),
+                         ({"bulk_density_kg_m3": 300, "material": "Steel-A36"}, "Steel-A36")):
+        assert _doubt(g.beverloo_discharge(**{**ok, **change}), word), change
+    for change in ({}, {"outlet_m": 3.0, "particle_d_m": 0.4}, {"particle_d_m": 6e-5}, {"bulk_density_kg_m3": 12},
+                   {"bulk_density_kg_m3": 11000}, {"bulk_density_kg_m3": 4700, "material": "Steel-A36"}):
+        assert not _doubt(g.beverloo_discharge(**{**ok, **change})), change
+    pair = dict(outlet1_m=0.036, flow1_kg_s=0.3, particle_d_m=0.004)
+    assert _doubt(g.beverloo_exponent(**pair, outlet2_m=0.038, flow2_kg_s=0.36), "apart")
+    assert _doubt(g.beverloo_exponent(**pair, outlet2_m=48, flow2_kg_s=9e6), "outlet2_m = 48")
+    assert not _doubt(g.beverloo_exponent(**pair, outlet2_m=0.048, flow2_kg_s=0.7))
+
+
+def test_friction_is_a_coefficient_of_real_grains():
+    assert _doubt(g.angle_of_repose(26), "26 degrees is 0.49")
+    assert _doubt(g.packing_fraction("poured", friction_coeff=26), "not an angle")
+    assert _doubt(g.angle_of_repose(0.6, saturation=0.05), "moisture")
+    for mu in (0.0, 0.5, 1.2):
+        assert not _doubt(g.angle_of_repose(mu)) and not _doubt(g.packing_fraction("poured", friction_coeff=mu)), mu
+    assert not _doubt(g.angle_of_repose(0.6, saturation=0.8))
+    assert _doubt(g.repose_increases_with_friction(0.3, 0.40, 0.6, 0.55), "radians")
+    assert _doubt(g.repose_increases_with_friction(0.3, 22, 0.6, 95), "90")
+    assert _doubt(g.repose_increases_with_friction(17, 22, 31, 30), "mu_high = 31")
+    assert not _doubt(g.repose_increases_with_friction(0.3, 22, 0.6, 30))
+    assert not _doubt(g.repose_increases_with_friction(0.0, 0.0, 0.05, 1.5))      # nearly frictionless beads do lie flat
+
+
+_BED = dict(n_spheres=900, radius_m=0.003, box_m=[0.05, 0.05, 0.2], friction_deg=26, young_pa=1e6, density=2600)
+
+
+def test_dem_grains_must_stay_grains():
+    """1e6 Pa is the usual softening and stays; the guard reads the overlap, so a deep bed of
+    heavy grains needs a stiffer modulus than a shallow light one."""
+    for change in ({}, {"young_pa": 1e7}, {"young_pa": 7e10}, {"friction_deg": 0}, {"friction_deg": 50},
+                   {"density": 7850}, {"density": 30}, {"n_spheres": 20000}, {"n_spheres": 100, "young_pa": 1e5},
+                   {"radius_m": 0.2, "box_m": [3, 3, 9], "young_pa": 1e8}):
+        assert g.dem_doubts({**_BED, **change}) == [], (change, g.dem_doubts({**_BED, **change}))
+    for change, word in (({"young_pa": 5e4}, "overlap"), ({"friction_deg": 80}, "friction_deg = 80 degrees"),
+                         ({"density": 2.6}, "density = 2.6"), ({"density": 2.6e6, "young_pa": 1e10}, "density"),
+                         ({"radius_m": 1e-5, "box_m": [2e-4, 2e-4, 1e-3]}, "cohesive"),
+                         ({"radius_m": 3, "box_m": [50, 50, 200], "young_pa": 1e9}, "boulder")):
+        got = g.dem_doubts({**_BED, **change})
+        assert len(got) == 1 and word in got[0], (change, got)
+    try:
+        g.dem_doubts({**_BED, "young_pa": 210})
+    except ValueError as e:
+        assert "overlap" in str(e) and "young_pa = 210" in str(e), e
+    else:
+        raise AssertionError("grains that pass through each other were let through")
+
+
 # --- live YADE solves (skip when the yade executable is absent) ----------------
 
 def test_dem_pack_live():

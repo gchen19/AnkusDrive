@@ -201,6 +201,21 @@ def test_best_point_needs_a_real_measurement():
             raise AssertionError(f"best_point(..., {bad!r}) should have raised")
 
 
+def test_an_answer_that_rests_on_a_disowned_number_says_so():
+    def table(*bad, name="dp"):
+        return [{"index": i, "params": {}, "responses": {name: {
+            "ok": True, "value": i, **({"valid_range_ok": False, "warnings": ["Mach 2"]} if i in bad else {})}}}
+            for i in range(3)]
+    best = {"index": 0, "response": "dp"}
+    reasons, notes = st.disowned_points(table(0), best, ["dp"])
+    assert len(reasons) == 1 and "best one: Mach 2" in reasons[0] and not notes, reasons
+    # a bad point the answer does not rest on is named, no more
+    for args in ((table(2), best, ["dp"]), (table(1, 2),), (table(0), best, ["other"])):
+        reasons, notes = st.disowned_points(*args)
+        assert not reasons and len(notes) == 1 and "Mach 2" in notes[0], (reasons, notes)
+    assert st.disowned_points(table(0, 1, 2))[0] and st.disowned_points(table()) == ([], [])
+
+
 def test_power_law_fit_recovers_a_known_exponent():
     """The trend read that turns a swept table into a statement about physics."""
     xs = [8.0, 10.0, 12.0, 16.0]

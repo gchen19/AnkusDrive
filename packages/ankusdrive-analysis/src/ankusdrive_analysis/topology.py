@@ -26,6 +26,8 @@ import math
 
 import numpy as np
 
+from . import materials, plausibility
+
 
 def _element_stiffness(nu: float = 0.3) -> np.ndarray:
     """8×8 stiffness of a unit bilinear quad (plane stress, E=1) — the standard
@@ -61,43 +63,61 @@ def _edof_matrix(nelx: int, nely: int) -> np.ndarray:
     return edof
 
 
-def _hex8_stiffness(nu: float = 0.3, size=(1.0, 1.0, 1.0)) -> np.ndarray:
-    """24×24 stiffness of a trilinear hexahedron of edges ``size`` (E=1, isotropic ``nu``),
-    integrated with 2×2×2 Gauss points — exact for the trilinear element (the
-    integrand is at most quadratic per direction). Node order: the z=0 quad
-    counter-clockwise from the origin (000, 100, 110, 010), then the z=1 quad in
-    the same order; dofs (ux, uy, uz) per node."""
+def _elasticity(nu: float = 0.3) -> np.ndarray:
+    """6×6 isotropic stiffness for E = 1; engineering shear strains xy, yz, zx."""
     c = 1.0 / ((1.0 + nu) * (1.0 - 2.0 * nu))
     C = np.zeros((6, 6))
     C[:3, :3] = nu * c
     np.fill_diagonal(C[:3, :3], (1.0 - nu) * c)
     C[3:, 3:] = np.eye(3) * ((1.0 - 2.0 * nu) / 2.0 * c)
+    return C
+
+
+def _hex8_strains(size=(1.0, 1.0, 1.0)) -> np.ndarray:
+    """Strain-displacement matrices (8, 6, 24) of a trilinear hexahedron of edges ``size`` at
+    its 2×2×2 Gauss points. Node order: the z=0 quad counter-clockwise from the origin
+    (000, 100, 110, 010), then the z=1 quad in the same order; dofs (ux, uy, uz) per node."""
     signs = np.array([
         [-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
         [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]], dtype=float)
     g = 1.0 / math.sqrt(3.0)
-    KE = np.zeros((24, 24))
-    for gx in (-g, g):
-        for gy in (-g, g):
-            for gz in (-g, g):
-                # dN/dx = 2/size · dN/dξ on the brick (detJ = volume/8)
-                B = np.zeros((6, 24))
-                for a in range(8):
-                    sx, sy, sz = signs[a]
-                    bx = 0.25 * sx * (1 + sy * gy) * (1 + sz * gz) / size[0]
-                    by = 0.25 * sy * (1 + sx * gx) * (1 + sz * gz) / size[1]
-                    bz = 0.25 * sz * (1 + sx * gx) * (1 + sy * gy) / size[2]
-                    B[0, 3 * a] = bx
-                    B[1, 3 * a + 1] = by
-                    B[2, 3 * a + 2] = bz
-                    B[3, 3 * a] = by
-                    B[3, 3 * a + 1] = bx
-                    B[4, 3 * a + 1] = bz
-                    B[4, 3 * a + 2] = by
-                    B[5, 3 * a] = bz
-                    B[5, 3 * a + 2] = bx
-                KE += (B.T @ C @ B) * 0.125 * size[0] * size[1] * size[2]
+    out = np.zeros((8, 6, 24))
+    for B, (gx, gy, gz) in zip(out, ((x, y, z) for x in (-g, g) for y in (-g, g) for z in (-g, g))):
+        # dN/dx = 2/size · dN/dξ on the brick
+        for a in range(8):
+            sx, sy, sz = signs[a]
+            bx = 0.25 * sx * (1 + sy * gy) * (1 + sz * gz) / size[0]
+            by = 0.25 * sy * (1 + sx * gx) * (1 + sz * gz) / size[1]
+            bz = 0.25 * sz * (1 + sx * gx) * (1 + sy * gy) / size[2]
+            B[0, 3 * a] = bx
+            B[1, 3 * a + 1] = by
+            B[2, 3 * a + 2] = bz
+            B[3, 3 * a] = by
+            B[3, 3 * a + 1] = bx
+            B[4, 3 * a + 1] = bz
+            B[4, 3 * a + 2] = by
+            B[5, 3 * a] = bz
+            B[5, 3 * a + 2] = bx
+    return out
+
+
+def _hex8_stiffness(nu: float = 0.3, size=(1.0, 1.0, 1.0)) -> np.ndarray:
+    """24×24 stiffness of a trilinear hexahedron of edges ``size`` (E=1, isotropic ``nu``),
+    integrated with 2×2×2 Gauss points — exact for the trilinear element (the
+    integrand is at most quadratic per direction). Nodes and dofs as :func:`_hex8_strains`."""
+    C, KE = _elasticity(nu), np.zeros((24, 24))
+    for B in _hex8_strains(size):
+        KE += (B.T @ C @ B) * 0.125 * size[0] * size[1] * size[2]   # detJ = volume/8
     return KE
+
+
+def _von_mises(Ue, size) -> np.ndarray:
+    """(cells, cases) von Mises stress of solid material in each hexahedron, the largest of its
+    Gauss points, from element displacements ``Ue`` (cells, 24, cases) solved with E = 1."""
+    s = np.einsum("gab,ebq->geaq", _elasticity() @ _hex8_strains(size), Ue)
+    x, y, z, xy, yz, zx = (s[:, :, a] for a in range(6))
+    return np.sqrt(0.5 * ((x - y) ** 2 + (y - z) ** 2 + (z - x) ** 2)
+                   + 3.0 * (xy ** 2 + yz ** 2 + zx ** 2)).max(axis=0)
 
 
 def _edof_matrix_3d(nelx: int, nely: int, nelz: int) -> np.ndarray:
@@ -335,10 +355,11 @@ def _check_supports(grid, fixed, F, allowed):
 
 
 def _simp(grid, fixed, cases, weights, keep_fraction, penal, rmin, max_iter, tol,
-          passive=None, active=None, outside=None):
+          passive=None, active=None, outside=None, cell_mm=None):
     """Minimum-compliance SIMP on ``grid``. ``cases`` is (ndof × load cases); the objective
     is the weighted sum of their compliances. ``outside`` marks cells that are not part of
-    the design domain: void, and not counted in ``keep_fraction``."""
+    the design domain: void, and not counted in ``keep_fraction``. With ``cell_mm``, the edges
+    of a 3-D cell, and loads in newtons, the result has ``max_von_mises_mpa``."""
     if not 0.0 < keep_fraction < 1.0:
         raise ValueError("keep_fraction must be in (0, 1)")
     if rmin < 1.0:
@@ -390,9 +411,10 @@ def _simp(grid, fixed, cases, weights, keep_fraction, penal, rmin, max_iter, tol
     if free_cells.any():
         x[free_cells] = (target - solid.sum()) / free_cells.sum()
     first = backend = None
-    change, it = 1.0, 0
+    change, it, solved = 1.0, 0, x
     while it < max_iter and change > tol:
         it += 1
+        solved = x
         Evec = Emin + x ** penal * (E0 - Emin)
         U, backend = _solve_elastic(Evec, grid.KE, grid.edof, grid.ndof, free, F)
         Ue = U[grid.edof]                              # (n, element dofs, cases)
@@ -449,6 +471,14 @@ def _simp(grid, fixed, cases, weights, keep_fraction, penal, rmin, max_iter, tol
     if grid.d == 2:
         x3 = x3[0]                                     # row 0 is the top row
     s2 = scale * scale
+    stress = {}
+    if cell_mm is not None:
+        # a cell of density x carries its load in a fraction x of its volume, so the material
+        # there is at x^p·E0·strain / x. This holds still when the grid is refined (180, 234 and
+        # 224 MPa on 4, 8 and 12 cells of depth); the bare E0·strain does not (686, 355, 261).
+        on = solved >= 0.3
+        peak = (_von_mises(Ue[on], cell_mm) * solved[on, None] ** (penal - 1)).max(initial=0.0)
+        stress = {"max_von_mises_mpa": float(f"{peak * scale:.4g}")}
     return {
         "nelx": grid.nelx, "nely": grid.nely,
         **({"nelz": grid.nelz} if grid.d == 3 else {}),
@@ -461,6 +491,8 @@ def _simp(grid, fixed, cases, weights, keep_fraction, penal, rmin, max_iter, tol
         "change": round(change, 6),
         "gray_fraction": round(float(np.mean((x[~outside] > 0.1) & (x[~outside] < 0.9))), 4),
         "solver": backend,
+        **stress,
+        "strength": "not checked: a box of unit cells has no stress; give the part as `body`",
         "warnings": warnings,
         "density": x3.tolist(),
     }
@@ -611,21 +643,69 @@ def surface_facets(inside):
     return np.concatenate(out)
 
 
+def part_material(material=None, youngs_mpa=None, yield_mpa=None):
+    """(E, strength, doubts) of a part in MPa: what the caller gave, else the card of
+    ``material``. ``doubts`` are the values that no material, or not that one, can have."""
+    card = materials.get(material) if material else None
+    doubts = []
+    out = []
+    for name, given, band, keys in (("youngs_mpa", youngs_mpa, "youngs_mpa", ("youngs_mpa",)),
+                                    ("yield_mpa", yield_mpa, "strength_mpa", ("yield_mpa", "uts_mpa"))):
+        ref = next((v for k in keys if card and (v := materials.numeric(card, k))), None)
+        doubts += [plausibility.outside(band, given, name)
+                   or plausibility.far_from(name, given, ref, material, "MPa")]
+        out.append(ref if given is None else float(given))
+    return (*out, [w for w in doubts if w])
+
+
+def _part_limits(r, size, youngs_mpa, yield_mpa):
+    """Why linear elasticity does not hold for this layout under its real loads; also puts
+    the comparison with the strength in ``r``."""
+    why, peak = [], r["max_von_mises_mpa"]
+    if yield_mpa:
+        r["safety_factor"] = float(f"{yield_mpa / peak:.3g}") if peak else None
+        r["strength"] = f"{peak:g} MPa in the most stressed cell against a strength of {yield_mpa:g} MPa"
+        if peak > yield_mpa:
+            why.append(f"the layout is stressed past yield: {r['strength']}. Minimum compliance does not see "
+                       "strength: raise keep_fraction, enlarge the body or take a stronger material")
+    else:
+        r["strength"] = (f"not checked: {peak:g} MPa in the most stressed cell; give yield_mpa or material "
+                         "to compare it")
+        r["warnings"].append("strength was " + r["strength"])
+        # the strongest solids: carbon fibre 7000 MPa; metals and glasses stay elastic to 2 %
+        # strain at most (bulk metallic glass; the best steel 1.3 %), plastics to 5 % (LDPE)
+        top = plausibility.BANDS["strength_mpa"][1]
+        if youngs_mpa:
+            top = min(top, (0.02 if youngs_mpa >= 20e3 else 0.05) * youngs_mpa)
+        if peak > top:
+            why.append(f"{peak:g} MPa in the most stressed cell is past the yield strength of every material"
+                       + (f" of {youngs_mpa / 1000:g} GPa" if youngs_mpa else "") + f" (at most about {top:.0f} MPa): "
+                       "the part breaks. Check force_n, in newtons, or give the part more material")
+    sag = max(r.get("deflection_mm") or [0.0])
+    if sag > 0.2 * max(size):                          # a cantilever's linear sag is then 4 % off
+        why.append(f"it deflects {sag:g} mm, over a fifth of the part's {max(size):g} mm: small-deflection theory "
+                   "does not hold. Check force_n and youngs_gpa, or stiffen the part")
+    return why
+
+
 def simp_topology_part(inside, cell_mm, fixed_nodes, load_cases, *, keep_fraction,
                        penal=3.0, rmin=1.5, max_iter=40, tol=0.01, keep_out=None,
-                       keep_in=None, youngs_mpa=None) -> dict:
+                       keep_in=None, youngs_mpa=None, yield_mpa=None, doubts=()) -> dict:
     """SIMP over a voxelized part instead of a full box.
 
     ``inside``, ``keep_out`` and ``keep_in`` are cell masks indexed [k, i, j]; cells are
     ``cell_mm`` = (cx, cy, cz) bricks. Loads are in newtons. ``keep_fraction`` is of the
     part, not of its bounding box. With ``youngs_mpa`` the compliance is in N·mm and
-    ``deflection_mm`` gives, per load case, the mean deflection under the loads."""
+    ``deflection_mm`` gives, per load case, the mean deflection under the loads.
+    ``valid_range_ok`` is false past ``yield_mpa``, past any strength such a material can have,
+    past small deflections, and for the ``doubts`` of :func:`part_material`. Without a strength
+    the layout stands, since it does not depend on one, and ``strength`` says so."""
     nelz, nelx, nely = inside.shape
     grid = _Grid(nelx, nely, nelz, cell_mm)
     fixed, F, w = _problem(grid, None, None, None, fixed_nodes, load_cases)
     r = _simp(grid, fixed, F, w, keep_fraction, penal, rmin, max_iter, tol,
               None if keep_out is None else (keep_out & inside).reshape(-1),
-              None if keep_in is None else keep_in.reshape(-1), ~inside.reshape(-1))
+              None if keep_in is None else keep_in.reshape(-1), ~inside.reshape(-1), cell_mm)
     if youngs_mpa:
         for k in ("compliance", "compliance_initial"):
             r[k] /= youngs_mpa
@@ -633,7 +713,8 @@ def simp_topology_part(inside, cell_mm, fixed_nodes, load_cases, *, keep_fractio
         r["deflection_mm"] = [
             float(f"{c / np.linalg.norm(f.reshape(-1, 3), axis=1).sum():.6g}")
             for c, f in zip(r["compliance_per_case"], F.T)]
-    return r
+    size = [n * c for n, c in zip((nelx, nely, nelz), cell_mm)]
+    return plausibility.disown(r, [*doubts, *_part_limits(r, size, youngs_mpa, yield_mpa)])
 
 
 def solid_voxels(density, threshold=None, cells=None, forbidden=None):
