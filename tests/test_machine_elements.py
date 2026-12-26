@@ -644,11 +644,39 @@ def test_press_fit_outside_elastic_theory():
     _disowned(rate(0.05, friction_coef=15), "friction_coef")
 
 
+def test_each_run_of_weld_is_long_enough():
+    two = [((0, 0), (15, 0)), ((0, 50), (15, 50))]                          # 30 mm in all, and each under 4 x 6
+    _disowned(me.weld_group(two, [0, -500], [30, 50], leg_mm=6), "15 mm in one run")
+    ring = [((40 * math.cos(a), 40 * math.sin(a)), (40 * math.cos(b), 40 * math.sin(b)))
+            for a, b in ((math.radians(10 * i), math.radians(10 * i + 10)) for i in range(36))]
+    tee = [((0, 0), (100, 0)), ((50, 0), (50, 10))]                         # the stub starts on the other weld
+    cross = [((0, 0), (100, 0)), ((50, -10), (50, 10))]
+    dot = [((0, 0), (30, 0)), ((0, 50), (30, 50)), ((0, 20), (0, 20))]
+    for seg in (ring, tee, cross, dot):
+        _stands(me.weld_group(seg, [0, -500], [30, 50], leg_mm=6))
+
+
+def test_ribbed_belts_and_large_tapping_screws():
+    pj = dict(power_w=5000, small_pulley_dia_mm=100, large_pulley_dia_mm=200, center_distance_mm=400, vbelt_groove_deg=40,
+              belt_mass_kg_m=0.08, tight_side_limit_n=2000)
+    _stands(me.belt_drive(small_pulley_rpm=10504, **pj))                    # 55 m/s
+    _disowned(me.belt_drive(small_pulley_rpm=12000, **pj), "ribbed belts")
+    _disowned(me.belt_drive(small_pulley_rpm=10504, **{**pj, "vbelt_groove_deg": 34}), "V-belts run at (50 m/s)")
+    assert me.bolted_joint_check(bolt_dia_mm=8, pitch_mm=3, torque_nm=10, proof_strength_mpa=400)["warnings"]
+    _refused("pitch_mm", me.bolted_joint_check, bolt_dia_mm=12, pitch_mm=5, torque_nm=10, proof_strength_mpa=400)
+
+
 def test_chain_speed_teeth_and_units():
     _stands(me.chain_drive(17, 2700, chain_number="80"))
     fast = me.chain_drive(17, 3400, chain_number="80")      # 1.25 times the limit, which newer tables raise
     assert fast["valid_range_ok"] is True and "gall" in fast["warnings"][0], fast
     _disowned(me.chain_drive(17, 4200, chain_number="80"), "gall")
+    # a maker (Tsubaki RS240) rates these at 300 and 557 kW: the pull of four strands is not one's
+    for rpm, strands, watts in ((300, 1, 220e3), (100, 4, 200e3), (300, 4, 250e3)):
+        big = me.chain_drive(17, rpm, chain_number="240" if watts != 250e3 else "160", strands=strands, power_w=watts)
+        assert big["valid_range_ok"] is True, big
+    _disowned(me.chain_drive(17, 5000, chain_number="100", power_w=2000), "40 m/s")
+    _disowned(me.chain_drive(17, 2600, chain_number="160", power_w=5000), "gall")
     _disowned(me.chain_drive(17, 1700, chain_number="60", k_r=29000), "k_r")
     _stands(me.chain_drive(17, 1700, chain_number="41", k_r=3.4))
     _refused("teeth_small", me.chain_drive, 10**7, 500, chain_number="60")

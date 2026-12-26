@@ -94,7 +94,9 @@ def flap_limits(*, inlet_velocity_m_s: float, nu_m2_s: float, rho_kg_m3: float, 
         raise ValueError(f"poisson = {poisson:g} must be under 0.5 (0.49 for rubber) and over -1")
     if low := plausibility.outside("youngs_mpa", youngs_pa / 1e6, f"youngs_pa = {youngs_pa:.3g} Pa: E"):
         raise ValueError(f"{low}. youngs_pa is in Pa, 2.1e11 for steel; only fsi_plate_deflection takes GPa")
-    plausibility.require("density_kg_m3", density_kg_m3, "density_kg_m3")
+    if low := plausibility.outside("density_kg_m3", density_kg_m3, "density_kg_m3") or plausibility.feather(
+            density_kg_m3, youngs_mpa=youngs_pa / 1e6):
+        raise ValueError(low)
     mu = nu_m2_s * rho_kg_m3
     # plane channel flow is laminar to about 1400 and fully turbulent from 3000 (Patel & Head 1969)
     re = abs(inlet_velocity_m_s) * CHANNEL_HEIGHT / nu_m2_s

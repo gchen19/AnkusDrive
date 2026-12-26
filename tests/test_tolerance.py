@@ -229,6 +229,14 @@ def test_gdt_takes_only_what_was_measured():
         assert r["pass"] is True and r["valid_range_ok"] is True, r
 
 
+def test_a_wide_zone_may_be_um():
+    panel = tol.gdt_check("profile_surface", 12, actual=0.5)
+    assert panel["pass"] is None and panel["valid_range_ok"] is None and "not um" in panel["warnings"][0], panel
+    for zone, actual in ((200, 0.5), (50, 0.02), (100, 9)):
+        um = tol.gdt_check("position", zone, actual=actual)
+        assert um["pass"] is False and um["valid_range_ok"] is False, um
+
+
 def test_no_bonus_where_y14_5_gives_none():
     for control in ("runout", "total_runout", "circularity", "cylindricity", "concentricity", "profile_line", "profile_surface"):
         _refused("no mmc_bonus", tol.gdt_check, control, 0.05, actual=0.08, mmc_bonus=0.05)

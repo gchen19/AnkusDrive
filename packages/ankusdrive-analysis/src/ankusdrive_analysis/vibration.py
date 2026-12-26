@@ -36,7 +36,7 @@ from . import material_trust, plausibility
 from ._digits import sig
 
 _HALF_PI = math.pi / 2.0
-TOP_Q = 1e7                         # a quartz crystal in a vacuum
+TOP_Q = 1e10                        # silicon and sapphire near absolute zero; a quartz crystal has 1e7
 
 
 def _normalize_profile(psd_profile) -> list:
@@ -109,6 +109,12 @@ _BEAM_BETA_L = {
 }
 
 
+# shear and rotary inertia lower mode n by the factor sqrt(1 + c (beta_n h / L)^2). For hinged ends c = (1 + E / (k G)) / 12 = 0.34;
+# the rest, by mode, solve Timoshenko's beam for a Poisson's ratio of 0.3 and k = 5/6
+_SHEAR = {"simply_supported": (0.34,) * 5, "free_free": (0.34,) * 5, "cantilever": (0.45, 0.50, 0.43, 0.40, 0.39),
+          "clamped_clamped": (0.62, 0.52, 0.47, 0.44, 0.42), "clamped_pinned": (0.52, 0.44, 0.41, 0.39, 0.38)}
+
+
 def beam_natural_frequencies(
     length_mm: float,
     width_mm: float,
@@ -138,8 +144,8 @@ def beam_natural_frequencies(
     plausibility.positive(length_mm=length_mm, width_mm=width_mm, height_mm=height_mm, youngs_gpa=youngs_gpa,
                           density_kg_m3=density_kg_m3)
     betas = _BEAM_BETA_L[boundary]
-    # shear and rotary inertia lower mode n by the factor sqrt(1 + (beta_n h / L)^2 (1 + E / (k G)) / 12)
-    lost, notes = [1.0 - 1.0 / math.sqrt(1.0 + 0.34 * (bl * height_mm / length_mm) ** 2) for bl in betas], []
+    lost = [1.0 - 1.0 / math.sqrt(1.0 + c * (bl * height_mm / length_mm) ** 2) for c, bl in zip(_SHEAR[boundary], betas)]
+    notes = []
     if n_modes is None:
         n_modes = max(1, sum(x <= 0.10 for x in lost[:3]))
         if n_modes < 3:
@@ -294,8 +300,8 @@ def shake_doubts(profile, q, three_sigma_mpa=None, allowable_mpa=None) -> list:
     """Why a random-vibration question cannot be meant as given; ``profile`` as [(hz, g2/Hz), ...]."""
     out = [plausibility.outside("strength_mpa", allowable_mpa, "allowable_stress_mpa")]
     if not 0.5 <= q <= TOP_Q:
-        out.append(f"q = {q:.3g} is not physical: amplification at resonance runs from 0.5 (critically damped) to 1e7 (a "
-                   "quartz crystal in a vacuum). A bolted part has 5 to 50; from a damping ratio it is 1 / (2 zeta)")
+        out.append(f"q = {q:.3g} is not physical: amplification at resonance runs from 0.5 (critically damped) to 1e10 (a "
+                   "silicon crystal near absolute zero). A bolted part has 5 to 50; from a damping ratio it is 1 / (2 zeta)")
     top = max(w for _f, w in profile)
     if top > 1000.0:                                  # rocket-engine components are tested at up to about 10
         out.append(f"a PSD of {top:.3g} is not physical in g2/Hz: the harshest tests reach about 10. Check the unit: "
@@ -319,8 +325,10 @@ def base_shake(frequencies_hz, psd_profile, q: float) -> dict:
     lo, hi = pts[0][0], pts[-1][0]
     fn = np.asarray(frequencies_hz, float)
     grid = [np.geomspace(lo, hi, 2000), [p[0] for p in pts]]
-    for f in fn:                                    # each peak is about f/Q wide
-        near = f * (1.0 + np.sinh(np.linspace(-6.0, 6.0, 241)) / (20.0 * q))
+    # each peak is about f/Q wide, and its flanks go down as 1/x^2 until the even grid is fine enough for them
+    reach = max(6.0, math.asinh(20.0 * q * 0.1))
+    for f in fn:
+        near = f * (1.0 + np.sinh(np.linspace(-reach, reach, 2 * math.ceil(20.0 * reach) + 1)) / (20.0 * q))
         grid.append(near[(near > lo) & (near < hi)])
     f = np.unique(np.concatenate(grid))
     psd = np.array([psd_at(psd_profile, x) for x in f])
@@ -385,7 +393,7 @@ def harmonic_response(
         q = f_peak = None
         warnings.append("ζ ≥ 1/√2 — overdamped response, no resonant peak")
     if z < 0.5 / TOP_Q:
-        warnings.append(f"damping_ratio = {z:.3g} is not physical: a quartz crystal in a vacuum has 5e-8, bare metal 1e-4, "
+        warnings.append(f"damping_ratio = {z:.3g} is not physical: a silicon crystal near absolute zero has 5e-11, a quartz crystal 5e-8, bare metal 1e-4, "
                         "a bolted part 0.01 to 0.1")
     out = {
         "natural_frequency_hz": fn,
@@ -629,12 +637,13 @@ def harmonic_beam_doubts(length_m, height_m, youngs_pa, static_m, q_factor) -> l
     they agree on a tip that swings past the beam's own length."""
     swing = q_factor * abs(static_m)
     root = 1.758 * youngs_pa * height_m * swing / length_m ** 2 / 1e6      # E h/2 times mode 1's curvature, 3.516 / L^2
+    root_doubt = material_trust.stress_doubt(root, youngs_pa / 1e6) or material_trust.stress_unheld(root, youngs_pa / 1e6, None)
     return [w for w in (
         *material_trust.size_doubts(length=1e3 * length_m, height=1e3 * height_m),
         swing > 0.1 * length_m and (
             f"at resonance the tip swings by {swing:.3g} m, {swing / length_m:.3g} times the length: past a tenth of it a beam is not "
             "linear. Lower traction_pa (it is in Pa); the resonance and q_ratio do not depend on it"),
-        material_trust.stress_doubt(root, youngs_pa / 1e6)) if w]
+        root_doubt) if w]
 
 
 def locate_frf_resonance(freqs, tip_re) -> float | None:

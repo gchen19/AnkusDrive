@@ -232,6 +232,9 @@ def test_units_a_screen_cannot_take():
     # g/cm3 into kg/m3, and the reverse
     assert "density_kg_m3" in _raises(cost.cost_estimate, 48992.0, "Ti-6Al-4V", density_kg_m3=4.43)
     assert cost.cost_estimate(48992.0, "foam", density_kg_m3=30.0, price_usd_kg=5.0)["mass_kg"] > 0
+    foam = cost.cost_estimate(48992.0, "foam", density_kg_m3=9.0, price_usd_kg=5.0)        # melamine foam, or a slip
+    assert foam["valid_range_ok"] is None and "melamine" in foam["warnings"][0], foam
+    assert dfx.pack_check([15000, 100, 50], [16150, 2590, 2900], mass_g=5e5)["valid_range_ok"] is True      # a 53 ft container
     assert "density_g_cc" in _raises(slicing.slice_estimate, 5400.0, [80, 10, 33], density_g_cc=1240)
     assert slicing.slice_estimate(5400.0, [80, 10, 33], density_g_cc=4.0)["mass_g"] == 21.6
 

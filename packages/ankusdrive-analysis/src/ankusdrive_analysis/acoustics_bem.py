@@ -38,7 +38,7 @@ import math
 
 from . import plausibility
 from ._digits import sig
-from .acoustics import medium, sound_dies_out
+from .acoustics import medium, medium_unsure, sound_dies_out
 
 # Air at 20 °C, 1 atm (defaults; both are arguments).
 RHO_AIR = 1.204          # kg/m³
@@ -189,7 +189,7 @@ def monopole_sphere(
     if freq_hz * a_m > 3000.0:                       # its breathing resonance: c_solid / 2 pi a * sqrt(2 (1 + nu))
         why.append(f"a_m = {a_m:g} m cannot breathe as one at {freq_hz:g} Hz: even a ceramic shell stops at about "
                    f"{3000.0 / a_m:.3g} Hz and breaks into patches above. Check the unit: a_m is in metres")
-    return plausibility.disown(out, why)
+    return plausibility.undecided(plausibility.disown(out, why), None if why else medium_unsure(c, rho, "c", "rho"))
 
 
 # --- rigid-sphere plane-wave scattering (Mie series) --------------------------

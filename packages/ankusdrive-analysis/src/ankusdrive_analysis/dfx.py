@@ -287,7 +287,7 @@ def pack_check(
 
     Returns {fits, void_fraction, dim_weight_kg, actual_mass_kg,
     billable_weight_kg, pass, warnings, valid_range_ok}. valid_range_ok and pass are
-    false when the part would be denser than osmium, the carton over 15 m long or dim_factor
+    false when the part would be denser than osmium, the carton over 20 m long or dim_factor
     not a metric one.
     Raises ValueError on a non-positive carton dimension or negative mass."""
     if len(part_bbox_mm) != 3 or len(carton_mm) != 3:
@@ -311,7 +311,7 @@ def pack_check(
     elif 0.0 < density < 5.0:
         soft.append(f"{mass_g:g} g in {part_bbox_mm} mm is lighter than foam ({density:.2g} kg/m3): if the part is no open frame, "
                     "mass_g is g, not kg")
-    if max(carton_mm) > 15000.0:                    # the longest shipping container is 13.7 m
+    if max(carton_mm) > 20000.0:                    # the longest shipping container is 53 ft, 16.15 m
         why.append(f"carton_mm = {carton_mm} is longer than a shipping container: check that it is in mm")
     if not 1000.0 <= dim_factor <= 10000.0:         # carriers use 4000 to 7000 cm3/kg
         why.append(f"dim_factor = {dim_factor:g} is not in cm3/kg, 5000 or 6000 for most carriers: 139 and 166 are for "

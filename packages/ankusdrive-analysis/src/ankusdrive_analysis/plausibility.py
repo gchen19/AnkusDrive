@@ -21,23 +21,24 @@ import math
 BANDS = {
     "youngs_mpa": (0.01, 1.3e6, "MPa", "soft gel to diamond", "steel is 210000 MPa"),
     "shear_modulus_mpa": (0.003, 5.5e5, "MPa", "soft gel to diamond", "steel is 79300 MPa"),
-    "strength_mpa": (0.01, 7000.0, "MPa", "foam to carbon fibre", "mild steel yields at 250 MPa"),
+    "strength_mpa": (0.01, 1e4, "MPa", "foam to past the strongest carbon fibre, 8000", "mild steel yields at 250 MPa"),
     "pressure_mpa": (0.0, 7000.0, "MPa", "none to the strength of carbon fibre", "1 bar is 0.1 MPa, 1 atm 101325 Pa"),
     "hardness_mpa": (1.0, 1.2e5, "MPa", "soft rubber to diamond", "mild steel is 1300 MPa, hardened steel 7000"),
     "fracture_toughness_mpa_sqrt_m": (0.05, 600.0, "MPa.sqrt(m)", "foam to ductile stainless", "steel is 50 MPa.sqrt(m), glass 0.8"),
-    "density_kg_m3": (10.0, 23000.0, "kg/m3", "foam to osmium", "steel is 7850 kg/m3"),
+    "density_kg_m3": (3.0, 23000.0, "kg/m3", "melamine foam to osmium", "steel is 7850 kg/m3"),
     "bulk_density_kg_m3": (10.0, 15000.0, "kg/m3", "foam beads to tungsten powder", "dry sand is 1600 kg/m3"),
-    "fluid_density_kg_m3": (0.01, 14000.0, "kg/m3", "a thin gas to mercury", "water is 998 kg/m3, air 1.2"),
+    "fluid_density_kg_m3": (0.01, 20000.0, "kg/m3", "a thin gas to molten gold", "water is 998 kg/m3, air 1.2"),
     "viscosity_pa_s": (2e-6, 1e5, "Pa.s", "liquid helium to pitch-like melts", "water is 1.0e-3 Pa.s, air 1.8e-5"),
     "bore_mm": (0.001, 2e4, "mm", "a chromatography capillary to the largest tunnel", "a garden hose is 13 mm"),
     # water freezes at 0.96 GPa and 20 C; the strongest waterjet pumps reach 0.65
     "flow_pressure_pa": (0.0, 1e9, "Pa", "still fluid to past the strongest waterjet pump", "a water main runs at 5e5 Pa"),
-    "conductivity_w_mk": (0.004, 2500.0, "W/m/K", "a vacuum panel to diamond", "steel is 50 W/m/K, copper 398"),
+    "conductivity_w_mk": (0.001, 3500.0, "W/m/K", "a vacuum panel to pure diamond", "steel is 50 W/m/K, copper 398; a heat pipe's effective value goes "
+                          "past it: model that as a contact resistance"),
     "specific_heat_j_kgk": (100.0, 15000.0, "J/kg/K", "uranium to hydrogen", "steel is 480 J/kg/K, water 4180"),
     "metal_conductivity_s_m": (1e4, 1e9, "S/m", "graphite to pure metal in liquid nitrogen", "copper is 5.8e7 S/m"),
     "relative_permittivity": (1.0, 1e5, "", "vacuum to barium titanate", "it is relative to vacuum: FR4 is 4.4"),
-    "refractive_index": (1.0, 4.2, "", "vacuum to germanium", "window glass is 1.52"),
-    "cte_per_k": (-2e-5, 1e-3, "1/K", "shrinking ceramics to soft rubber", "steel is 1.2e-5 /K, nylon 8e-5"),
+    "refractive_index": (1.0, 5.95, "", "vacuum to lead telluride in the infrared", "window glass is 1.52"),
+    "cte_per_k": (-3.5e-5, 1e-3, "1/K", "alloys that shrink to soft rubber", "steel is 1.2e-5 /K, nylon 8e-5"),
     "temperature_c": (-273.15, 4000.0, "C", "absolute zero to the melting point of hafnium carbide, the last solid to go",
                       "heat goes in as W, or W/m2 of face"),
     "film_coefficient_w_m2k": (1e-3, 3e5, "W/m2K", "a near vacuum to steam condensing in drops",
@@ -82,6 +83,15 @@ def outside(quantity: str, value, name: str | None = None) -> str | None:
     unit = unit and f" {unit}"
     return (f"{name or quantity} = {float(value):.3g}{unit} is not physical: real values run from {low:.3g} to "
             f"{high:.3g}{unit} ({ends}). Check the unit: {everyday}")
+
+
+def feather(rho_kg_m3, name: str = "density_kg_m3", youngs_mpa=None) -> str | None:
+    """Why a density from 3 to 10 kg/m3 is in doubt: melamine foam and aerogel have it, and so does steel's 7.85 g/cm3 (or
+    7.85e-9 t/mm3) read as kg/m3. None if it is no such density, or ``youngs_mpa`` is as soft as those are."""
+    if rho_kg_m3 is None or not BANDS["density_kg_m3"][0] <= float(rho_kg_m3) < 10.0 or youngs_mpa is not None and youngs_mpa <= 1.0:
+        return None
+    return (f"{name} = {float(rho_kg_m3):.3g} kg/m3 is " + ("in doubt: " if youngs_mpa is None else "not physical for anything this stiff: ")
+            + "only melamine foam and aerogel are so light. Check the unit: steel is 7850 kg/m3, which is 7.85 g/cm3")
 
 
 def require(quantity: str, value, name: str | None = None) -> None:

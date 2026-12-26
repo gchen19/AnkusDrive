@@ -23,7 +23,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
 from ankusdrive import Worker, ccx_deck, solvers  # noqa: E402
-from ankusdrive.analysis import buckling, fem_trust, laminate, materials, nonlinear, plates, vibration  # noqa: E402
+from ankusdrive.analysis import buckling, fem_trust, laminate, machine_elements, material_trust, materials, nonlinear, plates, vibration  # noqa: E402
 from ankusdrive.client import FREECADCMD  # noqa: E402
 
 E, NU = 210000.0, 0.3
@@ -400,7 +400,7 @@ def test_a_steel_with_no_grade_leaves_the_question_open():
     ids = np.arange(1, len(xyz) + 1)
     deck = {"nodes": dict(zip(ids.tolist(), xyz.tolist())), "elems": {i + 1: (t + 1).tolist() for i, t in enumerate(tets)},
             "elsets": {"A": set(range(1, len(tets) + 1))}, "sections": {"A": "M"}, "nsets": {}, "solid": True}
-    for name, e, mpa, trusted, said in (("Steel", 210000.0, 100, True, None), ("Steel", 210000.0, 400, True, "steel yields from 170 MPa"),
+    for name, e, mpa, trusted, said in (("Steel", 210000.0, 100, True, None), ("Steel", 210000.0, 400, True, "steel yields from 100 MPa"),
                                         ("Steel", 210000.0, 3000, False, "no steel carries more than 2500"),
                                         ("Aluminium", 70000.0, 900, False, "no aluminium carries more than 750"),
                                         ("Copper", 117000.0, 20, True, None), ("Copper", 117000.0, 60, True, "copper yields from 33 MPa"),
@@ -415,7 +415,7 @@ def test_a_steel_with_no_grade_leaves_the_question_open():
         assert bool(warned) == (trusted and said is not None), (name, mpa, trust, warned)
         assert "no yield_strength" in trust["not_checked"][0]
     # a column that would buckle at more than half of what the softest steel yields at
-    for factor, open_ in ((1.5, False), (4.0, True)):
+    for factor, open_ in ((0.9, False), (4.0, True)):
         fields = [{"DISP": (ids, 0 * xyz), "STRESS": (ids, _stress(xyz, -50.0))}]
         cards = {"M": {"props": {"youngs_mpa": 210000.0, "poisson": 0.3}, "name": "Steel", "plastic": None}}
         trust, warned = fem_trust.judge("buckling", deck, fields, cards, factors=[factor])
@@ -516,8 +516,37 @@ def test_a_shaken_part_past_yield():
 def test_loads_no_part_carries():
     assert fem_trust.pressure_doubt(100000.0, "pressure") and fem_trust.pressure_doubt(-8000.0, "pressure")
     assert not fem_trust.pressure_doubt(1000.0, "pressure") and not fem_trust.pressure_doubt(-5.0, "pressure")
-    for g, slip in ((1, False), (9.81, True), (9.80665, True), (9810, True), (10, False), (50, False), (20000, False), (2e5, True)):
+    for g, slip in ((1, False), (9.81, True), (9.80665, True), (9810, True), (10, False), (50, False), (20000, False), (1.05e6, False), (196200, True), (9806.65 * 12.5, True), (122583, True), (147100, True), (3e6, True)):
         assert bool(fem_trust.gravity_doubt(g)) == slip, g
+    assert "ultracentrifuge" in fem_trust.gravity_unsure(6e5) and not fem_trust.gravity_unsure(2e4) and not fem_trust.gravity_unsure(196200)
+    assert fem_trust.too_hot("nickel aluminium bronze", 1400.0) and fem_trust.too_hot("nickel brass", 1200.0)
+
+
+def test_real_materials_past_the_usual():
+    of = fem_trust.strength
+    # DC07 yields from 100 MPa, 1060-O at 17; a stainless name is not plain steel; bronzes, alumel and cupronickel are no aluminium or copper
+    assert of({"youngs_mpa": 210000.0}, "my steel")["soft_mpa"] == 100.0 and of({"youngs_mpa": 70000.0}, "alu sheet")["soft_mpa"] == 15.0
+    assert of({"youngs_mpa": 195000.0}, "stainless steel sheet")["metal"] == "stainless steel"
+    assert not fem_trust.too_hot("aluminium bronze", 900.0) and not fem_trust.too_hot("copper nickel 70/30", 1150.0)
+    assert not fem_trust.too_hot("gilding brass", 1000.0) and fem_trust.too_hot("Brass-C36000", 1000.0) and "melts" in fem_trust.too_hot("cast aluminium", 900.0)
+    # E-glass fibre holds 3445 MPa at 76 GPa and a laminate 1180 at 44.6, which no metal does: open without a name, wrong past it
+    doubt, open_ = fem_trust.stress_doubt, material_trust.stress_unheld
+    for mpa, e in ((3445.0, 76000.0), (1180.0, 44600.0)):
+        assert not doubt(mpa, e) and "glass fibre" in open_(mpa, e, None), (mpa, e)
+    assert doubt(5000.0, 70000.0) and doubt(4500.0, 210000.0) and not open_(1000.0, 70000.0, None)
+    hub = machine_elements.press_fit_stress(30, 60, 1.4, 30, "Magnesium AZ91", youngs_modulus_mpa=70000.0)
+    assert hub["valid_range_ok"] is None and hub["pass"] is None, hub
+    assert vibration.harmonic_beam_doubts(0.1, 0.02, 70e9, 1e-3, 8)
+    # steel in g/cm3 beside a nylon part, under no name
+    assert "melamine" in material_trust.card_doubts({"youngs_mpa": 210000.0, "density_kg_m3": 7.85}, "Generic", others=(2000.0,))[0]
+    # torsion and wire drawing go past 200 %, and read as per cent all the same
+    steel = {"youngs_mpa": 210000.0, "yield_mpa": 250.0}
+    assert "reads as per cent" in fem_trust.curve_doubts([[250, 0], [900, 5]], steel, "S")[0]
+    assert "not physical" in fem_trust.curve_doubts([[250, 0], [900, 20]], steel, "S")[0]
+    # Timoshenko's beam of h/L = 0.1 clamped at both ends rings 6.3 % and 12.9 % lower than Euler's in its first two modes
+    beam = vibration.beam_natural_frequencies(100, 10, 10, "clamped_clamped", youngs_gpa=210, density_kg_m3=7850)
+    assert beam["valid_range_ok"] is False and "about 6%" in beam["warnings"][-1], beam
+    assert vibration.beam_natural_frequencies(100, 10, 10, "simply_supported", youngs_gpa=210, density_kg_m3=7850)["valid_range_ok"] is True
 
 
 def test_closed_forms_doubt_what_they_are_given():
@@ -554,10 +583,10 @@ def test_closed_forms_doubt_what_they_are_given():
             (lambda: nonlinear.elastica_deflection(200, 500, 210, 2, 50), "buckles sideways"),
             (lambda: nonlinear.elastica_deflection(200, 300, i_mm4=104.0, height_mm=5, material="AL6061-T6"), "yields at 276 MPa"),
             (lambda: plates.plate_check("circular", 10, 1000, diameter_mm=300, material="N-BK7"), "breaks at 50 MPa"),
-            (lambda: vibration.harmonic_response(100, 1e-9), "damping_ratio"),
+            (lambda: vibration.harmonic_response(100, 1e-12), "damping_ratio"),
             (lambda: vibration.random_vibration([5000], [[20, 0.01], [2000, 0.01]]), "no mode is inside"),
             (lambda: vibration.random_vibration([300], [[20, 1e4], [2000, 1e4]]), "g2/Hz"),
-            (lambda: vibration.random_vibration([300], [[20, 0.01], [2000, 0.01]], q=1e9), "q = 1e+09"),
+            (lambda: vibration.random_vibration([300], [[20, 0.01], [2000, 0.01]], q=1e11), "q = 1e+11"),
             (lambda: vibration.random_vibration([300], [[20, 0.01], [2000, 0.01]], modal_stress_mpa_per_g=1e6), "any solid carries"),
             (lambda: laminate.laminate_properties([{"material": "AL6061-T6", "thickness": 1}], delta_T=2e4), "delta_T"),
             (lambda: laminate.laminate_properties([{"E": 210000, "nu": 0.3, "thickness": 1}], force_n=1e6), "no solid of this stiffness")):
@@ -566,7 +595,7 @@ def test_closed_forms_doubt_what_they_are_given():
     for r in (nonlinear.elastica_deflection(5, 300, width_mm=10, height_mm=2, material="AL6061-T6"),
               nonlinear.hertz_contact(500, 5, youngs1_gpa=210, poisson1=0.3), nonlinear.hertz_contact(500, 5, youngs1_gpa=310, poisson1=0.27),
               plates.plate_check("circular", 8, 50, diameter_mm=400, material="AL6061-T6"),
-              vibration.beam_natural_frequencies(100, 10, 10, youngs_gpa=210, density_kg_m3=7850),
+              vibration.beam_natural_frequencies(110, 10, 10, youngs_gpa=210, density_kg_m3=7850),
               nonlinear.plastic_collapse(100, 10, 10, yield_mpa=250), nonlinear.plastic_collapse(300, 10, 20, yield_mpa=250),
               nonlinear.elastica_deflection(5, 300, i_mm4=6.67, height_mm=2, material="AL6061-T6"),
               plates.plate_check("circular", 10, 100, diameter_mm=300, material="N-BK7"),
@@ -582,12 +611,12 @@ def test_closed_forms_doubt_what_they_are_given():
     # glass breaks when it is pulled, not when it is pressed as hard
     glass = lambda f: " ".join(laminate.laminate_properties(  # noqa: E731
         [{"material": m, "thickness": 1} for m in ("N-BK7", "AL6061-T6", "N-BK7")], force_n=f, width_mm=1)["warnings"])
-    assert "N-BK7 breaks at 50 MPa" in glass(300) and not glass(-300) and "no brittle solid" in glass(-3000)
+    assert "N-BK7 breaks at 50 MPa" in glass(300) and not glass(-300) and "over 20 times" in glass(-3000) and "no brittle solid" in glass(-9000)
     # what was not given to check it by is an open question, and what theory leaves out is said
     for r, say in ((nonlinear.elastica_deflection(5, 300, i_mm4=6.67, material="AL6061-T6"), "give height_mm beside i_mm4"),
                    (laminate.laminate_properties([{"material": m, "thickness": 1} for m in ("AL6061-T6", "Steel-Generic", "AL6061-T6")],
-                                                 force_n=300, width_mm=1), "steel yields from 170 MPa"),
-                   (plates.plate_check("circular", 10, 1000, diameter_mm=300, youngs_gpa=210, material="Tool steel"), "steel yields from 170 MPa")):
+                                                 force_n=300, width_mm=1), "steel yields from 100 MPa"),
+                   (plates.plate_check("circular", 10, 1000, diameter_mm=300, youngs_gpa=210, material="Tool steel"), "steel yields from 100 MPa")):
         assert r["valid_range_ok"] is None and say in r["warnings"][0], r
     # a ball on glass, and on a steel of no grade; a roller cracks no ring, and a light touch neither
     ball = lambda n, m, **k: nonlinear.hertz_contact(n, 5, material1=m, **k)  # noqa: E731
@@ -1036,9 +1065,9 @@ def test_a_steel_of_no_grade_is_open_in_every_reader():
             {"kind": "displacement", "faces": [1], "x": 0}, {"kind": "displacement", "faces": [3], "y": 0},
             {"kind": "displacement", "faces": [5], "z": 0}, {"kind": "force", "faces": [2], "force": 40000}])
         assert r["trust"]["trusted"] and r["valid_range_ok"] is None and "unsettled" not in r["trust"], r
-        assert any("steel yields from 170 MPa" in t for t in r["warnings"]), r["warnings"]
+        assert any("steel yields from 100 MPa" in t for t in r["warnings"]), r["warnings"]
         seen = w.call("fem_result_probe", analysis=r["analysis"], point=[30, 5, 5])
-        assert seen["valid_range_ok"] is None and "steel yields from 170 MPa" in " ".join(seen["warnings"]), seen
+        assert seen["valid_range_ok"] is None and "steel yields from 100 MPa" in " ".join(seen["warnings"]), seen
         # the modes of the bar under that pull, and what shakes it
         w.call("fem_modal", analysis=r["analysis"], n_modes=2)
         w.call("fem_run", analysis=r["analysis"])

@@ -252,20 +252,24 @@ def test_creep_screen_reads_the_stress_too():
 
 
 def test_a_metal_creeps_under_load_below_its_service_temperature():
-    for load, temp, card in ((100, 750, "SS304"), (80, 600, "SS304"), (200, 165, "AL6061-T6"), (200, 395, "Steel-A36"), (500, 390, "Ti-6Al-4V"),
+    for load, temp, card in ((100, 750, "SS304"), (80, 600, "SS304"), (200, 165, "AL6061-T6"), (200, 395, "Steel-A36"), (150, 395, "Steel-A36"), (500, 390, "Ti-6Al-4V"),
                              (200, 390, "CastIron-GrayClass40"), (90, 115, "Mg-AZ31B")):
         r = dur.creep_flag(load, temp, card)
         _disowned(r, "metals creep from")
         assert r["creep_risk"] is True and "creep analysis" in r["reason"], r
     # what ASME II-D allows 304, a light load near its limit, and steel and aluminium where neither creeps
     for load, temp, card in ((100, 450, "SS304"), (60, 600, "SS304"), (5, 750, "SS304"), (10, 790, "SS304"), (150, 200, "Steel-A36"), (240, 350, "Steel-A36"),
-                             (150, 80, "AL6061-T6"), (270, 95, "AL6061-T6"), (50, 150, "AL6061-T6"), (150, 395, "Steel-A36")):
+                             (150, 80, "AL6061-T6"), (270, 95, "AL6061-T6"), (50, 150, "AL6061-T6"), (110, 395, "Steel-A36")):
         r = dur.creep_flag(load, temp, card)
         _stands(r)
         assert r["creep_risk"] is False and not r["warnings"], r
     # the EN card of the same steel is austenite too, though it carries a ferrite's expansion
     _stands(dur.creep_flag(95, 500, "X5CrNi18-10", max_service_temp_c=800))
     _disowned(dur.creep_flag(100, 750, "X5CrNi18-10", max_service_temp_c=800), "metals creep from")
+    # P265GH, near S235, breaks after 100 000 h under 141, 77 and 32 MPa at 400, 450 and 500 C (EN 10216-2)
+    for load, temp, stands in ((110, 400, True), (60, 450, True), (100, 500, False), (120, 450, False), (40, 500, False)):
+        r = dur.creep_flag(load, temp, "S235JR", max_service_temp_c=540)
+        assert r["valid_range_ok"] is stands and r["creep_risk"] is not stands, r
     # past its limit the screen has its answer, and it stands
     hot = dur.creep_flag(100, 820, "SS304")
     assert hot["valid_range_ok"] is True and hot["pass"] is False and hot["creep_risk"] is True, hot

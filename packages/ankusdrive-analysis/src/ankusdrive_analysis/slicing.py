@@ -57,7 +57,8 @@ def density_doubt(material: str | None, density_g_cc: float | None) -> str | Non
     """Why this is no density, or not that of the ``material`` named beside it. None if it is, or either is not given."""
     if density_g_cc is None:
         return None
-    return plausibility.outside("density_kg_m3", density_g_cc * 1e3, "density_g_cc (in kg/m3)") or plausibility.far_from(
+    what = "density_g_cc (in kg/m3)"
+    return plausibility.outside("density_kg_m3", density_g_cc * 1e3, what) or plausibility.feather(density_g_cc * 1e3, what, 1e3) or plausibility.far_from(
         "density_g_cc", density_g_cc, _mat_value(material, "density_g_cc"), str(material), "g/cm3")
 
 
@@ -148,7 +149,7 @@ def slice_estimate(
     if not (0.0 <= infill_fraction <= 1.0):
         raise ValueError("infill_fraction must be in [0, 1]")
 
-    if density_g_cc is not None and plausibility.outside("density_kg_m3", density_g_cc * 1e3):
+    if density_g_cc is not None and (plausibility.outside("density_kg_m3", density_g_cc * 1e3) or plausibility.feather(density_g_cc * 1e3)):
         raise ValueError(f"density_g_cc = {density_g_cc:g} is no filament's density: PLA is 1.24 g/cm3, metal-filled ones up "
                          "to 8. Check the unit: 1240 kg/m3 is 1.24")
     why.append(density_doubt(material, density_g_cc))

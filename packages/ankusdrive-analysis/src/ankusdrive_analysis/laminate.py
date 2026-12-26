@@ -360,7 +360,7 @@ def laminate_properties(
             elif why := next(filter(None, (material_trust.stress_doubt(s, lyr["E_mpa"], lyr["material"]) for s in (sig_lo, sig_hi))), None):
                 warnings.append(f"layer {lyr['index']} has {why}")
             else:
-                unheld = unheld or material_trust.stress_unheld(abs(sig_ext), lyr["E_mpa"], lyr["material"])
+                unheld = unheld or next(filter(None, (material_trust.stress_unheld(s, lyr["E_mpa"], lyr["material"]) for s in (sig_lo, sig_hi))), None)
             if lyr["yield_mpa"] is not None and abs(sig_ext) > 0:
                 margin = lyr["yield_mpa"] / abs(sig_ext)
                 entry["margin"] = sig(margin, 6)

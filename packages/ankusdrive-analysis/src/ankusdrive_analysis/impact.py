@@ -238,7 +238,8 @@ def bar_impact(
     if yield_mpa is None and card:
         yield_mpa = materials.numeric(card, "yield_mpa")
     plausibility.require("youngs_mpa", e_mpa, "youngs_gpa (in MPa)")
-    plausibility.require("density_kg_m3", rho)
+    if low := plausibility.outside("density_kg_m3", rho) or plausibility.feather(rho, youngs_mpa=e_mpa):
+        raise ValueError(low)
     plausibility.require("strength_mpa", yield_mpa, "yield_mpa")
     et = 0.0 if tangent_mpa is None else float(tangent_mpa)
     if not (0.0 <= et < e_mpa):

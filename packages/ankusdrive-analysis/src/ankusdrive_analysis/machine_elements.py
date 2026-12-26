@@ -175,8 +175,8 @@ def bolted_joint_check(
         # property class without a named size: derive Sp ignoring the >M16 split
         proof_strength_mpa = standards.thread_property_class(property_class)["proof_strength_mpa"]
     # The coarsest machine threads, M1 to M3, have a pitch of a quarter to a sixth of the diameter; screws that cut or
-    # form their own thread reach 0.45 of it and end near 6.3 mm. An inch bolt under 7 mm has 20 threads per inch or more.
-    if pitch_mm is not None and pitch_mm > (0.5 if bolt_dia_mm <= 7.0 else 0.3) * bolt_dia_mm:
+    # form their own thread reach 0.45 of it, in sizes to about 10 mm. An inch bolt under 7 mm has 20 threads per inch or more.
+    if pitch_mm is not None and pitch_mm > (0.5 if bolt_dia_mm <= 10.0 else 0.3) * bolt_dia_mm:
         raise ValueError(f"pitch_mm = {pitch_mm:g} is no thread for a {bolt_dia_mm:g} mm bolt: it is the distance "
                          f"between threads, a quarter of the diameter in the coarsest bolts and half in small tapping screws ({25.4 / pitch_mm:.3g} mm if it is threads per inch)")
     if pitch_mm is not None and pitch_mm > 0.3 * bolt_dia_mm:
@@ -696,9 +696,10 @@ def belt_drive(
     fc = belt_mass_kg_m * v * v if belt_mass_kg_m is not None else None
     if fc is not None:                              # both sides carry it, and none of it grips
         t1, t2 = t1 + fc, t2 + fc
-        fastest = 50.0 if vbelt_groove_deg else 100.0
+        ribbed = vbelt_groove_deg is not None and 39.0 <= vbelt_groove_deg <= 41.0        # the PJ section is rated to 60 m/s
+        kind, fastest = ("ribbed belts", 60.0) if ribbed else ("V-belts", 50.0) if vbelt_groove_deg else ("flat belts", 100.0)
         if v > fastest:
-            why.append(f"{v:.3g} m/s is past what {'V-belts' if vbelt_groove_deg else 'flat belts'} run at ({fastest:.0f} m/s)")
+            why.append(f"{v:.3g} m/s is past what {kind} run at ({fastest:.0f} m/s)")
         # pull per mass is stress over density: a working belt of polyamide, aramid or steel is near 2.5e4 m2/s2. The widest
         # steel-cord conveyor belts have 200 kg/m, and are that heavy because they pull
         if belt_mass_kg_m > 300.0 or (belt_mass_kg_m > 50.0 and fe / belt_mass_kg_m < 1000.0) or t1 / belt_mass_kg_m > 2e5:
@@ -806,7 +807,7 @@ def press_fit_stress(
                    "usually 0.5 to 2 diameters. Check that both are in mm")
     if friction_coef > 1.0:
         why.append(f"friction_coef = {friction_coef:g} is past dry metal on metal: 0.1 to 0.2 is usual, as a fraction")
-    y = _mat_value(material, "yield_mpa")
+    y, open_ = _mat_value(material, "yield_mpa"), None
     hub_sf = (y / hoop) if y and hoop else None
     if y and not hoop:
         ok = True
@@ -820,6 +821,8 @@ def press_fit_stress(
             "carries yield_mpa for, or check the hub stress against your own limit"
         )
         limit = material_trust.strength({"youngs_mpa": e}, material)
+        if hoop > material_trust.STIFF_STRAIN * e:   # as far as only glass fibre goes
+            open_ = material_trust.unheld(hoop, limit)
         if hoop > limit["limit_mpa"]:
             ok = False
             why.append(f"the hub bursts: {hoop:.4g} MPa of hoop stress at its bore, and {material_trust._says(limit)}. There is no torque or axial force "
@@ -829,7 +832,7 @@ def press_fit_stress(
         if not ok:
             why.append(f"the hub yields ({hoop:.3g} MPa of hoop stress against {y:.3g}): the pressure, torque and axial force "
                        "are the elastic ones, and too high")
-    return P.disown({
+    return P.undecided(P.disown({
         "contact_pressure_mpa": sig(p, 2),
         "hub_hoop_stress_mpa": sig(hoop, 1),
         "torque_capacity_nm": sig(torque_nmm / 1000.0, 1),
@@ -840,7 +843,7 @@ def press_fit_stress(
         "hub_yield_basis": ("material" if y else "unavailable"),
         "pass": ok,
         "warnings": warnings,
-    }, why)
+    }, why), None if any(why) else open_)
 
 
 # --- chain / sprocket rating (ASME B29.1) -------------------------------------
@@ -912,7 +915,7 @@ def chain_drive(
     power_sf?, pass, warnings, valid_range_ok}. `pass` is True when power_w is None, else
     rated >= power_w. A 12.7 mm pitch without chain_number is rated as No. 40, with a warning; both
     are None for a load that a No. 40 carries and the light No. 41 of that pitch does not. valid_range_ok and `pass` are false 1.5 times above the speed where the pins
-    gall, under 9 teeth, for a pitch no chain has, a k_r that is not the chain_number's, or a
+    gall (for a pitch over 26 mm without counting its pull, up to 3 times), over 40 m/s, under 9 teeth, for a pitch no chain has, a k_r that is not the chain_number's, or a
     chain 500 times too strong (a warning only for No. 25, the smallest) or too weak.
     Raises ValueError on bad geometry / an unknown chain_number."""
     if not 3 <= teeth_small <= 1000:
@@ -954,12 +957,15 @@ def chain_drive(
                    "is 12.7 mm, not 0.5")
     else:
         travel = teeth_small * chain_pitch_mm * speed_rpm / 60000.0       # m/s
-        limit = _galling_speed_rpm(teeth_small, chain_pitch_mm / 25.4, (power_w or 0.0) / travel)
-        if speed_rpm > limit:                       # later ACA tables let pitches of 1 in and up run faster
-            (why if speed_rpm > 1.5 * limit else soft).append(
+        limit = _galling_speed_rpm(teeth_small, chain_pitch_mm / 25.4, (power_w or 0.0) / travel / _STRAND_FACTOR[strands])
+        # the formula takes too much off a large chain for its pull: a maker rates No. 240 on 17 teeth at 300 kW and 300 rpm, 2.2 times
+        # this limit but under the one without load
+        if speed_rpm > limit:
+            most = min(3.0 * limit, 1.5 * _galling_speed_rpm(teeth_small, chain_pitch_mm / 25.4, 0.0)) if chain_pitch_mm > 26.0 else 1.5 * limit
+            (why if speed_rpm > most else soft).append(
                 f"the pins gall above about {limit:.3g} rpm on {teeth_small} teeth, which neither power formula allows for: "
                 "take a smaller pitch with more strands")
-        elif travel > 40.0:
+        if travel > 40.0:
             why.append(f"the chain runs at {travel:.3g} m/s, past what roller chains do (40 m/s)")
     if teeth_small < 9:
         why.append(f"{teeth_small} teeth: the ANSI ratings start at 9, and under that the chain jerks round a polygon")
@@ -1039,6 +1045,41 @@ def _weld_line_props(segments):
     return total_l, cx, cy, ix, iy, ix + iy
 
 
+def _weld_runs(segments) -> list:
+    """The length of each continuous weld: segments that touch or cross are one run. A segment of no length is none."""
+    segments = [[(float(p[0]), float(p[1])) for p in s] for s in segments if math.dist(*s) > 0.0]
+    tol, run = 1e-3 * max(math.dist(*s) for s in segments), list(range(len(segments)))
+
+    def root(i):
+        while run[i] != i:
+            run[i] = i = run[run[i]]
+        return i
+
+    def off(p, a, b):
+        t = sum((p[k] - a[k]) * (b[k] - a[k]) for k in (0, 1)) / math.dist(a, b) ** 2
+        return math.dist(p, [a[k] + min(max(t, 0.0), 1.0) * (b[k] - a[k]) for k in (0, 1)])
+
+    def side(p, a, b):
+        return (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0])
+
+    def meet(s, t):
+        return min(*(off(p, *t) for p in s), *(off(p, *s) for p in t)) <= tol or (
+            side(s[0], *t) * side(s[1], *t) < 0.0 and side(t[0], *s) * side(t[1], *s) < 0.0)
+    # a faceted curve has thousands of segments: sorted by x, each is held only against those it can reach
+    box = [(min(a[0], b[0]) - tol, max(a[0], b[0]) + tol, min(a[1], b[1]) - tol, max(a[1], b[1]) + tol) for a, b in segments]
+    near = []
+    for i in sorted(run, key=lambda n: box[n][0]):
+        near = [j for j in near if box[j][1] >= box[i][0]]
+        for j in near:
+            if box[j][2] <= box[i][3] and box[i][2] <= box[j][3] and root(i) != root(j) and meet(segments[i], segments[j]):
+                run[root(i)] = root(j)
+        near.append(i)
+    total = {}
+    for i, s in enumerate(segments):
+        total[root(i)] = total.get(root(i), 0.0) + math.dist(*s)
+    return list(total.values())
+
+
 def weld_group(
     segments: list,
     force_n: list | tuple,
@@ -1069,7 +1110,7 @@ def weld_group(
     Returns {weld_length_mm, centroid_mm, Ix_mm3, Iy_mm3, J_mm3,
     direct_shear_n_per_mm, max_shear_n_per_mm, worst_point_mm, required_leg_mm,
     leg_mm?, throat_stress_mpa?, shear_sf?, pass (null without leg_mm), warnings,
-    valid_range_ok}. valid_range_ok and pass are false for a weld shorter than 4 legs (AWS
+    valid_range_ok}. valid_range_ok and pass are false for a run of weld shorter than 4 legs (AWS
     D1.1), a leg no fillet has, or an allowable or stress no filler has. Raises ValueError on empty /
     zero-length geometry or a non-positive allowable."""
     if not segments:
@@ -1144,9 +1185,9 @@ def weld_group(
         "weld_type": weld_type,
     }
     leg = leg_mm if leg_mm is not None else required_leg
-    if length < 4.0 * leg:
-        why.append(f"a weld length of {length:.3g} mm is under 4 times its leg of {leg:.3g} mm, all start and crater (AWS D1.1): "
-                   "check that the segments are in mm, or weld more")
+    if (shortest := min(_weld_runs(segments))) < 4.0 * leg:
+        why.append(f"a weld length of {shortest:.3g} mm in one run is under 4 times its leg of {leg:.3g} mm, all start and crater: AWS D1.1 "
+                   f"counts its leg as a quarter of its length, {shortest / 4.0:.3g} mm. Check that the segments are in mm, or weld more")
     if leg_mm is not None:
         if not 0.5 <= leg_mm <= 75.0:
             why.append(f"leg_mm = {leg_mm:.3g} is no fillet weld: legs run from 0.5 to 75 mm. Check the unit")

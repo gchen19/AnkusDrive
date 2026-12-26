@@ -120,7 +120,11 @@ say why ([the audit](docs/SOLVER_AUDIT.md)). Some defaults, numbers and verdicts
   and lighter than water, a shear modulus twice off the named metal's (its Young's modulus, say), a
   hardness under the named metal's strength (HB or HRC read as MPa), a Prandtl number that is not the
   named liquid's, a `mu_r` over 1.1 for copper, an area and a second moment no section has together.
-- `creep_flag` weighs the stress of a metal near its creep range: 304 at 750 C and 100 MPa passed.
+- `creep_flag` weighs the stress of a metal near its creep range: 304 at 750 C and 100 MPa passed. Carbon steel
+  is held to about what P265GH bears for 100 000 hours (EN 10216-2).
+- `weld_group` measures each continuous run of weld against four times its leg (AWS D1.1), so two separate
+  15 mm welds with a 6 mm leg fail. `beam_modal` counts shear by how the ends are held: a clamped beam
+  loses nearly twice what a hinged one does.
 - `plastic_collapse` does not trust the collapse load of a brittle material, which breaks at
   `yield_load_n`. `press_fit_stress` fails a hub without a yield on file, such as cast iron, once it is
   past the strength it breaks at.
@@ -128,6 +132,16 @@ say why ([the audit](docs/SOLVER_AUDIT.md)). Some defaults, numbers and verdicts
   a melt or ejection temperature far off the named resin's.
 - `wear_estimate` does not trust a wear deeper than ten times the width of the face, nor `beam_buckling` an
   explicit section with a slenderness over 500 that no `load_n` shows to be meant.
+- These give `valid_range_ok: null`, because the input alone does not settle them:
+  - `h_estimate` for a forced flow that buoyancy may shift by more than the correlation's band;
+  - the analysis package's `flat_plate_drag` for a Reynolds number of 100 to 1000;
+  - a density of 3 to 10 kg/m3 (melamine foam, or steel in g/cm3) in `mass_properties` and `cost_estimate`;
+  - a linear iron core that only grain-oriented steel could be;
+  - a fluid as dense as a liquid with a gas's speed of sound, or the reverse;
+  - a duct of 170 to 850 m in `acoustic_fem_submit` driven below 1 Hz;
+  - a GD&T zone of 10 to 100 mm that is over ten times the deviation;
+  - a gravity of 100 000 to 2 000 000 g;
+  - a brittle material pressed with 20 to 50 times its tensile strength when no compressive strength is known.
 - `gear_rating` on a face wider than 40 modules or two pitch diameters, and `cfd_pipe_flow` for a liquid
   past 50 m/s, give `valid_range_ok: null`.
 - Trusted where they were not: `plate_check` with a `poisson` other than 0.3, which it now applies;
@@ -170,6 +184,8 @@ say why ([the audit](docs/SOLVER_AUDIT.md)). Some defaults, numbers and verdicts
   `valid_range_ok: null` for a load the light No. 41 of that pitch would not carry.
 - **Warpage by resin.** `molding_warpage_submit` with a `material` used the same modulus, Poisson's
   ratio and expansion for every resin. It now uses the card's.
+- **Random vibration of lightly damped parts.** `random_vibration` of a modal run counted the flanks of a resonance too
+  heavily above a Q of about 100 000: 7 % too much there, four times at ten million.
 - **A negative force** in `fem_add_constraint` lost its sign. It now pushes the other way, so a saved
   script that relied on the old behaviour changes its answer.
 

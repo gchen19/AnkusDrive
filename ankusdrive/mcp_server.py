@@ -4688,7 +4688,7 @@ def em_field(
     wire at `distance_mm`; `kind='solenoid'`, the centre of a coil with `turns_per_m`, its
     `length_mm` and `radius_mm` (without them an infinitely long coil). `mu_r` > 1 fills the
     bore with a linear core, an estimate when the rod is short; refused above 1.6 T, where
-    iron saturates, and valid_range_ok false from 1.3.
+    iron saturates, and valid_range_ok false from 1.3 unless steel has that mu_r there (null: only grain-oriented steel).
 
     Returns {b_t, b_mt, …, valid_range_ok, warnings}."""
     params = {"kind": kind, "current_a": current_a, "mu_r": mu_r}
@@ -4764,7 +4764,7 @@ def em_magnetostatic_submit(
       axis passes through the hole at the solid's centre, or at center_mm. toroidal true: a hollow
       ring wound round a ring core; current runs along the axis through the hole.
     - iron [{handle, steel | bh | mu_r}]: steel 'ss400' (structural), 'm400-50a', 'm19'
-      (electrical sheet); bh [[H A/m, B T], ...] rising; mu_r never saturates (gated false past 1.5 to 2 T).
+      (electrical sheet); bh [[H A/m, B T], ...] rising; mu_r never saturates (gated false past 1.5 to 2 T, null if only grain-oriented steel could be it).
     - magnets [{handle, br_t, direction (S to N), mu_r (1.05)}].
     - forces_on: handles, or lists of handles moving as one; name those that matter, or [] for none.
       Default: each group of touching bodies. A touching pair cannot be split: leave the real gap.

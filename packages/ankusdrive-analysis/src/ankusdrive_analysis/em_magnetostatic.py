@@ -662,7 +662,7 @@ def _report(spec, now, last, history, radius):
             limit = max(2 * tol * top_f, 0.1 * tol * max(f["gross_n"] for f in now["forces"]),
                         math.hypot(*(f["uncertainty_n"] for f in forces)))
             gates["forces_balance"] = {"pass": math.hypot(*total) <= limit, "sum_n": total, "limit_n": limit}
-    coils, doubts = {}, _saturation_doubts(spec, now)
+    coils, (doubts, open_) = {}, _saturation_doubts(spec, now)
     for b in bodies:
         if b["kind"] == "coil":
             c = now["coils"][b["name"]]
@@ -679,7 +679,7 @@ def _report(spec, now, last, history, radius):
         b.pop("saturated_share", None)
     out = {"forces": forces, "coils": coils, "bodies": now["bodies"], "gates": gates, "meshes": list(history),
            "change_pct": share}
-    out["notes"], out["doubts"] = material + notes, doubts
+    out["notes"], out["doubts"], out["open"] = material + notes, doubts, open_
     if "energy_j" in now:
         out.update(energy_j=now["energy_j"], coenergy_j=now["coenergy_j"])
     if probes:
@@ -690,16 +690,21 @@ def _report(spec, now, last, history, radius):
     return out
 
 
-def _saturation_doubts(spec: dict, result: dict) -> list:
-    """The linear iron bodies that carry more flux than iron does at that permeability."""
-    doubts = []
+def _saturation_doubts(spec: dict, result: dict) -> tuple:
+    """(the linear iron bodies that carry more flux than iron does at that permeability, those that only
+    grain-oriented steel could be)."""
+    doubts, open_ = [], []
     for b in spec["bodies"]:
         got = result["bodies"][b["name"]]
-        if got.get("saturated_share", 0.0) > _SATURATED:
+        if got.get("saturated_share", 0.0) > _SATURATED and _bh.oriented(b["mu_r"], got["b_peak_t"] / 1.05):      # a corner's peak
+            open_.append(f"{b['name']} is past {_bh.saturation_t(b['mu_r']):.3g} T in {100 * got['saturated_share']:.3g} % of it, where only "
+                         f"grain-oriented steel along its rolling direction keeps the constant mu_r of {b['mu_r']:g}. For any other steel the "
+                         f"field and the forces are too high: give a steel ({', '.join(sorted(_bh.STEELS))}) or a bh table instead")
+        elif got.get("saturated_share", 0.0) > _SATURATED:
             doubts.append(f"{b['name']} is saturated: {100 * got['saturated_share']:.3g} % of it is above {_bh.saturation_t(b['mu_r']):.3g} T "
                           f"(peak {got['b_peak_t']:.3g} T), where no steel keeps a third of its constant mu_r of {b['mu_r']:g}. The field "
                           f"and the forces are too high: give a steel ({', '.join(sorted(_bh.STEELS))}) or a bh table instead")
-    return doubts
+    return doubts, open_
 
 
 def _material_notes(spec: dict, result: dict) -> list:

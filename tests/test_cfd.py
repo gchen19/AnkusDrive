@@ -446,7 +446,9 @@ def test_body_out_of_the_drag_curves_reach():
     _stands(cfd.bluff_body_drag("parachute", 5e6, 6.0, cd=2.3))
     _stands(cfd.bluff_body_drag("bead", 1e-4, 1.0, cd=0.47), "creeping")                            # 100 mm2 in m2
     _stands(cfd.flat_plate_drag(1000, 7.0, fluid="air-20c"))
-    _stands(cfd.flat_plate_drag(1, 3.0, fluid="air-20c"))
+    _stands(cfd.flat_plate_drag(6, 3.0, fluid="air-20c"))
+    short = cfd.flat_plate_drag(1, 3.0, fluid="air-20c")            # Re 200: the next term of the series is 28 %
+    assert short["valid_range_ok"] is None and "28% higher" in short["warnings"][0], short
     _stands(cfd.flat_plate_drag(1e-3, 3.0, fluid="air-20c"), "Blasius", "unit")
     _stands(cfd.flat_plate_drag(1000, 30.0, fluid="air-20c"), "turbulent")
     _stands(cfd.flat_plate_drag_turbulent(1000, 30.0, fluid="air-20c"))

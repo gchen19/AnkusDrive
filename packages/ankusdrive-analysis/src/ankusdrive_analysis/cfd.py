@@ -738,8 +738,8 @@ def flat_plate_drag(
 
     Length/width mm, velocity m/s; fluid μ,ρ from a name or explicit overrides. Returns
     {reynolds_l, cf_avg, drag_force_n (one side), drag_per_width_n_m, dynamic_pressure_pa,
-    wetted_area_m2, velocity_m_s, laminar, valid_range_ok, warnings}. Raises ValueError on non-positive
-    geometry/velocity."""
+    wetted_area_m2, velocity_m_s, laminar, valid_range_ok (null for 100 < Re_L < 1000, false outside
+    100 to 5·10⁵), warnings}. Raises ValueError on non-positive geometry/velocity."""
     mu, rho = _fluid_props(fluid, mu_pa_s, rho_kg_m3)
     plausibility.positive(length_mm=length_mm, velocity_m_s=velocity_m_s, width_mm=width_mm)
     L = length_mm / 1000.0
@@ -751,13 +751,17 @@ def flat_plate_drag(
     drag_per_width = cf_avg * q * L                   # N per metre of span
     drag = drag_per_width * b
     why = body_doubts(length_mm, U, mu, rho, fluid)
-    if Re_L < 100.0:                                  # the next term of the series, 2.67 Re^(-7/8), adds 36 %
+    # the next term of the series, 2.67 Re^(-7/8), adds 15 % at 1000 and 36 % at 100
+    low = 100.0 <= Re_L < 1000.0 and (
+        f"Re_L = {Re_L:.3g} is below 1000: the boundary layer is thick beside the plate's length and the real friction is about "
+        f"{2.67 / 1.328 * Re_L ** -0.375:.0%} higher than Blasius")
+    if Re_L < 100.0:
         why.append(f"Re_L = {Re_L:.3g} is below 100: the boundary layer is as thick as the plate is long and Blasius reads far "
                    "too low. Check the units of the length (mm) and velocity_m_s")
     if Re_L >= 5e5:
         why.append(f"Re_L = {Re_L:.3g} is past transition (5e5): the plate is turbulent and its friction several times this. "
                    "Use the turbulent plate (turbulence='kOmegaSST')")
-    return _judged({
+    return plausibility.undecided(_judged({
         "reynolds_l": sig(Re_L, 3),
         "cf_avg": sig(cf_avg, 8),
         "drag_force_n": drag,
@@ -767,7 +771,7 @@ def flat_plate_drag(
         "velocity_m_s": U,
         "laminar": Re_L < 5e5,
         "warnings": [],
-    }, why)
+    }, why), low or None)
 
 
 def flat_plate_drag_turbulent(
@@ -882,7 +886,7 @@ _SOLVE_GATES = {
         "gated": True,
         "oracle": "Blasius Cf = 1.328/sqrt(Re_L) — live ~9% high inside a 15% band "
                   "(tests/test_openfoam.py)",
-        "reynolds_range": (0.0, 5e5),
+        "reynolds_range": (1000.0, 5e5),
     },
     ("kOmegaSST", "external_flat_plate"): {
         "gated": True,

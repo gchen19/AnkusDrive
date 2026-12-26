@@ -57,25 +57,27 @@ def _category(material: str | None):
         return None
 
 
-# melting point in C of a card's category, and the share of it in kelvin past which a stress decides: metals
-# creep from 0.3 to 0.4 on (Ashby and Jones, Engineering Materials 1), austenite and iron-carbon castings from the upper end
-_CREEPS = {"steel": (1540.0, 0.35), "austenitic": (1425.0, 0.40), "cast_iron": (1150.0, 0.40), "aluminum": (660.0, 0.40),
-           "titanium": (1670.0, 0.30), "magnesium": (650.0, 0.35), "copper": (940.0, 0.35)}
+# melting point in C of a card's category, the share of it in kelvin past which a stress decides (metals creep from 0.3 to 0.4 on,
+# Ashby and Jones, Engineering Materials 1, austenite and iron-carbon castings from the upper end), and how fast its strength goes there
+_CREEPS = {"steel": (1540.0, 0.35, 7.5), "austenitic": (1425.0, 0.40, 3.1), "cast_iron": (1150.0, 0.40, 3.1), "aluminum": (660.0, 0.40, 3.1),
+           "titanium": (1670.0, 0.30, 3.1), "magnesium": (650.0, 0.35, 3.1), "copper": (940.0, 0.35, 3.1)}
 
 
 def _creep_onset(material, temp_c):
     """(share of the melting point, share where creep starts, share of its strength that this metal holds for years) at this
     temperature, or None below the start or for no metal. The last falls from the usual two thirds of yield by 3.1 for each
-    unit of the first, which gives 304 what ASME II-D allows it at 600 to 700 C (65 to 27 MPa), and stops at 0.05, its 11 MPa at 800."""
+    unit of the first, which gives 304 what ASME II-D allows it at 600 to 700 C (65 to 27 MPa), and stops at 0.05, its 11 MPa at 800.
+    Carbon steel falls by 7.5: P265GH breaks after 100 000 h under 141, 77 and 32 MPa at 400, 450 and 500 C (EN 10216-2), and gets 134,
+    79 and 25 here. Chromium-molybdenum steels hold more."""
     kind = _category(material)
     # austenite expands by half as much again as other steels; the EN cards (X5CrNi18-10) all give 1.1e-5
     if kind == "steel" and ((_mat_value(material, "cte_per_k") or 0.0) > 1.5e-5 or re.match(r"X\d+CrNi", str(material))):
         kind = "austenitic"
     if kind not in _CREEPS:
         return None
-    melts, onset = _CREEPS[kind]
+    melts, onset, fall = _CREEPS[kind]
     share = (temp_c + 273.15) / (melts + 273.15)
-    return (share, onset, max(2.0 / 3.0 - 3.1 * (share - onset), 0.05)) if share > onset else None
+    return (share, onset, max(2.0 / 3.0 - fall * (share - onset), 0.05)) if share > onset else None
 
 
 def _misread(sf: float, name: str, why: list, soft: list) -> None:

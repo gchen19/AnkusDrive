@@ -160,7 +160,7 @@ def cost_estimate(
     the absolute dollars. Supply ``machine_time_hr`` and the band tightens as above.
 
     Returns {material_cost, process_cost, tooling_amortized, unit_cost, mass_kg,
-    fidelity, band_pct, valid_range_ok (false: density_kg_m3 is not that of the material named),
+    fidelity, band_pct, valid_range_ok (false: density_kg_m3 is not that of the material named; null: it is as light as a melamine foam),
     warnings, breakdown:{volume_mm3, stock_volume_mm3, mass_kg, density_kg_m3,
     price_usd_kg, scrap_fraction, process, machine_time_hr, machine_time_basis,
     base_machine_time_hr, tolerance_class, tolerance_factor, tolerance_applied,
@@ -189,6 +189,9 @@ def cost_estimate(
 
     if density_kg_m3 is not None:
         plausibility.require("density_kg_m3", density_kg_m3, "density_kg_m3")
+        light = plausibility.feather(density_kg_m3)
+        if light and plausibility.far_from("density_kg_m3", density_kg_m3, _mat_value(material, "density_kg_m3"), material):
+            raise ValueError(light)
         density, density_basis = density_kg_m3, "explicit"
     else:
         density = _mat_value(material, "density_kg_m3")
@@ -218,7 +221,8 @@ def cost_estimate(
     material_cost = bought * 1e-9 * density * price * (1.0 + scrap_fraction)
     known = _mat_value(material, "density_kg_m3")
     doubt = plausibility.far_from("density_kg_m3", density, known, material, "kg/m3")
-    warnings = [doubt] if doubt else []
+    light = None if doubt or density_kg_m3 is None or known else plausibility.feather(density)
+    warnings = [w for w in (doubt, light) if w]
     if proc == "cnc" and stock_volume_mm3 is None:
         warnings.append("material_cost prices the net part, not the billet it is cut "
                         "from; pass stock_volume_mm3 (cnc_time_estimate returns it)")
@@ -277,7 +281,7 @@ def cost_estimate(
         # inputs. A supplied machine_time_hr tightens the band (see docstring).
         "fidelity": "correlation",
         "band_pct": band_pct,
-        "valid_range_ok": doubt is None,
+        "valid_range_ok": None if light else doubt is None,
         "warnings": warnings,
         "breakdown": {
             "volume_mm3": sig(volume_mm3, 3),

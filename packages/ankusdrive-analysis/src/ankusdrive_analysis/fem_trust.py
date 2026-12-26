@@ -21,16 +21,19 @@ import numpy as np
 from . import plausibility
 from .material_trust import (  # noqa: F401 - the checks of a card, beside those of a field
     SOFT_STRAIN, _metal, _pressed, _says, brittle, card_doubts, check_card, curve_doubts,
-    given_doubts, named_card, strength, stress_doubt, unheld)
+    given_doubts, named_card, strength, stress_doubt, uncrushed, unheld)
 
 YIELDED_SHARE = 0.10        # of the volume past yield is no local peak (a cantilever at 1.7 x yield)
 ONE_NODE = 60               # tets, at most, around one node
 LARGE_ROTATION = 0.15       # rad: a cantilever bent by a tenth of its length
 LOCKED_SHARE = 0.05         # of the strain energy: the error of the deflection
 ONE_G = (9.8, 9.80665, 9.81, 9800.0, 9806.65, 9810.0)     # 1 g written in m/s2 or mm/s2
-MAX_G = 1e5                 # a gun launch is 2e4 g
+ULTRA_G = 1e5               # past a gun launch, 2e4
+MAX_G = 2e6                 # an analytical ultracentrifuge makes 1e6 g, a gun launch 2e4
 SHANK_MPA = 2000.0          # above any bolt steel (class 14.9 proves at 1300)
-MELTS_C = (("steel", 1540.0), ("alu", 660.0), ("titanium", 1670.0), ("copper", 1085.0), ("brass", 940.0))
+# where the last of it is liquid: a brass of 30 % zinc at 955, of 5 % (gilding) at 1070, and copper with nickel in it under nickel
+MELTS_C = (("steel", 1540.0), ("alu", 660.0), ("titanium", 1670.0), ("gilding", 1070.0), ("c21000", 1070.0), ("red brass", 1030.0),
+           ("brass", 955.0), ("bronze", 1085.0), ("nickel silver", 1110.0), ("nickel", 1455.0), ("copper", 1085.0))
 
 
 # --- the inputs ------------------------------------------------------------------
@@ -41,8 +44,19 @@ def gravity_doubt(g):
         return (f"gravity of {g:g} g: the length of direction counts in g, and {g:g} is 1 g in "
                 f"{'m/s2' if g < 100 else 'mm/s2'}. For the part's own weight give [0, 0, -1]")
     if g > MAX_G:
-        return f"gravity of {g:.3g} g is not physical: a gun launch is 2e4 g. direction counts in g, not mm/s2"
+        return f"gravity of {g:.3g} g is not physical: the fastest centrifuges make 1e6 g. direction counts in g, not mm/s2"
+    if g > ULTRA_G and any(abs(g - round(g / n) * n) <= 0.6 for n in (980.0, 980.665, 981.0)):
+        return (f"gravity of {g:.7g} g reads as {g / 9806.65:.4g} g in mm/s2: direction counts in g. Only an ultracentrifuge makes that "
+                "many; if this is one, give a figure that is no round number of g in mm/s2")
     return None
+
+
+def gravity_unsure(g):
+    """Why nobody can say whether a ``g`` that ``gravity_doubt`` lets pass is meant."""
+    if g <= ULTRA_G or gravity_doubt(g):
+        return None
+    return (f"gravity of {g:.7g} g is what only an ultracentrifuge makes, and in mm/s2 it is a load of {g / 9806.65:.4g} g. direction counts in g: "
+            "check which is meant")
 
 
 def heat_doubts(kelvins):
@@ -647,6 +661,8 @@ def _judge_fields(kind, deck, fields, cards, supports, linear, held, factors, mo
         checks = [past_strength(xyz, own, t, limit)]
         if limit["kind"] == "ultimate":
             checks.append(past_crushing(xyz, own, t, limit))
+            if real and not any(doubt for doubt, _ in checks):
+                unsettled = unsettled or uncrushed(carried(xyz, own, t, "crushing", limit["limit_mpa"], 3)[0], limit)
         elif limit["kind"] == "strain" and card["props"].get("ucs_mpa"):                       # concrete, by its class
             checks.append(past_strength(xyz, own, t, {**limit, "kind": "crushing", "limit_mpa": card["props"]["ucs_mpa"]}))
         if real and not any(doubt for doubt, _ in checks) and measure(t[on[name]]).max() > limit.get("soft_mpa", math.inf):

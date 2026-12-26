@@ -220,7 +220,7 @@ def h_estimate(
     ``thermal_lumped``: h_total = h_conv + h_rad is the number to feed an
     effective-h model. Outside a correlation's published Re/Ra/Pr range the
     nearest band is still evaluated but ``valid_range_ok`` is False with the
-    reason in ``warnings``.
+    reason in ``warnings``, or None for a forced flow whose h buoyancy may shift by more than band_pct.
 
     Fidelity contract: ``fidelity`` is always "correlation" and ``band_pct`` the
     literature scatter (±15–20 %). ``escalate_to`` names the higher-order twin —
@@ -275,6 +275,7 @@ def h_estimate(
     kf, nu_f, pr_f = props["k_w_mk"], props["nu_m2_s"], props["pr"]
 
     warnings: list[str] = list(props.get("warnings", ()))
+    open_ = richardson = None
     warnings += [w for w in (
         _pl.outside("size_mm", characteristic_mm, "characteristic_mm"), _pl.outside("size_mm", length_mm, "length_mm"),
         _expansion_doubt(beta_per_k, kf * pr_f / nu_f, fluid) if natural and beta_per_k is not None else None,
@@ -352,11 +353,10 @@ def h_estimate(
             warnings.append(f"Ra = {rayleigh:.3g} above the 1e12 correlation limit")
     else:
         reynolds = velocity_m_s * L / nu_f
-        if geometry != "duct" and props.get("beta_per_k"):
-            richardson = _GRAVITY * abs(props["beta_per_k"] * (t_surface_c - t_ambient_c)) * L / velocity_m_s ** 2
-            if richardson > 1.0:                     # Gr / Re^2: there buoyancy alone moves as much heat
-                warnings.append(f"Gr / Re^2 = {richardson:.3g}: above 1 buoyancy drives the flow more than {velocity_m_s:g} m/s does, and "
-                                "this h leaves it out. Compare the natural-convection geometry: its h is the larger soon above 1")
+        # a gas expands as 1/T; of a liquid given by its other properties nobody said how much: a middling one is taken
+        beta = props.get("beta_per_k") or (1.0 / t_film_k if gas else 5e-4)
+        if geometry != "duct":
+            richardson = _GRAVITY * abs(beta * (t_surface_c - t_ambient_c)) * L / velocity_m_s ** 2
         if geometry == "duct":
             if length_mm is not None and length_mm < characteristic_mm:
                 warnings.append(f"length_mm = {length_mm:g} is less than the bore, {characteristic_mm:g}: no duct, and the entry terms hold "
@@ -420,6 +420,22 @@ def h_estimate(
             if pr_f < 0.6:                            # Hilpert measured air: Pr 0.69-0.72
                 warnings.append(f"Pr = {pr_f:.3g} below the Hilpert Pr ≥ 0.6 range")
 
+    if richardson:                                   # Gr / Re^2
+        # Nu^3 = Nu_forced^3 +- Nu_natural^3 (Incropera 9.9), with the natural Nu of the same size
+        still = _GRAVITY * abs(beta * (t_surface_c - t_ambient_c)) * L ** 3 * pr_f / (nu_f * nu_f)
+        still = _churchill_chu(still, pr_f, *((0.60, 0.559) if geometry == "cylinder_crossflow" else (0.825, 0.492)))
+        if (shift := (still / nusselt) ** 3 / 3.0) <= _BAND_PCT[correlation] / 100.0:
+            pass
+        elif not gas and not props.get("beta_per_k"):
+            if still >= nusselt:
+                open_ = (f"buoyancy was not checked, and {velocity_m_s:g} m/s is slow: a liquid that expands by 5e-4 per K, as many do, gives off "
+                         f"{still * kf / L:.3g} W/m2/K by it alone. Pass beta_per_k")
+        elif still >= nusselt:
+            warnings.append(f"Gr / Re^2 = {richardson:.3g}: buoyancy drives the flow more than {velocity_m_s:g} m/s does, and this h leaves it out. "
+                            f"It alone gives about {still * kf / L:.3g} W/m2/K. Compare the natural-convection geometry")
+        else:
+            open_ = (f"Gr / Re^2 = {richardson:.3g}: buoyancy raises or lowers this h by about {shift:.0%}, by the way it pushes, which is more "
+                     f"than the correlation's own {_BAND_PCT[correlation]:.0f} %, and h leaves it out. Compare the natural-convection geometry")
     h_conv = nusselt * kf / L
 
     ts_k = t_surface_c + 273.15
@@ -440,7 +456,7 @@ def h_estimate(
         "film_temp_c": round(t_film_k - 273.15, 2),
         "fidelity": "correlation",
         "band_pct": _BAND_PCT[correlation],
-        "valid_range_ok": not warnings,
-        "warnings": warnings + notes,
+        "valid_range_ok": False if warnings else None if open_ else True,
+        "warnings": warnings + [open_] * bool(open_) + notes,
         "escalate_to": "cht_channel_submit",
     }

@@ -135,7 +135,7 @@ def dem_doubts(problem: dict) -> list:
     ValueError when they are so soft that the bed collapses into itself."""
     mu = math.tan(math.radians(problem["friction_deg"]))
     why = [*grain_doubts(2 * problem["radius_m"], "grain diameter"),
-           plausibility.outside("density_kg_m3", problem["density"], "density"),
+           plausibility.outside("density_kg_m3", problem["density"], "density") or plausibility.feather(problem["density"], "density", 1e3),
            *friction_doubts(mu, "friction_deg", problem["friction_deg"])]
     lap = contact_overlap(problem["young_pa"], problem["radius_m"], problem["density"], problem["n_spheres"],
                           problem["box_m"], mu)

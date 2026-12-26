@@ -15,6 +15,7 @@ Two tiers, both runnable on the no-FreeCAD lane:
 
 Run:  python3 tests/test_cht.py
 """
+import math
 import os
 import re
 import subprocess
@@ -83,6 +84,18 @@ def test_composite_wall_trust():
               cht.composite_wall(t_in_c=81, t_out_c=80, layers=[{"thickness_mm": 0.005, "k": 200}, {"r_m2k_w": 1e-6}], h_out=1e4),
               cht.composite_wall(t_in_c=1500, t_out_c=30, layers=[{"thickness_mm": 230, "k": 1.5}, {"thickness_mm": 5, "material": "SS304"}], h_out=15)):
         assert r["valid_range_ok"] is True and r["warnings"] == [], r
+    for r in (cht.composite_wall([{"thickness_mm": 5, "k": math.inf}], 80, 20, 10, 10), cht.composite_wall([{"thickness_mm": 0.005, "k": 0.03}], 80, 20, 10, 10),
+              cht.composite_wall([{"thickness_mm": 0.01, "k": 50}], 40, 20)):               # 10 mm of steel, typed in metres
+        assert r["valid_range_ok"] is False, r
+    try:
+        cht.composite_wall([{"thickness_mm": 5, "k": math.inf}], 80, 20)
+        raise AssertionError("a wall of no resistance has an answer")
+    except ValueError as e:
+        assert "not physical" in str(e), e
+    # a fuel cell's 8 um membrane, and a wall under a laboratory's water jet
+    for r in (cht.composite_wall(t_in_c=81, t_out_c=80, layers=[{"thickness_mm": 0.008, "k": 0.2}], h_in=1e3, h_out=1e3),
+              cht.composite_wall(t_in_c=300, t_out_c=20, layers=[{"thickness_mm": 0.6, "k": 398}, {"r_m2k_w": 1e-7}], h_out=None)):
+        assert r["valid_range_ok"] is None and "not metres" in r["warnings"][0], r
     metres = [{"thickness_mm": 0.002, "k": 2}, {"thickness_mm": 0.006, "k": 398}]
     for words, r in (("thickness_mm.*metres", cht.composite_wall(t_in_c=500, t_out_c=25, layers=metres)),
                      ("thickness_mm.*metres", cht.composite_wall(t_in_c=500, t_out_c=25, layers=metres, h_in=500, h_out=500)),

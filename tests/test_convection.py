@@ -136,12 +136,23 @@ def test_outside_the_data_is_disowned():
                dict(geometry="horizontal_cylinder", characteristic_mm=0.1, t_surface_c=65),
                dict(geometry="vertical_plate", characteristic_mm=3, t_surface_c=65),
                dict(geometry="vertical_plate", characteristic_mm=100, t_surface_c=-150, t_ambient_c=-160),
-               {**plate, "velocity_m_s": 0.4}, {**plate, "velocity_m_s": 5, "k_w_mk": 0.026, "nu_m2_s": 1.6e-3, "pr": 0.71},      # air at 10 mbar
+               {**plate, "velocity_m_s": 0.7}, {**plate, "velocity_m_s": 5, "k_w_mk": 0.026, "nu_m2_s": 1.6e-3, "pr": 0.71},      # air at 10 mbar
                dict(geometry="vertical_plate", characteristic_mm=100, t_surface_c=40, **{**water, "velocity_m_s": 0}, nu_m2_s=1e-6, beta_per_k=2.1e-4),
                dict(geometry="fin_channel", characteristic_mm=2, length_mm=100, t_surface_c=65),
                dict(geometry="duct", characteristic_mm=0.1, length_mm=20, t_surface_c=60, **water, nu_m2_s=1e-6)):
         r = cv.h_estimate(**ok)
         assert r["valid_range_ok"] is True, (ok, r["warnings"])
+    mixed = cv.h_estimate(**plate, velocity_m_s=0.4)                # buoyancy is worth 21 % of h there
+    assert mixed["valid_range_ok"] is None and "Gr / Re^2 = 0.78" in mixed["warnings"][-1], mixed
+    # a turbulent 10 m wall at the same ratio: 4 %; and air given by its numbers buoys as air by name
+    assert cv.h_estimate("flat_plate", 10000, 60, 20, velocity_m_s=4.0)["valid_range_ok"] is True
+    typed = cv.h_estimate("flat_plate", 300, 60, 20, velocity_m_s=0.4, k_w_mk=0.027, nu_m2_s=1.7e-5, pr=0.71)
+    assert typed["valid_range_ok"] is False and "Gr / Re^2" in typed["warnings"][-1], typed
+    # a liquid by its numbers, with nothing said about how it expands
+    liquid = dict(k_w_mk=0.63, nu_m2_s=6.6e-7, pr=4.3)
+    slow = cv.h_estimate("flat_plate", 300, 60, 20, velocity_m_s=0.02, **liquid)
+    assert slow["valid_range_ok"] is None and "beta_per_k" in slow["warnings"][-1], slow
+    assert cv.h_estimate("flat_plate", 300, 60, 20, velocity_m_s=1.0, **liquid)["valid_range_ok"] is True
     for words, bad in (("nu_m2_s", {**plate, **water, "nu_m2_s": 1.0}), ("k_w_mk", {**plate, **water, "nu_m2_s": 1e-6, "k_w_mk": 6e3}),
                        ("Mach 0.7", {**plate, "velocity_m_s": 250}), ("Re = ", {**plate, "characteristic_mm": 0.1, "velocity_m_s": 1}),
                        ("Ra = ", dict(geometry="vertical_plate", characteristic_mm=0.1, t_surface_c=65)),

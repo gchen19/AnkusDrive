@@ -1254,7 +1254,8 @@ def _bar_doubts(spec) -> list:
             continue
         rho, e, sy = fx["rho_a"] / fx["A"], fx["E"] / 1e6, (fx.get("yield") or 0.0) / 1e6
         out += [plausibility.outside("youngs_mpa", e, f"{who}: youngs_mpa"), plausibility.outside("strength_mpa", sy or None, f"{who}: yield_mpa")]
-        out.append(plausibility.outside("density_kg_m3", rho, f"{who}: the density its mass_g gives its section"))
+        what = f"{who}: the density its mass_g gives its section"
+        out.append(plausibility.outside("density_kg_m3", rho, what) or plausibility.feather(rho, what, e))
         out += plausibility.solid(who, e, rho, sy)
     return [w for w in out if w]
 

@@ -43,7 +43,7 @@ def test_cards_in_other_units_read_the_same():
 
 def test_unit_slips_are_out_of_band():
     for quantity, right, factors in (("youngs_mpa", 210e3, (1e-9, 1e3, 1e6)), ("strength_mpa", 350, (1e-6, 1e6)),
-                                     ("density_kg_m3", 7850, (1e-3, 1e3)), ("bulk_density_kg_m3", 1400, (1e-3, 1e3)),
+                                     ("density_kg_m3", 7850, (1e-6, 1e3)), ("bulk_density_kg_m3", 1400, (1e-3, 1e3)),
                                      ("cte_per_k", 8e-5, (1e6,)), ("specific_heat_j_kgk", 480, (1e-3,)),
                                      ("metal_conductivity_s_m", 5.8e7, (1e-7, 1e-6, 1e2)), ("shear_modulus_mpa", 79.3e3, (1e6,)),
                                      ("hardness_mpa", 2000, (1e-4, 1e6)), ("fracture_toughness_mpa_sqrt_m", 50, (31.6, 1e6)),
@@ -61,6 +61,13 @@ def test_unit_slips_are_out_of_band():
         for f in factors:
             why = P.outside(quantity, right * f, "arg")
             assert why and why.startswith("arg = ") and "unit" in why, (quantity, right * f, why)
+    # real materials at the ends: molten gold, Toray T1200 fibre, pure diamond, ALLVAR alloy 30, lead telluride, melamine foam
+    for quantity, real in (("fluid_density_kg_m3", 17300), ("strength_mpa", 8000), ("conductivity_w_mk", 3320), ("cte_per_k", -3e-5),
+                           ("refractive_index", 5.9), ("density_kg_m3", 6)):
+        assert P.outside(quantity, real) is None, (quantity, real)
+    # steel in g/cm3 is that foam's density: only its stiffness tells
+    assert "7.85 g/cm3" in P.feather(7.85) and "not physical" in P.feather(7.85, "density_kg_m3", 210000.0)
+    assert P.feather(9, youngs_mpa=0.1) is None and P.feather(30) is None and P.feather(None) is None
     assert P.outside("youngs_mpa", None) is None and P.outside("youngs_mpa", float("nan"))
     try:
         P.require("refractive_index", 0.5, "n_refractive")

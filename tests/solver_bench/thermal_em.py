@@ -997,6 +997,8 @@ CASES += [
          {"cutoff_ghz": [2629.8, "0.01%"]}, "c / 2a"),
     good("ok-solenoid-core", "A short iron rod in a coil, 0.5 T", stands(
         "em_field", kind="solenoid", current_a=2, turns_per_m=20000, mu_r=2000, length_mm=60, radius_mm=20), {}, "N limits the rod's gain"),
+    good("ok-solenoid-core-on-its-curve", "A closed M-19 core at 1.4 T with the mu_r it has there", stands(
+        "em_field", "b_mt", kind="solenoid", current_a=1, turns_per_m=435.3, mu_r=2559), {"b_mt": [1400, "0.1%"]}, "a point of the M-19 curve"),
     good("ok-wire-field", "Field 1 mm from a wire at 10 A", stands("em_field", "b_mt", kind="wire", current_a=10, distance_mm=1),
          {"b_mt": [2.0, "0.1%"]}, "mu0 I / (2 pi r)"),
     good("ok-skin-depth-sea-water", "Skin depth of sea water at 10 kHz", stands(

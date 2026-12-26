@@ -10,14 +10,17 @@ from . import plausibility
 # Elastic strain no known solid of that stiffness carries over a section: metallic glass and drawn
 # wire reach 2 %, plastics under 10 %. Rubber stretches further than its modulus holds: at 20 % it is 16 % softer.
 STIFF_MPA, STIFF_STRAIN, SOFT_STRAIN = 40000.0, 0.02, 0.10
+# Under this modulus it can be glass fibre: E-glass breaks at 3445 MPa of 76 GPa, S-glass in the lab near 5.6 %
+GLASSY_MPA, GLASSY_STRAIN = 100000.0, 0.06
 RUBBER_MPA, RUBBER_STRAIN = 100.0, 0.20
 # what a name says of a metal: MPa and kg/m3, then what its strongest grade in bulk (maraging 350, 7068-T6511, beta
-# titanium, aged beryllium copper, spring-hard brass) and its softest one (annealed 304L, 1100-O, grade 1, C11000, C26000) yield at, MPa
-_FAMILY = (("steel", 210000.0, 7850.0, 2500.0, 170.0), ("stainless", 195000.0, 7900.0, 2500.0, 170.0), ("alu", 70000.0, 2700.0, 750.0, 30.0),
-           ("titanium", 114000.0, 4430.0, 1500.0, 170.0), ("copper", 117000.0, 8960.0, 1400.0, 33.0), ("brass", 105000.0, 8500.0, 700.0, 70.0))
+# titanium, aged beryllium copper, spring-hard brass) and its softest one (deep-drawing steel DC07, annealed 304L, 1060-O, titanium
+# grade 1, C11000, C26000) yield at, MPa
+_FAMILY = (("stainless", 195000.0, 7900.0, 2500.0, 170.0), ("steel", 210000.0, 7850.0, 2500.0, 100.0), ("alu", 70000.0, 2700.0, 750.0, 15.0),
+           ("titanium", 114000.0, 4430.0, 1500.0, 138.0), ("copper", 117000.0, 8960.0, 1400.0, 33.0), ("brass", 105000.0, 8500.0, 700.0, 70.0))
 # a card of these with a tensile strength and no yield is of a ductile metal or plastic, and not of a brittle one
 _DUCTILE = {"aluminum", "steel", "metal", "polymer", "copper", "magnesium", "titanium"}
-CRUSH_TO_TENSILE = 20.0     # glass and strong concrete are 22 times as strong pressed as pulled, grey iron 3, alumina 8
+CRUSH_TO_TENSILE = 50.0     # glass and strong concrete are 22 times as strong pressed as pulled, grey iron 3, alumina 8, some rock and glass over 30
 # a name with one of these is of another solid than the metal in it: alumina, titanium carbide
 _COMPOUND = ("alumina", "aluminide", "oxide", "nitride", "carbide", "boride", "silicate", "filled", "foam")
 # plastics that break at a few per cent in tension
@@ -40,7 +43,9 @@ def named_card(name):
 def _metal(name, table):
     """The row of ``table`` for the metal this name holds, or None."""
     name = str(name).lower()
-    return None if any(w in name for w in _COMPOUND) else next((row for row in table if row[0] in name), None)
+    # aluminium bronze and aluminium brass are copper, alumel nickel
+    return None if any(w in name for w in _COMPOUND) else next((row for row in table if row[0] in name and not (
+        row[0] == "alu" and any(w in name for w in ("bronze", "brass", "alumel")))), None)
 
 
 def _named_doubts(props, name, used, stand_in):
@@ -113,7 +118,7 @@ def card_doubts(props, name="", used=("inertia", "heat"), others=()):
     if not stand_in:
         out.append(plausibility.outside("youngs_mpa", e, "YoungsModulus"))
     if "inertia" in used:
-        out.append(plausibility.outside("density_kg_m3", rho, "Density"))
+        out.append(plausibility.outside("density_kg_m3", rho, "Density") or plausibility.feather(rho, "Density", e))
     if "heat" in used:
         out += [plausibility.outside(k, props.get(k), n) for k, n in (
             ("conductivity_w_mk", "ThermalConductivity"), ("specific_heat_j_kgk", "SpecificHeat"),
@@ -131,9 +136,11 @@ def curve_doubts(points, props, name=""):
     e, first = props.get("youngs_mpa"), points[0][0]
     out = [plausibility.far_from("the first yield stress", first, strength(props, name)["limit_mpa"], str(name), "MPa")
            if strength(props, name)["kind"] == "yield" else None, *_pair_doubts(e, None, first)]
-    if points[-1][1] > 2.0:                          # wire drawn through many dies
-        out.append(f"a plastic strain of {points[-1][1]:.3g} at the end of the yield curve is not physical: no metal is stretched to "
-                   "over 2 (200 %). Strains are fractions: 20 % is 0.2")
+    if points[-1][1] > 2.0:                          # tension ends far below; torsion and wire drawn through many dies reach 5 to 7
+        out.append(f"a plastic strain of {points[-1][1]:.3g} at the end of the yield curve " + (
+            "is not physical: no metal is worked to over 7 (700 %)" if points[-1][1] > 7.0 else
+            "is past any tension test and reads as per cent: if it is from torsion or wire drawing, end the curve at 2")
+            + ". Strains are fractions: 20 % is 0.2")
     return [w for w in out if w]
 
 
@@ -148,11 +155,11 @@ def strength(props, name=""):
     known = card and materials.numeric(card, "youngs_mpa")
     if known and not known / 2 <= e <= 2 * known:       # the name is of something else
         card = None
-    most, what = (STIFF_STRAIN, "strain") if e >= STIFF_MPA else (SOFT_STRAIN, "strain") if e >= RUBBER_MPA else (
-        RUBBER_STRAIN, "stretch")
+    most, what = (GLASSY_STRAIN if e < GLASSY_MPA else STIFF_STRAIN, "strain") if e >= STIFF_MPA else (
+        SOFT_STRAIN, "strain") if e >= RUBBER_MPA else (RUBBER_STRAIN, "stretch")
     strain = {"limit_mpa": most * e or math.inf, "kind": what, "source": source}
     if what == "strain":                                # concrete cracks at 6e-5 of its modulus; of an unnamed solid nobody can say
-        strain["soft_mpa"] = (5e-5 if card else most / 20.0) * e
+        strain["soft_mpa"] = (5e-5 if card else (STIFF_STRAIN if e >= STIFF_MPA else SOFT_STRAIN) / 20.0) * e
         metal, stiff, _rho, top, low = _metal(source, _FAMILY) or (None, 0.0, 0.0, 0.0, 0.0)
         if metal and stiff / 2 <= e <= 2 * stiff:       # not one that only stands for something rigid
             strain.update(limit_mpa=top, soft_mpa=low, metal={"alu": "aluminium", "stainless": "stainless steel"}.get(metal, metal))
@@ -167,9 +174,20 @@ def strength(props, name=""):
                 # the library files cast iron under steel
                 if not crush and card and card.get("category") in _DUCTILE and (card["category"] != "steel" or e >= 170000.0):
                     return {**out, "kind": "rupture"}
-                out.update(crush_mpa=crush, stiff_mpa=most * e or math.inf)
+                out.update(crush_mpa=crush, stiff_mpa=(STIFF_STRAIN if e >= STIFF_MPA else most) * e or math.inf)
             return out
     return strain
+
+
+GLASS_CRUSH_TO_TENSILE = 20.0
+
+
+def uncrushed(mpa, limit):
+    """Why a pressure on a brittle material, under ``_pressed``'s limit, is an open question, or None."""
+    if limit["kind"] != "ultimate" or limit["crush_mpa"] or not GLASS_CRUSH_TO_TENSILE * limit["limit_mpa"] < mpa <= _pressed(limit)["limit_mpa"]:
+        return None
+    return (f"{limit['source']} is pressed with {mpa:.4g} MPa, {mpa / limit['limit_mpa']:.0f} times what it breaks at in tension. Few brittle solids "
+            "carry over 20 times that, and its compressive strength is not known. Give the material its compressive_strength, or compare the two yourself")
 
 
 def _pressed(limit):
@@ -205,6 +223,7 @@ def given_doubts(material=None, names=None, **given):
     ``names`` renames an argument for the message."""
     from . import materials
     card, out, si = named_card(material) if material else None, [], {}
+    e = next((v * _GIVEN[k][1] for k, v in given.items() if v and _GIVEN[k][0] == "youngs_mpa"), None) or materials.numeric(card or {}, "youngs_mpa")
     for key, value in given.items():
         if value is None:
             continue
@@ -213,6 +232,7 @@ def given_doubts(material=None, names=None, **given):
         what = name if scale == 1.0 else f"{name} = {value:g}, that is E"
         known = card and materials.numeric(card, "youngs_mpa" if band == "youngs_mpa" else key)
         out.append(plausibility.outside(band, value * scale, what)
+                   or band == "density_kg_m3" and plausibility.feather(value, what, e)
                    or plausibility.far_from(what, value * scale, known, str(material), unit))
         si[band] = value * scale
     return [w for w in out if w] or _pair_doubts(si.get("youngs_mpa"), si.get("density_kg_m3"), si.get("strength_mpa"))
@@ -251,8 +271,15 @@ def unheld(mpa, limit):
 
 
 def stress_unheld(mpa, e_mpa, material, yield_mpa=None):
-    """``unheld`` for a closed form. None with no material named: the caller knows only a stiffness, and is told the stress."""
-    return unheld(mpa, strength({"youngs_mpa": e_mpa, "yield_mpa": yield_mpa}, material)) if material else None
+    """``unheld`` and, for compression (below zero), ``uncrushed`` for a closed form. With no material named the caller knows only a stiffness and is told the stress: None, unless
+    only glass fibre would carry it."""
+    if not material and not yield_mpa and STIFF_MPA <= (e_mpa or 0.0) < GLASSY_MPA and STIFF_STRAIN * e_mpa < abs(mpa) <= GLASSY_STRAIN * e_mpa:
+        return (f"{abs(mpa):.4g} MPa is {abs(mpa) / e_mpa:.1%} of the modulus: glass fibre and its laminates carry that, no metal of this "
+                "stiffness does. Name the material")
+    if not material:
+        return None
+    limit = strength({"youngs_mpa": e_mpa, "yield_mpa": yield_mpa}, material)
+    return unheld(abs(mpa), limit) or uncrushed(-mpa, limit)
 
 
 def stress_doubt(mpa, e_mpa, material=None, yield_mpa=None):

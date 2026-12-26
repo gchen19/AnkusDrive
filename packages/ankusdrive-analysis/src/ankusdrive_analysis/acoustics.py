@@ -47,11 +47,28 @@ def medium(c_m_s, rho_kg_m3=None, c_name: str = "c_m_s", rho_name: str = "rho") 
         return []
     c, rho = float(c_m_s), float(rho_kg_m3)
     usual = f"Give both: air is {rho_name} 1.2, {c_name} 343; water 998 and 1480"
-    if 0.7 < rho < 1.5 and c > 1400.0:               # air left in place, or g/cm3; denser gas can be hydrogen at 100 bar
-        return [f"{rho_name} = {rho:.3g} kg/m3 is a gas's density and {c_name} = {c:.4g} m/s a liquid's speed of sound. {usual}"]
-    if rho > 800.0 and 320.0 < c < 360.0:            # air left in place; slower can be bubbly water, lighter dense CO2
+    # air left in place, or water in g/cm3. Not wider: hot hydrogen at 20 bar has 1.2 kg/m3 and 1534 m/s
+    if (1.1 < rho < 1.3 or 0.99 <= rho <= 1.03) and 1400.0 < c <= 1500.0 or abs(rho - 1.204) < 1e-9 and 1400.0 < c < 2000.0:
+        return [f"{rho_name} = {rho:.4g} kg/m3 is a gas's density and {c_name} = {c:.4g} m/s a liquid's speed of sound; only "
+                f"hydrogen or helium at 10 to 20 bar has both. {usual}"]
+    # water or sea water with air's c left in place. Not wider: warm liquid refrigerants have 976 to 1053 kg/m3 and 337 to 349 m/s
+    if (995.0 <= rho <= 1000.5 or 1020.0 <= rho <= 1030.0) and any(
+            abs(c - air) <= 1.0 for air in (331.3, 340.3, 343.2, 346.1)):
         return [f"{rho_name} = {rho:.4g} kg/m3 is a liquid's density and {c_name} = {c:.3g} m/s a gas's speed of sound. {usual}"]
     return []
+
+
+def medium_unsure(c_m_s, rho_kg_m3, c_name: str = "c_m_s", rho_name: str = "rho") -> str | None:
+    """Why nobody can say whether a fluid that ``medium`` lets pass is meant: a gas's density with a liquid's speed of
+    sound, or the reverse, which few fluids have."""
+    c, rho = float(c_m_s), float(rho_kg_m3)
+    if 0.7 < rho < 1.5 and c > 1400.0:
+        what = "a gas's density with a liquid's speed of sound, which only hot hydrogen or helium under pressure has"
+    elif rho > 800.0 and 320.0 < c < 360.0:
+        what = "a liquid's density with a gas's speed of sound, which only warm refrigerants and bubbly liquids have"
+    else:
+        return None
+    return f"{rho_name} = {rho:.4g} kg/m3 and {c_name} = {c:.4g} m/s is {what}. Air is 1.2 and 343, water 998 and 1480"
 
 
 def friction_layer_m(f_hz: float, c_m_s: float) -> float:
@@ -69,12 +86,13 @@ def sound_dies_out(f_hz: float, c_m_s: float) -> str | None:
 
 
 def room_no_box(sizes_m, c_m_s: float, sizes: str) -> str | None:
-    """Why a room of these sides is no closed rigid box: its first mode, c/2L, is under 1 Hz, where the
-    measured infrasound range ends (ISO 7196) and any door or duct lets the pressure out, or the
-    wall's friction layer fills its narrowest side."""
+    """Why a room of these sides is no closed rigid box: its first mode, c/2L, is under 1 Hz
+    (170 m of air; 0.2 Hz for a pipe, up to 5 m wide and over 20 times as long), where any door or duct lets the
+    pressure out, or the wall's friction layer fills its narrowest side."""
     f = c_m_s / (2.0 * max(sizes_m))
-    if f < 1.0:
-        return (f"the first resonance is at {f:.2g} Hz: under 1 Hz sound ends (ISO 7196) and no room is closed and rigid. "
+    long, *rest = sorted(sizes_m, reverse=True)
+    if f < (0.2 if rest and rest[0] <= 5.0 and long > 20.0 * rest[0] else 1.0):
+        return (f"the first resonance is at {f:.2g} Hz: no room of that size is closed and rigid. "
                 f"Check the unit: {sizes}")
     layer = friction_layer_m(f, c_m_s)
     if min(sizes_m) / 2.0 < layer:

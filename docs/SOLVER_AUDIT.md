@@ -74,6 +74,29 @@ properties, and one table of plausible magnitudes
 ([`plausibility.py`](../packages/ankusdrive-analysis/src/ankusdrive_analysis/plausibility.py)).
 A few rest on engineering judgement, such as 500 times too strong for a gear.
 
+Most were first written from memory. A check of about 240 of them against published sources bore out
+93 and found 34 wrong or too tight, which have been changed: carbon steel's creep strength, weld length, stocky
+clamped beams, slow flat plates, forced flow with buoyancy, large chains and the ends of
+several bands. Page text was often out of reach, so many sources were read as search
+extracts. No source was found, or none was looked for, for these. Treat them as judgement until
+someone checks them against the standard:
+
+- **Creep and wear**: how fast aluminium, titanium, magnesium, copper and cast iron lose their
+  long-term strength in `creep_flag`, and quenched and tempered steel, which is held to carbon steel's curve;
+  the coating hardness and wear depth limits of `wear_estimate`; a fatigue limit of 0.4 of tensile strength.
+- **The table of magnitudes**: the ends of modulus, hardness, bulk density, bore, film coefficient,
+  permittivity, electric field, current density, sound speed and the moulding rows; the
+  strain at which rubber and plastics are taken to fail.
+- **Machine elements**: the constants of the chain galling formula and the 40 m/s of `chain_drive`;
+  the 10 m/s and the width limits of `gear_rating`; the pull and mass limits of `belt_drive`; press-fit
+  friction and length; the weld leg's 0.5 to 75 mm.
+- **Flow and heat**: the cylinder drag formula and most single drag coefficients of
+  `cfd_body_drag`; the range of the hot-side-down plate; the slip and entry-loss limits.
+- **Structures and FEM**: the coefficients for tipping beams in `plastic_collapse`; the 5 % of strain energy
+  that marks a locked mesh; the highest yields assumed for a metal named without a grade.
+- **Fields and making**: the highest permeability of drawn 304 and of AlNiCo; the smallest
+  waveguide, end mill and micro-milled wall; which GD&T controls take no bonus (read in a tutorial, not in Y14.5).
+
 ## Family by family
 
 | Family | Verdict on the solver | Main repairs | Still weak |

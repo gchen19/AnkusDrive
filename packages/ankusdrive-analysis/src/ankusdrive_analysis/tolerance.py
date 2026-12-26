@@ -561,7 +561,8 @@ def gdt_check(
     is recorded but not resolved in v1.
 
     Returns {control, zone, effective_zone, actual, margin, pass, datum_refs, warnings,
-    valid_range_ok}; the last and pass are false for a zone that reads as um, and None for a
+    valid_range_ok}; the last and pass are false for a zone that reads as um (10 mm and 100 times the
+    deviation, or 100 mm and 10 times), and None for one that may be (10 mm and 10 times) or a
     flatness or straightness that only the bonus saves. Raises
     ValueError on an unknown control, a bonus on another control, a missing measurement, an offset with other keys
     than x and y or that contradicts ``actual``, or a negative or non-finite number."""
@@ -586,9 +587,13 @@ def gdt_check(
     effective = zone + mmc_bonus
     margin = effective - actual
     # weldments and hulls do have zones past 10 mm, and are out by millimetres too
-    why = [f"a zone of {effective:g} mm for a deviation of {actual:g}: zone and mmc_bonus are in mm, not um (0.2, not 200)"
-           if effective >= 10.0 and actual < 0.1 * effective else None]
+    wide = effective >= 10.0 and actual < 0.1 * effective and (
+        f"a zone of {effective:g} mm for a deviation of {actual:g}: zone and mmc_bonus are in mm, not um (0.2, not 200)")
+    # no feature's own size varies by 10 mm, and nobody sets a zone 100 times what the part holds
+    um = effective >= 100.0 or mmc_bonus >= 10.0 or actual < 0.01 * effective
     unsettled = bonus_doubt(control, zone, actual, mmc_bonus)
+    if wide and not um:
+        unsettled = f"{unsettled}. Also, {wide}" if unsettled else wide
     return plausibility.undecided(plausibility.disown({
         "control": control,
         "zone": round(zone, 6),
@@ -597,4 +602,4 @@ def gdt_check(
         "margin": round(margin, 6),
         "pass": None if unsettled else margin >= 0,
         "datum_refs": datum_refs or [],
-    }, why), unsettled)
+    }, [wide or None] if um else []), unsettled)

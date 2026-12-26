@@ -67,8 +67,8 @@ def _layer_conductivity(layer: dict) -> float:
     return k
 
 
-_FILM_MM = 0.01             # cling film, 10 um, is about the thinnest wall that stands between two fluids
-_SUN_W_M2 = 6.3e7           # sigma (5772 K)^4
+_FILM_MM, _MEMBRANE_MM = 0.01, 0.001    # cling film is 10 um; a fuel cell's membrane, the thinnest wall between two fluids, 8
+_SUN_W_M2, _MOST_W_M2 = 6.3e7, 4.5e8    # sigma (5772 K)^4; the most a water jet has carried off a wall is near 4e8
 
 
 def composite_wall(
@@ -92,7 +92,7 @@ def composite_wall(
 
     Returns {u_w_m2k, r_total_m2k_w, q_w_m2, q_w, layer_resistances_m2k_w,
     interface_temps_c, t_in_c, t_out_c, area_m2, valid_range_ok, warnings}; ``valid_range_ok`` is
-    false on a k, h, thickness or flux no wall has. Raises ValueError on no layers, a
+    false on a k, h, thickness or flux no wall has, null where only a membrane or a laboratory's jet has it. Raises ValueError on no layers, a
     non-positive thickness/k/h/area, a temperature below absolute zero, or an unresolvable material."""
     if not layers:
         raise ValueError("at least one layer is required")
@@ -102,7 +102,7 @@ def composite_wall(
 
     doubts = [_pl.outside("film_coefficient_w_m2k", h, name) for name, h in (("h_in", h_in), ("h_out", h_out))]
     doubts.append(_pl.outside("size_mm", 1000.0 * math.sqrt(area_m2), "the side of a square of area_m2"))
-    r_layers, solid_mm = [], []
+    r_layers, solid_mm, solid_k, open_ = [], [], [], None
     for n, layer in enumerate(layers, 1):
         extra = set(layer) - {"name"} - ({"r_m2k_w"} if layer.get("r_m2k_w") is not None
                               else {"thickness_mm", "k", "material"})
@@ -120,6 +120,7 @@ def composite_wall(
         k = _layer_conductivity(layer)
         r_layers.append((t_mm / 1000.0) / k)
         solid_mm.append(t_mm)
+        solid_k.append(k)
         doubts.append(_pl.outside("size_mm", t_mm, f"layer {n}: thickness_mm"))
         doubts += [f"layer {n}: {w}" for w in _thermal.property_doubts(layer.get("material"), t_c=min(t_in_c, t_out_c), k=k)]
 
@@ -128,15 +129,25 @@ def composite_wall(
         r_total += 1.0 / h_in
     if h_out is not None:
         r_total += 1.0 / h_out
+    if not r_total > 0.0:
+        raise ValueError(". ".join(w for w in doubts if w) or "the wall has no thermal resistance: check thickness_mm and k")
     u = 1.0 / r_total
     q = u * (t_in_c - t_out_c)                        # W/m², in -> out
 
-    if h_in is not None and h_out is not None and len(solid_mm) == len(layers) and sum(solid_mm) < _FILM_MM:
-        doubts.append(f"thickness_mm: the layers are {1000 * sum(solid_mm):.3g} um thick in all, thinner than cling film, and hold two "
-                      "fluids apart. It is in mm, not metres")
+    wall_mm = sum(solid_mm)
+    if h_in is not None and h_out is not None and len(solid_mm) == len(layers) and wall_mm < _FILM_MM:
+        thin = f"thickness_mm: the layers are {1000 * wall_mm:.3g} um thick in all, thinner than cling film, and hold two fluids apart"
+        if wall_mm >= _MEMBRANE_MM and all(0.1 <= k < 1.0 for k in solid_k):       # solid plastic
+            open_ = f"{thin}, as only a membrane like a fuel cell's does. It is in mm, not metres"
+        else:
+            doubts.append(f"{thin}. It is in mm, not metres")
     if abs(q) > _SUN_W_M2:
-        doubts.append(f"{abs(q):.3g} W/m2 is more than the surface of the Sun gives off ({_SUN_W_M2:.2g}): no wall holds these "
-                      "temperatures. Check thickness_mm (mm, not metres), or add the films h_in and h_out")
+        hot = f"{abs(q):.3g} W/m2 is more than the surface of the Sun gives off ({_SUN_W_M2:.2g})"
+        advice = "Check thickness_mm (mm, not metres), or add the films h_in and h_out"
+        if abs(q) <= _MOST_W_M2 and wall_mm >= 0.05:
+            open_ = f"{open_}. {hot}" if open_ else f"{hot}, and only water jets in a laboratory have cooled a wall that hard. {advice}"
+        else:
+            doubts.append(f"{hot}: no wall holds these temperatures. {advice}")
 
     temps = []                                        # surfaces, inner -> outer
     t = t_in_c - (q / h_in if h_in is not None else 0.0)
@@ -150,7 +161,7 @@ def composite_wall(
             if layer.get("material"):
                 doubts += _thermal.temperature_doubts({f"layer {n}: its hot face": max(faces)}, [materials.get(layer["material"])])
 
-    return _pl.disown({
+    return _pl.undecided(_pl.disown({
         "u_w_m2k": sig(u, 6),
         "r_total_m2k_w": float(f"{r_total:.6g}"),
         "q_w_m2": sig(q, 6),
@@ -160,7 +171,7 @@ def composite_wall(
         "t_in_c": t_in_c,
         "t_out_c": t_out_c,
         "area_m2": area_m2,
-    }, doubts)
+    }, doubts), open_)
 
 
 def _is_water(rho, cp) -> bool:

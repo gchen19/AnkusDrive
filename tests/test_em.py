@@ -30,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ankusdrive import solvers  # noqa: E402
 from ankusdrive.analysis import bh_curves, em, materials  # noqa: E402
+from ankusdrive.analysis.em_magnetostatic import _saturation_doubts as magnetostatic  # noqa: E402
 from ankusdrive.analysis import meshbridge as mb  # noqa: E402
 from tests.heavy_solve import skip_heavy  # noqa: E402
 
@@ -222,6 +223,20 @@ def test_heating_doubts():
     doubts = em.heating_doubts
     assert doubts(None, 16, steel) == [] == doubts(700, 16, steel) == doubts(1000, 1, steel) == doubts(1050, 1, copper)
     assert "770 C" in doubts(800, 16, steel)[0] and "melted" in doubts(1070, 1, copper)[0]
+
+
+def test_a_mu_r_that_steel_has_at_that_field():
+    # the M-19 curve's own point at 1.4 T, then grain-oriented steel, then neither
+    m19 = em.solenoid_field(435.3, 1.0, mu_r=2559)
+    assert m19["valid_range_ok"] is True and abs(m19["b_t"] - 1.4) < 0.01, m19
+    oriented = em.solenoid_field(40.0, 1.0, mu_r=30000)
+    assert oriented["valid_range_ok"] is None and "grain-oriented" in oriented["warnings"][-1], oriented
+    assert em.solenoid_field(11.0, 1.0, mu_r=1e5)["valid_range_ok"] is False
+    core = {"bodies": [{"name": "core", "mu_r": 1840}]}
+
+    def judged(peak):
+        return magnetostatic({**core}, {"bodies": {"core": {"b_peak_t": peak, "saturated_share": 0.8}}})
+    assert not judged(1.88)[0] and "grain-oriented" in judged(1.88)[1][0] and "saturated" in judged(2.2)[0][0] and not judged(2.2)[1]
 
 
 def test_steel_saturates():

@@ -3913,7 +3913,8 @@ def _h_step_measure(p):
            "centroid": list(_vec3(solid.CenterOfMass)), "inertia_mm5": tensor}
     if p.get("density_kg_m3") is not None:
         from ankusdrive.analysis import plausibility
-        plausibility.require("density_kg_m3", p["density_kg_m3"])
+        if low := plausibility.outside("density_kg_m3", p["density_kg_m3"]) or plausibility.feather(p["density_kg_m3"], youngs_mpa=1e3):
+            raise ValueError(low)
         rho = float(p["density_kg_m3"]) * 1e-9          # kg/m3 -> kg/mm3
         out["mass_kg"] = solid.Volume * rho
         out["inertia_kg_mm2"] = [[v * rho for v in row] for row in tensor]
@@ -5754,7 +5755,8 @@ def _density_kg_mm3(value, name="density"):
     """(value, why it is no material's density or None). Every other tool takes kg/m3 or g/cm3."""
     from ankusdrive.analysis import plausibility
     plausibility.positive(**{name: value})
-    why = plausibility.outside("density_kg_m3", float(value) * 1e9, f"{name}, read in kg/m3,")
+    rho, what = float(value) * 1e9, f"{name}, read in kg/m3,"
+    why = plausibility.outside("density_kg_m3", rho, what) or plausibility.feather(rho, what)
     return float(value), why and f"{why}. {name} here is in kg/mm3: steel is 7.85e-6"
 
 
@@ -5762,7 +5764,7 @@ def _density_kg_mm3(value, name="density"):
 def _h_mass_properties(p):
     """Volume, surface area, CG, mass (if density given), and principal inertia
     of a shaped object. density in kg/mm³ (e.g. steel = 7.9e-6): with one no material has,
-    valid_range_ok is false."""
+    valid_range_ok is false, and null with one only the lightest foams have (3e-9 to 1e-8)."""
     _, shape = _shape_of(p["handle"])
     solid = _solid_of(shape)
     cg = solid.CenterOfMass
@@ -5786,7 +5788,8 @@ def _h_mass_properties(p):
         density, why = _density_kg_mm3(p["density"])
         out["density_kg_per_mm3"] = density
         out["mass_kg"] = shape.Volume * density
-        plausibility.disown(out, [why])
+        light = plausibility.feather(density * 1e9)
+        plausibility.undecided(plausibility.disown(out, [None if light else why]), light and why)
     return out
 
 
@@ -14775,7 +14778,16 @@ def _h_fem_add_constraint(p):
     if note:
         out["warnings"] = [note]
     doubts = _fem_load_doubts(c)
-    return plausibility.disown(out, doubts) if doubts else out
+    return plausibility.undecided(plausibility.disown(out, doubts) if doubts else out, None if doubts else _fem_load_unsure(c))
+
+
+def _fem_load_unsure(c):
+    """Why nobody can say whether the load of one constraint is meant: only a gravity has such a range."""
+    from femtools.femutils import type_of_obj
+    from ankusdrive.analysis import fem_trust
+    if type_of_obj(c) != "Fem::ConstraintSelfWeight":
+        return None
+    return fem_trust.gravity_unsure(round(c.GravityAcceleration.getValueAs("mm/s^2").Value / 9806.65, 9))
 
 
 def _spread_radiation(analysis, body, new):
@@ -15393,6 +15405,7 @@ def _fem_prepare(p):
                   for o in analysis.Group if type_of_obj(o) == "Fem::MaterialCommon"},
         "load_doubts": [w for o in analysis.Group if "Constraint" in type_of_obj(o) for w in _fem_load_doubts(o)]
                        + [w for o in analysis.Group if type_of_obj(o) == "Fem::MaterialMechanicalNonlinear" for w in _fem_curve_doubts(o)],
+        "load_unsure": next((w for o in analysis.Group if "Constraint" in type_of_obj(o) and (w := _fem_load_unsure(o))), None),
         "linear": solver.GeometricalNonlinearity in ("linear", False),
         "inertia": "*DENSITY" in deck,
         "fea": fea,
@@ -15620,6 +15633,9 @@ def _fem_judge(state, run):
                 trust["not_checked"] = under["not_checked"]
             if trust["trusted"] and "unsettled" in under:
                 trust["unsettled"] = when + under["unsettled"]
+        if state["load_unsure"] and trust["trusted"]:
+            trust.setdefault("unsettled", state["load_unsure"])
+            said.append(state["load_unsure"])
         return trust, said
     except Exception as e:  # noqa: BLE001 - the solve stands on its own; say that nobody checked it
         return {"trusted": False, "reasons": [f"the checks on this result did not run ({type(e).__name__}: {e}), so nothing "
@@ -20415,6 +20431,7 @@ def _h_acoustic_radiation_submit(p):
         u_amp *= area / (0.5 * float(np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1).sum()))
         meta = {"n_faces": len(tri)}
         why = _bem.doubts(rho, c, float(p.get("u_amp", 1.0)), freq, a)
+        unsure = None if why else _bem.medium_unsure(c, rho, "c", "rho")
 
         def _solve():
             out = _bem.radiation(tri, freq, u_amp, [centre[0], centre[1], centre[2] + r_m], rho, c)
@@ -20428,8 +20445,8 @@ def _h_acoustic_radiation_submit(p):
     def _work():
         t0 = time.time()
         out = _solve()
-        return plausibility.disown({"ok": True, "problem": kind, "backend": "boundary elements (numpy)", **out,
-                                    "wall_s": round(time.time() - t0, 2)}, why)
+        return plausibility.undecided(plausibility.disown({
+            "ok": True, "problem": kind, "backend": "boundary elements (numpy)", **out, "wall_s": round(time.time() - t0, 2)}, why), unsure)
 
     return jobs.submit("acoustic_bem", _work, key=_solve_key(p, "acoustic_bem", {}), meta={"problem": kind, **meta})
 
@@ -20588,6 +20605,8 @@ def _mbd_density(item, vol_mm3, what, doubts):
         return float(item["mass_g"]) / vol_mm3
     if item.get("density_g_cm3") is not None:
         rho = float(item["density_g_cm3"])
+        if light := plausibility.feather(1000 * rho, f"{what}: density_g_cm3 = {rho:.3g} g/cm3, that is"):
+            raise ValueError(light)
         if plausibility.outside("density_kg_m3", 1000 * rho):
             low, high, _, ends, _ = plausibility.BANDS["density_kg_m3"]
             raise ValueError(f"{what}: density_g_cm3 = {rho:.3g} g/cm3 is not physical: real values run from {low / 1000:g} to {high / 1000:g} "
@@ -20662,7 +20681,8 @@ def _mbd_cad_part(handle, item, doubts=None):
     vol = sum(s.Volume for s in solids)
     rho = _mbd_density(item, vol, handle, doubts)
     if item.get("mass_g") is not None and not 23000 < 1e6 * rho < 1e6:      # a thin stand-in may carry the real part's mass
-        doubts.append(plausibility.outside("density_kg_m3", 1e6 * rho, f"{handle}: the density its mass_g gives it"))
+        what = f"{handle}: the density its mass_g gives it"
+        doubts.append(plausibility.outside("density_kg_m3", 1e6 * rho, what) or plausibility.feather(1e6 * rho, what))
     com = App.Vector(0, 0, 0)
     for s in solids:
         com += s.CenterOfMass * (s.Volume / vol)
@@ -22057,7 +22077,8 @@ def _resolve_impact_props(p):
         if v is not None and not float(v) > 0:
             raise ValueError(f"{k} must be > 0")
     plausibility.require("youngs_mpa", E)
-    plausibility.require("density_kg_m3", rho)
+    if low := plausibility.outside("density_kg_m3", rho) or plausibility.feather(rho, youngs_mpa=E):
+        raise ValueError(low)
     plausibility.require("strength_mpa", sy, "yield_mpa")
     return E, nu, rho, (float(sy) if sy is not None else None)
 
@@ -22972,9 +22993,11 @@ def _h_acoustic_fem_submit(p):
                 _no_results(out, "ElmerSolver")
             c, length = params.get("c_m_s", 343.0), params.get("length_m", 1.0)
             # a pipeline driven at an audible high mode is an ordinary duct
-            slow = built["frequency_hz"] < 1.0 and _ac.room_no_box([length], c, "length_m is in metres")
-            return _elmer.seal(cdir, built["sif"], _solve_disown(
-                out, [*_ac.medium(c), slow, _ac.sound_dies_out(built["frequency_hz"], c)]))
+            slow = _ac.room_no_box([length], c, "length_m is in metres") if built["frequency_hz"] < 1.0 else None
+            pipe = slow and c / (2.0 * length) >= 0.2      # a pipeline, or a length in mm: nothing here tells which
+            doubts = [*_ac.medium(c), None if pipe else slow, _ac.sound_dies_out(built["frequency_hz"], c)]
+            return _elmer.seal(cdir, built["sif"], plausibility.undecided(
+                _solve_disown(out, doubts), slow if pipe and out["ok"] and not any(doubts) else None))
 
         return jobs.submit("acoustic_fem", _work, key=key,
                            meta={"kind": "duct"})
@@ -23470,7 +23493,8 @@ def _ngs_export(solids, names, case_dir, faces=None):
 def _ngs_submit(p, kind, target, spec, finish, named, meta):
     """Run ``target`` in the ngsolve interpreter as a job. ``finish`` dresses the result, ``named``
     puts the caller's handles back into an error's text. The spec's ``doubts``, and those of the
-    result, are why the answer is not to be relied on however well it converged."""
+    result, are why the answer is not to be relied on however well it converged; the result's ``open``
+    is why nobody can say (``valid_range_ok`` and ``gated`` null)."""
     from ankusdrive import jobs, solvers
     from ankusdrive.analysis import plausibility as _pl
     exe = solvers.solver_python("ngsolve")
@@ -23485,13 +23509,18 @@ def _ngs_submit(p, kind, target, spec, finish, named, meta):
         # given as null: ..." when a probe B or force came back NaN/inf); keep them, or the
         # only hint that a result was silently nulled is lost.
         out["warnings"] = warnings + out.get("warnings", []) + out.pop("notes", [])
-        why = doubts + [named(w) for w in out.pop("doubts", [])]
+        why, open_ = doubts + [named(w) for w in out.pop("doubts", [])], [named(w) for w in out.pop("open", [])]
         finish(out)
         failed = [k for k, g in out["gates"].items() if not g["pass"]]
         out["gated"] = not failed
         if failed:
             out["warnings"].insert(0, f"not to be relied on yet: {', '.join(failed)} failed; see gates")
-        return {"ok": True, "solver": "ngsolve", **_pl.disown(out, why)}
+        _pl.disown(out, why)
+        if open_ and out["gated"]:
+            _pl.undecided(out, ". ".join(open_))["gated"] = None
+        else:
+            out["warnings"] += open_
+        return {"ok": True, "solver": "ngsolve", **out}
 
     key = _solve_key(p, kind, {k: v for k, v in spec.items() if k != "brep"})
     return jobs.submit(kind, _work, key=key, meta=meta)
@@ -25046,7 +25075,9 @@ def _cfd_flat_plate_submit(p):
                 out["blasius_ratio"] = round(parsed["cf_solved"] / bl["cf_avg"], 4)
         else:
             _no_results(out, "simpleFoam")
-        return _solve_disown(out, bl["warnings"])
+        if bl["valid_range_ok"] is None:            # the reference reads low there, not the solve
+            out["warnings"] = [*(out.get("warnings") or []), *bl["warnings"]]
+        return _solve_disown(out, bl["warnings"] if bl["valid_range_ok"] is False else [])
 
     return jobs.submit("cfd_external_flow", _work, key=key,
                        meta={"mode": "flat_plate", "plate_length_mm": plate_length_mm,

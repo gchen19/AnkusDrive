@@ -135,6 +135,7 @@ def test_screen_trusts_ordinary_sizes():
 
 
 def test_screen_disowns_unit_slips():
+    assert _screen(kind="cavity_modes", lx_mm=200000, ly_mm=1000, lz_mm=1000)[0] is True       # a long closed pipe, 0.86 Hz
     for kw, word in ((dict(kind="cavity_modes", lx_mm=180000, ly_mm=40000, lz_mm=20000), "millimetres"),
                      (dict(kind="cavity_modes", lx_mm=4000, ly_mm=3000, lz_mm=2500, c_m_s=0.343), "c_m_s"),
                      (dict(kind="duct_cutoff", duct_width_mm=0.3), "duct_width_mm"),
@@ -174,8 +175,13 @@ def test_medium_pairs_density_with_sound_speed():
     for c, rho in ((343, 1.204), (1480, 998), (1007, 0.166), (1310, 0.084), (134, 6.1), (1480, 14.4), (210, 450), (100, 950),
                    (4600, 2400), (343, None)):       # air, water, He, H2, SF6, H2 at 200 bar, dense CO2, bubbly water, liquid Al
         assert ac.medium(c, rho) == [], (c, rho, ac.medium(c, rho))
-    for c, rho, word in ((1480, 1.204, "gas's density"), (343, 998, "liquid's density"), (34300, 1.2, "c_m_s"), (343, 1.2e-3, "rho")):
+    for c, rho, word in ((1480, 1.204, "gas's density"), (1480, 0.998, "gas's density"), (343, 998, "liquid's density"), (343.2, 1025, "liquid's density"), (1540, 1.204, "gas's density"), (331.3, 998, "liquid's density"), (34300, 1.2, "c_m_s"), (343, 1.2e-3, "rho")):
         assert word in " ".join(ac.medium(c, rho)), (c, rho, ac.medium(c, rho))
+    assert ac.room_no_box([500, 24, 20], 343.0, "") and not ac.room_no_box([300, 1, 1], 343.0, "")
+    # warm liquid R410A and R134a, hot hydrogen and helium at 20 bar: real, and just as well a slip
+    for c, rho in ((341, 976), (340, 1053), (1534, 1.2), (1769, 1.07)):
+        assert ac.medium(c, rho) == [] and "which only" in ac.medium_unsure(c, rho), (c, rho)
+    assert ac.medium_unsure(343, 1.204) is None and ac.medium_unsure(1480, 998) is None
 
 
 # --- runner -------------------------------------------------------------------

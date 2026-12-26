@@ -543,6 +543,8 @@ ADVERSARIAL = [
             "0.2 mm, Fresnel number 5", ["optics"]),
     trusted("long_hall", "Which frequencies does a 120 x 40 x 20 m hall ring at?",
             ask("acoustic_screen", kind="cavity_modes", lx_mm=120000, ly_mm=40000, lz_mm=20000), "1.4 Hz, a real hall", fast=True),
+    trusted("long_closed_pipe", "Which frequencies does a closed 200 m pipe of 1 m ring at?",
+            ask("acoustic_screen", kind="cavity_modes", lx_mm=200000, ly_mm=1000, lz_mm=1000), "0.86 Hz, a real pipeline section", fast=True),
     trusted("panel_absorber_hole", "What does a 0.8 mm hole through 1 mm over 25 mm deep, 100 mm2 cells ring at?",
             ask("acoustic_screen", kind="helmholtz", neck_area_mm2=0.503, neck_length_mm=1.0, cavity_volume_mm3=2500.0),
             "a micro-perforated absorber, 680 Hz, its hole 5 times the friction layer", fast=True),

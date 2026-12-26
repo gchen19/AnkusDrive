@@ -366,7 +366,8 @@ def solenoid_field(turns_per_m: float, current_a: float, mu_r: float = 1.0,
     With ``mu_r`` > 1 a core fills the bore. A long or closed core multiplies the field by
     μ_r; an open rod of the coil's own size only by μ_r/(1 + N(μ_r − 1)), N its
     demagnetising factor (an estimate, spheroid model). Iron stops near 1.6 T, so a linear
-    answer above that is refused, and past the knee of its curve, 1.3 T, ``valid_range_ok`` is false.
+    answer above that is refused, and past the knee of its curve, 1.3 T, ``valid_range_ok`` is false unless
+    ``mu_r`` is one that steel has at that field (null if only grain-oriented steel does).
     Returns {b_t, b_mt, turns_per_m, current_a, mu_r, valid_range_ok, warnings}."""
     _pl.positive(turns_per_m=turns_per_m, mu_r=mu_r, length_mm=length_mm, radius_mm=radius_mm)
     if (length_mm is None) != (radius_mm is None):
@@ -388,15 +389,25 @@ def solenoid_field(turns_per_m: float, current_a: float, mu_r: float = 1.0,
     elif mu_r > 1.0:
         out["core_gain"] = gain
     # below mu_r 2 the core is no iron. Steel is at a third of its best mu_r by 1.4 T, at a tenth by 1.55
-    knee = mu_r >= 2.0 and abs(b) > _KNEE_T and (
-        f"the core would carry {abs(b):.3g} T, past the knee of iron's curve (about {_KNEE_T:g} T), where mu_r falls as B rises: "
-        "the real field is lower. Use em_magnetostatic_submit with a steel or its B-H table")
+    knee = open_ = None
+    if mu_r >= 2.0 and abs(b) > _KNEE_T:
+        low, high = _bh.steel_mu_r(abs(b))
+        if not low / 3.0 <= mu_r <= 1.2 * high:
+            knee = (f"the core would carry {abs(b):.3g} T, past the knee of iron's curve (about {_KNEE_T:g} T), where mu_r falls as B rises: "
+                    f"steels have {low:.2g} to {high:.2g} left there, not {mu_r:g}. ")
+            if mu_r < low:
+                knee += ("No steel is that weak there, and a powder core or ferrite with this mu_r is saturated at a lower field. "
+                         "Use em_magnetostatic_submit with a steel or a B-H table")
+            elif _bh.oriented(mu_r, abs(b)):
+                knee, open_ = None, knee + "Only grain-oriented steel along its rolling direction has that; for any other the real field is lower"
+            else:
+                knee += "The real field is lower. Use em_magnetostatic_submit with a steel or its B-H table"
     turns = turns_per_m * length_mm / 1000.0 if length_mm is not None else 1.0
-    return _pl.disown(out, [
-        knee or None, _pl.outside("flux_density_t", abs(b), "b_t"), _pl.outside("relative_permeability", mu_r, "mu_r"),
+    return _pl.undecided(_pl.disown(out, [
+        knee, _pl.outside("flux_density_t", abs(b), "b_t"), _pl.outside("relative_permeability", mu_r, "mu_r"),
         _pl.outside("size_mm", length_mm, "length_mm"), _pl.outside("size_mm", radius_mm, "radius_mm"),
         f"turns_per_m x length_mm is {turns:.2g} of one turn: no coil. turns_per_m counts the turns in a metre, 1000 for a 1 mm "
-        "wire wound close" if turns < 0.99 else None])
+        "wire wound close" if turns < 0.99 else None]), open_)
 
 
 def heating_doubts(rise_k, mu_r: float, card: dict) -> list:
