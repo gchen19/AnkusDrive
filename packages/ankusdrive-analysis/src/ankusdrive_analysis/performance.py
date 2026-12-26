@@ -204,7 +204,59 @@ def evaluate_limit(measured, limit: dict, band_pct=None) -> dict:
     }
 
 
-def check_trust(payload: dict, trust: dict | None) -> list:
+def failed(payload) -> str | None:
+    """Why the solve behind ``payload`` gave no answer (``ok`` false), or None. A number may still
+    be in it, read from a log. A verdict or a study is ``ok`` false when a part misses its spec or a
+    point failed, which is an answer: only a solver's reply names its solver, return code or reason."""
+    if not isinstance(payload, dict) or payload.get("ok") is not False or not {
+            "reason", "error", "returncode", "solver"} & set(payload):
+        return None
+    code = payload.get("returncode")
+    return str(payload.get("reason") or payload.get("error")
+               or "the solve failed" + (f" (returncode {code})" if code else ""))
+
+
+def _along(payload, metric) -> list:
+    """``payload`` and each dict inside it on the way to ``metric``: a study's cell, a verdict's row or an
+    oracle block has a word of its own on the number it holds."""
+    steps = str(metric or "").split(".")[:-1]
+    return [d for n in range(len(steps) + 1)
+            if isinstance(d := _get_path(payload, ".".join(steps[:n])) if n else payload, dict)]
+
+
+def disowned(payload, metric=None) -> list:
+    """Why the tool that returned ``payload`` does not stand behind it, or behind the part of it that holds
+    ``metric``; empty when it does. It does not when its solve ``failed``, when ``valid_range_ok`` or
+    ``trust.trusted`` is false, or ``gated`` is and there is no trust block: beside one, ``gated`` only
+    says whether an oracle covers that solve path, which a requirement can demand."""
+    return next((why for d in _along(payload, metric) if (why := _disowns(d))), [])
+
+
+def _disowns(payload) -> list:
+    if why := failed(payload):
+        return [why]
+    trust = payload.get("trust") if isinstance(payload.get("trust"), dict) else None
+    out_of_range = payload.get("valid_range_ok") is False or (trust is None and payload.get("gated") is False)
+    if not out_of_range and (trust is None or trust.get("trusted") is not False):
+        return []
+    why = [str(w) for w in (*((trust or {}).get("reasons") or []),
+                            *((payload.get("warnings") or payload.get("trust_reasons") or []) if out_of_range else []))]
+    return why or ["the tool marks its own answer as not to be relied on"]
+
+
+def unsettled(payload, metric=None) -> list:
+    """Why the tool that returned ``payload`` can neither stand behind it (or the part that holds ``metric``)
+    nor disown it (``valid_range_ok`` None: something it needs to judge was not given); empty when it does either."""
+    if disowned(payload, metric):
+        return []
+    open_ = next((d for d in _along(payload, metric) if d.get("valid_range_ok", True) is None), None)
+    if open_ is None:
+        return []
+    return [str(w) for w in open_.get("warnings") or open_.get("trust_reasons") or []] or [
+        "the tool could not check that its answer holds here"]
+
+
+def check_trust(payload: dict, trust: dict | None, metric=None) -> list:
     """Reasons a measurement is not admissible as proof, given the requirement's ``trust``
     demands. Empty list = admissible.
 
@@ -214,10 +266,12 @@ def check_trust(payload: dict, trust: dict | None) -> list:
       ``mesh_ok``      — require checkMesh to have passed
       ``gated``        — require the solve path to have a verified oracle
 
-    A demand the payload cannot answer is itself a reason: silence is not evidence."""
+    A demand the payload cannot answer is itself a reason: silence is not evidence. An answer
+    its own tool disowns, whole or where it holds ``metric``, is never admissible, demand or none."""
     if not trust:
-        return []
-    reasons = []
+        return disowned(payload, metric)
+    # a demand for `gated` words that failure itself, below
+    reasons = disowned({**payload, "gated": None} if trust.get("gated") else payload, metric)
     if trust.get("converged"):
         conv = _get_path(payload, "trust.converged")
         if conv is None:

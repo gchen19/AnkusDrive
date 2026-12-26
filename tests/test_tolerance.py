@@ -203,6 +203,102 @@ def test_gdt_position_and_bonus():
     assert bonus["pass"] is True, bonus
 
 
+def _refused(words, fn, *a, **k):
+    try:
+        fn(*a, **k)
+    except ValueError as e:
+        assert words in str(e), e
+    else:
+        raise AssertionError(f"{fn.__name__} answered {a} {k}")
+
+
+def test_gdt_takes_only_what_was_measured():
+    nan, inf = float("nan"), float("inf")
+    for offset in ({"dx": 0.5, "dy": 0.5}, {"X": 0.5, "Y": 0.5}, {}, {"x": 0.1, "z": 0.1}):
+        _refused("x and y", tol.gdt_check, "position", 0.2, offset=offset)
+    for bad in ({"zone": -0.2, "mmc_bonus": 50}, {"zone": nan}, {"mmc_bonus": inf}, {"mmc_bonus": -0.1}, {"actual": nan}, {"actual": -0.1}):
+        _refused("finite", tol.gdt_check, **{"control": "position", "zone": 0.2, "actual": 0.0, **bad})
+    # the radial distance typed beside the offset it came from: 0.15 fits the zone, 0.3 across does not
+    _refused("0.3 mm across", tol.gdt_check, "position", 0.2, actual=0.15, offset={"x": 0.09, "y": 0.12})
+    assert tol.gdt_check("position", 0.4, actual=0.3, offset={"x": 0.09, "y": 0.12})["pass"] is True
+    um = tol.gdt_check("position", zone=200, actual=0.5)
+    assert um["pass"] is False and um["valid_range_ok"] is False and "um" in um["warnings"][0], um
+    # both in um; a weldment out by millimetres; zero tolerance at MMC
+    for zone, actual, bonus in ((200, 50, 0), (12, 8, 0), (0, 0.1, 0.15)):
+        r = tol.gdt_check("position", zone=zone, actual=actual, mmc_bonus=bonus)
+        assert r["pass"] is True and r["valid_range_ok"] is True, r
+
+
+def test_a_wide_zone_may_be_um():
+    panel = tol.gdt_check("profile_surface", 12, actual=0.5)
+    assert panel["pass"] is None and panel["valid_range_ok"] is None and "not um" in panel["warnings"][0], panel
+    for zone, actual in ((200, 0.5), (50, 0.02), (100, 9)):
+        um = tol.gdt_check("position", zone, actual=actual)
+        assert um["pass"] is False and um["valid_range_ok"] is False, um
+
+
+def test_no_bonus_where_y14_5_gives_none():
+    for control in ("runout", "total_runout", "circularity", "cylindricity", "concentricity", "profile_line", "profile_surface"):
+        _refused("no mmc_bonus", tol.gdt_check, control, 0.05, actual=0.08, mmc_bonus=0.05)
+        assert tol.gdt_check(control, 0.05, actual=0.04)["pass"] is True
+        assert tol.gdt_check(control, 0.05, actual=0.08)["pass"] is False
+    for control in ("position", "perpendicularity", "parallelism", "angularity"):
+        r = tol.gdt_check(control, 0.05, actual=0.08, mmc_bonus=0.05)
+        assert r["pass"] is True and r["valid_range_ok"] is True and r["warnings"] == [], r
+    # a surface has no bonus and a feature of size has one: open only where the bonus decides
+    for control in ("flatness", "straightness"):
+        for actual, passed, stands in ((0.05, True, True), (0.06, None, None), (0.1, None, None), (0.11, False, True)):
+            r = tol.gdt_check(control, 0.05, actual=actual, mmc_bonus=0.05)
+            assert r["pass"] is passed and r["valid_range_ok"] is stands and len(r["warnings"]) == (passed is None), r
+    um = tol.gdt_check("flatness", 0.05, actual=0.06, mmc_bonus=50)
+    assert um["pass"] is None and um["valid_range_ok"] is False, um
+
+
+def test_deviations_are_not_limits_of_size():
+    def link(nominal, plus, minus):
+        return {"name": "a", "nominal": nominal, "plus": plus, "minus": minus}
+    # limits of size, from a shim to a frame; g6 and f7 in um; a negative nominal
+    for bad in ((50, 50.1, 49.9), (0.1, 0.11, 0.09), (3000, 3001, 2999), (20, 19.993, 19.98), (20, -7, -20), (20, -20, -41), (50, -9, -25),
+                (-20, -19.9, -20.1)):
+        r = tol.stackup([link(*bad), {"nominal": 10, "tol": 0.1}])
+        assert r["valid_range_ok"] is False and "limits of size" in r["warnings"][0] and len(r["warnings"]) == 1, (bad, r)
+        assert tol.fit_check(link(*bad), link(bad[0], 0, -0.01))["valid_range_ok"] is False, bad
+    # a11 on 1.5 mm, a forging and a casting left over size, a shrink fit, a gap with no nominal, an exact size
+    for good in ((1.5, -0.27, -0.33), (30, 11, 5), (100, 6, 3), (500, 0.6, 0.55), (0, 0.3, 0.1), (20, 0, 0), (20, 0.021, 0)):
+        r = tol.stackup([link(*good)])
+        assert r["valid_range_ok"] is True and r["warnings"] == [], (good, r)
+    assert tol.fit_check({"nominal": 1.5, "plus": 0.06, "minus": 0}, link(1.5, -0.27, -0.33))["valid_range_ok"] is True
+
+
+def test_fit_check_reads_millimetres():
+    def fit(hole, shaft):
+        return tol.fit_check(dict(zip(("nominal", "plus", "minus"), hole)), dict(zip(("nominal", "plus", "minus"), shaft)))
+    for hole, shaft, words in (((20, 21, 0), (20, -7, -20), "not um"), ((50, 25, 0), (50, -9, -25), "not um"),
+                               ((300, 23, 0), (300, 0, -16), "not um"), ((20, 0.021, 0), (0.02, -7e-6, -2e-5), "both in mm"),
+                               ((0.787, 0.001, 0), (20, 0, -0.01), "both in mm")):
+        r = fit(hole, shaft)
+        assert r["valid_range_ok"] is False and words in r["warnings"][0], r
+    # a tight fit, a pin in a loose hole, a cored hole
+    for hole, shaft in (((20, 0.021, 0), (20, -0.007, -0.02)), ((8, 0.1, -0.1), (5, 0.1, -0.1)), ((20, 2, -2), (16, 0.5, -0.5))):
+        r = fit(hole, shaft)
+        assert r["valid_range_ok"] is True and r["warnings"] == [], r
+
+
+def test_cpk_needs_limits_and_samples():
+    chain = [{"nominal": 30, "tol": 0.05}]
+    for bad, words in (({"spec_min": float("nan"), "spec_max": 30.1}, "spec_min"), ({"spec_max": float("inf")}, "spec_max"),
+                       ({"spec_min": 30.1, "spec_max": 29.9}, "below")):
+        _refused(words, tol.stackup, chain, method="montecarlo", **bad)
+    # one limit alone may lie past the other end of the chain: none of it is in
+    above = tol.stackup(chain, method="montecarlo", spec_min=31)
+    assert above["montecarlo"]["pct_in_spec"] == 0.0 and above["montecarlo"]["cpk"] < -15 and above["valid_range_ok"] is True, above
+    assert tol.stackup([{"nominal": 30, "tol": 0}], method="montecarlo")["montecarlo"]["cpk"] is None
+    few = tol.stackup(chain, method="montecarlo", samples=999)
+    assert few["valid_range_ok"] is False and "samples" in few["warnings"][0], few
+    assert tol.stackup(chain, method="montecarlo", samples=1000)["valid_range_ok"] is True
+    _refused("samples", tol.stackup, chain, method="montecarlo", samples=0)
+
+
 def test_gdt_form_and_bad_control():
     assert tol.gdt_check("flatness", zone=0.05, actual=0.03)["pass"] is True
     assert tol.gdt_check("flatness", zone=0.05, actual=0.06)["pass"] is False

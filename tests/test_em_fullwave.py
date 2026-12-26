@@ -111,7 +111,13 @@ def test_waveguide_cutoff_oracle():
     expect = C0 / 2.0 * math.sqrt((1 / (a * 1e-3)) ** 2 + (1 / (a / 2 * 1e-3)) ** 2)
     assert abs(te11["cutoff_hz"] - expect) / expect < 1e-9
 
-    for bad in (lambda: ew.waveguide_cutoff(a_mm=-1),
+    assert ew.waveguide_cutoff(a_mm=a, eps_r=1e6)["valid_range_ok"] is False      # no dielectric
+    assert ew.waveguide_cutoff(a_mm=0.057, freq_ghz=4000)["valid_range_ok"] is True       # WM-57
+    assert ew.waveguide_cutoff(a_mm=0.02286)["valid_range_ok"] is False           # metres
+    assert ew.waveguide_cutoff(a_mm=a, freq_ghz=1e10)["valid_range_ok"] is False  # Hz
+    assert ew.dipole_resonance(freq_ghz=1e9)["valid_range_ok"] is False and ew.dipole_resonance(freq_ghz=1000)["valid_range_ok"] is True
+    for bad in (lambda: ew.waveguide_cutoff(a_mm=-1), lambda: ew.waveguide_cutoff(a_mm=math.nan), lambda: ew.dipole_resonance(length_mm=math.nan),
+                lambda: ew.waveguide_cutoff(a_mm=a, eps_r=8.854e-12),             # absolute, not relative
                 lambda: ew.waveguide_cutoff(a_mm=a, mode="TM00"),
                 lambda: ew.waveguide_cutoff(a_mm=a, mode="XY10"),
                 lambda: ew.waveguide_cutoff(a_mm=a, freq_ghz=-2)):
@@ -136,6 +142,11 @@ def test_dipole_resonance_oracle():
     assert d["fidelity"] == "banded" and d["band_pct"] > 0
     # band brackets the centre, lo<centre<hi (shorter k → lower f)
     assert d["freq_lo_ghz"] < d["resonant_freq_ghz"] < d["freq_hi_ghz"], d
+
+    # MHz read as GHz gives a dipole that is real only on a chip: it is said, and stands
+    for r in (ew.dipole_resonance(freq_ghz=2450), ew.dipole_resonance(length_mm=0.15)):
+        assert r["valid_range_ok"] is True and "GHz" in r["warnings"][0], r
+    assert ew.dipole_resonance(freq_ghz=60)["warnings"] == []
 
     # inverse direction: feed the centre frequency, recover ~the same length
     back = ew.dipole_resonance(freq_ghz=d["resonant_freq_ghz"])

@@ -21,6 +21,7 @@ section) and ``docs/SIMULATION_TOOLS.md`` (family 2).
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
 _SEED_PATH = Path(__file__).with_name("seed.json")
@@ -43,6 +44,7 @@ _NUMERIC = {
     "density_kg_m3":         ("Density", 1.0, "kg/m^3"),
     "yield_mpa":             ("yield_strength", 1.0, "MPa"),
     "uts_mpa":               ("ultimate_strength", 1.0, "MPa"),
+    "ucs_mpa":               ("compressive_strength", 1.0, "MPa"),
     "fatigue_mpa":           ("fatigue_endurance", 1.0, "MPa"),
     "fracture_mpa_sqrt_m":   ("fracture_toughness", 1.0, "MPa*m^0.5"),
     "thermal_conductivity_w_mk": ("thermal_conductivity", 1.0, "W/m/K"),
@@ -230,10 +232,25 @@ def parse_range(s) -> tuple[float, float]:
     return lo, hi
 
 
+# Units other than the one a property's values are counted in here (MPa, 1/K, J/kg/K, W/m/K,
+# kg/m^3, S/m), and what brings them to it. FreeCAD's own cards write some moduli in GPa and some
+# expansions in µm/m/K.
+_UNIT_SCALE = {"GPa": 1e3, "kPa": 1e-3, "Pa": 1e-6, "µm/m/K": 1e-6, "um/m/K": 1e-6, "ppm/K": 1e-6,
+               "kJ/kg/K": 1e3, "W/cm/K": 1e2, "g/cm^3": 1e3, "S/cm": 1e2, "MS/m": 1e6}
+
+
+def quantity_value(s) -> float:
+    """The number in an SI quantity string, counted in the unit the cards' properties use whatever
+    unit it is written in: ``"119 GPa"`` -> 119000.0 (MPa), ``"23.1 µm/m/K"`` -> 2.31e-5 (1/K).
+    A bare number is taken to be in that unit already. Raises ValueError on an unparseable value."""
+    value, unit = parse_quantity(s)
+    return value * _UNIT_SCALE.get(unit, 1.0)
+
+
 def numeric(card: dict, key: str):
     """Return a card property as a single float in canonical units (see _NUMERIC /
-    _NUMERIC_RANGE), or None if the card lacks that property. Returns a float or
-    None. Raises KeyError if key is not a known canonical accessor."""
+    _NUMERIC_RANGE), whatever unit the card writes it in, or None if the card lacks that
+    property. Returns a float or None. Raises KeyError if key is not a known canonical accessor."""
     if key in _NUMERIC_RANGE:
         field, end, scale, _unit = _NUMERIC_RANGE[key]
         if field not in card:
@@ -245,8 +262,7 @@ def numeric(card: dict, key: str):
     field, scale, _unit = _NUMERIC[key]
     if field not in card:
         return None
-    value, _u = parse_quantity(card[field])
-    return value * scale
+    return quantity_value(card[field]) * scale
 
 
 # --- public API ---------------------------------------------------------------
@@ -295,9 +311,10 @@ def select(criteria: dict | None = None, rank_by: str = "specific_strength") -> 
     passes a max (conservative). rank_by: strength | stiffness | cost | density |
     specific_strength | specific_stiffness.
 
-    Returns {rank_by, count, criteria, candidates:[{name, score, ...numerics}, ...]}
-    best-first. An empty filter yields candidates:[] (not the closest miss).
-    Raises KeyError on an unknown criterion or rank_by."""
+    Returns {rank_by, count, criteria, candidates:[{name, score, ...numerics}, ...],
+    warnings} best-first. An empty filter yields candidates:[] (not the closest miss), and
+    warnings names each criterion that no card meets, with the range they have.
+    Raises KeyError on an unknown criterion or rank_by, ValueError on a bound that is not finite."""
     criteria = criteria or {}
     corpus = _load_corpus()
 
@@ -311,6 +328,8 @@ def select(criteria: dict | None = None, rank_by: str = "specific_strength") -> 
         kind, acc = raw_key.split("_", 1)
         if acc not in _NUMERIC and acc not in _NUMERIC_RANGE:
             raise KeyError(f"unknown criterion accessor: {acc!r}")
+        if not math.isfinite(float(bound)):
+            raise ValueError(f"{raw_key} must be finite, not {bound}")
         parsed.append((kind, acc, float(bound)))
 
     survivors = [c for c in corpus.values() if _passes(c, parsed)]
@@ -334,9 +353,15 @@ def select(criteria: dict | None = None, rank_by: str = "specific_strength") -> 
             "youngs_gpa": numeric(c, "youngs_gpa"),
             "cost_usd_kg": numeric(c, "cost_usd_kg"),
         })
+    warnings = []
+    for kind, acc, bound in () if candidates else parsed:
+        have = [v for v in (numeric(c, acc) for c in corpus.values()) if v is not None]
+        if have and (bound > max(have) if kind == "min" else bound < min(have)):
+            warnings.append(f"no material has {acc} {'over' if kind == 'min' else 'under'} {bound:g}: the list runs from "
+                            f"{min(have):g} to {max(have):g}. Check the unit")
     return {
         "rank_by": rank_by, "count": len(candidates),
-        "criteria": criteria, "candidates": candidates,
+        "criteria": criteria, "candidates": candidates, "warnings": warnings,
     }
 
 

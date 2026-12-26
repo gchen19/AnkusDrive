@@ -67,7 +67,7 @@ def test_bar_impact_plastic_wave_cap():
     assert math.isclose(hard["stress_mpa"], 250 + 7850 * cp * (10 - v_y) / 1e6,
                         rel_tol=1e-4)
     assert hard["stress_mpa"] < hard["elastic_stress_mpa"]
-    assert hard["contact_duration_ms"] is None and not hard["valid_range_ok"]
+    assert hard["contact_duration_ms"] is None and hard["valid_range_ok"] and not flat["valid_range_ok"]
 
 
 def test_bar_impact_material_and_bad_input():

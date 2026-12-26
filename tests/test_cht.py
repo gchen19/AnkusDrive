@@ -15,7 +15,9 @@ Two tiers, both runnable on the no-FreeCAD lane:
 
 Run:  python3 tests/test_cht.py
 """
+import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -74,6 +76,60 @@ def test_composite_wall_refuses_a_layer_it_would_half_use():
     assert cht.composite_wall([{"name": "TIM", "r_m2k_w": 2e-5}], t_in_c=90, t_out_c=30)["q_w_m2"] == 3e6
 
 
+def test_composite_wall_trust():
+    films = [{"thickness_mm": 0.025, "k": 3}, {"thickness_mm": 0.035, "k": 398}, {"thickness_mm": 1.6, "k": 0.3}]
+    for r in (cht.composite_wall(t_in_c=80, t_out_c=40, layers=films), cht.composite_wall(t_in_c=81, t_out_c=80, layers=films[:1]),
+              cht.composite_wall(t_in_c=100, t_out_c=20, layers=[{"thickness_mm": 10, "material": "AL6061-T6", "k": 150}], h_in=8, h_out=5e4),
+              cht.composite_wall(t_in_c=5, t_out_c=25, layers=[{"thickness_mm": 0.012, "k": 0.3}], h_in=8, h_out=8),
+              cht.composite_wall(t_in_c=81, t_out_c=80, layers=[{"thickness_mm": 0.005, "k": 200}, {"r_m2k_w": 1e-6}], h_out=1e4),
+              cht.composite_wall(t_in_c=1500, t_out_c=30, layers=[{"thickness_mm": 230, "k": 1.5}, {"thickness_mm": 5, "material": "SS304"}], h_out=15)):
+        assert r["valid_range_ok"] is True and r["warnings"] == [], r
+    for r in (cht.composite_wall([{"thickness_mm": 5, "k": math.inf}], 80, 20, 10, 10), cht.composite_wall([{"thickness_mm": 0.005, "k": 0.03}], 80, 20, 10, 10),
+              cht.composite_wall([{"thickness_mm": 0.01, "k": 50}], 40, 20)):               # 10 mm of steel, typed in metres
+        assert r["valid_range_ok"] is False, r
+    try:
+        cht.composite_wall([{"thickness_mm": 5, "k": math.inf}], 80, 20)
+        raise AssertionError("a wall of no resistance has an answer")
+    except ValueError as e:
+        assert "not physical" in str(e), e
+    # a fuel cell's 8 um membrane, and a wall under a laboratory's water jet
+    for r in (cht.composite_wall(t_in_c=81, t_out_c=80, layers=[{"thickness_mm": 0.008, "k": 0.2}], h_in=1e3, h_out=1e3),
+              cht.composite_wall(t_in_c=300, t_out_c=20, layers=[{"thickness_mm": 0.6, "k": 398}, {"r_m2k_w": 1e-7}], h_out=None)):
+        assert r["valid_range_ok"] is None and "not metres" in r["warnings"][0], r
+    metres = [{"thickness_mm": 0.002, "k": 2}, {"thickness_mm": 0.006, "k": 398}]
+    for words, r in (("thickness_mm.*metres", cht.composite_wall(t_in_c=500, t_out_c=25, layers=metres)),
+                     ("thickness_mm.*metres", cht.composite_wall(t_in_c=500, t_out_c=25, layers=metres, h_in=500, h_out=500)),
+                     ("r_m2k_w", cht.composite_wall(t_in_c=80, t_out_c=20, layers=[*films, {"r_m2k_w": 1e5}])),
+                     ("hottest surface", cht.composite_wall(t_in_c=1.5e5, t_out_c=20, layers=[{"thickness_mm": 230, "k": 1.5}])),
+                     ("layer 1: its hot face.*melted", cht.composite_wall(t_in_c=900, t_out_c=850, layers=[{"thickness_mm": 5, "material": "AL6061-T6"}])),
+                     ("Sun", cht.composite_wall(t_in_c=100, t_out_c=20, layers=[{"thickness_mm": 0.02, "k": 398}])),
+                     ("layer 1: k = 1.67.*AL6061", cht.composite_wall(t_in_c=100, t_out_c=20, layers=[{"thickness_mm": 9, "material": "AL6061-T6", "k": 1.67}])),
+                     ("layer 2: k = ", cht.composite_wall(t_in_c=100, t_out_c=20, layers=[films[2], {"thickness_mm": 9, "k": 4e5}])),
+                     ("h_in = ", cht.composite_wall(t_in_c=100, t_out_c=20, layers=films, h_in=1e6))):
+        assert r["valid_range_ok"] is False and re.search(words, " ".join(r["warnings"])), (words, r["warnings"])
+
+
+def test_channel_doubts():
+    water, oil, air = {}, {"rho_fluid": 870, "cp_fluid": 2000, "k_fluid": 0.14}, {"k_fluid": 0.026, "rho_fluid": 1.2, "cp_fluid": 1005}
+    for ok, mu in (({"velocity_m_s": 0.1}, None), ({"velocity_m_s": 0.4}, 1e-3), ({**air, "velocity_m_s": 3}, None),
+                   ({**air, "velocity_m_s": 1}, 1.8e-5), ({**oil, "velocity_m_s": 0.02}, None), ({**oil, "velocity_m_s": 2}, 0.03)):
+        assert cht.channel_doubts(ok, mu) == ([], None), (ok, cht.channel_doubts(ok, mu))
+    for bad, mu, words in (({**water, "velocity_m_s": 2}, None, "turbulent"), ({**air, "velocity_m_s": 50}, None, "turbulent"),
+                           ({**air, "rho_fluid": 1200}, 1.8e-5, "density"), ({"cp_fluid": 4.18}, None, "cp_fluid"),
+                           ({"k_solid": 4e5}, None, "k_solid"), ({"velocity_m_s": 0.4, "t_in_c": 80}, None, "turbulent"),
+                           ({"fluid_height_m": 5e-9}, 1e-3, "fluid_height_m"), ({"t_in_c": -10}, 1e-3, "freezes"), ({}, 1.0, "mu_fluid.*water"), ({"rho_fluid": 1.0}, None, "k_fluid"), ({}, 1e-7, "mu_fluid"),
+                           ({"rho_fluid": 900, "k_fluid": 600.0}, 1e-3, "no fluid"), ({"k_fluid": 60.0}, None, "k_fluid.*water")):
+        assert re.search(words, " ".join(cht.channel_doubts(bad, mu)[0])), (bad, cht.channel_doubts(bad, mu))
+    assert "t_outlet_mean_c" in cht.channel_doubts({}, 1e-3, {"t_outlet_mean_c": 9000.0})[0][0]
+    # an oil's viscosity decides, and was not given
+    doubts, unsettled = cht.channel_doubts({**oil, "velocity_m_s": 2})
+    assert doubts == [] and "mu_fluid" in unsettled, (doubts, unsettled)
+    assert "boils" in cht.channel_doubts({}, 1e-3, {"t_interface_mean_c": 180.0})[0][0]
+    assert cht.channel_doubts({}, 1e-3, {"t_interface_mean_c": 95.0, "t_outer_mean_c": 180.0}) == ([], None)       # the wall's outside is dry
+    doubts, unsettled = cht.channel_doubts({}, 1e-3, {"t_interface_mean_c": 110.0})        # a sealed circuit may hold it
+    assert doubts == [] and "pressure" in unsettled
+
+
 def test_composite_wall_validation():
     for bad in (
         lambda: cht.composite_wall([], 20, 0),
@@ -81,6 +137,9 @@ def test_composite_wall_validation():
         lambda: cht.composite_wall([{"thickness_mm": 10, "k": -1}], 20, 0),
         lambda: cht.composite_wall([{"thickness_mm": 10}], 20, 0),
         lambda: cht.composite_wall([{"thickness_mm": 10, "k": 1}], 20, 0, h_in=0),
+        lambda: cht.composite_wall([{"thickness_mm": float("nan"), "k": 1}], 20, 0),
+        lambda: cht.composite_wall([{"thickness_mm": 10, "k": 1}], float("nan"), 0),
+        lambda: cht.composite_wall([{"r_m2k_w": float("inf")}], 20, 0),
     ):
         try:
             bad()

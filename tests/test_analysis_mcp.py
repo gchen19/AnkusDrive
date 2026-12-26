@@ -288,6 +288,11 @@ class Block:
 sys.meta_path.insert(0, Block())
 import ankusdrive_analysis.mcp_server as m
 print("TOOLS", len(m.all_tools()))
+# the formulas behind them, which only reach for numpy in a call that needs it
+import importlib
+from ankusdrive_analysis import mcp_tools
+for module in sorted({target[0] for target in mcp_tools.TARGETS.values()}):
+    importlib.import_module("ankusdrive_analysis." + module)
 '''
     env = {**os.environ, "PYTHONPATH": str(MEMBER_SRC)}
     out = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True,

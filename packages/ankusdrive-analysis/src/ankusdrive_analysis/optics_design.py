@@ -25,6 +25,8 @@ from __future__ import annotations
 import functools
 import math
 
+from . import plausibility
+
 
 def dist_version(dist: str, module=None) -> str:
     """Installed version of distribution ``dist``, read from its metadata. A module's
@@ -94,6 +96,9 @@ def _build(system: dict):
         raise ValueError("exactly one surface must set 'stop': true")
     wls = system.get("wavelengths_um") or [0.5876]
     fields = system.get("field_angles_deg") or [0.0]
+    plausibility.positive(epd=system.get("epd"), fno=system.get("fno"))
+    for wl in wls:
+        plausibility.positive(wavelengths_um=wl)
 
     lens = Optic()
     lens.add_surface(index=0, thickness=np.inf)          # object at infinity
@@ -105,6 +110,7 @@ def _build(system: dict):
             raise ValueError(f"surface {i}: radius 0; leave radius out for a flat surface")
         material = s.get("material", "air")
         if isinstance(material, (int, float)):
+            plausibility.require("refractive_index", material, f"surface {i}: the index given as material")
             material = IdealMaterial(n=float(material))
         elif str(material).lower() not in ("air", "mirror"):
             _check_glass(material, wls)
@@ -146,6 +152,34 @@ def _spot(lens, field, fields, wls):
         raise ValueError(f"{100 * lost / len(pts):.0f} % of the rays at field {field} deg miss a surface or are "
                          "totally reflected: the aperture is too large for these radii")
     return pts - pts.mean(axis=0)
+
+
+def _doubts(system: dict, wls, lens, spot: bool) -> list:
+    """Why this lens's figures do not hold: colours an index says nothing of, an impossible cone, glass
+    of no thickness, or a pupil so narrow that light does not go to the focus in rays."""
+    why, fno, epd = [], float(lens.paraxial.FNO()), float(lens.paraxial.EPD())
+    fresnel = 250.0 * epd / (abs(fno) * float(wls[0])) if fno else 0.0     # (epd/2)^2 / (wavelength f)
+    if fresnel < 1.0 and abs(fno) * epd < 1e3:        # over 1 m it is a weak lens, a spectacle's or a window, whose f holds
+        why.append(f"diffraction, not the lens, says where this light goes: a {epd:.3g} mm pupil at f = {abs(fno) * epd:.3g} mm has a "
+                   f"Fresnel number of {fresnel:.2g}, and rays hold well above 1. Check the units: radius, thickness and epd are in mm, "
+                   "wavelengths_um in um")
+    if epd > 1e5:                                     # the largest telescope mirror is 39 m
+        why.append(f"a pupil of {epd:.3g} mm is over 100 m wide: no optic is. Check the unit: radius, thickness and epd are in mm")
+    way = 1.0                                         # which way light runs: a mirror turns it
+    for i, s in enumerate(system["surfaces"][:-1], start=1):     # the last gap may be solved for
+        material = str(s.get("material", "air")).lower()
+        way = -way if material == "mirror" else way
+        if material not in ("air", "mirror", "1", "1.0") and not way * float(s.get("thickness", 0.0)) > 0.0:
+            why.append(f"surface {i}: glass {s.get('thickness', 0.0):.3g} mm thick cannot be made: its faces cross. Give a thickness over 0"
+                       + ("" if way > 0 else ", negative here, after a mirror"))
+    if spot and len({float(w) for w in wls}) > 1 and any(
+            isinstance(s.get("material"), (int, float)) and s["material"] != 1 for s in system["surfaces"]):
+        why.append("a material given as an index has no dispersion, so the spot over several wavelengths leaves out the "
+                   "colour error: name the glass, such as 'N-BK7'")
+    if abs(fno) < 0.5:
+        why.append(f"f/{abs(fno):.2g} is wider than light allows: a lens in air ends at f/0.5, a cone of 90 degrees to each side. "
+                   "Take a smaller epd")
+    return why
 
 
 def _rms(pts) -> float:
@@ -192,7 +226,7 @@ def analyze(system: dict, want_spot: bool = True) -> dict:
         if math.isfinite(oracle):
             out["oracle_efl_mm"] = round(oracle, 6)
             out["oracle_dev_pct"] = round(100.0 * (efl - oracle) / oracle, 6)
-    return out
+    return plausibility.disown(out, _doubts(system, wls, lens, want_spot))
 
 
 def optimize(system: dict, variables: list, targets: list,
@@ -320,7 +354,7 @@ def optimize(system: dict, variables: list, targets: list,
         out["reason"] = ("these variables do not reach " + ", ".join(
             f"{r['operand']} = {r['target']:g} (best {r['value']:g})" for r in missed)
             + ": free another radius or thickness, or start closer")
-    return out
+    return plausibility.disown(out, _doubts({"surfaces": best}, wls, lens, "rms_spot_size" in names))
 
 
 def glass_index(glass: str, wavelength_um: float) -> float:

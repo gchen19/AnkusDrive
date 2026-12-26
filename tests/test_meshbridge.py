@@ -26,6 +26,7 @@ import tempfile
 import time
 import traceback
 from pathlib import Path
+from re import search
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -142,6 +143,34 @@ def test_body_conditions_are_checked():
         raise AssertionError(f"accepted {physics} {bad}")
 
 
+def test_what_no_solid_has_is_doubted():
+    film, held = {"h": 500, "t_ambient_c": 25}, {"temperature_c": 100}
+    al = {"k": 167, "rho": 2700, "cp": 896}
+    assert mb.input_doubts("thermal", [("AL6061-T6", al), (None, {"k": 25})], [film, held]) == []
+    assert mb.input_doubts("current", [("ABS", {"sigma": 100}), (None, {"sigma": 1e6}), ("sea water", {"sigma": 4}), (None, {"sigma": 6e9})], []) == []
+    assert "sigma = 6e+09" in mb.unsettled("current", [(None, {"sigma": 1e6}), (None, {"sigma": 6e9})])
+    assert "'rail'" in mb.unsettled("current", [("rail", {"sigma": 5.8})])
+    assert mb.unsettled("current", [("copper", {"sigma": 5.8e7})]) is None is mb.unsettled("thermal", [(None, {"k": 6e9})])
+    assert mb.input_doubts("electrostatic", [(None, {"eps_r": 3.9})], []) == []
+    for words, args in (("Copper", ("thermal", [("Copper", {"k": 3.98})], [])), ("rho", ("thermal", [(None, {**al, "rho": 2.7})], [])),
+                        ("condition 2: h = .*temperature_c", ("thermal", [(None, al)], [held, {**film, "h": 1e6}])),
+                        ("sigma", ("current", [(None, {"sigma": 5.8})], [])), ("eps_r", ("electrostatic", [(None, {"eps_r": 1e6})], []))):
+        why = mb.input_doubts(*args)
+        assert len(why) == 1 and search(words, why[0]), (words, why)
+    assert mb.result_doubts("thermal", {"t_max_c": 90.0, "t_min_c": 25.0}, [], ["AL6061-T6"]) == []
+    assert "t_max_c" in mb.result_doubts("thermal", {"t_max_c": 5e5, "t_min_c": 25.0}, [], [None])[0]
+    assert "t_initial_c" in mb.input_doubts("thermal", [(None, al)], [film], 9000.0)[0]
+    # 1 mm of eps_r 3 at 10 kV, then at 10 GV
+    energy = [0.5 * 8.854e-12 * 3 * 1e-6 * (v / 1e-3) ** 2 for v in (1e4, 1e10)]
+    assert mb.result_doubts("electrostatic", {"energy_j": energy[0]}, [], [None], 3e-6) == []
+    assert "V/m" in mb.result_doubts("electrostatic", {"energy_j": energy[1]}, [], [None], 3e-6)[0]
+    volt = [{"voltage_v": 1, "area_m2": 1e-5}, {"voltage_v": 0, "area_m2": 1e-5}]
+    assert mb.driven_note({"current_a": 100.0}, volt) is None and "resistance_ohm holds" in mb.driven_note({"current_a": 1.4e5}, volt)
+    bar = {"current_a": 100, "area_m2": 1e-5}
+    assert mb.result_doubts("current", {}, [bar, {"voltage_v": 48, "area_m2": 1e-5}], [None]) == []
+    assert "A/mm2" in mb.result_doubts("current", {}, [{**bar, "current_a": 1e5}], [None])[0]
+
+
 def test_overshoot_is_measured_against_the_possible_range():
     cool = [{"h": 5, "t_ambient_c": 25}]
     assert mb.temperature_overshoot({"t_max_c": 199, "t_min_c": 60}, cool, 200) == 0
@@ -207,6 +236,27 @@ def test_snappy_case_box_contains_solid_and_names_regions():
     assert "fixedValue; value uniform (0 0 0.005)" in files["0/U"]
     assert mb.snappy_mesh_cmds() == [["blockMesh"], ["snappyHexMesh", "-overwrite"],
                                      ["simpleFoam"]]
+
+
+def test_a_seed_on_a_bore_axis_leaves_the_cell_faces():
+    """The solver_bench air bore: 15 mm across in six cells, so the axis is a line of cell edges.
+    snappyHexMesh found that seed on amd64 and stopped on arm64."""
+    def seed_of(point):
+        files = mb.snappy_internal_case_files(
+            bbox_min_m=(-0.005, -0.005, 0.0), bbox_max_m=(0.005, 0.005, 0.04), base_cell_m=0.0025,
+            inlet_velocity_m_s=(0, 0, 80.0), nu_m2_s=1.5e-5, location_in_mesh_m=point)
+        text = files["system/snappyHexMeshDict"].split("locationInMesh (")[1].split(")")[0]
+        return [float(v) for v in text.split()]
+
+    fine = 0.0025 / 4                                   # the walls are refined twice
+    for point in ((0.0, 0.0, 0.001525), (1e-12, -1e-12, 0.02), (0.00125, 0.000625, 0.0)):
+        got = seed_of(point)
+        for value, was, low in zip(got, point, (-0.0075, -0.0075, -0.01)):
+            at = (value - low) / fine
+            assert abs(at - round(at)) > 0.099, (point, got)
+            assert abs(value - was) <= 0.11 * fine, (point, got)
+    clear = (0.0002, -0.0003, 0.00153)                  # off every plane: used as given
+    assert seed_of(clear) == list(clear)
 
 
 def test_snappy_case_validation():

@@ -646,6 +646,25 @@ def test_openinjmoldsim_asymmetric_cooling_warps():
           "wallLow / the h=50 face)")
 
 
+def test_fill_limits():
+    ok = dict(length_mm=20.0, wall_mm=1.0, peak_pressure_mpa=200.0, melt_temp_c=220.0, mold_temp_c=40.0, resin="PS")
+    assert mf.fill_limits(**ok) == [] and mf.fill_limits(length_mm=100.0, wall_mm=0.3) == []
+    for change, word in ((dict(wall_mm=0.001, length_mm=0.02), "wall_thickness_mm"), (dict(length_mm=0.5), "length_mm"),
+                         (dict(peak_pressure_mpa=2e6), "peak_pressure_mpa"), (dict(melt_temp_c=493.0), "kelvin"),
+                         (dict(machine_mpa=1.8e-4), "machine_max_pressure_pa"), (dict(mold_temp_c=-196.0), "mold_temp_c")):
+        why = mf.fill_limits(**dict(ok, **change))
+        assert len(why) == 1 and word in why[0], (change, why)
+    assert mf.fill_limits(**ok, machine_mpa=180.0, fill_fraction_pass=1.0) == []
+    for change, word in ((dict(mold_temp_c=333.0), "mold_temp_c"), (dict(mold_temp_c=float("nan")), "mold_temp_c"),
+                         (dict(fill_fraction_pass=97.0), "fill_fraction_pass"), (dict(wall_mm=float("nan")), "wall_thickness_mm")):
+        try:
+            mf.fill_limits(**dict(ok, **change))
+        except ValueError as e:
+            assert word in str(e)
+        else:
+            raise AssertionError(f"{change} was let through")
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

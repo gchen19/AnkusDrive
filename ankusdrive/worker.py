@@ -16,6 +16,7 @@ The very first response line is `{"ready": true, "freecad": [...], "python": [..
 emitted before entering the dispatch loop so the host can confirm the worker booted.
 """
 import contextlib
+import functools
 import hashlib
 import itertools
 import json
@@ -3911,6 +3912,9 @@ def _h_step_measure(p):
     out = {"volume_mm3": solid.Volume, "area_mm2": solid.Area,
            "centroid": list(_vec3(solid.CenterOfMass)), "inertia_mm5": tensor}
     if p.get("density_kg_m3") is not None:
+        from ankusdrive.analysis import plausibility
+        if low := plausibility.outside("density_kg_m3", p["density_kg_m3"]) or plausibility.feather(p["density_kg_m3"], youngs_mpa=1e3):
+            raise ValueError(low)
         rho = float(p["density_kg_m3"]) * 1e-9          # kg/m3 -> kg/mm3
         out["mass_kg"] = solid.Volume * rho
         out["inertia_kg_mm2"] = [[v * rho for v in row] for row in tensor]
@@ -5747,10 +5751,20 @@ def _solid_of(shape):
     return shape
 
 
+def _density_kg_mm3(value, name="density"):
+    """(value, why it is no material's density or None). Every other tool takes kg/m3 or g/cm3."""
+    from ankusdrive.analysis import plausibility
+    plausibility.positive(**{name: value})
+    rho, what = float(value) * 1e9, f"{name}, read in kg/m3,"
+    why = plausibility.outside("density_kg_m3", rho, what) or plausibility.feather(rho, what)
+    return float(value), why and f"{why}. {name} here is in kg/mm3: steel is 7.85e-6"
+
+
 @handler("mass_properties")
 def _h_mass_properties(p):
     """Volume, surface area, CG, mass (if density given), and principal inertia
-    of a shaped object. density in kg/mm³ (e.g. steel = 7.9e-6)."""
+    of a shaped object. density in kg/mm³ (e.g. steel = 7.9e-6): with one no material has,
+    valid_range_ok is false, and null with one only the lightest foams have (3e-9 to 1e-8)."""
     _, shape = _shape_of(p["handle"])
     solid = _solid_of(shape)
     cg = solid.CenterOfMass
@@ -5770,10 +5784,12 @@ def _h_mass_properties(p):
         ],
     }
     if "density" in p:
-        density = float(p["density"])
-        mass = shape.Volume * density
+        from ankusdrive.analysis import plausibility
+        density, why = _density_kg_mm3(p["density"])
         out["density_kg_per_mm3"] = density
-        out["mass_kg"] = mass
+        out["mass_kg"] = shape.Volume * density
+        light = plausibility.feather(density * 1e9)
+        plausibility.undecided(plausibility.disown(out, [None if light else why]), light and why)
     return out
 
 
@@ -6248,10 +6264,9 @@ def _evaluate_measurement(req, payload, tier, metric=None, band=None):
     if band is None and tier == "solver":
         band = req.get("band_pct")
     row = {"name": req["name"], "tier": tier, "metric": metric}
-    if isinstance(payload, dict) and payload.get("ok") is False and "reason" in payload:
+    if why := _pf.failed(payload):
         row.update({"state": "indeterminate", "measured": None,
-                    "detail": f"{payload.get('solver', 'solver')} unavailable: "
-                              f"{payload['reason']}",
+                    "detail": f"{payload.get('solver', 'solver')} gave no answer: {why}",
                     "degraded": payload})
         return row
     value = _pf._get_path(payload, metric)
@@ -6260,7 +6275,7 @@ def _evaluate_measurement(req, payload, tier, metric=None, band=None):
                     "detail": f"the tool produced no {metric!r} to measure"})
         return row
     reasons = _pf.check_trust(payload if isinstance(payload, dict) else {},
-                              req.get("trust"))
+                              req.get("trust"), metric)
     try:
         verdict = _pf.evaluate_limit(value, req["limit"],
                                      _band_of(payload, band))
@@ -6268,8 +6283,12 @@ def _evaluate_measurement(req, payload, tier, metric=None, band=None):
         row.update({"state": "indeterminate", "measured": value, "detail": str(e)})
         return row
     row.update(verdict)
-    if reasons:                                  # trust failure can only remove a pass
+    open_ = _pf.unsettled(payload, metric)
+    if open_ or _pf.disowned(payload, metric):
+        row["valid_range_ok"] = None if open_ else False
+    if reasons or open_ and verdict["state"] != "fail":   # an open doubt takes a pass away, not a fail
         row["state"] = "indeterminate"
+    if reasons := reasons + open_:
         row["trust_reasons"] = reasons
         row["detail"] = row["detail"] + " — but " + "; ".join(reasons)
     return row
@@ -6389,7 +6408,8 @@ def _h_verify_performance(p):
 
     Returns {handle, tier, ok, n_requirements, passed, failed, indeterminate, escalate,
     results: [{name, tier, metric, state, measured, limit, band_pct, worst_case,
-    best_case, margin, margin_pct, detail, trust_reasons?, screen?}]}."""
+    best_case, margin, margin_pct, detail, trust_reasons?, valid_range_ok? (false or null, as
+    the measuring tool said), screen?}]}."""
     import time as _time
 
     from ankusdrive import jobs
@@ -6555,14 +6575,13 @@ def _study_cell(resp, payload):
     ``ok: false`` rows with a reason, never an exception and never a missing column — a
     study that hits a missing solver must still return its table."""
     from ankusdrive.analysis import performance as _pf
-    if isinstance(payload, dict) and payload.get("ok") is False and "reason" in payload:
+    if why := _pf.failed(payload):
         return {"ok": False, "value": None,
-                "detail": f"{payload.get('solver', 'solver')} unavailable: "
-                          f"{payload['reason']}",
+                "detail": f"{payload.get('solver', 'solver')} gave no answer: {why}",
                 "install": payload.get("install")}
     metric = resp.get("metric")
     value = _pf._get_path(payload, metric) if metric else payload
-    if value is None:
+    if value is None or value != value:              # NaN is no measurement either
         return {"ok": False, "value": None,
                 "detail": f"the tool produced no {metric!r} to record"}
     cell = {"ok": True, "value": value}
@@ -6574,6 +6593,10 @@ def _study_cell(resp, payload):
                 cell[key] = payload[key]
         if isinstance(payload.get("trust"), dict):
             cell["converged"] = payload["trust"].get("converged", cell.get("converged"))
+    if why := _pf.disowned(payload, metric):
+        cell.update(valid_range_ok=False, warnings=why)
+    elif why := _pf.unsettled(payload, metric):
+        cell.update(valid_range_ok=None, warnings=why)
     return cell
 
 
@@ -6616,12 +6639,15 @@ def _h_study_submit(p):
 
     Returns {ok, n_points, n_evaluated, n_cached, n_failed, sampling, variables,
     points: [{index, params, handle?, ok, responses: {name: {ok, value, band_pct?,
-    converged?, state?, job_id?, cache_hit?, detail?}}, warnings}],
-    responses: {name: {n, n_missing, min, max, mean, argmin, argmax}}, best?}."""
+    converged?, state?, job_id?, cache_hit?, detail?, valid_range_ok?}}, warnings}],
+    responses: {name: {n, n_missing, min, max, mean, argmin, argmax}}, best?,
+    valid_range_ok, warnings}. A cell with valid_range_ok false is a number its own tool
+    disowns, null one it could not check; the study's is the same when the answer rests on one."""
     import json as _json
     import time as _time
 
     from ankusdrive import jobs
+    from ankusdrive.analysis import plausibility
     from ankusdrive.analysis import study as _st
 
     variables = _st.validate_variables(p.get("variables"))
@@ -6740,7 +6766,12 @@ def _h_study_submit(p):
         if objective:
             out["best"] = best
             out["objective"] = objective
-        return out
+        chose = [best["response"], *(objective.get("limits") or {})] if best else ()
+        reasons, doubts, notes = _st.disowned_points(rows, best, chose)
+        if not n_measured:
+            reasons.append("no point could be measured, so there is no answer: see each response's `detail`")
+        out["warnings"] = [*out.get("warnings", []), *notes]
+        return plausibility.undecided(plausibility.disown(out, reasons), "; ".join(doubts))
 
     if not pending:
         return _finish()
@@ -6834,6 +6865,11 @@ def _h_optimize_submit(p):
     True only when the final solver-tier check has every constraint at `pass` AND no
     margin swallowed by its own band.
 
+    A search is no better than what it searched with. When the tool behind the objective or a
+    constraint disowns its number at the winner (performance.disowned), so does this:
+    `valid_range_ok` is false, `proven` too, and `warnings` carry the tool's reasons. When the
+    tool could not check it (performance.unsettled), `valid_range_ok` is null and `proven` false.
+
     Runs in three phases: `screen` (search cheaply on each block's `screen` estimator),
     `solver` (polish from where the screen landed, using the real tool), then a final
     acceptance measurement of the winner. `tier='screen'` or `'solver'` runs just that
@@ -6865,13 +6901,14 @@ def _h_optimize_submit(p):
     best_params, best_value, objective, constraints: [{name, state, measured, limit,
     margin_pct, band_pct, detail}], phases: [{tier, n_evals, best_params, best_value,
     converged, reason}], history: [{i, tier, params, value, violation, feasible,
-    cached}], optimum, n_evals, n_cached, budget, warnings}."""
+    cached, disowned?}], optimum, n_evals, n_cached, budget, valid_range_ok, warnings}."""
     import time as _time
 
     from ankusdrive import jobs, mainthread
     from ankusdrive import recipes as _rc
     from ankusdrive.analysis import optimize as _opt
     from ankusdrive.analysis import performance as _pf
+    from ankusdrive.analysis import plausibility
     from ankusdrive.analysis import study as _st
 
     variables = _opt.validate_design_vars(p.get("variables"))
@@ -6955,7 +6992,7 @@ def _h_optimize_submit(p):
 
     def _measure_block(block, params, use_screen, handle):
         """One measurement of one block at one tier: run the tool, wait out an async
-        solve, and return (value, band_pct, payload, no_band); no_band marks a mesh-based
+        solve, and return (value, band_pct, payload, metric, no_band); no_band marks a mesh-based
         number that came without an error band."""
         src = block.get("screen") if (use_screen and block.get("screen")) else block
         conds = _subst_params(dict(src.get("conditions") or src.get("args") or {}),
@@ -6983,10 +7020,12 @@ def _h_optimize_submit(p):
             finally:
                 jobs.unpin(jid)
         metric = src.get("metric") or block.get("metric")
+        if why := _pf.failed(payload):               # whatever number it left is no measurement
+            raise RuntimeError(f"{src['tool']}: {why}")
         value = _pf._get_path(payload, metric)
         if value is None:
             if isinstance(payload, dict) and payload.get("ok") is False:
-                raise RuntimeError(f"{src['tool']}: {payload.get('reason') or payload.get('error')}")
+                raise RuntimeError(f"{src['tool']} answers ok: false, without a {metric}")
             where, _, leaf = metric.rpartition(".")
             holder = _pf._get_path(payload, where) if where else payload
             if isinstance(holder, dict) and leaf not in holder:
@@ -6995,13 +7034,15 @@ def _h_optimize_submit(p):
                                     f"{', '.join(sorted(holder))}")
             raise RuntimeError(f"{src['tool']} gives {metric} = null here, so it cannot be "
                                "judged (is an input it needs missing?)")
+        if value != value:                           # NaN breaks no limit and beats no score
+            raise RuntimeError(f"{src['tool']} gives {metric} = NaN here: check its inputs")
         # a block may override the band it inherits from the tool: a pipe correlation
         # reports band_pct=10 for its FRICTION FACTOR, but the bulk velocity it also
         # returns is exact kinematics and should not be tarred with it
         band = _band_of(payload if isinstance(payload, dict) else {},
                         src.get("band_pct", block.get("band_pct")))
         numeric = numeric and payload.get("fidelity") != "exact"
-        return value, band, payload, numeric and band is None
+        return value, band, payload, metric, numeric and band is None
 
     def _unmeasured(params, detail, key):
         """A point that could not be built or measured: scored out, with the cause kept."""
@@ -7030,19 +7071,23 @@ def _h_optimize_submit(p):
         except Exception as e:                       # noqa: BLE001 - a point, not a raise
             return _unmeasured(params, "the recipe did not build at these parameters: "
                                        f"{type(e).__name__}: {e}", key)
-        cons_rows, violations = [], []
+        cons_rows, violations, doubts, open_ = [], [], [], []
         try:
             what = "the objective"
-            obj_value, obj_band, _, _ = _measure_block(objective, params, use_screen, handle)
+            obj_value, obj_band, payload, metric, _ = _measure_block(objective, params, use_screen, handle)
+            doubts += [(what, w) for w in _pf.disowned(payload, metric)]
+            open_ += [(what, w) for w in _pf.unsettled(payload, metric)]
             for con in norm_cons:
                 what = f"constraint {con['name']!r}"
-                value, band, payload, no_band = _measure_block(con, params, use_screen, handle)
+                value, band, payload, metric, no_band = _measure_block(con, params, use_screen, handle)
                 verdict = _pf.evaluate_limit(value, con["limit"], band)
                 verdict["name"] = con["name"]
                 if no_band:
                     verdict["unverified"] = True
                 reasons = _pf.check_trust(payload if isinstance(payload, dict) else {},
-                                          con.get("trust"))
+                                          con.get("trust"), metric) + _pf.unsettled(payload, metric)
+                doubts += [(what, w) for w in _pf.disowned(payload, metric)]
+                open_ += [(what, w) for w in _pf.unsettled(payload, metric)]
                 if reasons and verdict["state"] == "pass":
                     verdict["state"] = "indeterminate"
                     verdict["trust_reasons"] = reasons
@@ -7060,7 +7105,7 @@ def _h_optimize_submit(p):
                "constraints": cons_rows,
                "feasible": all(v <= 0 for v in violations),
                "score": _opt.score(obj_value, objective["sense"], violations),
-               "cached": False}
+               "cached": False, "doubts": doubts, "open": open_}
         if handle is not None:
             row["handle"] = handle
         memo[key] = row
@@ -7084,7 +7129,8 @@ def _h_optimize_submit(p):
             history.append({"i": len(history), "tier": tier_name,
                             "params": row["params"], "value": row["value"],
                             "violation": row["score"][0] if row["score"] else None,
-                            "feasible": row["feasible"], "cached": row["cached"]})
+                            "feasible": row["feasible"], "cached": row["cached"],
+                            **({"disowned": True} if row.get("doubts") else {})})
             if row["score"] is None:
                 return None
             if best["row"] is None or row["score"] < best["row"]["score"]:
@@ -7194,7 +7240,7 @@ def _h_optimize_submit(p):
             out.update({"proven": False, "best_params": None, "best_value": None,
                         "constraints": []})
             warnings.append("no point could be measured — nothing was searched")
-            return out
+            return plausibility.disown(out, ["there is no answer: see the causes above"])
 
         # --- acceptance: prove the winner at the highest tier available -------------
         final = _evaluate(best_row["params"], use_screen=False)
@@ -7214,7 +7260,17 @@ def _h_optimize_submit(p):
         noisy = [c["name"] for c in final["constraints"]
                  if _opt.band_covers_margin(c.get("margin_pct"), c.get("band_pct"))]
         unverified = [c["name"] for c in final["constraints"] if c.get("unverified")]
-        out["proven"] = (not (undecided or failed or noisy or unverified)
+
+        def told(pairs, says):
+            by_reason = {}
+            for what, why in pairs:
+                by_reason.setdefault(why, []).append(what)
+            return [f"at the winning point the tool behind {' and '.join(what)} {says}: {why}" for why, what in by_reason.items()]
+
+        doubts = [f"{t}. Search where it holds, or measure with a tool that covers this"
+                  for t in told(final.get("doubts", ()), "disowns its number")]
+        open_ = told(final.get("open", ()), "cannot vouch for its number")
+        out["proven"] = (not (undecided or failed or noisy or unverified or doubts or open_)
                          and bool(final["constraints"]))
         if failed:
             warnings.append(
@@ -7241,7 +7297,9 @@ def _h_optimize_submit(p):
             warnings.append(
                 "no constraints were declared, so there is nothing to prove — this run "
                 "optimized the objective but cannot report a spec as met")
-        return out
+        if "detail" in final:
+            doubts.append(f"the winning point could not be measured with the real tool: {final['detail']}")
+        return plausibility.undecided(plausibility.disown(out, doubts), "; ".join(open_))
 
     return jobs.submit("optimize", _work,
                        meta={"variables": names, "tier": tier,
@@ -8362,7 +8420,9 @@ def _h_bom_extract(p):
     IN the list rather than being silently dropped."""
     import os as _os
     asm = _resolve(p["assembly"])
-    density = float(p["density"]) if "density" in p else None
+    density, why = _density_kg_mm3(p["density"]) if "density" in p else (None, None)
+    if why:                                 # a bare list has no field to disown it in
+        raise ValueError(why)
     recursive = p.get("recursive", True)
     orderable = bool(p.get("orderable", False))
     counts = {}
@@ -8723,7 +8783,7 @@ def _parallel_axis_distance(shape_a, dir_a, shape_b):
     return (dv - dir_a.multiply(dv.dot(dir_a))).Length
 
 
-def _resolve_fit_band(chk):
+def _resolve_fit_band(chk, pin):
     """Resolve a bore_fit / sliding check's clearance band. A check may carry an
     explicit ``min_clearance_mm`` (+ optional ``max_clearance_mm``), OR a named ISO
     fit class (``fit_class`` e.g. ``"H7/g6"`` + ``basic_size_mm``) which is resolved
@@ -8731,7 +8791,8 @@ def _resolve_fit_band(chk):
     (hole Ø − shaft Ø); the geometric gate measures the RADIAL gap (surface-to-
     surface), so they are halved here. Returns ``(lo, hi, source)`` where ``hi`` may
     be None. Raises ValueError if a named fit class is not a clearance fit (a
-    transition/interference class belongs on ``press_fit``, not ``bore_fit``)."""
+    transition/interference class belongs on ``press_fit``, not ``bore_fit``), or if
+    ``pin``, the shape inside, cannot have a feature of that size."""
     if "fit_class" in chk:
         from ankusdrive.analysis import tolerance as _tol
         if "basic_size_mm" not in chk:
@@ -8741,6 +8802,12 @@ def _resolve_fit_band(chk):
             raise ValueError(
                 f"fit class {chk['fit_class']!r} is a {fc['fit_class']} fit, not a "
                 f"clearance fit — use a `press_fit` check for an interference class")
+        if not fc["valid_range_ok"]:            # a size in metres reads the smallest band of the table
+            raise ValueError("; ".join(fc["warnings"]))
+        # a round part is no narrower than its diameter in two of its three extents
+        size, across = float(chk["basic_size_mm"]), sorted((pin.BoundBox.XLength, pin.BoundBox.YLength, pin.BoundBox.ZLength))[1]
+        if not across / 500.0 <= size <= 2.0 * across:
+            raise ValueError(f"basic_size_mm = {size:g} is no size on a part {across:.4g} mm across: check that it is in mm")
         return fc["min_clearance"] / 2.0, fc["max_clearance"] / 2.0, chk["fit_class"]
     return float(chk["min_clearance_mm"]), chk.get("max_clearance_mm"), "explicit"
 
@@ -8762,7 +8829,7 @@ def _gate_bore_fit(by_name, links_by_inst, chk):
     if sp is None or sb is None:
         return [{**chk, "error": "pin/bore has no shape"}]
     try:
-        lo, hi, _src = _resolve_fit_band(chk)
+        lo, hi, _src = _resolve_fit_band(chk, sp)
     except (ValueError, NotImplementedError) as e:
         return [{**chk, "error": str(e)}]
     try:
@@ -9000,6 +9067,8 @@ def _gate_press_fit(by_name, links_by_inst, chk):
                              f"strength, so the {worst_stress['hub_hoop_stress_mpa']} "
                              "MPa hoop stress at max interference was compared "
                              "against nothing — this is NOT a pass"})
+    elif worst_stress["pass"] is False and not (worst_stress["hub_yield_sf"] or 1.0) < 1.0:
+        out.append({**chk, "error": "press_fit_stress: " + "; ".join(worst_stress["warnings"])})
     elif worst_stress["pass"] is False:
         out.append({**chk, "interference_band_mm": [band["min_mm"], band["max_mm"]],
                     "hub_hoop_stress_mpa": worst_stress["hub_hoop_stress_mpa"],
@@ -9034,7 +9103,7 @@ def _gate_sliding(by_name, links_by_inst, chk):
     if ss is None or sb is None:
         return [{**chk, "error": "shaft/bore has no shape"}]
     try:
-        lo, _hi, _src = _resolve_fit_band(chk)
+        lo, _hi, _src = _resolve_fit_band(chk, ss)
     except (ValueError, NotImplementedError) as e:
         return [{**chk, "error": str(e)}]
     try:
@@ -9432,7 +9501,14 @@ def _requirements_gate(assembly_handle, req, links_by_inst=None):
     violations = []
 
     density = req.get("density_kg_mm3")
-    if density is not None and total_vol > 0:
+    if density is not None:
+        try:
+            density, why = _density_kg_mm3(density, "density_kg_mm3")
+        except (TypeError, ValueError) as exc:
+            density, why = math.nan, str(exc)
+        if why:
+            violations.append({"requirement": "density_kg_mm3", "error": why})
+    if density is not None and total_vol > 0 and math.isfinite(density):
         report["mass_g"] = round(total_vol * float(density) * 1000.0, 3)
     # Volume-weighted centre of mass over the leaves (via _shape_com, which is
     # robust to compounds — a boolean-cut gear, a bearing).
@@ -9452,8 +9528,8 @@ def _requirements_gate(assembly_handle, req, links_by_inst=None):
             violations.append({"requirement": "max_mass_g",
                                "error": "needs density_kg_mm3 to compute mass"})
         else:
-            mass_g = total_vol * float(density) * 1000.0
-            if mass_g > float(req["max_mass_g"]) + 1e-6:
+            mass_g = total_vol * density * 1000.0
+            if math.isfinite(density) and not mass_g <= float(req["max_mass_g"]) + 1e-6:       # NaN is no pass
                 violations.append({"requirement": "max_mass_g",
                                    "got_g": round(mass_g, 3),
                                    "limit_g": req["max_mass_g"],
@@ -9466,7 +9542,7 @@ def _requirements_gate(assembly_handle, req, links_by_inst=None):
             violations.append({"requirement": "cg_window", "error": "no volume"})
         else:
             bad = [ax for i, ax in enumerate("xyz")
-                   if cg[i] < win["min"][i] - 1e-6 or cg[i] > win["max"][i] + 1e-6]
+                   if not win["min"][i] - 1e-6 <= cg[i] <= win["max"][i] + 1e-6]
             if bad:
                 violations.append({"requirement": "cg_window", "cg_mm": cg,
                                    "window": win, "axes": bad,
@@ -9602,7 +9678,10 @@ def _first_mode_requirement(assembly_handle, spec, shapes, links_by_inst):
     part, so it is neither a pass nor a violation. It comes back `skipped` with a
     `skipped_reason` naming the cause and a machine-readable `solve: incomplete`
     marker, built by ankusdrive.gates.modal so every consumer classifies it the
-    same way. See that module for the three-outcome contract."""
+    same way. See that module for the three-outcome contract. A frequency its own
+    solve disowns is a violation, whatever its size; one it could not check, and
+    that clears the floor, is a skip."""
+    from ankusdrive.analysis import performance as _pf
     from ankusdrive.gates import modal as _modal
     if not isinstance(spec, dict):
         return {"skipped": True, "report": {
@@ -9627,10 +9706,12 @@ def _first_mode_requirement(assembly_handle, spec, shapes, links_by_inst):
             "tied is reserved"}}
 
     material = spec.get("material")
-    if not material:
+    lacks = {"YoungsModulus", "PoissonRatio", "Density"} - {
+        k for k, v in (material.items() if isinstance(material, dict) else ()) if v not in (None, "")}
+    if lacks:                            # CalculiX would not start, and a run that failed fails no merge
         return {"violation": {"requirement": "min_first_mode_hz",
-                              "error": "needs a `material` "
-                              "{YoungsModulus, PoissonRatio, Density} for the modal solve"},
+                              "error": "needs a `material` {YoungsModulus, PoissonRatio, Density} for the "
+                              f"modal solve: no {', '.join(sorted(lacks))}"},
                 "report": {"min_hz": value, "bonding": bonding,
                            "solve": _modal.ERROR}}
 
@@ -9664,17 +9745,25 @@ def _first_mode_requirement(assembly_handle, spec, shapes, links_by_inst):
                     "report": {"min_hz": value, "bonding": bonding,
                                "fixture": fixture, "solve": _modal.ERROR}}
 
-        f1, freqs, mesh_info = _solve_fused_first_mode(
+        f1, solved, mesh_info = _solve_fused_first_mode(
             fused, fix_faces, material, spec, assembly_handle)
 
-        passed = f1 >= float(value)
+        passed, freqs = f1 >= float(value), solved["frequencies_hz"]
+        # an open doubt takes a pass away, not a fail, as in verify_performance
+        if passed and (why := _pf.unsettled(solved)):
+            raise _ModalSolveIncomplete(_modal.UNSETTLED, f"it gives {f1:.1f} Hz, but {'; '.join(why)}")
         rep = {"measured_first_mode_hz": round(f1, 2),
                "min_hz": value, "pass": passed, "bonding": bonding,
                "fixture": fixture, "fixed_faces": fix_faces,
                "frequencies_hz": [round(x, 2) for x in freqs],
                "material": material, "mesh": mesh_info}
         viol = None
-        if not passed:
+        if why := _pf.disowned(solved):
+            rep.update({"solve": _modal.ERROR, "pass": None, "valid_range_ok": False, "warnings": why})
+            viol = {"requirement": "min_first_mode_hz",
+                    "measured_hz": round(f1, 2), "min_hz": value,
+                    "error": f"the solve does not stand behind its first mode of {f1:.1f} Hz: {'; '.join(why)}"}
+        elif not passed:
             viol = {"requirement": "min_first_mode_hz",
                     "measured_hz": round(f1, 2), "min_hz": value,
                     "reason": f"first mode {f1:.1f} Hz < floor {value} Hz "
@@ -9697,7 +9786,7 @@ def _first_mode_requirement(assembly_handle, spec, shapes, links_by_inst):
 
 def _solve_fused_first_mode(fused, fix_faces, material, spec, assembly_handle):
     """Mesh the fused solid with 2nd-order tets, clamp `fix_faces`, run a CalculiX
-    frequency extraction, and return (first_mode_hz, all_freqs, mesh_info). Runs in
+    frequency extraction, and return (first_mode_hz, the fem_modal_results reply, mesh_info). Runs in
     a scratch document so nothing lands in the merged assembly's saved .FCStd; the
     active document is restored on the way out.
 
@@ -9743,18 +9832,17 @@ def _solve_fused_first_mode(fused, fix_faces, material, spec, assembly_handle):
         # didn't answer — which is a non-verdict, not a floppy part (#248).
         try:
             HANDLERS["fem_run"]({"analysis": analysis, "workdir": workdir})
-            freqs = HANDLERS["fem_modal_results"](
-                {"analysis": analysis})["frequencies_hz"]
+            solved = HANDLERS["fem_modal_results"]({"analysis": analysis})
         except Exception as e:
             raise _ModalSolveIncomplete(_ccx_absent_or_failed(), str(e)) from e
-        if not freqs:
+        if not solved["frequencies_hz"]:
             raise _ModalSolveIncomplete(
                 _ccx_absent_or_failed(),
                 "CalculiX wrote no eigenfrequencies (no .frd/.dat results)")
-        return freqs[0], freqs, {"nodes": mesh_info["nodes"],
-                                 "tets": mesh_info["tets"],
-                                 "char_length_mm": mesh_size,
-                                 "element_order": "2nd"}
+        return solved["frequencies_hz"][0], solved, {"nodes": mesh_info["nodes"],
+                                                     "tets": mesh_info["tets"],
+                                                     "char_length_mm": mesh_size,
+                                                     "element_order": "2nd"}
     finally:
         try:
             App.closeDocument(doc.Name)
@@ -9835,6 +9923,12 @@ def _mobility_gate(man):
     return _mech.analyze(mech)
 
 
+def _merge_undecided(rep):
+    """The requirements a merge report, or one of its subassemblies, has no verdict on."""
+    return sorted({*(rep.get("requirements") or {}).get("skipped", ()), *(rep.get("performance") or {}).get("skipped", ()),
+                   *(f"{cid}:{name}" for cid, c in (rep.get("children") or {}).items() for name in c.get("skipped", ()))})
+
+
 @handler("merge_assembly")
 def _h_merge_assembly(p):
     """Construct-up an assembly from a manifest (the coordinator's one call).
@@ -9901,6 +9995,8 @@ def _h_merge_assembly(p):
             child_rep = _h_merge_assembly({"manifest": cm})
             children[cid] = {"ok": child_rep["ok"], "root": child_rep["root"],
                              "manifest": cm, "gates": child_rep["gates"]}
+            if undecided := _merge_undecided(child_rep):
+                children[cid]["skipped"] = undecided
             eff_file[cid] = child_rep["root"]
         elif "library" in spec:
             # §11.5 standard part: generate it from its spec into the cache and
@@ -12421,7 +12517,8 @@ def _h_add_gdt_callout(p):
     concentricity / circularity / cylindricity, and rendered with a Ø); `datums` is
     the ordered datum reference frame (e.g. ["A","B","C"]); `feature` optionally
     names the enumerated feature the frame controls; `mmc_bonus` is a
-    material-condition bonus carried into inspection; `modifier` is a free text
+    material-condition bonus carried into inspection, refused where ASME Y14.5
+    gives none (tolerance.check_bonus); `modifier` is a free text
     modifier printed in the tolerance compartment (e.g. "Ⓜ").
 
     It renders as a real compartmented frame (not loose text) and is read back as a
@@ -12437,6 +12534,7 @@ def _h_add_gdt_callout(p):
     zone = float(p["zone"])
     if zone <= 0:
         raise ValueError("GD&T tolerance zone must be > 0")
+    _T.check_bonus(control, float(p.get("mmc_bonus", 0.0) or 0.0))
     spec = {"control": control, "zone": zone,
             "datums": [str(d) for d in (p.get("datums") or [])],
             "mmc_bonus": float(p.get("mmc_bonus", 0.0) or 0.0),
@@ -14273,6 +14371,37 @@ _CARD_KEYS = {"name": "Name", "thermal_conductivity": "ThermalConductivity",
 # the ones CalculiX is given; anything else on a card is carried along unread
 _CARD_WITH_UNIT = {"YoungsModulus", "Density", "ThermalConductivity", "ThermalExpansionCoefficient",
                    "ThermalExpansionReferenceTemperature", "SpecificHeat"}
+# card key: the name and unit ankusdrive.analysis.fem_trust reads it in
+_CARD_NUMBERS = {
+    "YoungsModulus": ("youngs_mpa", "MPa"), "Density": ("density_kg_m3", "kg/m^3"),
+    "ThermalConductivity": ("conductivity_w_mk", "W/m/K"), "SpecificHeat": ("specific_heat_j_kgk", "J/kg/K"),
+    "ThermalExpansionCoefficient": ("cte_per_k", "1/K"), "PoissonRatio": ("poisson", None),
+    "yield_strength": ("yield_mpa", "MPa"), "YieldStrength": ("yield_mpa", "MPa"), "yield_mpa": ("yield_mpa", "MPa"),
+    "ultimate_strength": ("uts_mpa", "MPa"), "UltimateTensileStrength": ("uts_mpa", "MPa"),
+    "UltimateStrength": ("uts_mpa", "MPa"), "uts_mpa": ("uts_mpa", "MPa"),
+    "compressive_strength": ("ucs_mpa", "MPa"), "CompressiveStrength": ("ucs_mpa", "MPa")}
+
+
+def _fem_card_numbers(card):
+    """The numbers of a solid card as fem_trust takes them, in the units FreeCAD reads there. A strength
+    without a unit is in MPa; one that cannot be read counts as not given."""
+    out = {}
+    for key, (name, unit) in _CARD_NUMBERS.items():
+        text = card.get(key)
+        if text in (None, ""):
+            continue
+        try:
+            out[name] = float(text)
+            continue
+        except ValueError:
+            pass
+        try:
+            out[name] = float(App.Units.Quantity(text).getValueAs(unit).Value)
+        except Exception:  # noqa: BLE001 - FreeCAD raises several kinds on a unit it cannot take
+            if key in ("YoungsModulus", "Density", "PoissonRatio"):
+                raise ValueError(f"material {key} = {text!r} is not a value in {unit or 'plain numbers'}: "
+                                 f"write it like {'210000 MPa' if unit == 'MPa' else '7850 kg/m^3' if unit else '0.3'!r}") from None
+    return out
 
 
 @handler("fem_set_material")
@@ -14301,6 +14430,10 @@ def _h_fem_set_material(p):
         if bare:
             raise ValueError(f"material {k} needs a unit, for example '210000 MPa' (got {v!r})")
         mat[k] = str(v)
+    from ankusdrive.analysis import fem_trust, plausibility
+    numbers = _fem_card_numbers(mat)
+    fem_trust.check_card(numbers)
+    doubts = fem_trust.card_doubts(numbers, mat["Name"])
     # called again for the same solids, it replaces: ccx would read both and use one
     from femtools.femutils import type_of_obj
     on = [(body_obj, tuple(f"Solid{i}" for i in solids))]
@@ -14313,7 +14446,12 @@ def _h_fem_set_material(p):
     analysis.addObject(mat_obj)
     doc.recompute()
     h = _register("material", mat_obj)
-    return {"handle": h, "name": mat_obj.Name}
+    out = {"handle": h, "name": mat_obj.Name}
+    unread = [k for k, (name, _unit) in _CARD_NUMBERS.items() if name in ("yield_mpa", "uts_mpa", "ucs_mpa") and mat.get(k) and name not in numbers]
+    if unread:
+        out["warnings"] = [f"{k} = {mat[k]!r} is not a stress, so results are not held against it: write it like '250 MPa'"
+                           for k in unread]
+    return plausibility.disown(out, doubts) if doubts else out
 
 
 # kind -> (what it needs, what it may take besides)
@@ -14341,7 +14479,11 @@ _FEM_JOINT_KINDS = ("bolt_preload", "bearing", "spring", "tie")
 
 def _check_fem_constraint(c):
     """Refuse what this kind of constraint would ignore: a moment on a 'force' was dropped, and
-    the answer looked complete. Also a missing value, and a displacement that holds nothing."""
+    the answer looked complete. Also a missing value, one that is no number, and a displacement that
+    holds nothing."""
+    for k, v in c.items():
+        if any(isinstance(x, float) and not math.isfinite(x) for x in (v if isinstance(v, (list, tuple)) else [v])):
+            raise ValueError(f"{k} = {v} is not a finite number")
     kind = c.get("kind")
     name = f"heatflux {c.get('flux_type', 'DFlux')}" if kind == "heatflux" else kind
     if name not in _FEM_CONSTRAINT_ARGS:
@@ -14419,8 +14561,6 @@ def _fem_joint_check(p, refs):
             raise ValueError("this face is a hole: give the bolt's own shank face")
         area = math.pi * radius ** 2
         extra = {"force_n": force, "shank_stress_mpa": round(force / area, 2)}
-        if force / area > 2000:
-            extra["warnings"] = [f"{force:g} N puts {force / area:.4g} MPa on this shank, more than any bolt steel holds"]
         return {"ForceN": force}, extra
     way = _fem_vector(p["direction"], "direction")
     if abs(way.dot(axis)) > 1e-3:
@@ -14453,6 +14593,44 @@ def _fem_joints(analysis, kind=None):
     return [o for o in analysis.Group if _prop_has(o, "AnkusKind") and kind in (None, o.AnkusKind)]
 
 
+def _fem_curve_doubts(curve):
+    """Why this yield curve cannot be that of the material it is on."""
+    from ankusdrive.analysis import fem_trust
+    base = curve.LinearBaseMaterial
+    return fem_trust.curve_doubts([[float(v) for v in q.split(",")] for q in curve.YieldPoints],
+                                  _fem_card_numbers(base.Material), base.Material.get("Name") or base.Label)
+
+
+def _fem_load_doubts(c):
+    """Why the load of one constraint cannot be meant: its pressure, or its force over the area it is on,
+    is past what any solid carries, its gravity is 1 g in other units, or it is hotter than any solid."""
+    from femtools.femutils import type_of_obj
+    from ankusdrive.analysis import fem_trust, plausibility
+    kind = getattr(c, "AnkusKind", "") or type_of_obj(c).replace("Fem::Constraint", "").replace("Fem::Fem", "")
+    faces = [obj.Shape.getElement(sub) for obj, subs in getattr(c, "References", []) for sub in subs if sub.startswith("Face")]
+    if kind == "Pressure":
+        return [w for w in [fem_trust.pressure_doubt(c.Pressure.getValueAs("MPa").Value, "pressure")] if w]
+    plain = lambda v: float(getattr(v, "Value", v))  # noqa: E731 - a quantity in one FreeCAD, a number in another
+    if kind in ("Temperature", "InitialTemperature"):
+        return fem_trust.heat_doubts([plain(getattr(c, "Temperature" if kind == "Temperature" else "initialTemperature"))])
+    if kind == "Heatflux" and c.ConstraintType != "DFlux":
+        film = plausibility.outside("film_coefficient_w_m2k", plain(c.FilmCoef), "film_coef")
+        return fem_trust.heat_doubts([plain(c.AmbientTemp)]) + ([film] if film and c.ConstraintType == "Convection" else [])
+    if kind == "SelfWeight":
+        g = c.GravityAcceleration.getValueAs("mm/s^2").Value / 9806.65
+        return [w for w in [fem_trust.gravity_doubt(round(g, 9))] if w]
+    if kind == "bolt_preload":
+        mpa = c.ForceN / (math.pi * _fem_cylinder([(o, x) for o, subs in c.References for x in subs], kind)[2] ** 2)
+        return [f"{c.ForceN:g} N puts {mpa:.4g} MPa on this shank, more than any bolt steel holds"] * (
+            mpa > fem_trust.SHANK_MPA)
+    force = {"Force": lambda: c.Force.getValueAs("N").Value, "bearing": lambda: c.ForceN,
+             "RigidBody": lambda: math.hypot(*(getattr(c, f"Force{a}").getValueAs("N").Value for a in "XYZ"))}.get(kind)
+    if force is None or not faces:
+        return []
+    return [w for w in [fem_trust.pressure_doubt(
+        force() / sum(f.Area for f in faces), f"force over the area of its faces ({force():.4g} N)")] if w]
+
+
 @handler("fem_add_constraint")
 def _h_fem_add_constraint(p):
     """Add a constraint to an analysis; the tool's docstring lists the kinds and arguments.
@@ -14460,6 +14638,7 @@ def _h_fem_add_constraint(p):
     Temperatures are °C (or a string with a unit, '298 K') and are stored as kelvin, which is
     what FreeCAD's writer hands ccx (with absolute zero at 0, so radiation needs it)."""
     from ankusdrive import units
+    from ankusdrive.analysis import plausibility
     doc = _active_doc()
     analysis = _resolve_analysis(p["analysis"])
     kind = p["kind"]
@@ -14478,7 +14657,8 @@ def _h_fem_add_constraint(p):
         # bare float would be applied 1000× too small. Route through the units
         # layer, which converts to the property's base mN in one place and rejects
         # a wrong-dimension input (e.g. a pressure unit) rather than mis-scaling.
-        c.Force = units.freecad_force(p["force"])
+        force = units.quantity(p["force"], "force").magnitude("N")
+        c.Force = units.freecad_force(abs(force))   # the deck writer drops its sign
         if isinstance(p.get("direction"), (list, tuple)):
             c.Direction, c.Reversed = _fem_line(doc, (0, 0, 0), p["direction"]), False
             doc.recompute()
@@ -14490,9 +14670,10 @@ def _h_fem_add_constraint(p):
             if "direction" in p:
                 c.Direction = _fem_edge_or_face(p["direction"])
             c.Reversed = bool(p.get("reversed", False))
+        if force < 0:
+            c.Reversed = not c.Reversed
         doc.recompute()
-        extra = {"direction_vector": list(c.DirectionVector),
-                 "total_force_n": units.quantity(p["force"], "force").magnitude("N")}
+        extra = {"direction_vector": list(c.DirectionVector), "total_force_n": abs(force)}
     elif kind == "pressure":
         c = ObjectsFem.makeConstraintPressure(doc, p.get("name", "Pressure"))
         c.References = refs
@@ -14524,6 +14705,7 @@ def _h_fem_add_constraint(p):
             c.DFlux = float(p["flux"])
         elif sub == "Convection":
             c.AmbientTemp = units.kelvin(p["ambient_temp"])
+            plausibility.positive(film_coef=p["film_coef"])
             c.FilmCoef = float(p["film_coef"])
         elif sub == "Radiation":
             c.AmbientTemp = units.kelvin(p["ambient_temp"])
@@ -14595,7 +14777,17 @@ def _h_fem_add_constraint(p):
     out = {"handle": h, "name": c.Name, "kind": kind, **extra}
     if note:
         out["warnings"] = [note]
-    return out
+    doubts = _fem_load_doubts(c)
+    return plausibility.undecided(plausibility.disown(out, doubts) if doubts else out, None if doubts else _fem_load_unsure(c))
+
+
+def _fem_load_unsure(c):
+    """Why nobody can say whether the load of one constraint is meant: only a gravity has such a range."""
+    from femtools.femutils import type_of_obj
+    from ankusdrive.analysis import fem_trust
+    if type_of_obj(c) != "Fem::ConstraintSelfWeight":
+        return None
+    return fem_trust.gravity_unsure(round(c.GravityAcceleration.getValueAs("mm/s^2").Value / 9806.65, 9))
 
 
 def _spread_radiation(analysis, body, new):
@@ -14763,6 +14955,12 @@ def _h_fem_mesh(p):
             doc.removeObject(was.Name)
     analysis.addObject(mesh)
     h = _register("mesh", mesh)
+    if order == "1st" and mesh.FemMesh.VolumeCount:
+        solid = body_obj.Shape
+        size, wall = (6.0 * 2 ** 0.5 * solid.Volume / mesh.FemMesh.VolumeCount) ** (1 / 3), 2.0 * solid.Volume / solid.Area
+        if size > wall / 4.0:                    # with four through the wall bending is still 5 to 10 % stiff
+            notes.append(f"Linear tets of about {size:.3g} mm across a {wall:.3g} mm wall shear-lock: in bending this mesh is "
+                         "several times too stiff. Use element_order '2nd' unless the part is only pulled or pressed evenly")
     return {
         "handle": h,
         "name": mesh.Name,
@@ -15196,7 +15394,20 @@ def _fem_prepare(p):
     if not fea.inp_file_name:
         raise RuntimeError("CalculiX input file was not written")
     joints, force_scale_skipped = _fem_edit_deck(fea, analysis, kind, loads_deck, supports)
+    curved = {o.LinearBaseMaterial: float(o.YieldPoints[-1].split(",")[1]) for o in analysis.Group
+              if type_of_obj(o) == "Fem::MaterialMechanicalNonlinear"}
+    with open(fea.inp_file_name, encoding="utf-8") as f:
+        deck = f.read()
     return {
+        "deck": deck,
+        "cards": {o.Name.upper(): {"props": _fem_card_numbers(o.Material), "name": o.Material.get("Name") or o.Label,
+                                   "plastic": curved.get(o)}
+                  for o in analysis.Group if type_of_obj(o) == "Fem::MaterialCommon"},
+        "load_doubts": [w for o in analysis.Group if "Constraint" in type_of_obj(o) for w in _fem_load_doubts(o)]
+                       + [w for o in analysis.Group if type_of_obj(o) == "Fem::MaterialMechanicalNonlinear" for w in _fem_curve_doubts(o)],
+        "load_unsure": next((w for o in analysis.Group if "Constraint" in type_of_obj(o) and (w := _fem_load_unsure(o))), None),
+        "linear": solver.GeometricalNonlinearity in ("linear", False),
+        "inertia": "*DENSITY" in deck,
         "fea": fea,
         "handle": p["analysis"],
         "analysis": analysis,
@@ -15368,6 +15579,8 @@ def _fem_ccx_solve(state):
     no process-wide cwd or environment change."""
     inp = state["inp"]
     run = _fem_ccx_exec(state, inp)
+    if run["returncode"] == 0 and _fem_run_adds_up(run):
+        run["trust"], run["doubts"] = _fem_judge(state, run)
     if state["contact"] and not _fem_run_adds_up(run):
         # The ccx 2.23 that FreeCAD 1.1 bundles pushes one face of a face-to-face contact and not
         # the other. Its node-to-surface contact is right.
@@ -15378,8 +15591,55 @@ def _fem_ccx_solve(state):
                 f.write(text)
             again = _fem_ccx_exec(state, inp)
             if again.get("balance") and _fem_run_adds_up(again):
+                again["trust"], again["doubts"] = _fem_judge(state, again)
                 return {**again, "node_contact": True}
     return run
+
+
+def _fem_judge(state, run):
+    """(the trust block of a finished run, plain warnings), from its deck and .frd alone, so that a
+    background solve can take the time. See ankusdrive.analysis.fem_trust."""
+    from ankusdrive.analysis import fem_trust, plausibility
+
+    def judge(kind, fields, **more):
+        return fem_trust.judge(
+            kind, deck, fields, state["cards"], state["supports"], linear=state["linear"],
+            held=not (state["loose"] or (state["joints"] or {}).get("loose")), inertia=state["inertia"],
+            heat=kind == "thermomech", **more)
+    try:
+        inp, fields, applied = state["inp"], [], []
+        with open(inp, encoding="utf-8") as f:
+            deck = _ccx_deck.read(f.read())
+        if deck["solid"]:
+            fields = _ccx_deck.read_frd(inp)
+            if state["analysis_type"] == "buckling" or state["prestressed"]:
+                still = os.path.splitext(inp)[0] + "_applied.inp"
+                with open(still, "w", encoding="utf-8") as f:
+                    f.write(_ccx_deck.static_twin(state["deck"]))
+                _cases.snapshot(os.path.dirname(inp), only=[os.path.basename(inp)])
+                static = _ccx_deck.run(state["ccx"], still, state["omp_threads"])
+                if static["returncode"] != 0:
+                    raise RuntimeError("the stress under the loads as applied did not solve")
+                applied = _ccx_deck.read_frd(still)
+        if state["analysis_type"] == "buckling":
+            fields = applied + [{"DISP": f["DISP"]} for f in fields if "DISP" in f]
+        trust, said = judge(state["analysis_type"], fields, doubts=state["load_doubts"], factors=run.get("factors", ()),
+                            modes=run.get("modes", ()))
+        if applied and state["prestressed"]:
+            (under, more), when = judge("static", applied), "Under the loads that prestress it: "
+            plausibility.disown({"trust": trust}, [when + w for w in under["reasons"] if w not in trust["reasons"]])
+            said += [when + w for w in more]
+            if "not_checked" in under:
+                trust["not_checked"] = under["not_checked"]
+            if trust["trusted"] and "unsettled" in under:
+                trust["unsettled"] = when + under["unsettled"]
+        if state["load_unsure"] and trust["trusted"]:
+            trust.setdefault("unsettled", state["load_unsure"])
+            said.append(state["load_unsure"])
+        return trust, said
+    except Exception as e:  # noqa: BLE001 - the solve stands on its own; say that nobody checked it
+        return {"trusted": False, "reasons": [f"the checks on this result did not run ({type(e).__name__}: {e}), so nothing "
+                                              "says that it is within linear theory"]}, []
 
 
 def _fem_run_adds_up(run):
@@ -15541,11 +15801,17 @@ def _fem_finish(state, run):
         state["fea"].load_results()
     if joints:
         said += _fem_check_passing(state, joints)
+    said += run.get("doubts", ())
     if said:
         out["warnings"] = said
+    unsettled = None
+    if "trust" in run:
+        out["trust"] = dict(run["trust"])
+        if unsettled := out["trust"].pop("unsettled", None):
+            out["valid_range_ok"] = None
     record = dict(out, supports=sorted([*state["supports"], *state["springs"]]),
                   **{k: run[k] for k in ("modes", "factors", "mass_t") if k in run},
-                  free_motions=state["loose"], shanks=shanks)
+                  free_motions=state["loose"], shanks=shanks, inp=state["inp"], unsettled=unsettled)
     _fem_record(analysis, run=record)
     n_results = sum(1 for o in analysis.Group if o.isDerivedFrom("Fem::FemResultObject"))
     return {
@@ -15829,7 +16095,41 @@ def _h_fem_results(p):
             out["warnings"] = [warning]
     if run.get("warnings") or shank_note:
         out["warnings"] = out.get("warnings", []) + run.get("warnings", []) + [shank_note] * bool(shank_note)
-    return out
+    return _with_run_trust(out, run)
+
+
+def _with_run_trust(out, run):
+    """The verdict of the run that these results are of, on the reader's reply, and what leaves it open."""
+    why = run.get("unsettled")
+    if why and why not in out.get("warnings", ()):
+        out["warnings"] = [*out.get("warnings", ()), why]
+    return {**out, **{k: run[k] for k in ("trust", "valid_range_ok") if k in run}}
+
+
+@functools.lru_cache(maxsize=1)
+def _fem_deck_parts(inp, _written):
+    """{material object's name: the node ids of each of its elements} of a deck. Kept: every probe of a study asks."""
+    from ankusdrive.analysis import fem_trust
+    with open(inp, encoding="utf-8") as f:
+        deck = _ccx_deck.read(f.read())
+    return {name: [deck["elems"][i] for i in own if i in deck["elems"]] for name, own in fem_trust.by_material(deck).items()}
+
+
+def _fem_run_parts(analysis, run):
+    """``_fem_deck_parts`` of the run these results are of, or {} if it has one material or its deck is gone."""
+    inp = run.get("inp") or ""
+    if sum(o.isDerivedFrom("App::MaterialObject") for o in analysis.Group) < 2 or not os.path.isfile(inp):
+        return {}
+    return _fem_deck_parts(inp, os.stat(inp).st_mtime_ns)
+
+
+def _fem_shared_nodes(analysis, run):
+    """The nodes where two materials are bonded: the stress there is an average over both."""
+    parts = [{n for e in own for n in e} for own in _fem_run_parts(analysis, run).values()]
+    return set().union(*(a & b for i, a in enumerate(parts) for b in parts[:i]))
+
+
+_FEM_SHARED = "This is where two materials are bonded: the stress is an average over both, and either's own can be far off it"
 
 
 def _fem_in_shanks(femmesh, nodes, shanks):
@@ -15910,6 +16210,9 @@ def _h_fem_modal_results(p):
               if m["mode"] in shapes else None} for m in found]
     freqs = [m["frequency_hz"] for m in modes]
     out = {"frequencies_hz": freqs, "modes": modes, "prestressed": run.get("prestressed", False)}
+    if run.get("warnings"):
+        out["warnings"] = run["warnings"]
+    out = _with_run_trust(out, run)
     if "supports" in run and not run["supports"]:
         # round-off puts a free part's rigid motions near 0 Hz, not at it, and they come first
         out["rigid_body_modes"] = (len(freqs) if len(freqs) <= 6 else
@@ -15919,8 +16222,9 @@ def _h_fem_modal_results(p):
     if free:
         still = len(freqs) if len(freqs) <= free else min(free, sum(1 for f in freqs if f < 1e-3 * max(freqs)))
         out["rigid_body_modes"] = still
-        out["warnings"] = [f"The supports leave {free} of the part's 6 rigid motions free: the first {still} modes "
-                           "are those, at about 0 Hz, and not vibrations."]
+        out["warnings"] = out.get("warnings", []) + [
+            f"The supports leave {free} of the part's 6 rigid motions free: the first {still} modes "
+            "are those, at about 0 Hz, and not vibrations."]
     if 0.0 in freqs[free:]:
         out["warnings"] = out.get("warnings", []) + [
             "A mode at 0 Hz on a supported part has a negative eigenvalue: the load is past buckling."]
@@ -15968,8 +16272,8 @@ def _h_random_vibration(p):
     gamma = np.array([m["participation"][axis] for m in modes])
     sums = vibration.base_shake(freqs, p["psd_profile"], q)
 
-    move = np.array([[v[axis] for v in shapes[m["mode"]].DisplacementVectors] for m in modes])
-    w = gamma[:, None] * move
+    move = np.array([[tuple(v) for v in shapes[m["mode"]].DisplacementVectors] for m in modes])
+    w = gamma[:, None] * move[:, :, axis]
     g = np.sqrt(np.maximum(sums["input"] + 2.0 * sums["lin"] @ w
                            + np.einsum("in,ij,jn->n", w, sums["acc"], w), 0.0))
     s = gamma[:, None, None] * np.array([
@@ -15978,7 +16282,10 @@ def _h_random_vibration(p):
     # von Mises squared is a quadratic form, so its mean square needs no assumption on phase
     form = np.diag([1.5] * 3 + [3.0] * 3)
     form[:3, :3] -= 0.5
-    vm = np.sqrt(np.maximum(np.einsum("ian,ab,jbn,ij->n", s, form, s, sums["disp"], optimize=True), 0.0))
+
+    def rms_vm(s):
+        return np.sqrt(np.maximum(np.einsum("ian,ab,jbn,ij->n", s, form, s, sums["disp"], optimize=True), 0.0))
+    vm = rms_vm(s)
 
     femmesh = _result_femmesh(analysis, shapes[modes[0]["mode"]])
     ids = list(shapes[modes[0]["mode"]].NodeNumbers)
@@ -15992,6 +16299,31 @@ def _h_random_vibration(p):
     if share < 0.8:
         warnings.append(f"these modes carry {share:.0%} of the mass along {p['direction']}: ask "
                         "fem_modal for more modes if the PSD reaches past the last one")
+    from ankusdrive.analysis import fem_trust, plausibility
+    cards = {o.Name.upper(): _fem_card_numbers(o.Material) for o in analysis.Group if o.isDerivedFrom("App::MaterialObject")}
+    limits = {o.Name.upper(): fem_trust.strength(cards[o.Name.upper()], o.Material.get("Name") or o.Label)
+              for o in analysis.Group if o.Name.upper() in cards}
+    parts, lost = _fem_run_parts(analysis, run), None
+    if not {n for own in parts.values() for e in own for n in e} <= set(ids):          # another run's, in the same workdir
+        parts = {}
+    if len(limits) < 2:
+        judged = [(rms, limit) for limit in limits.values()]
+    elif parts:                                          # each from its own elements: at a bond the nodes hold an average
+        table, place, judged = femmesh.Nodes, {n: i for i, n in enumerate(ids)}, []
+        xyz = np.array([tuple(table[n]) for n in ids])
+        for name in (n for n in limits if parts.get(n)):
+            tets = np.array([[place[n] for n in e] for e in parts[name]])
+            own = gamma[:, None, None] * np.array([fem_trust.own_stress(
+                xyz, tets, u, cards[name]["youngs_mpa"], cards[name]["poisson"]).T for u in move])
+            judged.append((float(rms_vm(own).max()), limits[name]))
+    else:                                                # the peak is in any of them: past the strongest it is past its own
+        judged = [(rms, max(limits.values(), key=lambda x: x["limit_mpa"]))]
+        lost = 3.0 * rms > min(x["limit_mpa"] for x in limits.values()) and (
+            "which material carries the peak is not known, because the run's deck is gone: run fem_run again")
+    past, high = zip(*(fem_trust.past_strength_shaken(*j) for j in judged)) if judged else ((), ())
+    warnings += [w for w in high if w]
+    unsettled = [w for w in (lost, *(fem_trust.unheld(3.0 * s, limit) for s, limit in judged)) if w]
+    unsettled += [run["unsettled"]] * bool(run.get("unsettled"))
     out.update({
         "direction": p["direction"],
         "rms_g": round(float(g[top]), 4),
@@ -16003,9 +16335,12 @@ def _h_random_vibration(p):
         "rms_stress_at_mm": [round(c, 3) for c in femmesh.Nodes[ids[hot]]],
         "three_sigma_stress_mpa": round(3.0 * rms, 4),
         "pass": None if allowable is None else bool(3.0 * rms <= float(allowable)),
-        "warnings": warnings,
+        "warnings": warnings, "valid_range_ok": True,
     })
-    return out
+    return plausibility.undecided(plausibility.disown(out, [
+        *past, *((run.get("trust") or {}).get("reasons") or []), *vibration.shake_doubts(
+            [(b["hz"], b["g2_hz"]) if isinstance(b, dict) else b for b in p["psd_profile"]], q, 3.0 * rms, allowable)]),
+        ". ".join(unsettled) or None)
 
 
 @handler("beam_modal")
@@ -16017,7 +16352,8 @@ def _h_beam_modal(p):
     cantilever / simply_supported / clamped_clamped / free_free / clamped_pinned; E,ρ
     from youngs_gpa+density_kg_m3 or a Materials-DB `material`. See
     ankusdrive.analysis.vibration. Returns {boundary, n_modes, frequencies_hz, beta_l,
-    first_mode_hz, youngs_gpa, density_kg_m3, area_mm2, I_mm4, slenderness}."""
+    first_mode_hz, youngs_gpa, density_kg_m3, area_mm2, I_mm4, slenderness, warnings,
+    valid_range_ok}."""
     from ankusdrive.analysis import vibration
     return vibration.beam_natural_frequencies(**p)
 
@@ -16112,7 +16448,7 @@ def _h_fem_set_nonlinear_material(p):
     + `fem_results` after.
 
     Returns {handle, name, hardening, yield_points (CCX strings), n_points,
-    solver_material_nonlinear, solver_geometric_nonlinear, ramp_increments}."""
+    solver_material_nonlinear, solver_geometric_nonlinear, ramp_increments}, and valid_range_ok and warnings if in doubt."""
     doc = _active_doc()
     analysis = _resolve_analysis(p["analysis"])
     solver = _solver_of(analysis)
@@ -16140,6 +16476,7 @@ def _h_fem_set_nonlinear_material(p):
             yield_points = [[sy, 0.0], [sy, max_strain]]  # elastic–perfectly-plastic
 
     # validate + format the curve as CCX "stress, plastic_strain" lines
+    from ankusdrive.analysis import plausibility
     yp_strings = []
     prev_eps = None
     prev_stress = None
@@ -16147,8 +16484,9 @@ def _h_fem_set_nonlinear_material(p):
         if len(pt) != 2:
             raise ValueError(f"yield_points[{i}] must be [stress_mpa, plastic_strain]")
         stress, eps = float(pt[0]), float(pt[1])
-        if stress <= 0:
-            raise ValueError(f"yield_points[{i}] stress must be > 0")
+        if not math.isfinite(eps):
+            raise ValueError(f"yield_points[{i}] plastic_strain must be a number, not {eps}")
+        plausibility.require("strength_mpa", stress, "yield_mpa" if not p.get("yield_points") else f"yield_points[{i}] stress")
         if i == 0 and eps != 0.0:
             raise ValueError("first yield point must be at plastic_strain 0 (initial yield)")
         if prev_eps is not None and eps <= prev_eps:
@@ -16194,7 +16532,7 @@ def _h_fem_set_nonlinear_material(p):
 
     doc.recompute()
     h = _register("nonlinear_material", nlmat)
-    return {
+    out = {
         "handle": h,
         "name": nlmat.Name,
         "hardening": hardening,
@@ -16204,6 +16542,8 @@ def _h_fem_set_nonlinear_material(p):
         "solver_geometric_nonlinear": geo_nl,
         "ramp_increments": ramp,
     }
+    doubts = _fem_curve_doubts(nlmat)
+    return plausibility.disown(out, doubts) if doubts else out
 
 
 @handler("fem_buckling")
@@ -16240,7 +16580,7 @@ def _h_fem_buckling_results(p):
         out["applied_force_n"] = run["applied_force_n"]
     if run.get("warnings"):
         out["warnings"] = run["warnings"]
-    return out
+    return _with_run_trust(out, run)
 
 
 _FEM_STUDIES = {"static": None, "modal": ("fem_modal", "n_modes", "fem_modal_results"),
@@ -16388,9 +16728,11 @@ def _h_fem_solve(p):
                 values["max_temperature_c"] = result["temperatures_c"]["max"]
             probed = [_h_fem_result_probe({"analysis": a, **q}) for q in probes]
             for i, r in enumerate(probed, 1):
+                r.pop("trust", None)
+                r.pop("valid_range_ok", None)
                 values.update(_fem_probe_values(i, r, probes[i - 1]["field"] == "auto"))
-            said = result.pop("warnings", []) + [
-                f"probe {i}: {w}" for i, r in enumerate(probed, 1) for w in r.pop("warnings", [])]
+            said = result.pop("warnings", [])
+            said = said + [f"probe {i}: {w}" for i, r in enumerate(probed, 1) for w in r.pop("warnings", []) if w not in said]
         else:
             setup, count, read = _FEM_STUDIES[study]
             HANDLERS[setup]({"analysis": a, count: n_modes})
@@ -16402,7 +16744,8 @@ def _h_fem_solve(p):
             said = result.pop("warnings", [])
         tracked.append(values)
 
-    out = {"analysis": a, "study": study, "meshes": meshes, "result": result}
+    out = {"analysis": a, "study": study, "meshes": meshes, "result": result,
+           **{k: result.pop(k) for k in ("trust", "valid_range_ok") if k in result}}
     if probed:
         out["probes"] = probed
     if len(tracked) < 2:
@@ -16456,6 +16799,7 @@ def _h_fem_thermal_results(p):
     temps = _temperatures_c(result)
     if not temps:
         return {"temperatures_c": None, "top_n_hot_nodes": []}
+    run = _fem_record(analysis).get("run") or {}
 
     def summary(t):
         return {"min": min(t), "max": max(t), "mean": sum(t) / len(t)}
@@ -16475,7 +16819,7 @@ def _h_fem_thermal_results(p):
     if len(steps) > 1 and not getattr(solver, "ThermoMechSteadyState", True):
         out["time_s"] = steps[-1][0]
         out["history"] = [{"t_s": t, **summary(_temperatures_c(o))} for t, o in steps]
-    return out
+    return _with_run_trust(out, run)
 
 
 def _temperatures_c(result):
@@ -16622,6 +16966,7 @@ def _h_fem_result_probe(p):
     _refuse_mode_shape(analysis, [result])
     femmesh = _result_femmesh(analysis, result)
     maps, vec_map = _result_field_maps(result, field)
+    run = _fem_record(analysis).get("run") or {}
 
     has_point = p.get("point") is not None
     has_face = p.get("face") is not None or p.get("tag") is not None
@@ -16653,9 +16998,10 @@ def _h_fem_result_probe(p):
         vm = maps.get(_FIELD_KEYS["vonmises"]) or {}
         on_face = [n for n in node_ids if n in vm]
         warning = on_face and _peak_stress_warning(femmesh, vm, max(on_face, key=vm.get))
-        if warning:
-            out["warnings"] = [warning]
-        return out
+        bonded = on_face and max(on_face, key=vm.get) in _fem_shared_nodes(analysis, run)
+        if warning or bonded:
+            out["warnings"] = [warning] * bool(warning) + [_FEM_SHARED] * bool(bonded)
+        return _with_run_trust(out, run)
 
     # --- POINT mode: interpolate within the containing tet --------------------
     pt = p["point"]
@@ -16680,6 +17026,7 @@ def _h_fem_result_probe(p):
             break
 
     out = {"mode": "point", "query_point": [P.x, P.y, P.z]}
+    shared = _fem_shared_nodes(analysis, run)
     if hit is not None:
         elem, nw = hit
         out["method"] = "interpolated"
@@ -16688,6 +17035,8 @@ def _h_fem_result_probe(p):
         for key, nmap in maps.items():
             if all(n in nmap for n, _ in nw):
                 out[key] = sum(nmap[n] * wi for n, wi in nw)
+        if _FIELD_KEYS["vonmises"] in out and any(n in shared and w > 0.01 for n, w in nw):
+            out["warnings"] = [_FEM_SHARED]
         if vec_map and all(n in vec_map for n, _ in nw):
             out["displacement_vector"] = [
                 sum(vec_map[n][k] * wi for n, wi in nw) for k in range(3)
@@ -16701,6 +17050,8 @@ def _h_fem_result_probe(p):
         for key, nmap in maps.items():
             if nid in nmap:
                 out[key] = nmap[nid]
+        if _FIELD_KEYS["vonmises"] in out and nid in shared:
+            out["warnings"] = [_FEM_SHARED]
         if vec_map and nid in vec_map:
             out["displacement_vector"] = vec_map[nid]
         box = femmesh.BoundBox
@@ -16708,9 +17059,9 @@ def _h_fem_result_probe(p):
             inside = any(o.Shape.Shape.isInside(P, 1e-3 * box.DiagonalLength, True) for o in analysis.Group
                          if o.isDerivedFrom("Fem::FemMeshObject") and getattr(o, "Shape", None))
             if not inside:
-                out["warnings"] = [f"This point is outside the part: the value is from a node "
+                out["warnings"] = [*out.get("warnings", []), "This point is outside the part: the value is from a node "
                                    f"{out['distance_mm']:.3g} mm away"]
-    return out
+    return _with_run_trust(out, run)
 
 
 _FIELD_KEYS = {
@@ -16733,7 +17084,8 @@ def _h_fem_field_surface(p):
     field: 'vonmises' (default) | 'displacement' | 'temperature'. Returns
     {vertices, triangles, values, displacements|None, field, min, max, units,
     node_count, triangle_count}. `displacements` (per-vertex [dx,dy,dz]) is
-    included whenever displacement data exists, for a deformed-shape overlay."""
+    included whenever displacement data exists, for a deformed-shape overlay. The run's
+    trust and valid_range_ok come with it."""
     from collections import defaultdict
 
     analysis = _resolve_analysis(p["analysis"])
@@ -16788,7 +17140,7 @@ def _h_fem_field_surface(p):
             list(vec_map.get(n, [0.0, 0.0, 0.0])) for n in used
         ]
 
-    return {
+    return _with_run_trust({
         "vertices": vertices,
         "triangles": triangles,
         "values": values,
@@ -16799,7 +17151,7 @@ def _h_fem_field_surface(p):
         "max": max(values) if values else 0.0,
         "node_count": len(vertices),
         "triangle_count": len(triangles),
-    }
+    }, _fem_record(analysis).get("run") or {})
 
 
 @handler("fem_mesh_refinement")
@@ -17047,7 +17399,7 @@ def _h_fem_cantilever(p):
 
     disp = list(result.DisplacementLengths)
     stress = list(result.vonMises)
-    return {
+    return _with_run_trust({
         # Register the analysis so callers can feed it to result-reading tools
         # (fem_results, fem_field_surface, …) after this one-shot solve.
         "analysis": h_analysis,
@@ -17056,7 +17408,7 @@ def _h_fem_cantilever(p):
         "max_displacement_mm": max(disp),
         "max_vonmises_mpa": max(stress),
         "workdir": workdir,
-    }
+    }, _fem_record(analysis)["run"])
 
 
 @handler("material_get")
@@ -17372,7 +17724,8 @@ def _h_fsi_interface_balance(p):
     coupled solve carries (Newton's third law across the coupling surface); the
     relative residual is the conservation error. See ankusdrive.analysis.fsi.
     Returns {area_mm2, reference_load_n, fluid_force_n, solid_reaction_n,
-    residual_n, relative_residual, balanced, fidelity, escalate_to}."""
+    residual_n, relative_residual, balanced, fidelity, valid_range_ok,
+    warnings, escalate_to}."""
     from ankusdrive.analysis import fsi
     return fsi.interface_balance(**p)
 
@@ -17500,7 +17853,7 @@ def _h_thermal_transient_1d(p):
     oracle the Elmer thermal_transient solve is gated against, and the distributed
     answer the lumped screen only approximates. See ankusdrive.analysis.thermal. Returns
     {biot, fourier, eigenvalue_1, c1, t_center_c, t_surface_c, t_center_lumped_c,
-    time_constant_s, one_term_valid, lumped_agrees}."""
+    time_constant_s, one_term_valid, lumped_agrees, valid_range_ok, warnings}."""
     from ankusdrive.analysis import thermal
     return thermal.thermal_transient_1d(**p)
 
@@ -17512,7 +17865,7 @@ def _h_cfd_pipe_flow(p):
     internal-flow screen and the oracle the OpenFOAM cfd_internal_flow solve is gated
     against. See ankusdrive.analysis.cfd. Returns {reynolds, regime, velocity_m_s,
     flow_rate_m3_s, friction_factor, pressure_drop_pa, wall_shear_pa,
-    hagen_poiseuille_pa, laminar}."""
+    hagen_poiseuille_pa, laminar, valid_range_ok, warnings}."""
     from ankusdrive.analysis import cfd
     return cfd.pipe_pressure_drop(**p)
 
@@ -17529,7 +17882,9 @@ def _h_cfd_body_drag(p):
       * 'cylinder' — Sucker–Brauer crossflow Cd; `diameter_mm`, `velocity_m_s`,
         optional `length_mm` (default 1 m = per unit span).
       * anything in the bluff/streamlined table (`shape='list'` returns it) — a
-        Re-independent textbook Cd on `frontal_area_mm2`, or your own `cd`.
+        textbook Cd on `frontal_area_mm2`, or your own `cd`.
+
+    An argument the shape has no use for is refused by name.
 
     When the caller passes a `model`/`body` handle instead of an area, the frontal
     area is measured off the live solid's tessellated silhouette along `flow_direction`
@@ -17544,30 +17899,18 @@ def _h_cfd_body_drag(p):
     p = dict(p)
     shape = p.pop("shape", "sphere")
     handle = p.pop("model", None) or p.pop("body", None)
-    direction = p.pop("flow_direction", None) or (1.0, 0.0, 0.0)
+    direction = p.pop("flow_direction", None)
     stl_tol = float(p.pop("stl_tolerance_mm", 0.2))
-    # each family takes its own argument set; drop what it cannot accept so a stray
-    # kwarg is an ignorable extra rather than a TypeError from deep inside the core
-    keep = {"sphere": ("diameter_mm", "velocity_m_s", "fluid", "mu_pa_s", "rho_kg_m3"),
-            "cylinder": ("diameter_mm", "length_mm", "velocity_m_s", "fluid",
-                         "mu_pa_s", "rho_kg_m3")}.get(
-        shape, ("frontal_area_mm2", "velocity_m_s", "fluid", "cd", "mu_pa_s",
-                "rho_kg_m3"))
-    if (handle and "frontal_area_mm2" in keep
-            and p.get("frontal_area_mm2") is None):
+    if handle and p.get("frontal_area_mm2") is None and shape not in ("sphere", "cylinder"):
         _, shp = _shape_of(handle)
         tris = []                                    # mm in, so mm^2 out
         for face in shp.Faces:
             pts, idx = face.tessellate(stl_tol)
             tris.extend(tuple((pts[i].x, pts[i].y, pts[i].z) for i in tri)
                         for tri in idx)
-        p["frontal_area_mm2"] = _mb.projected_area(tris, direction)
-    p = {k: v for k, v in p.items() if k in keep}
-    if shape == "sphere":
-        return cfd.sphere_drag(**p)
-    if shape == "cylinder":
-        return cfd.cylinder_crossflow_drag(**p)
-    return cfd.bluff_body_drag(shape, **p)
+        p["frontal_area_mm2"] = _mb.projected_area(tris, direction or (1.0, 0.0, 0.0))
+        handle = direction = None                    # used; what is left over is refused by name
+    return cfd.body_drag(shape, model=handle, flow_direction=direction, **p)
 
 
 @handler("dfm_check")
@@ -18102,7 +18445,7 @@ def _h_cnc_time_estimate(p):
     roughing_min, finishing_min, cutting_min, setup_min_total, removed_volume_mm3,
     stock_volume_mm3, removal_fraction, machined_area_mm2, setups, material_class,
     mrr_cm3_min, finish_cm2_min, utilisation, tolerance, fidelity, band_pct, basis,
-    warnings} plus {bbox_mm, part_volume_mm3, setups_basis, next}."""
+    warnings, valid_range_ok} plus {bbox_mm, part_volume_mm3, setups_basis, next}."""
     from ankusdrive.analysis import machining
     p = dict(p)
     handle = p.pop("model", None) or p.pop("handle", None)
@@ -18162,20 +18505,21 @@ def _h_slice_gcode_submit(p):
 
     Returns the degradation dict or {job_id, status, cache_hit}; poll job_result
     for {ok, warnings, gcode_path, filament_mm, filament_cm3, filament_g, support_cm3,
-    print_time_s, print_time_text, layer_count, printer, config, analytic?,
+    print_time_s, print_time_text, layer_count, printer, config, valid_range_ok, analytic?,
     deposited_ratio?, stdout_tail}."""
     info = _require_solver("prusaslicer")
     if not info["ok"]:                               # graceful degradation (verified)
         return info
 
     from ankusdrive import jobs
+    from ankusdrive.analysis import plausibility
     from ankusdrive.analysis import slicing as _slicing
     slicer_bin = info["path"]
 
     layer_height_mm = float(p.get("layer_height_mm", 0.2))
     infill_fraction = float(p.get("infill_fraction", 0.2))
     supports = bool(p.get("supports", False))
-    material = p.get("material", "PLA")
+    material = p.get("material")
     density = p.get("density_g_cc")
 
     body = p.get("body")
@@ -18201,7 +18545,8 @@ def _h_slice_gcode_submit(p):
         raise ValueError("provide a `body` handle or a prepared `stl_path`")
 
     rho = (float(density) if density is not None
-           else _slicing._mat_value(material, "density_g_cc"))
+           else _slicing._mat_value(material or "PLA", "density_g_cc"))
+    doubt = _slicing.density_doubt(material, density)
     gcode_path = os.path.join(work_dir, "out.gcode")
     argv = [slicer_bin] + _slicing.slicer_cmd(
         stl_path, gcode_path, layer_height_mm=layer_height_mm,
@@ -18244,7 +18589,10 @@ def _h_slice_gcode_submit(p):
                     out["deposited_ratio"] = round(
                         stats["filament_cm3"] * 1000.0
                         / analytic["deposited_volume_mm3"], 4)
-        elif not out["ok"]:
+            plausibility.disown(out, [doubt])
+        elif out["ok"]:
+            _no_results(out, "PrusaSlicer")
+        else:
             said = [ln.strip() for ln in out["stdout_tail"].splitlines()
                     if ln.strip() and " => " not in ln]
             out["reason"] = "the slicer refused the part: " + " ".join(said[-3:])
@@ -19247,20 +19595,24 @@ def _h_optics_raytrace(p):
     n_rays, n1, n2, critical_angle_deg, efficiency, leakage_fraction,
     absorbed_fraction, tir_fraction, energy_balance, oracle_max_dev_deg,
     exit_distribution:[{angle_deg,intensity}], hotspot_locations:[…]}."""
-    info = _require_solver("rayoptics")
-    if not info["ok"]:
-        return info
     from ankusdrive.analysis import optics
 
     model = p.get("model") or {}
     n2 = float(p.get("n_refractive", model.get("n_refractive", model.get("n2", 1.49062))))
+    for k in ("n_refractive", "n2"):                 # the argument, or its default, would win in silence
+        if k in model and float(model[k]) != n2:
+            raise ValueError(f"model has {k} = {model[k]} but n_refractive is {n2:g}: give the index as n_refractive only")
     n1 = float(model.get("n1", 1.0))
     n_rays = int(p.get("n_rays", 64))
     absorption = float(model.get("absorption", p.get("absorption", 0.0)))
     target = model.get("target_half_angle_deg", p.get("target_half_angle_deg"))
     source = p.get("source_config") or {"kind": "collimated", "angle_deg": 0.0}
 
+    optics.check_slab(n1, n2, absorption, "n_refractive")
     angles, weights = optics.sample_source(source, n_rays)
+    info = _require_solver("rayoptics")
+    if not info["ok"]:
+        return info
     if n1 != 1.0:
         raise ValueError(
             "optics_raytrace's rayoptics flat-interface trace expects an air-incident "
@@ -19394,6 +19746,8 @@ def _refractive_index(p):
     if p.get("n_refractive") is not None:
         if p.get("glass"):
             raise ValueError("give either n_refractive or a glass, not both")
+        from ankusdrive.analysis import plausibility
+        plausibility.require("refractive_index", p["n_refractive"], "n_refractive")
         return float(p["n_refractive"])
     if not p.get("glass"):
         raise ValueError("give n_refractive, or a glass name such as 'N-BK7'")
@@ -19417,6 +19771,7 @@ def _h_optics_solid_trace(p):
                          "([{origin:[x,y,z], dir:[l,m,n]}])")
     if any(set(r) != {"origin", "dir"} for r in rays):
         raise ValueError("every ray is {origin:[x,y,z], dir:[l,m,n]}, nothing else")
+    n = _refractive_index(p)
     handle = p.get("model") or p.get("handle")
     if handle and p.get("stl_path"):
         raise ValueError("give either a `model` or an `stl_path`, not both")
@@ -19433,7 +19788,6 @@ def _h_optics_solid_trace(p):
         box = mesh.BoundBox
     else:
         raise ValueError("optics_solid_trace needs a `model` handle or an `stl_path`")
-    n = _refractive_index(p)
     t0 = time.time()
     traced = optics.trace_solid(hit, rays, n, size)
     count = {k: sum(r["status"] == k for r in traced) for k in ("exited", "missed", "trapped")}
@@ -19461,7 +19815,9 @@ def _h_optics_solid_trace(p):
                          f"[{box.XMax:.4g}, {box.YMax:.4g}, {box.ZMax:.4g}] mm: move the origins or directions")
     if p.get("want_paths"):
         out["paths"] = [[[round(v, 5) for v in q] for q in r["path"]] for r in traced]
-    return out
+    # some 20 wavelengths of light: smaller, diffraction and not Snell's law says where it goes
+    return _solve_disown(out, [size < 0.02 and f"the part is {size:.2g} mm across, a few wavelengths of light: rays do not hold there. "
+                                     "Check its unit, it is read in mm"])
 
 
 # --- full-wave EM: openEMS FDTD (GPL-3.0, subprocess-isolated) -----------------
@@ -19556,11 +19912,14 @@ def _h_em_fullwave_submit(p):
                 "install": info.get("install_hint") or solvers.install_hint("openems")}
 
     from ankusdrive import jobs
+    from ankusdrive.analysis import em_fullwave as _fw
+    from ankusdrive.analysis import plausibility as _pl
     kind = p.get("problem", "waveguide_sweep")
     if kind == "waveguide_sweep":
         a_mm, eps_r = float(p.get("a_mm", 22.86)), float(p.get("eps_r", 1.0))
-        if a_mm <= 0 or eps_r < 1.0:
-            raise ValueError("need a_mm > 0 and eps_r >= 1")
+        _pl.positive(a_mm=a_mm)
+        if not eps_r >= 1.0:
+            raise ValueError(_pl.outside("relative_permittivity", eps_r, "eps_r") or "eps_r must be >= 1")
         scale = 22.86 / (a_mm * eps_r ** 0.5)      # the default window follows the cutoff
         problem = {
             "problem": "waveguide_sweep",
@@ -19576,6 +19935,7 @@ def _h_em_fullwave_submit(p):
             "decay_f_ratio": float(p.get("decay_f_ratio", 0.7)),
             "end_criteria": float(p.get("end_criteria", 1e-12)),
         }
+        doubts = _fw.guide_doubts(a_mm, eps_r, problem["f_start_ghz"], problem["f_stop_ghz"])
     elif kind == "dipole_s11":
         problem = {
             "problem": "dipole_s11",
@@ -19591,6 +19951,7 @@ def _h_em_fullwave_submit(p):
         for k in ("mesh_res_mm", "mesh_f_ghz"):
             if p.get(k) is not None:
                 problem[k] = float(p[k])
+        doubts = [_fw.frequency_doubt(problem["f_stop_ghz"]), _pl.outside("size_mm", problem["length_mm"], "length_mm")]
     else:
         raise ValueError(f"unknown em_fullwave problem {kind!r} "
                          "(want 'waveguide_sweep' or 'dipole_s11')")
@@ -19601,7 +19962,7 @@ def _h_em_fullwave_submit(p):
     def _work():
         out = _run_em_fullwave_gpl(problem, python_exe, timeout=timeout)
         out["backend"] = "openEMS (subprocess-isolated, GPL-3.0)"
-        return out
+        return _solve_disown(out, doubts)
 
     return jobs.submit("em_fullwave", _work, key=key,
                        meta={"problem": kind})
@@ -19633,9 +19994,24 @@ def _h_fsi_pressure_plate_submit(p):
     density_kg_m3, end_time_s, time_window_s, max_iterations, timeout.
 
     Returns the degradation dict, or {job_id, status, cache_hit}; poll job_result
-    for {ok, time_windows, tip_disp_m, tip_history, coupling_converged} — the tip
+    for {ok, time_windows, tip_disp_m, tip_history, coupling_converged,
+    valid_range_ok, warnings} — the tip
     displacement is the field the fsi.plate_deflection oracle gates."""
     from ankusdrive import solvers
+    from ankusdrive.analysis import fsi
+
+    params = {
+        "inlet_velocity_m_s": float(p.get("inlet_velocity_m_s", 10.0)),
+        "nu_m2_s": float(p.get("nu_m2_s", 1.0)),
+        "rho_kg_m3": float(p.get("rho_kg_m3", 1.0)),
+        "youngs_pa": float(p.get("youngs_pa", 4.0e6)),
+        "poisson": float(p.get("poisson", 0.3)),
+        "density_kg_m3": float(p.get("density_kg_m3", 3000.0)),
+        "end_time_s": float(p.get("end_time_s", 5.0)),
+        "time_window_s": float(p.get("time_window_s", 0.01)),
+        "max_iterations": int(p.get("max_iterations", 50)),
+    }
+    limits = fsi.flap_limits(**params)
     gate = solvers.require_solver("precice")
     if not gate.get("ok"):
         gate["stack"] = solvers.fsi_stack_status()
@@ -19653,17 +20029,6 @@ def _h_fsi_pressure_plate_submit(p):
     from ankusdrive import jobs
     from ankusdrive.analysis import fsi_case
 
-    params = {
-        "inlet_velocity_m_s": float(p.get("inlet_velocity_m_s", 10.0)),
-        "nu_m2_s": float(p.get("nu_m2_s", 1.0)),
-        "rho_kg_m3": float(p.get("rho_kg_m3", 1.0)),
-        "youngs_pa": float(p.get("youngs_pa", 4.0e6)),
-        "poisson": float(p.get("poisson", 0.3)),
-        "density_kg_m3": float(p.get("density_kg_m3", 3000.0)),
-        "end_time_s": float(p.get("end_time_s", 5.0)),
-        "time_window_s": float(p.get("time_window_s", 0.01)),
-        "max_iterations": int(p.get("max_iterations", 50)),
-    }
     timeout = int(p.get("timeout", 900))
     key = _solve_key(p, "fsi_pressure_plate", params)
 
@@ -19675,7 +20040,10 @@ def _h_fsi_pressure_plate_submit(p):
         out["params"] = built["params"]
         out["backend"] = ("preCICE OpenFOAM↔CalculiX "
                           "(subprocess-isolated, LGPL coupling)")
-        return out
+        out["reynolds"] = limits["reynolds"]
+        if out.get("tip_peak_m") is None:
+            _no_results(out, "the coupled solve")
+        return _solve_disown(out, [*limits["why"], fsi.flap_bent_too_far(out.get("tip_peak_m"), params["youngs_pa"])])
 
     return jobs.submit("fsi_pressure_plate", _work, key=key,
                        meta={"backend": "precice-openfoam-calculix"})
@@ -19782,12 +20150,12 @@ def _dem_problem(p, **defaults):
         v = p.get(k, d)
         if k == "box_m":
             v = [float(x) for x in v]
-            if len(v) != len(d) or min(v) <= 0:
+            if len(v) != len(d) or not all(0 < x < math.inf for x in v):
                 raise ValueError(f"box_m must be {len(d)} positive lengths in m, got {v}")
         else:
             v = type(d)(v)
-            if v < 0 or (v == 0 and k != "friction_deg"):
-                raise ValueError(f"{k} must be > 0, got {v}")
+            if not 0 <= v < math.inf or (v == 0 and k != "friction_deg"):
+                raise ValueError(f"{k} must be > 0 and finite, got {v}")
         out[k] = v
     if out["friction_deg"] >= 90:
         raise ValueError("friction_deg must be < 90")
@@ -19805,13 +20173,14 @@ def _h_dem_pack_submit(p):
     no `yade` resolves. The job result carries `oracle`, the band such grains settle in
     (granular.packing_fraction 'poured' at this friction), and the measured
     packing_fraction_bulk judged against it (whole-bed only when the bed has no bulk
-    region; gated_on names which)."""
+    region; gated_on names which), with valid_range_ok and warnings."""
     from ankusdrive import jobs
-    from ankusdrive.analysis import granular
+    from ankusdrive.analysis import granular, plausibility
 
     yade_exe = _yade_exec()
     problem = _dem_problem(p, n_spheres=800, radius_m=0.004, box_m=[0.06, 0.06],
                            friction_deg=26.0, young_pa=1e7, density=2600.0, steps=30000)
+    doubts = granular.dem_doubts(problem)
     oracle = granular.packing_fraction(
         "poured", friction_coeff=math.tan(math.radians(problem["friction_deg"])))
     if yade_exe is None:
@@ -19830,12 +20199,17 @@ def _h_dem_pack_submit(p):
             res.update(granular.pack_band_gate(
                 res["packing_fraction"], bulk, oracle["band"]))
             res["backend"] = "YADE (subprocess-isolated, GPL-3.0)"
-            res["warnings"] = _dem_warnings(res, problem)
-            if res["max_unbalanced"] >= 0.005:
-                res["warnings"].append("the bed was still moving at the last step: raise `steps`")
-            if bulk is None:
-                res["warnings"].append("the bed is too small to have a wall-free middle: "
-                                       "in_band judges the looser whole bed")
+            layers = res["settled_height_m"] / (2 * problem["radius_m"])
+            if layers < 3:
+                why, notes = [f"the grains lie {layers:.1f} deep on the floor, which is no bed to measure: raise n_spheres, "
+                              f"or narrow box_m (in m; it is {problem['box_m']})"], []
+            else:
+                why, notes = granular.bed_motion(res["max_unbalanced"], res["packing_fraction"], 0.005, "steps")
+                if bulk is None:
+                    notes.append("the bed is too small to have a wall-free middle: "
+                                 "in_band judges the looser whole bed")
+            res["warnings"] = _dem_warnings(res, problem) + notes
+            plausibility.disown(res, doubts + why)
         return res
 
     out = jobs.submit("dem_pack", _work, key=key,
@@ -19857,12 +20231,13 @@ def _h_dem_flow_submit(p):
     Beverloo at the measured bulk density. YADE is GPL-3.0, run ONLY in a subprocess via
     dem_gpl_runner; degrades cleanly when no `yade` resolves."""
     from ankusdrive import jobs
-    from ankusdrive.analysis import granular
+    from ankusdrive.analysis import granular, plausibility
 
     yade_exe = _yade_exec()
     problem = _dem_problem(p, n_spheres=1500, radius_m=0.003, box_m=[0.10, 0.10, 0.20],
                            outlet_m=0.03, friction_deg=26.0, young_pa=1e7, density=2600.0,
                            settle_steps=20000, flow_steps=60000)
+    doubts = granular.dem_doubts(problem)
     outlet, grain = problem["outlet_m"], 2 * problem["radius_m"]
     if outlet >= min(problem["box_m"][:2]):
         raise ValueError(f"outlet_m {outlet:g} is not smaller than the box "
@@ -19874,6 +20249,8 @@ def _h_dem_flow_submit(p):
         return granular.beverloo_discharge(outlet, grain, bulk_density_kg_m3=rho_bulk)
 
     oracle = beverloo(problem["density"] * 0.6)
+    doubts += granular.outlet_doubts(outlet) or granular.air_doubts(
+        outlet, grain, oracle["bulk_density_kg_m3"], oracle["mass_flow_kg_s"])
     if yade_exe is None:
         return {**_dem_unavailable(), "oracle": oracle}
     timeout = int(p.get("timeout", 900))
@@ -19884,26 +20261,26 @@ def _h_dem_flow_submit(p):
         if not res.get("ok"):
             return {**res, "oracle": oracle}
         res["oracle"] = ref = beverloo(res["bulk_density_kg_m3"])
-        warn = _dem_warnings(res, problem)
+        why, notes = granular.bed_motion(res["settled_unbalanced"], res["bulk_density_kg_m3"] / problem["density"],
+                                         0.02, "settle_steps")
+        why, notes = doubts + why, _dem_warnings(res, problem) + notes
         ratio = res["mass_flow_kg_s"] / ref["mass_flow_kg_s"] if ref["mass_flow_kg_s"] else None
         res["ratio_to_beverloo"] = None if ratio is None else round(ratio, 4)
         if res["jammed"]:
-            warn.append(f"the outlet JAMMED after {res['n_discharged']} grains: no steady flow, "
-                        "so mass_flow_kg_s is 0. Use a wider outlet")
+            notes.append(f"the outlet JAMMED after {res['n_discharged']} grains: no steady flow, "
+                         "so mass_flow_kg_s is 0. Use a wider outlet")
         elif res["n_in_window"] < 100:
-            warn.append(f"the rate rests on {res['n_in_window']} grains: raise flow_steps or "
-                        "n_spheres")
+            why.append(f"the rate rests on {res['n_in_window']} grains: raise flow_steps or "
+                       "n_spheres")
         elif ratio is not None and not 0.7 <= ratio <= 1.3:
-            warn.append(f"the flow is {ratio:.2f} of Beverloo's: outside the scatter of real "
-                        "hoppers, so check the bed height and the outlet against the box")
-        if res["settled_unbalanced"] >= 0.02:
-            warn.append("the bed was still moving when the outlet opened: raise settle_steps")
+            why.append(f"the flow is {ratio:.2f} of Beverloo's: outside the scatter of real "
+                       "hoppers, so check the bed height and the outlet against the box")
         if res["bed_height_m"] < 1.5 * outlet:
-            warn.append(f"the bed is only {res['bed_height_m']:g} m deep over a {outlet:g} m "
-                        "outlet: too shallow for a steady rate, raise n_spheres")
-        res["warnings"] = warn
+            why.append(f"the bed is only {res['bed_height_m']:g} m deep over a {outlet:g} m "
+                       "outlet: too shallow for a steady rate, raise n_spheres")
         res["backend"] = "YADE (subprocess-isolated, GPL-3.0)"
-        return res
+        res["warnings"] = notes
+        return plausibility.disown(res, why)
 
     out = jobs.submit("dem_flow", _work, key=key,
                       meta={"outlet_m": outlet, "kind": "flow"})
@@ -19992,7 +20369,7 @@ def _h_acoustic_radiation_submit(p):
     of a CAD `model`, at `freq_hz` with normal velocity `u_amp`; 'scattering' a rigid sphere
     in a plane wave over `ka_list` and `theta_deg`. See analysis/acoustics_bem.py."""
     from ankusdrive import jobs
-    from ankusdrive.analysis import acoustics_bem as _bem
+    from ankusdrive.analysis import acoustics_bem as _bem, plausibility
     import numpy as np
     kind = p.get("problem", "radiation")
     if p.get("model") and kind != "mesh_solve":
@@ -20002,7 +20379,8 @@ def _h_acoustic_radiation_submit(p):
     if unused:
         raise ValueError(f"problem={kind!r} does not use {', '.join(unused)}: leave them out or change `problem`")
     if kind == "scattering":
-        a = float(p.get("a_m") or 1.0)
+        a = float(1.0 if p.get("a_m") is None else p["a_m"])
+        why = []
         ka_list = [float(x) for x in p.get("ka_list") or [1.0, 2.0, 3.0, 4.0]]
         theta = [float(t) for t in p.get("theta_deg") or [180.0]]
         per_wl = float(p.get("h_per_wl", 10.0))
@@ -20014,8 +20392,9 @@ def _h_acoustic_radiation_submit(p):
     elif kind in ("radiation", "mesh_solve"):
         rho, c = float(p.get("rho", 1.204)), float(p.get("c", 343.0))
         freq, u_amp = float(p.get("freq_hz", 2000.0)), float(p.get("u_amp", 1.0))
-        if min(rho, c, freq) <= 0:
-            raise ValueError("rho, c and freq_hz must be > 0")
+        if not abs(u_amp) < float("inf"):
+            raise ValueError(f"u_amp = {u_amp} is not a number")
+        plausibility.positive(rho=rho, c=c, freq_hz=freq, a_m=p.get("a_m"), h=p.get("h"), r_m=p.get("r_m"), scale_to_m=p.get("scale_to_m"))
         wl = c / freq
         if kind == "radiation":
             a = float(p.get("a_m") or 0.1)
@@ -20051,6 +20430,8 @@ def _h_acoustic_radiation_submit(p):
         # flat elements cut the corners of a thin rod: keep the volume it moves
         u_amp *= area / (0.5 * float(np.linalg.norm(np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), axis=1).sum()))
         meta = {"n_faces": len(tri)}
+        why = _bem.doubts(rho, c, float(p.get("u_amp", 1.0)), freq, a)
+        unsure = None if why else _bem.medium_unsure(c, rho, "c", "rho")
 
         def _solve():
             out = _bem.radiation(tri, freq, u_amp, [centre[0], centre[1], centre[2] + r_m], rho, c)
@@ -20064,8 +20445,8 @@ def _h_acoustic_radiation_submit(p):
     def _work():
         t0 = time.time()
         out = _solve()
-        return {"ok": True, "problem": kind, "backend": "boundary elements (numpy)", **out,
-                "wall_s": round(time.time() - t0, 2)}
+        return plausibility.undecided(plausibility.disown({
+            "ok": True, "problem": kind, "backend": "boundary elements (numpy)", **out, "wall_s": round(time.time() - t0, 2)}, why), unsure)
 
     return jobs.submit("acoustic_bem", _work, key=_solve_key(p, "acoustic_bem", {}), meta={"problem": kind, **meta})
 
@@ -20082,9 +20463,9 @@ def _h_mechanism_kinematics(p):
     on `mechanism`: 'fourbar' (ground/crank/coupler/rocker) -> {mobility_dof, grashof,
     crank_range_deg, reachable, coupler_path, reachable_bbox_mm, n_reached}; 'slider_crank'
     (crank_mm/conrod_mm[/wrist_offset_mm]) -> {stroke_mm (=2R inline), x_tdc_mm,
-    x_bdc_mm, inline_stroke_exact}; 'gruebler' (n_links + joints) -> {mobility_dof}.
+    x_bdc_mm, inline_stroke_exact}, both with valid_range_ok and warnings; 'gruebler' (n_links + joints) -> {mobility_dof}.
     See ankusdrive.analysis.kinematics."""
-    from ankusdrive.analysis import kinematics as kin
+    from ankusdrive.analysis import kinematics as kin, plausibility
     mech = p.get("mechanism", "fourbar")
     needs = {"slider_crank": ("crank_mm", "conrod_mm"), "fourbar": ("ground", "crank", "coupler", "rocker"),
              "gruebler": ("n_links", "joints")}
@@ -20096,9 +20477,10 @@ def _h_mechanism_kinematics(p):
     if mech == "fourbar" and (int(p.get("n_steps", 72)) < 1 or len(p.get("coupler_point", (0, 0))) != 2):
         raise ValueError("n_steps must be at least 1, and coupler_point is [along, across]")
     if mech == "slider_crank":
-        return kin.slider_crank(
+        return plausibility.disown(kin.slider_crank(
             crank_mm=p["crank_mm"], conrod_mm=p["conrod_mm"],
-            wrist_offset_mm=float(p.get("wrist_offset_mm", 0.0)))
+            wrist_offset_mm=float(p.get("wrist_offset_mm", 0.0))),
+            [kin.mixed_units(1000, crank_mm=p["crank_mm"], conrod_mm=p["conrod_mm"])])
     if mech == "fourbar":
         grashof = kin.grashof_classify(crank=p["crank"], coupler=p["coupler"],
                                        rocker=p["rocker"], ground=p["ground"])
@@ -20107,9 +20489,10 @@ def _h_mechanism_kinematics(p):
             rocker=p["rocker"], config=p.get("config", "open"),
             n_steps=int(p.get("n_steps", 72)),
             coupler_point=tuple(p.get("coupler_point", (0.5, 0.0))))
-        return {"mobility_dof": kin.gruebler_dof(4, [{"type": "revolute"}] * 4),
+        return plausibility.disown({"mobility_dof": kin.gruebler_dof(4, [{"type": "revolute"}] * 4),
                 "grashof": grashof, "crank_range_deg": kin.crank_range(
-                    p["crank"], p["coupler"], p["rocker"], p["ground"]), **sweep}
+                    p["crank"], p["coupler"], p["rocker"], p["ground"]), **sweep},
+                [kin.mixed_units(500, **{k: p[k] for k in needs["fourbar"]})])
     if mech == "gruebler":
         return {"mobility_dof": kin.gruebler_dof(
             int(p["n_links"]), p.get("joints", []), planar=bool(p.get("planar", True)))}
@@ -20166,6 +20549,14 @@ def _mbd_check_keys(p):
             raise ValueError(f"links[{i}]: the handle already gives the shape and its centre; leave out {', '.join(both)}")
 
 
+def _mbd_finite(v, what=""):
+    """An infinity or a NaN anywhere among the arguments would run for ever, or come back as an answer."""
+    if isinstance(v, float) and not math.isfinite(v):
+        raise ValueError(f"{what} is {v}, not a number to calculate with")
+    for k, x in v.items() if isinstance(v, dict) else enumerate(v) if isinstance(v, (list, tuple)) else ():
+        _mbd_finite(x, f"{what}[{k}]" if isinstance(k, int) else f"{what}.{k}" if what else k)
+
+
 def _mbd_vec(v, what):
     try:
         out = [float(x) for x in v]
@@ -20197,21 +20588,40 @@ def _mbd_law(v, f, what):
     return {**v, **{k: float(v[k]) * f for k in ("amplitude", "offset") if k in v}}
 
 
-def _mbd_density(item, vol_mm3, what):
-    """g/mm^3, from whichever of mass, density and material was given."""
-    from ankusdrive.analysis import materials
+def _mbd_density(item, vol_mm3, what, doubts):
+    """g/mm^3, from whichever of mass, density and material was given. ``doubts`` gets why it
+    contradicts the material, where that is given too."""
+    from ankusdrive.analysis import materials, plausibility
+    try:
+        card = item.get("material") and materials.numeric(materials.get(item["material"]), "density_g_cc")
+    except materials.MaterialNotFound:
+        if item.get("mass_g") is None and item.get("density_g_cm3") is None:
+            raise
+        card = None
     if item.get("mass_g") is not None:
+        if card:                                # a cabinet of thin sheet is a hundredth of its box; kg for g is a thousandth
+            doubts.append(plausibility.far_from(f"{what}: mass_g", item["mass_g"], card * vol_mm3 / 1000.0,
+                                                f"that much solid {item['material']}", "g", 300.0))
         return float(item["mass_g"]) / vol_mm3
     if item.get("density_g_cm3") is not None:
-        return float(item["density_g_cm3"]) / 1000.0
-    if item.get("material"):
-        return materials.numeric(materials.get(item["material"]), "density_g_cc") / 1000.0
+        rho = float(item["density_g_cm3"])
+        if plausibility.feather(1000 * rho):
+            raise ValueError(f"{what}: density_g_cm3 = {rho:.3g} g/cm3 is not physical for a link: only melamine foam and aerogel are so "
+                             "light. Check the unit: steel is 7.85 g/cm3, which is 7850 kg/m3")
+        if plausibility.outside("density_kg_m3", 1000 * rho):
+            low, high, _, ends, _ = plausibility.BANDS["density_kg_m3"]
+            raise ValueError(f"{what}: density_g_cm3 = {rho:.3g} g/cm3 is not physical: real values run from {low / 1000:g} to {high / 1000:g} "
+                             f"g/cm3 ({ends}). Check the unit: steel is 7.85 g/cm3, which is 7850 kg/m3")
+        doubts.append(plausibility.far_from(f"{what}: density_g_cm3", rho, card, item.get("material"), "g/cm3"))
+        return rho / 1000.0
+    if card:
+        return card / 1000.0
     raise ValueError(f"{what}: give mass_g, density_g_cm3 or material")
 
 
-def _mbd_beam(lk, what):
-    """A flexible link's (beam for mbd_exudyn, mass in kg, warnings)."""
-    from ankusdrive.analysis import materials, mbd_exudyn
+def _mbd_beam(lk, what, doubts):
+    """A flexible link's (beam for mbd_exudyn, mass in kg, warnings). ``doubts`` gets what contradicts its material."""
+    from ankusdrive.analysis import materials, mbd_exudyn, plausibility
     given = {} if lk["flexible"] is True else lk["flexible"]                 # {} too is a solid bar of the material
     known = {"shape", "wall_mm", "youngs_mpa", "poisson", "yield_mpa", "area_mm2", "i_mm4", "j_mm4"}
     if not isinstance(given, dict) or set(given) - known:
@@ -20232,6 +20642,9 @@ def _mbd_beam(lk, what):
     e, own = value("youngs_mpa"), given.get("i_mm4")
     if not e:
         raise ValueError(f"{what}: a flexible link needs a material, or flexible={{'youngs_mpa': ...}}")
+    why = [plausibility.outside("youngs_mpa", e), plausibility.outside("strength_mpa", value("yield_mpa"), "yield_mpa")]
+    if any(why):
+        raise ValueError(f"{what}: {'; '.join(w for w in why if w)}. To keep a link from bending, leave flexible out")
     if own is not None and (not isinstance(own, (list, tuple)) or len(own) != 2):
         raise ValueError(f"{what}: i_mm4 is two numbers, about each short side's direction in x, y, z order")
     yields, scaled = value("yield_mpa"), {k: None if given.get(k) is None else float(given[k]) for k in ("wall_mm", "area_mm2", "j_mm4")}
@@ -20245,7 +20658,10 @@ def _mbd_beam(lk, what):
     except ValueError as err:
         raise ValueError(f"{what}: {err}") from None
     vol = flex["A"] * flex["length"] * 1e9
-    mass = _mbd_density(lk, vol, what) * vol / 1000
+    mass = _mbd_density(lk, vol, what, doubts) * vol / 1000
+    for k in ("youngs_mpa", "yield_mpa"):
+        if card and given.get(k) is not None:
+            doubts.append(plausibility.far_from(f"{what}: {k}", given[k], materials.numeric(card, k), lk["material"], "MPa"))
     flex["rho_a"] = mass / flex["length"]
     notes, rho = [], card and materials.numeric(card, "density_g_cc")
     if lk.get("mass_g") is not None and rho and not 0.7 < mass * 1e6 / vol / rho < 1.4:
@@ -20254,14 +20670,20 @@ def _mbd_beam(lk, what):
     return flex, mass, notes
 
 
-def _mbd_cad_part(handle, item):
-    """Mass, centre, inertia (kg, m, about the centre) and contact hulls of a real part."""
+def _mbd_cad_part(handle, item, doubts=None):
+    """Mass, centre, inertia (kg, m, about the centre) and contact hulls of a real part. ``doubts``
+    gets why its mass cannot be."""
+    from ankusdrive.analysis import plausibility
+    doubts = [] if doubts is None else doubts
     _, shape = _shape_of(handle)
     solids = shape.Solids
     if not solids:
         raise ValueError(f"{handle} has no solid body")
     vol = sum(s.Volume for s in solids)
-    rho = _mbd_density(item, vol, handle)
+    rho = _mbd_density(item, vol, handle, doubts)
+    if item.get("mass_g") is not None and not 23000 < 1e6 * rho < 1e6:      # a thin stand-in may carry the real part's mass
+        what = f"{handle}: the density its mass_g gives it"
+        doubts.append(plausibility.outside("density_kg_m3", 1e6 * rho, what) or plausibility.feather(1e6 * rho, what))
     com = App.Vector(0, 0, 0)
     for s in solids:
         com += s.CenterOfMass * (s.Volume / vol)
@@ -20298,6 +20720,7 @@ def _mbd_spec(p):
     ankusdrive_analysis.mbd_mujoco.run takes. Main thread (it reads FreeCAD shapes).
     Returns (spec, warnings)."""
     import math as _m
+    _mbd_finite(p)
     _mbd_check_keys(p)
     links = p["links"]
     has_cad = any(lk.get("handle") for lk in links)
@@ -20308,7 +20731,7 @@ def _mbd_spec(p):
         raise ValueError("a CAD handle is where it was modelled, so its joints are given in world "
                          "coordinates: leave out coordinates='parent'")
     world = frame == "world"
-    warnings = []
+    warnings, doubts = [], []
 
     def mm(v, what="a point or box in mm"):
         return [x / 1000.0 for x in _mbd_vec(v, what)]
@@ -20347,12 +20770,12 @@ def _mbd_spec(p):
         if lk.get(f"limits_{unit}") is not None:
             si["limits"] = [f * float(x) for x in lk[f"limits_{unit}"]]
         if lk.get("flexible") is not None and lk["flexible"] is not False:
-            si["flex"], si["mass_kg"], notes = _mbd_beam(lk, f"links[{i}]")
+            si["flex"], si["mass_kg"], notes = _mbd_beam(lk, f"links[{i}]", doubts)
             warnings += notes
             si.update(com_m=local(i, lk["com_mm"]) if lk.get("com_mm") is not None else [0.0, 0.0, 0.0],
                       half_extents_m=[x / 2 for x in mm(lk["box_mm"])])
         elif lk.get("handle"):
-            part = _mbd_cad_part(lk["handle"], lk)
+            part = _mbd_cad_part(lk["handle"], lk, doubts)
             si.update(mass_kg=part["mass_kg"], inertia_kg_m2=part["inertia_kg_m2"], com_m=local(i, part["com_mm"]),
                       hulls_m=[[local(i, q) for q in h] for h in part["hulls_mm"]])
             if (part["hull_excess"] or 0) > 0.05 and (p.get("self_collision") or p.get("obstacles")):
@@ -20365,7 +20788,7 @@ def _mbd_spec(p):
             vol = _m.prod(_mbd_vec(lk["box_mm"], f"links[{i}]: box_mm"))
             if not vol > 0:
                 raise ValueError(f"links[{i}]: the sides of box_mm must be > 0")
-            si.update(mass_kg=_mbd_density(lk, vol, f"links[{i}]") * vol / 1000.0,
+            si.update(mass_kg=_mbd_density(lk, vol, f"links[{i}]", doubts) * vol / 1000.0,
                       com_m=local(i, lk["com_mm"]) if lk.get("com_mm") is not None else [0.0, 0.0, 0.0],
                       half_extents_m=[x / 2 for x in mm(lk["box_mm"])])
         out.append(si)
@@ -20438,6 +20861,8 @@ def _mbd_spec(p):
             "gears": [{"link_a": int(g["link_a"]), "link_b": int(g["link_b"]),
                        "ratio": float(g["ratio"]) * per_m(g["link_b"]) / per_m(g["link_a"])}
                       for g in p.get("gears") or []]}
+    if any(doubts):
+        spec["doubts"] = [d for d in doubts if d]
     if p.get("base") is not None:
         b = p["base"]
         spec["base"] = {"half_extents_m": [x / 2 for x in mm(b.get("box_mm", [10, 10, 10]))],
@@ -20529,7 +20954,7 @@ def _voxel_part(p):
         raise ValueError(f"{body!r} is not a solid")
     bb = shape.BoundBox
     size = (bb.XLength, bb.YLength, bb.ZLength)
-    for k in ("cell_mm", "youngs_gpa"):
+    for k in ("cell_mm", "youngs_gpa", "yield_mpa"):
         if p.get(k) is not None and not float(p[k]) > 0:
             raise ValueError(f"{k} must be > 0")
     cell = float(p.get("cell_mm") or (size[0] * size[1] * size[2] / 3000.0) ** (1 / 3))
@@ -20627,7 +21052,9 @@ def _voxel_part(p):
     kw = {"inside": inside, "cell_mm": tuple(c),
           "fixed_nodes": sorted({q for ref in p["fixed_faces"] for q in on_face(ref)}),
           "load_cases": load_cases, "keep_out": keep_out, "keep_in": keep_in,
-          "youngs_mpa": float(p["youngs_gpa"]) * 1000.0 if p.get("youngs_gpa") else None}
+          **dict(zip(("youngs_mpa", "yield_mpa", "doubts"), topo.part_material(
+              p.get("material"), float(p["youngs_gpa"]) * 1000.0 if p.get("youngs_gpa") else None,
+              float(p["yield_mpa"]) if p.get("yield_mpa") else None)))}
     return kw, facts
 
 
@@ -20662,9 +21089,10 @@ def _h_topology_optimize_submit(p):
             return r
 
         return jobs.submit("topology_optimize", _work, meta=facts,
-                           key=_solve_key(p, "topology_optimize", common))
+                           key=_solve_key(p, "topology_optimize", {
+                               **common, **{k: kw[k] for k in ("youngs_mpa", "yield_mpa", "doubts")}}))
 
-    for bad in ("fixed_faces", "cell_mm", "youngs_gpa"):
+    for bad in ("fixed_faces", "cell_mm", "youngs_gpa", "yield_mpa", "material"):
         if p.get(bad) is not None:
             raise ValueError(f"{bad} needs `body`: a box domain has unit cells and E = 1")
     # 3-D DOFs grow as the product of three dims, so 3-D has its own smaller default grid
@@ -20721,8 +21149,8 @@ def _h_topology_to_solid(p):
         field = np.array(density, dtype=float)
     except (TypeError, ValueError):
         field = np.zeros(0)
-    if field.ndim not in (2, 3) or not field.size:
-        raise ValueError("density must be a full nely×nelx or nelz×nely×nelx grid of numbers")
+    if field.ndim not in (2, 3) or not field.size or not np.isfinite(field).all():
+        raise ValueError("density must be a full nely×nelx or nelz×nely×nelx grid of finite numbers")
     is_3d = field.ndim == 3
 
     cell = p.get("cell_mm") if p.get("cell_mm") is not None else run.get("cell_mm", 1.0)
@@ -20749,6 +21177,9 @@ def _h_topology_to_solid(p):
         raise ValueError(f"keep_fraction is a share of the cells, 0 to 1, got {keep}")
     if threshold is None and keep is None:
         threshold = 0.5
+    if threshold is not None and float(threshold) <= 1.0 < 0.999 * field.max():
+        raise ValueError(f"density runs to {field.max():g}: it is the share of each cell that is solid, 0 to 1 and not percent, "
+                         "and threshold cuts on that scale")
     vox = topo.solid_voxels(
         field, threshold=None if threshold is None else float(threshold),
         cells=None if threshold is not None else round(float(keep) * total),
@@ -20782,7 +21213,7 @@ def _h_topology_to_solid(p):
             raise ValueError("placement must be [x, y, z] in mm")
         out.Placement.Base = App.Vector(*(float(c) for c in placement))
     doc.recompute()
-    warnings = []
+    warnings = list(run["warnings"]) if run.get("valid_range_ok") is False else []
     if vox["filled"] or vox["dropped"]:
         warnings.append(f"closed edge-only contacts between cells: {vox['filled']} filled, "
                         f"{vox['dropped']} removed")
@@ -20802,6 +21233,7 @@ def _h_topology_to_solid(p):
         "nelx": field.shape[2], "nely": field.shape[1], "nelz": field.shape[0] if is_3d else None,
         "bbox_mm": [round(bb.XLength, 4), round(bb.YLength, 4), round(bb.ZLength, 4)],
         "warnings": warnings,
+        **{k: run[k] for k in ("valid_range_ok",) if k in run},
     }
 
 
@@ -21048,13 +21480,15 @@ def _field_material(spec, physics, transient):
     {material?, k, rho, cp, sigma, eps_r}, checked for what this physics needs."""
     from ankusdrive.analysis import em as _em
     from ankusdrive.analysis import materials as _materials
+    from ankusdrive.analysis import plausibility as _pl
     from ankusdrive.analysis import thermal as _thermal
     spec = {"material": spec} if isinstance(spec, str) else dict(spec)
     unknown = set(spec) - {"material", "k", "rho", "cp", "sigma", "eps_r"}
     if unknown:
         raise ValueError(f"materials: unknown {sorted(unknown)}; use material, k, rho, cp, sigma, eps_r")
     name = spec.get("material")
-    card = _materials.get(name) if name else {}
+    # a sea water or a soil has no card, and with its sigma needs none
+    card = _materials.get(name) if name and not (physics == "current" and spec.get("sigma")) else {}
     if physics == "current":
         out = {"sigma": spec.get("sigma") or (_em.conductor_conductivity(name) if name else None)}
     elif physics == "electrostatic":
@@ -21066,6 +21500,8 @@ def _field_material(spec, physics, transient):
                                                 "specific_heat_j_kgk")}
         if not transient:
             out = {k: v for k, v in out.items() if k == "k" or v}
+    if out.get("eps_r") is not None and not float(out["eps_r"]) >= 1.0:
+        raise ValueError(_pl.outside("relative_permittivity", out["eps_r"], "materials: eps_r"))
     bad = [k for k, v in out.items() if not v or float(v) <= 0]
     if bad:
         raise ValueError(f"materials: need {bad} > 0 for a {physics} solve"
@@ -21117,7 +21553,9 @@ def _body_field_submit(p, info, *, kind, physics, bodies, materials, conditions,
     """Solve heat, current or an electrostatic field on real CAD: Gmsh on the main thread, then
     ElmerGrid and ElmerSolver in the background (jobs.py: no FreeCAD off the main thread)."""
     from ankusdrive import jobs
+    from ankusdrive.analysis import elmer as _elmer
     from ankusdrive.analysis import meshbridge as _mb
+    from ankusdrive.analysis import plausibility as _pl
 
     elmer_bin = info["path"]
     elmergrid = _sibling_bin(elmer_bin, "ElmerGrid", "elmer")
@@ -21152,7 +21590,11 @@ def _body_field_submit(p, info, *, kind, physics, bodies, materials, conditions,
         raise ValueError(f"{len(specs)} materials for {n_solids} solids; give one for all, or one "
                          f"per {'body' if len(bodies) > 1 else 'solid'}")
     mats = [_field_material(m, physics, dt is not None) for m in specs]
+    names = [m if isinstance(m, str) else m.get("material") for m in specs]
+    solids = list(zip(names, mats))
+    doubts, unsettled = _mb.input_doubts(physics, solids, conditions, t_initial_c if dt else None), _mb.unsettled(physics, solids)
 
+    polarisable = sum(m.get("eps_r", 0.0) * s.Volume for m, s in zip(mats, shape.Solids)) * 1e-9
     inner, joined = _shared_faces(shape)
     placed, rest = {}, None
     built = []
@@ -21265,8 +21707,8 @@ def _body_field_submit(p, info, *, kind, physics, bodies, materials, conditions,
         parsed = _mb.parse_field_scalars(case_dir, physics, built)
         if parsed:
             out.update(parsed)
-        elif out["ok"]:
-            out.update(ok=False, reason="ElmerSolver wrote no results")
+        else:
+            _no_results(out, "ElmerSolver")
         notes = list(warnings)
         if parsed and dt and physics == "thermal":
             over = _mb.temperature_overshoot(parsed, conditions, t_initial_c)
@@ -21279,8 +21721,12 @@ def _body_field_submit(p, info, *, kind, physics, bodies, materials, conditions,
                     out.update(ok=False, reason=why)
                 else:
                     notes.append(why)
+        if physics == "current" and out["ok"] and (note := _mb.driven_note(out, built)):
+            notes.append(note)
         if notes:
             out["warnings"] = notes
+        _elmer.seal(case_dir, "case.sif", _pl.undecided(_solve_disown(out, doubts + (
+            _mb.result_doubts(physics, out, built, names, polarisable) if out["ok"] else [])), unsettled))
         out.update({"nodes": nodes, "tets": tets, "char_length_mm": round(char_length, 4),
                     "case_dir": case_dir, "stdout_tail": (proc.stdout or "")[-2000:]})
         if dt:
@@ -21299,7 +21745,7 @@ def _thermal_body_submit(p, info):
     k, rho, cp = _resolve_thermal_props(p)
     return _body_field_submit(
         p, info, kind="thermal_transient", physics="thermal", bodies=[p["body"]],
-        materials={"k": k, "rho": rho, "cp": cp},
+        materials={"material": p.get("material"), "k": k, "rho": rho, "cp": cp},
         conditions=[{"faces": [int(i) for i in p["convection_faces"]], "h": float(p["h_conv"]),
                      "t_ambient_c": float(p.get("t_ambient_c", 25.0))}],
         duration_s=float(p["duration_s"]), t_initial_c=float(p.get("t_initial_c", 100.0)),
@@ -21341,28 +21787,14 @@ def _resolve_warpage_props(p):
     defaults. ``used_defaults`` lists which props fell back (the caller warns)."""
     from ankusdrive.analysis import materials as _materials
     card = _materials.get(p["material"]) if p.get("material") else {}
-
-    def _num(key):
-        v = card.get(key)
-        try:
-            return float(v) if v is not None else None
-        except (TypeError, ValueError):
-            return None
-
-    E = p.get("youngs_mpa")
-    if E is None:
-        gpa = _num("youngs_gpa")
-        E = gpa * 1000.0 if gpa else None
-    nu = p.get("poisson") if p.get("poisson") is not None else _num("poisson")
-    cte = p.get("cte_per_k") if p.get("cte_per_k") is not None else _num("cte_per_k")
-    used = []
-    if E is None:
-        E = _WARPAGE_PROP_DEFAULTS["youngs_mpa"]; used.append("youngs_mpa")
-    if nu is None:
-        nu = _WARPAGE_PROP_DEFAULTS["poisson"]; used.append("poisson")
-    if cte is None:
-        cte = _WARPAGE_PROP_DEFAULTS["cte_per_k"]; used.append("cte_per_k")
-    return float(E), float(nu), float(cte), used
+    got, used = [], []
+    for key, default in _WARPAGE_PROP_DEFAULTS.items():
+        v = p[key] if p.get(key) is not None else _materials.numeric(card, key)
+        if v is None:
+            v = default
+            used.append(key)
+        got.append(float(v))
+    return *got, used
 
 
 def _warp_dT_from_cooling(p):
@@ -21463,7 +21895,7 @@ def _molding_warpage_submit(p, info):
     from femmesh.gmshtools import GmshTools
 
     from ankusdrive import jobs
-    from ankusdrive.analysis import warpage as _warp
+    from ankusdrive.analysis import plausibility, warpage as _warp
 
     ccx_bin = info["path"]
     doc = _active_doc()
@@ -21486,6 +21918,7 @@ def _molding_warpage_submit(p, info):
             "molding_fill_submit(stages='fill_pack') cooling solve")
     dT = float(dT)
     E, nu, cte, used_defaults = _resolve_warpage_props(p)
+    why = _warp.check_inputs(youngs_mpa=E, poisson=nu, cte_per_k=cte, dT_through_k=dT, material=p.get("material"))
     ref_temp_c = p.get("ref_temp_c")
     char_length = float(p.get("char_length_mm", 0.0))
     axis = p.get("thickness_axis")
@@ -21573,7 +22006,8 @@ def _molding_warpage_submit(p, info):
                 " (no corpus/explicit value) — treat the absolute warp as "
                 "order-of-magnitude; pass youngs_mpa/poisson/cte_per_k to calibrate")
         out["gate"] = gate
-        return out
+        return _solve_disown(out, [*why, plausibility.outside("molded_wall_mm", wall_mm, "the wall"),
+                                   _warp.bowed_too_far(gate["max_warp_mm"], span_mm)])
 
     return jobs.submit("molding_warpage", _work, key=key,
                        meta={"dT_through_k": dT, "span_mm": span_mm, "tets": tets})
@@ -21621,6 +22055,7 @@ def _resolve_impact_props(p):
     explicit params then the ``material`` card. No fallbacks: a drop result scales
     with √(E·ρ), so a guessed material is a guessed answer — raise instead."""
     from ankusdrive.analysis import materials as _materials
+    from ankusdrive.analysis import plausibility
     card = _materials.get(p["material"]) if p.get("material") else {}
 
     def _pick(key, accessor, what):
@@ -21639,12 +22074,28 @@ def _resolve_impact_props(p):
         sy = _materials.numeric(card, "yield_mpa")
     if not E > 0 or not 0 <= nu < 0.5:
         raise ValueError("youngs_mpa must be > 0 and poisson from 0 to below 0.5 (0.49 for rubber)")
-    if not rho >= 5:
-        raise ValueError(f"density_kg_m3 = {rho:g} is lighter than any solid: steel is 7850, a plastic about 1100")
     for k, v in (("yield_mpa", sy), *((k, p.get(k)) for k in ("duration_s", "deceleration_limit_g"))):
         if v is not None and not float(v) > 0:
             raise ValueError(f"{k} must be > 0")
+    plausibility.require("youngs_mpa", E)
+    if low := plausibility.outside("density_kg_m3", rho) or plausibility.feather(rho, youngs_mpa=E):
+        raise ValueError(low)
+    plausibility.require("strength_mpa", sy, "yield_mpa")
     return E, nu, rho, (float(sy) if sy is not None else None)
+
+
+def _impact_doubts(p, v, E, rho, sy):
+    """Why the impact solve's answer does not hold: a value that contradicts the named material, or
+    a strike past what the model describes."""
+    from ankusdrive.analysis import impact, materials, plausibility
+    card = materials.get(p["material"]) if p.get("material") else {}
+    odd = impact.contradictions(card, p.get("material"), **{k: p.get(k) for k in ("youngs_mpa", "density_kg_m3", "yield_mpa")})
+    fast = impact.past_small_strain(v, E, rho, sy)
+    v_y = sy and 1e6 * sy / math.sqrt(E * 1e6 * rho)
+    if not fast and v_y and v > v_y and not p.get("plastic"):
+        fast = (f"a strike at {v:.4g} m/s yields the face, which stays elastic up to {v_y:.3g} m/s at {sy:.4g} MPa: force and stress are upper "
+                "bounds. Use plastic=True")
+    return [*(odd or plausibility.solid("the part", E, rho, sy)), fast, impact.odd_fall(p.get("drop_height_mm"))]
 
 
 # options that only mean something to the CalculiX deck; giving one selects it
@@ -21716,8 +22167,8 @@ def _impact_dynamics_submit(p):
             raise ValueError("drop_height_mm must be > 0")
         v = math.sqrt(2.0 * _imp.G0_MM_S2 * float(h_drop)) / 1e3
     v = float(v)
-    if v <= 0:
-        raise ValueError("velocity_m_s must be > 0")
+    if not 0 < v < math.inf:
+        raise ValueError("velocity_m_s and drop_height_mm must be > 0")
     E, nu, rho, sy = _resolve_impact_props(p)
     plastic = bool(p.get("plastic", False))
     if plastic and sy is None:
@@ -21758,7 +22209,7 @@ def _impact_dynamics_submit(p):
         time_step_s=p.get("time_step_s"), max_time_step_s=p.get("max_time_step_s"),
         gravity=bool(p.get("gravity", True)), samples=p.get("samples"),
         contact=p.get("contact", "auto"))
-    g_limit = p.get("deceleration_limit_g")
+    g_limit, why = p.get("deceleration_limit_g"), _impact_doubts(p, v, E, rho, sy)
     twin = _screen.bar_impact(v, built["extent_mm"], youngs_gpa=E / 1e3,
                               density_kg_m3=rho)
 
@@ -21830,7 +22281,7 @@ def _impact_dynamics_submit(p):
         out["gate"] = _imp.impact_gate(
             red, stress, yield_mpa=sy, deceleration_limit_g=g_limit, plastic=plastic,
             extent_mm=built["extent_mm"])
-        return out
+        return _solve_disown(out, why)
 
     return jobs.submit("impact_dynamics", _work, key=key,
                        meta={"velocity_m_s": round(v, 6), "method": method,
@@ -21847,6 +22298,7 @@ def _impact_elastic_job(p, case_dir, E, nu, rho, sy, v, nodes_n, tets):
         raise ValueError(f"the mesh has {nodes_n} nodes, more than {_IMPACT_MAX_NODES}: "
                          "raise char_length_mm (4000 nodes resolve most drops)")
     direction, g_limit = _imp.drop_direction(p.get("direction", "-z")), p.get("deceleration_limit_g")
+    why = _impact_doubts(p, v, E, rho, sy)
     twin = {"youngs_mpa": E, "poisson": nu, "density_kg_m3": rho}
 
     def _work():
@@ -21882,7 +22334,7 @@ def _impact_elastic_job(p, case_dir, E, nu, rho, sy, v, nodes_n, tets):
             warn.append(f"parts of it bend by {r['local_turn_rad']:.2f} rad relative to the "
                         "whole; the elastic method takes strains as small. Check with "
                         "method='implicit'")
-        return out
+        return _solve_disown(out, why)
 
     return jobs.submit("impact_dynamics", _work, key=_solve_key(p, "impact_dynamics", twin),
                        meta={"velocity_m_s": round(v, 6), "method": "elastic",
@@ -21924,7 +22376,7 @@ def _h_thermal_transient_submit(p):
 
     The background job runs ONLY solver subprocesses (it never touches FreeCAD).
     Returns the degradation dict, or {job_id, status, cache_hit}; poll job_result for
-    {ok, returncode, solver, case_dir, stdout_tail} plus, for the slab case,
+    {ok, returncode, solver, case_dir, stdout_tail, valid_range_ok, warnings} plus, for the slab case,
     {t_center_c, t_surface_c, n_steps_written}, for a body {t_max_c, t_min_c, nodes,
     tets}, or for a prepared case {scalars_final}."""
     info = _require_solver("elmer")
@@ -21933,6 +22385,11 @@ def _h_thermal_transient_submit(p):
     if p.get("body"):                                # --- geometry bridge (M4) ---
         return _thermal_body_submit(p, info)
     from ankusdrive import jobs
+    from ankusdrive.analysis import elmer as _elmer
+    from ankusdrive.analysis import materials as _materials
+    from ankusdrive.analysis import meshbridge as _mb
+    from ankusdrive.analysis import plausibility as _pl
+    from ankusdrive.analysis import thermal as _thermal
     elmer_bin = info["path"]
     case_dir = p.get("case_dir")
 
@@ -21946,14 +22403,14 @@ def _h_thermal_transient_submit(p):
         def _work():
             proc = _run_solver("elmer", [elmer_bin, sif], cwd=case_dir,
                                   capture_output=True, text=True)
-            return {
+            return _elmer.prepared_trust(case_dir, sif, {
                 "ok": proc.returncode == 0,
                 "returncode": proc.returncode,
                 "solver": "elmer",
                 "case_dir": case_dir,
                 "scalars_final": _parse_elmer_scalars(case_dir),
                 "stdout_tail": (proc.stdout or "")[-2000:],
-            }
+            })
 
         return jobs.submit("thermal_transient", _work, key=key,
                            meta={"case_dir": case_dir, "duration_s": p.get("duration_s")})
@@ -21977,10 +22434,13 @@ def _h_thermal_transient_submit(p):
         "n_elements": int(p.get("n_elements", 40)),
         "n_steps": int(p.get("n_steps", 120)),
     }
+    doubts = _mb.input_doubts("thermal", [(p.get("material"), {"k": k, "rho": rho, "cp": cp})], [
+        {"h": slab["h_conv"], "t_ambient_c": slab["t_ambient_c"]}], slab["t_initial_c"])
+    doubts += [w for w in [_pl.outside("size_mm", p["half_thickness_mm"], "half_thickness_mm")] if w]
+    card = _materials.get(p["material"]) if p.get("material") else {}
     key = _solve_key(p, "thermal_transient", {"slab": slab})
 
     def _work():
-        from ankusdrive.analysis import elmer as _elmer
         cdir = _cases.new("elmer_slab")
         built = _elmer.write_slab_transient_case(cdir, **slab)
         proc = _run_solver("elmer", [elmer_bin, built["sif"]], cwd=cdir,
@@ -21997,7 +22457,11 @@ def _h_thermal_transient_submit(p):
         parsed = _elmer.parse_slab_scalars(cdir, built["scalars"])
         if parsed:
             out.update(parsed)                       # t_center_c, t_surface_c, ...
-        return out
+        else:
+            _no_results(out, "ElmerSolver")
+        why = dict.fromkeys(doubts + _thermal.slab_doubts(
+            float(p["half_thickness_mm"]), slab["duration_s"], rho * cp * half_thickness_m / slab["h_conv"], slab["t_initial_c"], out.get("t_surface_c"), card))
+        return _elmer.seal(cdir, built["sif"], _solve_disown(out, why))
 
     return jobs.submit("thermal_transient", _work, key=key,
                        meta={"mode": "slab", "duration_s": slab["duration_s"],
@@ -22024,7 +22488,7 @@ def _h_thermal_radiation_submit(p):
 
     The background job runs ONLY the ViewFactors/ElmerSolver subprocesses (never touches
     FreeCAD). Returns the degradation dict, or {job_id, status, cache_hit}; poll
-    job_result for {ok, returncode, solver, case_dir, stdout_tail} plus, for the plate
+    job_result for {ok, returncode, solver, case_dir, stdout_tail, valid_range_ok, warnings} plus, for the plate
     case, {flux_w_m2 (reaching plate 2), flux_out_1_w_m2, q_net_w, view_factor,
     two_plate_flux_w_m2 (infinite plates), oracle_ratio, t_surround_c, ...}."""
 
@@ -22032,6 +22496,8 @@ def _h_thermal_radiation_submit(p):
     if not info["ok"]:                               # graceful degradation (verified)
         return info
     from ankusdrive import jobs
+    from ankusdrive.analysis import elmer as _elmer
+    from ankusdrive.analysis import plausibility as _pl
     elmer_bin = info["path"]
     vf_bin = _sibling_bin(elmer_bin, "ViewFactors", "elmer")
     case_dir = p.get("case_dir")
@@ -22049,14 +22515,14 @@ def _h_thermal_radiation_submit(p):
                 _run_solver("elmer", [vf_bin, sif], cwd=case_dir, capture_output=True, text=True)
             proc = _run_solver("elmer", [elmer_bin, sif], cwd=case_dir,
                                   capture_output=True, text=True)
-            return {
+            return _elmer.prepared_trust(case_dir, sif, {
                 "ok": proc.returncode == 0,
                 "returncode": proc.returncode,
                 "solver": "elmer",
                 "case_dir": case_dir,
                 "scalars_final": _parse_elmer_scalars(case_dir),
                 "stdout_tail": (proc.stdout or "")[-2000:],
-            }
+            })
 
         return jobs.submit("thermal_radiation", _work, key=key,
                            meta={"case_dir": case_dir})
@@ -22079,10 +22545,12 @@ def _h_thermal_radiation_submit(p):
         "k_plate": float(p.get("k_plate", 400.0)),
         "t_surround_c": float(p.get("t_surround_c", 25.0)),
     }
+    doubts = [_pl.outside("conductivity_w_mk", plates["k_plate"], "k_plate"),
+              *(_pl.outside("temperature_c", plates[k], k) for k in ("t1_c", "t2_c", "t_surround_c")),
+              *(_pl.outside("size_mm", 1000.0 * plates[k], f"{k} (here in mm)") for k in ("width_m", "gap_m", "plate_thickness_m"))]
     key = _solve_key(p, "thermal_radiation", {"plates": plates})
 
     def _work():
-        from ankusdrive.analysis import elmer as _elmer
         from ankusdrive.analysis import thermal as _thermal
         cdir = _cases.new("elmer_rad")
         built = _elmer.write_radiation_plates_case(cdir, **plates)
@@ -22116,7 +22584,15 @@ def _h_thermal_radiation_submit(p):
             out["flux_out_1_w_m2"] = round(parsed["flux_out_1_w_m2"], 6)
             if strips["flux_w_m2"] != 0:
                 out["oracle_ratio"] = round(parsed["flux_w_m2"] / strips["flux_w_m2"], 5)
-        return out
+            # each plate is held at its temperature on the far side
+            drop = abs(parsed["flux_out_1_w_m2"]) * plates["plate_thickness_m"] / plates["k_plate"]
+            if drop > 0.02 * abs(plates["t1_c"] - plates["t2_c"]):
+                out["warnings"] = [f"t1_c and t2_c hold on the plates' far sides: {drop:.3g} K falls across plate 1 itself, so the facing "
+                                   "surfaces are closer together than they are. A thinner plate or a higher k_plate leaves the gap alone"]
+        else:
+            _no_results(out, "ElmerSolver")
+        return _elmer.seal(cdir, built["sif"], _solve_disown(out, doubts + _thermal.gap_doubts(
+            *(plates[k] for k in ("t1_c", "t2_c", "t_surround_c", "gap_m")), out.get("flux_w_m2"))))
 
     return jobs.submit("thermal_radiation", _work, key=key,
                        meta={"mode": "plates", "t1_c": plates["t1_c"],
@@ -22133,7 +22609,7 @@ def _h_thermal_composite_wall(p):
     exact. `layers` is the in→out list of {thickness_mm, k|material}; `h_in`/
     `h_out` optional film coefficients. Pure-Python, no solver. Returns
     {u_w_m2k, r_total_m2k_w, q_w_m2, q_w, layer_resistances_m2k_w,
-    interface_temps_c, t_in_c, t_out_c, area_m2}."""
+    interface_temps_c, t_in_c, t_out_c, area_m2, valid_range_ok, warnings}."""
     from ankusdrive.analysis import cht as _cht
     return _cht.composite_wall(
         p["layers"], float(p["t_in_c"]), float(p["t_out_c"]),
@@ -22157,7 +22633,9 @@ def _h_cht_channel_submit(p):
         return info
 
     from ankusdrive import jobs
+    from ankusdrive.analysis import elmer as _elmer
     from ankusdrive.analysis import cht as _cht
+    from ankusdrive.analysis import plausibility as _pl
     elmer_bin = info["path"]
 
     case_dir = p.get("case_dir")
@@ -22171,14 +22649,14 @@ def _h_cht_channel_submit(p):
         def _work_prepared():
             proc = _run_solver("elmer", [elmer_bin, sif], cwd=case_dir,
                                   capture_output=True, text=True)
-            return {
+            return _elmer.prepared_trust(case_dir, sif, {
                 "ok": proc.returncode == 0,
                 "returncode": proc.returncode,
                 "solver": "elmer",
                 "case_dir": case_dir,
                 "scalars": _cht.parse_cht_scalars(case_dir),
                 "stdout_tail": (proc.stdout or "")[-2000:],
-            }
+            })
 
         return jobs.submit("cht_channel", _work_prepared, key=key,
                            meta={"case_dir": case_dir})
@@ -22192,16 +22670,14 @@ def _h_cht_channel_submit(p):
             params[k] = int(p[k])
     params["profile"] = str(p.get("profile") or "laminar")
     height = params.get("fluid_height_m", 0.005)
-    warnings = []
     if p.get("mu_fluid") is not None:
+        _pl.positive(mu_fluid=p["mu_fluid"])
         re_dh = (2.0 * height * params.get("velocity_m_s", 0.001)
                  * params.get("rho_fluid", 1000.0) / float(p["mu_fluid"]))
         if re_dh > 2300.0:
             raise ValueError(
                 f"Re = {re_dh:.3g} on the hydraulic diameter is turbulent and this channel is "
                 "laminar: get h from h_estimate(geometry='duct') and use thermal_composite_wall")
-    else:
-        warnings.append("laminar flow assumed: pass mu_fluid to have the Reynolds number checked")
     key = _solve_key(p, "cht_channel", {"channel": params})
 
     def _work():
@@ -22216,7 +22692,6 @@ def _h_cht_channel_submit(p):
             "solver": "elmer",
             "case_dir": cdir,
             "profile": params["profile"],
-            "warnings": warnings,
             "t_out_exact_c": orc["t_out_c"],
             "dt_solid_exact_k": orc["dt_solid_k"],
             "stdout_tail": (proc.stdout or "")[-2000:],
@@ -22239,7 +22714,10 @@ def _h_cht_channel_submit(p):
                 out["ok"] = False
                 out["reason"] = ("the solution misses the exact energy balance or wall drop by "
                                  "more than 3 %: raise ny_fluid and nx")
-        return out
+        else:
+            _no_results(out, "ElmerSolver")
+        doubts, unsettled = _cht.channel_doubts(params, p.get("mu_fluid"), out)
+        return _elmer.seal(cdir, built["sif"], _pl.undecided(_solve_disown(out, doubts), unsettled if out["ok"] else None))
 
     return jobs.submit("cht_channel", _work, key=key,
                        meta={"mode": "channel",
@@ -22262,7 +22740,10 @@ def _h_cht_graetz_submit(p):
         return info
 
     from ankusdrive import jobs
+    from ankusdrive.analysis import cfd as _cfd
+    from ankusdrive.analysis import elmer as _elmer
     from ankusdrive.analysis import cht as _cht
+    from ankusdrive.analysis import plausibility as _pl
     elmer_bin = info["path"]
 
     case_dir = p.get("case_dir")
@@ -22276,13 +22757,13 @@ def _h_cht_graetz_submit(p):
         def _work_prepared():
             proc = _run_solver("elmer", [elmer_bin, sif], cwd=case_dir,
                                   capture_output=True, text=True)
-            return {
+            return _elmer.prepared_trust(case_dir, sif, {
                 "ok": proc.returncode == 0,
                 "returncode": proc.returncode,
                 "solver": "elmer",
                 "case_dir": case_dir,
                 "stdout_tail": (proc.stdout or "")[-2000:],
-            }
+            })
 
         return jobs.submit("cht_graetz", _work_prepared, key=key,
                            meta={"case_dir": case_dir})
@@ -22322,7 +22803,17 @@ def _h_cht_graetz_submit(p):
             out["nu_fit"] = parsed["nu_fit"]
             if parsed["nu_fit"]:
                 out["nu_ratio"] = round(parsed["nu_fit"] / built["nu_exact"], 4)
-        return out
+            elif out["ok"]:
+                out.update(ok=False, reason="the solved temperatures give no decay to fit a Nusselt number to: the fluid has "
+                                            "reached the wall's temperature (shorten length_m), or nx is too small")
+        else:
+            _no_results(out, "ElmerSolver")
+        out = _solve_disown(out, [
+            *_cht.fluid_property_doubts(*(built[k] for k in ("k_fluid", "rho_fluid", "cp_fluid", "mu_fluid"))),
+            _pl.outside("temperature_c", built["t_in_c"], "t_in_c"), _pl.outside("temperature_c", built["t_wall_c"], "t_wall_c"),
+            *(_pl.outside("size_mm", 1000.0 * built[k], f"{k} (here in mm)") for k in ("gap_m", "length_m")),
+            _cfd.oracle_doubt(out.get("nu_ratio"), "nu_ratio", 0.1, "raise nx, ny and length_m")])
+        return _elmer.seal(cdir, built["sif"], out)
 
     return jobs.submit("cht_graetz", _work, key=key, meta={"mode": "graetz"})
 
@@ -22335,19 +22826,22 @@ def _acoustic_body_modes_submit(p):
     if missing:
         return missing
     from ankusdrive import jobs
-    from ankusdrive.analysis import acoustics as _ac
+    from ankusdrive.analysis import acoustics as _ac, plausibility
     _, shape = _shape_of(p["body"])
     if not shape.Solids:
         raise ValueError(f"{p['body']} has no solid: model the air itself (the inside of the box), not its walls")
     c, n_modes = float(p.get("c_m_s", 343.0)), int(p.get("n_modes", 6))
-    if not 1 <= n_modes <= 50 or c <= 0:
-        raise ValueError("n_modes must be 1..50 and c_m_s > 0")
+    plausibility.positive(c_m_s=c)
+    if not 1 <= n_modes <= 50:
+        raise ValueError("n_modes must be 1..50")
+    why = _ac.medium(c)
     open_faces = sorted({int(str(f).replace("Face", "")) for f in p.get("open_faces") or []})
     if any(not 1 <= f <= len(shape.Faces) for f in open_faces):
         raise ValueError(f"open_faces out of range 1..{len(shape.Faces)}")
     # five quadratic elements to the shortest wavelength asked for, read off the mode count
     bb = shape.BoundBox
     longest = max(bb.XLength, bb.YLength, bb.ZLength)
+    why.append(_ac.room_no_box([v / 1e3 for v in (bb.XLength, bb.YLength, bb.ZLength)], c, "the model is in millimetres"))
     k = max((6 * math.pi ** 2 * (n_modes + 1) / shape.Volume) ** (1 / 3), math.pi * (n_modes + 1) / longest / 3)
     edge = min(2 * math.pi / k / 5, longest / 6)
     # a mesh much coarser than the radius of a pipe folds over; small fillets do not matter
@@ -22401,10 +22895,10 @@ def _acoustic_body_modes_submit(p):
 
     def _work():
         t0 = time.time()
-        return {"ok": True, "kind": "body", "f_hz": [round(f, 4) for f in
-                                                     _ac.body_modes(nodes, tets, c, n_modes, at_open)],
-                "c_m_s": c, "nodes": len(nodes), "tets": len(tets), "element_mm": round(edge, 3),
-                "wall_s": round(time.time() - t0, 2)}
+        return plausibility.disown({
+            "ok": True, "kind": "body", "f_hz": [round(f, 4) for f in _ac.body_modes(nodes, tets, c, n_modes, at_open)],
+            "c_m_s": c, "nodes": len(nodes), "tets": len(tets), "element_mm": round(edge, 3),
+            "wall_s": round(time.time() - t0, 2)}, why)
 
     return jobs.submit("acoustic_fem", _work, key=_solve_key(p, "acoustic_fem", {}), meta={"kind": "body"})
 
@@ -22434,7 +22928,7 @@ def _h_acoustic_fem_submit(p):
         return info
 
     from ankusdrive import jobs
-    from ankusdrive.analysis import acoustics as _ac
+    from ankusdrive.analysis import acoustics as _ac, elmer as _elmer, plausibility
     elmer_bin = info["path"]
 
     case_dir = p.get("case_dir")
@@ -22448,13 +22942,13 @@ def _h_acoustic_fem_submit(p):
         def _work_prepared():
             proc = _run_solver("elmer", [elmer_bin, sif], cwd=case_dir,
                                   capture_output=True, text=True)
-            return {
+            return _elmer.prepared_trust(case_dir, sif, {
                 "ok": proc.returncode == 0,
                 "returncode": proc.returncode,
                 "solver": "elmer",
                 "case_dir": case_dir,
                 "stdout_tail": (proc.stdout or "")[-2000:],
-            }
+            })
 
         return jobs.submit("acoustic_fem", _work_prepared, key=key,
                            meta={"case_dir": case_dir})
@@ -22463,6 +22957,7 @@ def _h_acoustic_fem_submit(p):
     if kind == "duct":
         params = {k: float(p[k]) for k in ("length_m", "kl", "c_m_s")
                   if p.get(k) is not None}
+        plausibility.positive(**params)
         if p.get("n_elements") is not None:
             params["n_elements"] = int(p["n_elements"])
         key = _solve_key(p, "acoustic_fem", {"duct": params})
@@ -22495,7 +22990,15 @@ def _h_acoustic_fem_submit(p):
                 if abs(out["p_end_ratio"] - 1.0) > 0.02:
                     out["ok"] = False
                     out["reason"] = "the solved end pressure is over 2 % from the exact one"
-            return out
+            else:
+                _no_results(out, "ElmerSolver")
+            c, length = params.get("c_m_s", 343.0), params.get("length_m", 1.0)
+            # a pipeline driven at an audible high mode is an ordinary duct
+            slow = _ac.room_no_box([length], c, "length_m is in metres") if built["frequency_hz"] < 1.0 else None
+            pipe = slow and c / (2.0 * length) >= 0.2      # a pipeline, or a length in mm: nothing here tells which
+            doubts = [*_ac.medium(c), None if pipe else slow, _ac.sound_dies_out(built["frequency_hz"], c)]
+            return _elmer.seal(cdir, built["sif"], plausibility.undecided(
+                _solve_disown(out, doubts), slow if pipe and out["ok"] and not any(doubts) else None))
 
         return jobs.submit("acoustic_fem", _work, key=key,
                            meta={"kind": "duct"})
@@ -22503,6 +23006,7 @@ def _h_acoustic_fem_submit(p):
     if kind == "cavity":
         params = {k: float(p[k]) for k in ("lx_m", "ly_m", "span_pct", "c_m_s")
                   if p.get(k) is not None}
+        plausibility.positive(**params)
         for k in ("nx", "ny", "mode_nx", "mode_ny", "n_steps"):
             if p.get(k) is not None:
                 params[k] = int(p[k])
@@ -22536,7 +23040,11 @@ def _h_acoustic_fem_submit(p):
                     out["ok"] = False
                     out["reason"] = ("no resonance sign-flip captured in the sweep "
                                      "window: raise nx and ny")
-            return out
+            else:
+                _no_results(out, "ElmerSolver")
+            c = params.get("c_m_s", 343.0)
+            return _elmer.seal(cdir, built["sif"], _solve_disown(out, [*_ac.medium(c), _ac.room_no_box(
+                [params.get("lx_m", 0.5), params.get("ly_m", 0.4)], c, "lx_m and ly_m are in metres")]))
 
         return jobs.submit("acoustic_fem", _work_cavity, key=key,
                            meta={"kind": "cavity"})
@@ -22572,7 +23080,7 @@ def _h_harmonic_response_submit(p):
         return info
 
     from ankusdrive import jobs
-    from ankusdrive.analysis import vibration as _vib
+    from ankusdrive.analysis import elmer as _elmer, vibration as _vib
     elmer_bin = info["path"]
 
     case_dir = p.get("case_dir")
@@ -22586,13 +23094,13 @@ def _h_harmonic_response_submit(p):
         def _work_prepared():
             proc = _run_solver("elmer", [elmer_bin, sif], cwd=case_dir,
                                   capture_output=True, text=True)
-            return {
+            return _elmer.prepared_trust(case_dir, sif, {
                 "ok": proc.returncode == 0,
                 "returncode": proc.returncode,
                 "solver": "elmer",
                 "case_dir": case_dir,
                 "stdout_tail": (proc.stdout or "")[-2000:],
-            }
+            })
 
         return jobs.submit("harmonic_response", _work_prepared, key=key,
                            meta={"case_dir": case_dir})
@@ -22603,6 +23111,7 @@ def _h_harmonic_response_submit(p):
     for k in ("nx", "ny", "n_sweep"):
         if p.get(k) is not None:
             params[k] = int(p[k])
+    _vib.check_harmonic_beam(**{k: params[k] for k in ("youngs_pa", "density_kg_m3", "poisson") if k in params})
     key = _solve_key(p, "harmonic_response", {"beam": params})
 
     def _work():
@@ -22635,11 +23144,14 @@ def _h_harmonic_response_submit(p):
             out["peak_over_static"] = round(peak / static, 4)
             out["q_ratio"] = round((peak / static) / (built["q_factor"] / 2.0), 5)
             out["frf"] = [[round(f, 3), t] for f, t in zip(built["freqs"], tips)]
+        else:
+            _no_results(out, "ElmerSolver")
         bad = _vib.judge_harmonic_beam(out, built["slenderness"], built["span_pct"])
         if out["ok"] and bad:
             out.update({"ok": False, "reason": "; ".join(bad) + ". Widen span_pct (under 100) if the "
                         "resonance lies outside it, or refine nx and ny"})
-        return out
+        return _elmer.seal(cdir, built["sif"], _solve_disown(out, _vib.harmonic_beam_doubts(
+            built["length_m"], built["height_m"], built["youngs_pa"], built["static_exact_m"], built["q_factor"])))
 
     return jobs.submit("harmonic_response", _work, key=key,
                        meta={"mode": "beam"})
@@ -22653,7 +23165,7 @@ def _h_em_skin_depth(p):
     resistance R_s = 1/(σ·δ) — the closed-form induction/skin oracle. σ from
     `conductivity_s_m` or a `conductor` name (copper, aluminum, …). Pure-Python,
     no solver. Returns {skin_depth_m, skin_depth_mm, surface_resistance_ohm,
-    angular_frequency_rad_s, conductivity_s_m, mu_r}."""
+    angular_frequency_rad_s, conductivity_s_m, mu_r, valid_range_ok, warnings}."""
     from ankusdrive.analysis import em as _em
     return _em.skin_depth(float(p["frequency_hz"]),
                           conductivity_s_m=p.get("conductivity_s_m"),
@@ -22665,7 +23177,7 @@ def _h_em_dc_resistance(p):
     """Exact DC resistance of a uniform conductor, R = L/(σ·A), with the Ohm/Joule
     pair (I = V/R, P = V·I) when `voltage_v` is given. σ from `conductivity_s_m` or
     a `conductor` name. Pure-Python, no solver. Returns {resistance_ohm,
-    conductivity_s_m, length_m, area_m2, current_a?, joule_w?}."""
+    conductivity_s_m, length_m, area_m2, current_a?, joule_w?, valid_range_ok, warnings}."""
     from ankusdrive.analysis import em as _em
     return _em.dc_resistance(
         float(p["length_mm"]), float(p["area_mm2"]),
@@ -22677,7 +23189,7 @@ def _h_em_dc_resistance(p):
 def _h_em_field(p):
     """Magnetostatic field of the two canonical sources: kind='wire' is the long
     straight wire B = μ₀·I/(2π·r) at `distance_mm`; kind='solenoid' the centre of a coil
-    (em.solenoid_field). Pure-Python, no solver. Returns {b_t, b_mt, …}."""
+    (em.solenoid_field). Pure-Python, no solver. Returns {b_t, b_mt, …, valid_range_ok, warnings}."""
     from ankusdrive.analysis import em as _em
     kind = p.get("kind", "wire")
     foreign = {"wire": ("turns_per_m", "length_mm", "radius_mm"), "solenoid": ("distance_mm",)}
@@ -22705,12 +23217,14 @@ def _h_em_induction_heating_submit(p):
     eddy-current power vs the exact P'' = R_s*|H0|^2/2 = omega^2*sigma*A0^2*delta/4)
     and energy_balance_ratio (mean dT vs P*t/(m*cp)). Degrades to {ok:false,
     reason, install} when ElmerSolver is absent. Also accepts a prepared case_dir.
-    Returns the degradation dict or {job_id, status, cache_hit}; poll job_result."""
+    Returns the degradation dict or {job_id, status, cache_hit}; poll job_result, which
+    has valid_range_ok and warnings beside the gates."""
     info = _require_solver("elmer")
     if not info["ok"]:                               # graceful degradation (verified)
         return info
 
     from ankusdrive import jobs
+    from ankusdrive.analysis import elmer as _elmer
     from ankusdrive.analysis import em as _em
     elmer_bin = info["path"]
 
@@ -22725,14 +23239,14 @@ def _h_em_induction_heating_submit(p):
         def _work_prepared():
             proc = _run_solver("elmer", [elmer_bin, sif], cwd=case_dir,
                                   capture_output=True, text=True)
-            return {
+            return _elmer.prepared_trust(case_dir, sif, {
                 "ok": proc.returncode == 0,
                 "returncode": proc.returncode,
                 "solver": "elmer",
                 "case_dir": case_dir,
                 "scalars": _em.parse_induction_scalars(case_dir),
                 "stdout_tail": (proc.stdout or "")[-2000:],
-            }
+            })
 
         return jobs.submit("em_induction_heating", _work_prepared, key=key,
                            meta={"case_dir": case_dir})
@@ -22763,7 +23277,7 @@ def _h_em_induction_heating_submit(p):
             "dt_mean_exact_k": round(built["dt_mean_exact_k"], 5),
             "heat_duration_s": built["heat_duration_s"],
             "properties": built["properties"],
-            **({"warnings": built["oracle"]["warnings"]} if "warnings" in built["oracle"] else {}),
+            "warnings": built["oracle"]["warnings"], "valid_range_ok": built["oracle"]["valid_range_ok"],
             "stdout_tail": (proc.stdout or "")[-2000:],
         }
         parsed = _em.parse_induction_scalars(cdir, built["scalars"])
@@ -22778,7 +23292,10 @@ def _h_em_induction_heating_submit(p):
             if built["dt_mean_exact_k"] > 0:
                 out["energy_balance_ratio"] = round(
                     parsed["t_mean_final_k"] / built["dt_mean_exact_k"], 5)
-        return out
+        else:
+            _no_results(out, "ElmerSolver")
+        return _elmer.seal(cdir, built["sif"], _solve_disown(out, built["doubts"] + _em.heating_doubts(
+            out.get("t_surface_final_k"), built["oracle"]["mu_r"], built["card"])))
 
     return jobs.submit("em_induction_heating", _work, key=key,
                        meta={"mode": "slab"})
@@ -22798,7 +23315,7 @@ def _h_em_induction_submit(p):
 
     Returns the degradation dict or {job_id, status, cache_hit}; poll job_result
     for {ok, skin_depth_exact_m, decay_length_m, phase_length_m, decay_ratio (≈1),
-    phase_ratio (≈1), case_dir, stdout_tail}."""
+    phase_ratio (≈1), valid_range_ok, warnings, case_dir, stdout_tail}."""
     info = _require_solver("elmer")
     if not info["ok"]:                               # graceful degradation (verified)
         return info
@@ -22829,7 +23346,7 @@ def _h_em_induction_submit(p):
             "skin_depth_exact_m": delta,
             "frequency_hz": built["oracle"]["angular_frequency_rad_s"] / (2 * 3.141592653589793),
             "mu_r": built["oracle"]["mu_r"],
-            **({"warnings": built["oracle"]["warnings"]} if "warnings" in built["oracle"] else {}),
+            "warnings": built["oracle"]["warnings"], "valid_range_ok": built["oracle"]["valid_range_ok"],
             "stdout_tail": (proc.stdout or "")[-2000:],
         }
         pts = _em.parse_line_profile(cdir, built["line_file"])
@@ -22839,12 +23356,14 @@ def _h_em_induction_submit(p):
             except ValueError as exc:
                 out["ok"] = False
                 out["reason"] = f"profile fit failed: {exc}"
-                return out
+                return _solve_disown(out, [])
             out["decay_length_m"] = fit["decay_length_m"]
             out["phase_length_m"] = fit["phase_length_m"]
             out["decay_ratio"] = round(fit["decay_length_m"] / delta, 5)
             out["phase_ratio"] = round(fit["phase_length_m"] / delta, 5)
-        return out
+        else:
+            _no_results(out, "ElmerSolver")
+        return _solve_disown(out, [])
 
     return jobs.submit("em_induction", _work, key=key,
                        meta={"mode": "skin", "frequency_hz": params.get("frequency_hz", 50.0)})
@@ -22974,10 +23493,13 @@ def _ngs_export(solids, names, case_dir, faces=None):
 
 def _ngs_submit(p, kind, target, spec, finish, named, meta):
     """Run ``target`` in the ngsolve interpreter as a job. ``finish`` dresses the result, ``named``
-    puts the caller's handles back into an error's text."""
+    puts the caller's handles back into an error's text. The spec's ``doubts``, and those of the
+    result, are why the answer is not to be relied on however well it converged; the result's ``open``
+    is why nobody can say (``valid_range_ok`` and ``gated`` null)."""
     from ankusdrive import jobs, solvers
+    from ankusdrive.analysis import plausibility as _pl
     exe = solvers.solver_python("ngsolve")
-    warnings = spec.pop("warnings")
+    warnings, doubts = spec.pop("warnings"), spec.pop("doubts")
 
     def _work():
         try:
@@ -22988,11 +23510,17 @@ def _ngs_submit(p, kind, target, spec, finish, named, meta):
         # given as null: ..." when a probe B or force came back NaN/inf); keep them, or the
         # only hint that a result was silently nulled is lost.
         out["warnings"] = warnings + out.get("warnings", []) + out.pop("notes", [])
+        why, open_ = doubts + [named(w) for w in out.pop("doubts", [])], [named(w) for w in out.pop("open", [])]
         finish(out)
         failed = [k for k, g in out["gates"].items() if not g["pass"]]
         out["gated"] = not failed
         if failed:
             out["warnings"].insert(0, f"not to be relied on yet: {', '.join(failed)} failed; see gates")
+        _pl.disown(out, why)
+        if open_ and out["gated"]:
+            _pl.undecided(out, ". ".join(open_))["gated"] = None
+        else:
+            out["warnings"] += open_
         return {"ok": True, "solver": "ngsolve", **out}
 
     key = _solve_key(p, kind, {k: v for k, v in spec.items() if k != "brep"})
@@ -23004,6 +23532,7 @@ def _h_em_cavity_modes_submit(p):
     """Resonances and Q of a closed cavity (NGSolve), as a job. The arguments and the result are
     documented on the MCP tool, the method in ankusdrive_analysis/em_resonance.py."""
     from ankusdrive.analysis import em as _em
+    from ankusdrive.analysis import plausibility as _pl
     if bool(p.get("cavity")) == bool(p.get("housing")):
         raise ValueError("give cavity (a solid that IS the empty space inside) or housing (the metal part "
                          "around a sealed void)")
@@ -23014,12 +23543,14 @@ def _h_em_cavity_modes_submit(p):
         raise ValueError("n_modes is 1 to 40")
     tol = _ngs_number(p.get("tolerance_pct", 0.1), "tolerance_pct", above=0) / 100
     mesh_mm = None if p.get("mesh_mm") is None else _ngs_number(p["mesh_mm"], "mesh_mm", above=0)
-    warnings = []
+    warnings, doubts = [], []
 
     def medium(d, what):
         out = {"eps_r": _ngs_number(d.get("eps_r", 1.0), f"{what}: eps_r", low=1),
                "mu_r": _ngs_number(d.get("mu_r", 1.0), f"{what}: mu_r", above=0),
                "loss_tangent": _ngs_number(d.get("loss_tangent", 0.0), f"{what}: loss_tangent", low=0)}
+        doubts.extend(w for w in (_pl.outside(f"relative_{q}", out[k], f"{what}: {k}")
+                                  for q, k in (("permittivity", "eps_r"), ("permeability", "mu_r"))) if w)
         if out["loss_tangent"] > 0.1:
             raise ValueError(f"{what}: loss_tangent {out['loss_tangent']:g} is too lossy for this method, which takes "
                              "the field of the lossless cavity; it needs 0.1 or less")
@@ -23037,14 +23568,17 @@ def _h_em_cavity_modes_submit(p):
         sigma = _em.conductor_conductivity(d["conductor"]) if d.get("conductor") else d["sigma"]
         sigma = _ngs_number(sigma, f"{what}: sigma", above=0)
         if not 1e4 <= sigma <= 1e9:
-            raise ValueError(f"{what}: {sigma:g} S/m is not a metal's conductivity. sigma is in S/m: copper is 5.8e7 "
+            raise ValueError(f"{what}: {sigma:g} S/m is not a metal's conductivity" + (sigma > 1e9) * (
+                             " but within some 20 K of absolute zero, where this loss model does not hold (the anomalous skin effect)") + ". sigma is in S/m: copper is 5.8e7 "
                              "(58 MS/m), stainless steel 1.4e6; use 'perfect' for a superconductor")
         if sigma > 7e7:
             warnings.append(f"{what}: {sigma:g} S/m is more than any metal has at room temperature (silver 6.1e7)")
         if d.get("mu_r") is None and "steel" in str(d.get("conductor", "")).lower() and "stainless" not in d["conductor"].lower():
             warnings.append(f"{what}: {d['conductor']} is magnetic, but mu_r was taken as 1, so Q is an upper bound. It falls "
                             "as the root of mu_r at the working frequency; give {sigma, mu_r}")
-        return {"kind": "conductor", "sigma": sigma, "mu_r": _ngs_number(d.get("mu_r", 1.0), f"{what}: mu_r", low=1)}
+        mu_r = _ngs_number(d.get("mu_r", 1.0), f"{what}: mu_r", low=1)
+        doubts.extend(w for w in [_pl.outside("relative_permeability", mu_r, f"{what}: mu_r")] if w)
+        return {"kind": "conductor", "sigma": sigma, "mu_r": mu_r}
 
     fill = p.get("fill") or {}
     if set(fill) - {"eps_r", "mu_r", "loss_tangent"}:
@@ -23143,7 +23677,7 @@ def _h_em_cavity_modes_submit(p):
             "walls": [w for w in walls if w["name"] in used],
             "bodies": [{"name": f"r{i}", **m, "volume": sum(s.Volume for s, o in zip(solids, owner) if o == i)}
                        for i, (_s, m, _n) in enumerate(parts) if i in owner],
-            "n_modes": n_modes, "tolerance": tol, "mesh_mm": mesh_mm, "warnings": warnings}
+            "n_modes": n_modes, "tolerance": tol, "mesh_mm": mesh_mm, "warnings": warnings, "doubts": doubts}
     if any(w["kind"] == "magnetic" or (w["kind"] == "electric" and w["name"] != "wall") for w in spec["walls"]):
         warnings.append("only the modes that fit the symmetry walls are listed; run the other symmetry for the rest")
     label = {f"r{i}": n for i, (_s, _m, n) in enumerate(parts)}
@@ -23236,6 +23770,7 @@ def _h_em_magnetostatic_submit(p):
     The arguments and the result are documented on the MCP tool, the method in
     ankusdrive_analysis/em_magnetostatic.py."""
     from ankusdrive.analysis import bh_curves as _bh
+    from ankusdrive.analysis import plausibility as _pl
     coils = _ngs_items(p.get("coils"), "coils", ("current_a", "turns", "axis", "center_mm", "toroidal"))
     iron = _ngs_items(p.get("iron"), "iron", ("steel", "bh", "mu_r"))
     magnets = _ngs_items(p.get("magnets"), "magnets", ("br_t", "direction", "mu_r"))
@@ -23249,6 +23784,7 @@ def _h_em_magnetostatic_submit(p):
     tol = _ngs_number(p.get("tolerance_pct", 1.0), "tolerance_pct", above=0) / 100
     mesh_mm = None if p.get("mesh_mm") is None else _ngs_number(p["mesh_mm"], "mesh_mm", above=0)
     warnings, sources = [], {}
+    doubts = [_pl.outside("steady_flux_density_t", math.hypot(*applied or (0.0,)), "applied_field_t")]
     objs, whole, groups, separate = _ngs_bodies(handles)
     bodies = []
     for i, it in enumerate(items):
@@ -23272,6 +23808,7 @@ def _h_em_magnetostatic_submit(p):
             body = {"name": name, "kind": "iron"}
             if given[0] == "mu_r":
                 body["mu_r"] = _ngs_number(it["mu_r"], f"{what}: mu_r", low=1)
+                doubts.append(_pl.outside("relative_permeability", body["mu_r"], f"{what}: mu_r"))
             else:
                 body["bh"], sources[h] = _bh.curve(it[given[0]])
                 if _bh.doubts(body["bh"]):
@@ -23285,9 +23822,14 @@ def _h_em_magnetostatic_submit(p):
             if br > 3:
                 raise ValueError(f"{what}: br_t {br:g} T is more than twice what any magnet has (NdFeB reaches about 1.5 T); "
                                  "it is in tesla, 1 T = 1000 mT = 10000 G")
-            if br > 1.6:
-                warnings.append(f"{h}: Br = {br:g} T is more than any magnet material has (NdFeB reaches about 1.5 T)")
-            bodies.append({"name": name, "kind": "magnet", "mu_r": _ngs_number(it.get("mu_r", 1.05), f"{what}: mu_r", low=1),
+            if br > 1.6:                             # Nd2Fe14B itself is magnetised to 1.61 T
+                doubts.append(f"{h}: Br = {br:g} T is more than any magnet material has (NdFeB reaches about 1.5 T), so no real "
+                              "magnet gives this field and force. Use the Br of the grade's data sheet, 1.2 to 1.5 T for NdFeB")
+            recoil = _ngs_number(it.get("mu_r", 1.05), f"{what}: mu_r", low=1)
+            if recoil > 10:
+                doubts.append(f"{what}: mu_r = {recoil:g} is iron's, not a magnet's: the recoil permeability is 1.05 for NdFeB and ferrite "
+                              "and up to 5 for AlNiCo, and a body that soft does not hold its Br")
+            bodies.append({"name": name, "kind": "magnet", "mu_r": recoil,
                            "br_t": [br * c for c in _ngs_axis(it["direction"], f"{what}: direction")]})
     if not magnets and not any(applied or ()) and not any(b["kind"] == "coil" and b["current_a"] for b in bodies):
         raise ValueError("nothing makes a field: give a coil a current, a magnet, or applied_field_t")
@@ -23368,7 +23910,7 @@ def _h_em_magnetostatic_submit(p):
             "center": list(center), "radius": radius,
             "groups": [{"bodies": [f"b{i}" for i in g], "about": about or com_of(g)} for g in wanted],
             "probes": probes, "loops": loops, "applied_field_t": applied, "tolerance": tol, "mesh_mm": mesh_mm,
-            "warnings": warnings}
+            "warnings": warnings, "doubts": doubts}
 
     def named(text):
         return re.sub(r"\bb(\d+)\b", lambda m: handles[int(m.group(1))], text)
@@ -23545,6 +24087,27 @@ def _foam_mesh_then_solve(case_dir, cmds, env_bashrc, check):
     return rc, tail, problem
 
 
+def _solve_disown(out, why):
+    """``out`` with every field that reads as a yes false if the input is out of the solver's reach
+    (``why``), the solve failed or its own audit distrusts it: ``gated`` alone lets a design requirement
+    pass. A gate on the part then gives no verdict: its ``pass`` is None."""
+    from ankusdrive.analysis import performance, plausibility
+    why = [w for w in (*why, performance.failed(out)) if w]
+    plausibility.disown(out, why)
+    if why or (out.get("trust") or {}).get("trusted") is False:
+        out.update({k: False for k in ("gated", "valid_range_ok") if k in out})
+        for gate in out.values():
+            if isinstance(gate, dict) and "pass" in gate:
+                gate.update({"pass": None, "score": 0.0})
+    return out
+
+
+def _no_results(out, solver):
+    """Exit code 0 is no answer when the solver left none to read."""
+    if out["ok"]:
+        out.update(ok=False, reason=f"{solver} wrote no results")
+
+
 def _regime_reason(reynolds, turbulence):
     """Why the turbulence model does not fit an internal flow at this Re, or None."""
     if turbulence == "laminar" and reynolds > 2300:
@@ -23552,6 +24115,9 @@ def _regime_reason(reynolds, turbulence):
                 "a pipe's pressure drop several times over: pass turbulence='kOmegaSST'")
     if turbulence != "laminar" and reynolds < 2300:
         return f"Re = {reynolds:.3g} is laminar but the solve is kOmegaSST: use 'laminar'"
+    if turbulence != "laminar" and reynolds < 4000:
+        return (f"Re = {reynolds:.3g} is transitional: the flow is neither laminar nor what kOmegaSST models. Solve both and "
+                "design for the larger drop")
     return None
 
 
@@ -23876,18 +24442,13 @@ def _cfd_pipe_rans_submit(p):
     mu, rho = _cfd._fluid_props(p.get("fluid", "water-20c"),
                                 p.get("mu_pa_s"), p.get("rho_kg_m3"))
     nu = mu / rho
-    area = math.pi * D * D / 4.0
-    velocity = p.get("velocity_m_s")
-    if velocity is None:
-        if p.get("flow_rate_lpm") is None:
-            raise ValueError("provide velocity_m_s or flow_rate_lpm")
-        velocity = (float(p["flow_rate_lpm"]) / 1000.0 / 60.0) / area
-    velocity = float(velocity)
+    velocity = _cfd.mean_velocity(math.pi * D * D / 4.0, p.get("velocity_m_s"), p.get("flow_rate_lpm"))
     n_axial = int(p.get("n_axial", 100))
     n_radial = int(p.get("n_radial") or _of0.pipe_rans_radial_cells(
         diameter_m=D, velocity_m_s=velocity, nu_m2_s=nu))
     end_time = int(p.get("end_time", 2000))
 
+    fluid = p.get("fluid", "water-20c")
     oracle = _cfd.pipe_pressure_drop(
         diameter_mm=diameter_mm, length_mm=length_mm, velocity_m_s=velocity,
         mu_pa_s=mu, rho_kg_m3=rho)
@@ -23904,7 +24465,7 @@ def _cfd_pipe_rans_submit(p):
             n_axial=n_axial, n_radial=n_radial, end_time=end_time)
         rc, tail = _run_foam(cdir, [["blockMesh"], ["simpleFoam"]], env_bashrc)
         trust = _cfd_audit(cdir, env_bashrc, wall_treatment="wall_function",
-                           want_yplus=True)
+                           want_yplus=True, reasons=[_regime_reason(built["reynolds"], "kOmegaSST")])
         dpdx_cole = built["friction_factor_colebrook"] / D * 0.5 * rho * velocity ** 2
         out = {
             "ok": rc == 0,
@@ -23928,7 +24489,11 @@ def _cfd_pipe_rans_submit(p):
             out["pressure_drop_pa"] = round(parsed["dpdx_pa_m"] * L, 4)
             out["n_cells"] = parsed["n_cells"]
             out["colebrook_ratio"] = round(parsed["dpdx_pa_m"] / dpdx_cole, 4)
-        return out
+        else:
+            _no_results(out, "simpleFoam")
+        return _solve_disown(out, [
+            *_cfd.pipe_doubts(diameter_mm, velocity, mu, rho, fluid, out.get("pressure_drop_pa"), length_mm=length_mm),
+            _cfd.oracle_doubt(out.get("colebrook_ratio"), "colebrook_ratio", 0.2, "raise end_time, and check y+")])
 
     return jobs.submit("cfd_internal_flow", _work, key=key,
                        meta={"mode": "pipe_rans", "diameter_mm": diameter_mm,
@@ -23960,17 +24525,12 @@ def _cfd_pipe_submit(p):
     mu, rho = _cfd._fluid_props(p.get("fluid", "water-20c"),
                                 p.get("mu_pa_s"), p.get("rho_kg_m3"))
     nu = mu / rho
-    area = math.pi * D * D / 4.0
-    velocity = p.get("velocity_m_s")
-    if velocity is None:
-        if p.get("flow_rate_lpm") is None:
-            raise ValueError("provide velocity_m_s or flow_rate_lpm")
-        velocity = (float(p["flow_rate_lpm"]) / 1000.0 / 60.0) / area
-    velocity = float(velocity)
+    velocity = _cfd.mean_velocity(math.pi * D * D / 4.0, p.get("velocity_m_s"), p.get("flow_rate_lpm"))
     n_axial = int(p.get("n_axial", 120))
     n_radial = int(p.get("n_radial", 15))
     end_time = int(p.get("end_time", 4000))
 
+    fluid = p.get("fluid", "water-20c")
     hp = _cfd.pipe_pressure_drop(diameter_mm=diameter_mm, length_mm=length_mm,
                                  velocity_m_s=velocity, mu_pa_s=mu, rho_kg_m3=rho)
     env_bashrc = solvers.openfoam_bashrc()
@@ -24007,7 +24567,13 @@ def _cfd_pipe_submit(p):
             if hp["hagen_poiseuille_pa"] > 0:
                 out["hp_ratio"] = round(parsed["dp_developed_pa"]
                                         / hp["hagen_poiseuille_pa"], 4)
-        return out
+        else:
+            _no_results(out, "simpleFoam")
+        return _solve_disown(out, [
+            *_cfd.pipe_doubts(diameter_mm, velocity, mu, rho, fluid, out.get("pressure_drop_pa"), length_mm=length_mm),
+            _cfd.oracle_doubt(out.get("hp_ratio"), "hp_ratio", 0.1,
+                              "the flow is still developing along the pipe (pressure_drop_inlet_pa is the whole drop), or "
+                              "the mesh is too coarse")])
 
     return jobs.submit("cfd_internal_flow", _work, key=key,
                        meta={"mode": "pipe", "diameter_mm": diameter_mm,
@@ -24069,14 +24635,7 @@ def _cfd_body_submit(p):
         raise ValueError(f"inlet/outlet must be distinct face indices in 1..{len(faces)}")
     outlet_names = {i: "outlet" if len(outlets) == 1 else f"outlet_{i}" for i in outlets}
     area = faces[inlet_i - 1].Area * 1e-6
-    if p.get("velocity_m_s") is not None:
-        velocity = float(p["velocity_m_s"])
-    elif p.get("flow_rate_lpm") is not None:
-        velocity = float(p["flow_rate_lpm"]) / 6e4 / area
-    else:
-        raise ValueError("velocity_m_s or flow_rate_lpm is required")
-    if velocity <= 0:
-        raise ValueError("the inlet velocity must be > 0 (it points into the body)")
+    velocity = _cfd.mean_velocity(area, p.get("velocity_m_s"), p.get("flow_rate_lpm"))   # it points into the body
     mu, rho = _cfd._fluid_props(p.get("fluid", "water-20c"),
                                 p.get("mu_pa_s"), p.get("rho_kg_m3"))
     nu = mu / rho
@@ -24130,6 +24689,7 @@ def _cfd_body_submit(p):
             diameter_mm=float(p["diameter_mm"]), length_mm=float(p["length_mm"]),
             velocity_m_s=velocity, mu_pa_s=mu, rho_kg_m3=rho)
     body_volume = shape.Volume * 1e-9
+    fluid = p.get("fluid", "water-20c")
     key = _solve_key(p, "cfd_internal_flow", {"body": {"nu": nu, "rho": rho, "U": velocity}})
 
     def _work():
@@ -24159,7 +24719,9 @@ def _cfd_body_submit(p):
             "stdout_tail": tail,
         }
         if rc or problem:
-            return {**out, "reason": problem or "meshing or the solve failed: see stdout_tail"}
+            out["reason"] = problem or "meshing or the solve failed: see stdout_tail"
+            return _solve_disown(out, _cfd.pipe_doubts(      # the question may be why
+                1000.0 * port_dh[inlet_i], velocity, mu, rho, fluid, name="the inlet's hydraulic diameter"))
         ports = _of.parse_ports(case_dir, rho_kg_m3=rho, inlet="inlet",
                                 outlets=list(outlet_names.values()))
         off = ports and abs(ports["imbalance_pct"]) > 1.0
@@ -24176,6 +24738,8 @@ def _cfd_body_submit(p):
         if squeeze > 1.5:
             reynolds = max(reynolds, speed[fast] * port_dh[fast] / nu * squeeze ** 0.5)
             cells_across = min(across, port_dh[fast] / (0.5 * cell) / squeeze ** 0.5)
+        # the mean speed in the throat: a turbulent profile's peak is 1.25 times its mean
+        throat = ((ports and ports["peak_speed_m_s"]) or 0.0) / (2.0 if turbulence == "laminar" else 1.25)
         out["reynolds"] = round(reynolds, 3)
         out["trust"] = _cfd_audit(
             case_dir, env_bashrc, want_yplus=turbulence != "laminar",
@@ -24199,7 +24763,9 @@ def _cfd_body_submit(p):
         if hp and hp["hagen_poiseuille_pa"] > 0:
             out["hagen_poiseuille_pa"] = hp["hagen_poiseuille_pa"]
             out["hp_ratio"] = round(ports["static_drop_pa"] / hp["hagen_poiseuille_pa"], 4)
-        return out
+        return _solve_disown(out, _cfd.pipe_doubts(
+            1000.0 * port_dh[fast], max(speed[fast], throat), mu, rho, fluid, ports["total_loss_pa"],
+            name="the opening's hydraulic diameter"))
 
     return jobs.submit("cfd_internal_flow", _work, key=key,
                        meta={"mode": "body", "inlet_face": inlet_i, "outlet_face": outlet_ref})
@@ -24285,6 +24851,7 @@ def _cfd_channel_su2_submit(p):
         # default to the gate's Re = 50, which converges in a few hundred iterations
         velocity = 50.0 * mu / (rho * 2.0 * height_mm / 1000.0)
     velocity = float(velocity)
+    fluid = p.get("fluid", "water-20c")
 
     case_dir = p.get("write_to") or _cases.new("su2_channel")
     built = _su2.write_channel_case(
@@ -24315,7 +24882,7 @@ def _cfd_channel_su2_submit(p):
             "gated": bool(built["laminar"]),
         }
         if not hist.get("ok"):
-            out["reason"] = hist.get("reason")
+            out["reason"], out["gated"] = hist.get("reason"), False
             return out
         dp = hist["pressure_drop_pa"]
         out.update({
@@ -24327,11 +24894,17 @@ def _cfd_channel_su2_submit(p):
             # means the ANSWER stopped moving — not that a residual bottomed out
             "converged": hist["iterations"] < int(p.get("max_iterations", 3000)),
         })
+        why = _cfd.pipe_doubts(2.0 * height_mm, velocity, mu, rho, fluid, dp, name="twice channel_height_mm")
         if not out["laminar"]:
-            out.setdefault("warnings", []).append(
+            why.append(
                 f"Re = {built['reynolds']:.0f} is past the ~1400 plane-channel "
                 "transition, so the laminar closed form is not the right oracle here")
-        return out
+        if not out["converged"]:
+            why.append(f"the solve stopped at its {hist['iterations']} iterations with the pressure drop still "
+                       "moving: it has not converged, raise max_iterations")
+        if out["laminar"] and out["converged"]:
+            why.append(_cfd.oracle_doubt(out["poiseuille_ratio"], "poiseuille_ratio", 0.05, "raise ny and nx"))
+        return _solve_disown(out, why)
 
     return jobs.submit("cfd_channel_su2", _work, key=key,
                        meta={"case_dir": case_dir, "kind": "internal",
@@ -24415,7 +24988,9 @@ def _cfd_flat_plate_rans_submit(p):
             if oracle["cf_mixed"] > 0:
                 out["cf_mixed_ratio"] = round(
                     parsed["cf_momentum"] / oracle["cf_mixed"], 4)
-        return out
+        else:
+            _no_results(out, "simpleFoam")
+        return _solve_disown(out, _cfd.body_doubts(plate_length_mm, velocity, mu, rho, p.get("fluid", "air-20c")))
 
     return jobs.submit("cfd_external_flow", _work, key=key,
                        meta={"mode": "flat_plate_rans",
@@ -24458,7 +25033,7 @@ def _cfd_flat_plate_submit(p):
     height_m = float(p.get("height_m", 1.5))
     end_time = int(p.get("end_time", 3000))
 
-    bl = _cfd.flat_plate_drag(length_mm=plate_length_mm, velocity_m_s=velocity,
+    bl = _cfd.flat_plate_drag(length_mm=plate_length_mm, velocity_m_s=velocity, fluid=p.get("fluid", "air-20c"),
                               width_mm=thickness_m * 1000.0, mu_pa_s=mu, rho_kg_m3=rho)
     env_bashrc = solvers.openfoam_bashrc()
     key = _solve_key(p, "cfd_external_flow", {"plate": {
@@ -24499,7 +25074,11 @@ def _cfd_flat_plate_submit(p):
             out["n_cells"] = parsed["n_cells"]
             if bl["cf_avg"] > 0:
                 out["blasius_ratio"] = round(parsed["cf_solved"] / bl["cf_avg"], 4)
-        return out
+        else:
+            _no_results(out, "simpleFoam")
+        if bl["valid_range_ok"] is None:            # the reference reads low there, not the solve
+            out["warnings"] = [*(out.get("warnings") or []), *bl["warnings"]]
+        return _solve_disown(out, bl["warnings"] if bl["valid_range_ok"] is False else [])
 
     return jobs.submit("cfd_external_flow", _work, key=key,
                        meta={"mode": "flat_plate", "plate_length_mm": plate_length_mm,
@@ -24520,6 +25099,7 @@ def _tunnel_inputs(p):
 
     from ankusdrive.analysis import cfd as _cfd
     from ankusdrive.analysis import meshbridge as _mb
+    from ankusdrive.analysis import plausibility
 
     obj = _shape_handle_to_obj(p.get("body") or p.get("model"))
     faces = obj.Shape.Faces
@@ -24528,8 +25108,7 @@ def _tunnel_inputs(p):
     if p.get("velocity_m_s") is None:
         raise ValueError("velocity_m_s is required for the external-flow body mode")
     velocity = float(p["velocity_m_s"])
-    if velocity <= 0:
-        raise ValueError("velocity_m_s must be > 0")
+    plausibility.positive(velocity_m_s=velocity)
     direction = p.get("flow_direction") or (1.0, 0.0, 0.0)
     direction = tuple(float(v) for v in direction)
     dmag = math.sqrt(sum(v * v for v in direction))
@@ -24554,10 +25133,11 @@ def _tunnel_inputs(p):
     bbox_max = (bb.XMax * 1e-3, bb.YMax * 1e-3, bb.ZMax * 1e-3)
     # frontal area: the tessellated silhouette (exact for a convex body — see
     # meshbridge.projected_area), overridable when the body is re-entrant
+    projected = _mb.projected_area(tris, dhat)
     if p.get("frontal_area_mm2") is not None:
         frontal, frontal_source = float(p["frontal_area_mm2"]) / 1e6, "override"
     else:
-        frontal, frontal_source = _mb.projected_area(tris, dhat), "projected"
+        frontal, frontal_source = projected, "projected"
     ref_len = (float(p["reference_length_mm"]) / 1000.0
                if p.get("reference_length_mm") is not None
                else max(bb.XLength, bb.YLength, bb.ZLength) * 1e-3)
@@ -24565,7 +25145,11 @@ def _tunnel_inputs(p):
 
     # honesty guard: a steady LAMINAR solve past the laminar envelope is a number
     # that looks converged and is physically meaningless. Say so in the payload.
-    warnings = []
+    sides = (bb.XLength * 1e-3, bb.YLength * 1e-3, bb.ZLength * 1e-3)
+    warnings = (_cfd.body_doubts(max(sides) * 1e3, velocity, mu, rho, p.get("fluid", "air-20c"))
+                + _cfd.reference_doubts(frontal, projected, ref_len, sides))
+    if turbulence != "laminar" and reynolds < 1000.0:
+        warnings.append(f"Re = {reynolds:.3g} is laminar but the solve is kOmegaSST: use 'laminar'")
     if turbulence == "laminar" and reynolds > 1000.0:
         warnings.append(
             f"Re = {reynolds:.3g} (on the {ref_len * 1000:.4g} mm reference length) is "
@@ -24642,8 +25226,8 @@ def _cfd_external_body_submit(p):
     # #262: `gated` is a property of the (turbulence model, case family) pair, not of
     # `turbulence == "laminar"`. The registry lives with the oracles it cites.
     from ankusdrive.analysis import cfd as _cfd_gate
-    gate = _cfd_gate.solve_gate(turbulence, "external_body", reynolds=reynolds)
-    if not gate["gated"] and gate["reason"]:
+    gate = _cfd_gate.solve_gate(turbulence, "external_body", reynolds=reynolds, doubts=inp["warnings"])
+    if not gate["gated"] and gate["reason"] and gate["reason"] not in warnings:
         warnings.append(gate["reason"])
 
     case_dir = _cases.new("foam_tunnel")
@@ -24659,9 +25243,10 @@ def _cfd_external_body_submit(p):
         rc, tail, problem = _foam_mesh_then_solve(
             case_dir, built["cmds"], env_bashrc, lambda: _tunnel_mesh_problem(case_dir))
         if problem:
-            return {"ok": False, "reason": problem, "returncode": rc, "solver": "openfoam",
-                    "kind": "external", "mode": "body", "case_dir": case_dir,
-                    "base_cell_m": dom["base_cell_m"], "warnings": warnings}
+            return _solve_disown({
+                "ok": False, "reason": problem, "returncode": rc, "solver": "openfoam",
+                "kind": "external", "mode": "body", "case_dir": case_dir,
+                "base_cell_m": dom["base_cell_m"], "warnings": warnings}, ())
         parsed = _of.parse_forces(
             case_dir, velocity_m_s=velocity, rho_kg_m3=rho,
             reference_area_m2=frontal, reference_length_m=ref_len,
@@ -24670,7 +25255,7 @@ def _cfd_external_body_submit(p):
         viscous_share = abs(parsed["drag_viscous_n"]) / drag if drag else 1.0
         gated = _cfd_gate.solve_gate(
             turbulence, "external_body", reynolds=reynolds, viscous_share=viscous_share,
-            lift_to_drag=parsed["lift_force_n"] / drag if drag else None)
+            lift_to_drag=parsed["lift_force_n"] / drag if drag else None, doubts=inp["warnings"])
         out = {
             "ok": rc == 0,
             "trust": _cfd_audit(
@@ -24713,10 +25298,8 @@ def _cfd_external_body_submit(p):
                 "n_force_samples": parsed["n_samples"],
             })
         else:
-            out["ok"] = False
-            out["warnings"] = out["warnings"] + [
-                "the forces function object wrote nothing — no force to report"]
-        return out
+            _no_results(out, "the forces function object")
+        return _solve_disown(out, ())
 
     return jobs.submit("cfd_external_flow", _work, key=key,
                        meta={"mode": "body", "velocity_m_s": velocity,
@@ -24742,7 +25325,7 @@ def _h_grid_convergence(p):
     Returns {n_levels, values, cell_sizes, refinement_ratios, observed_order,
     order_used, order_clamped, extrapolated_value, gci_pct, gci_coarse_pct, band_pct,
     relative_error_pct, monotonic, asymptotic_ratio, safety_factor, converged_fit,
-    fidelity, warnings}."""
+    fidelity, valid_range_ok, warnings}."""
     from ankusdrive.analysis import verification
     return verification.grid_convergence(**p)
 
@@ -24812,7 +25395,7 @@ def _h_cfd_mesh_independence_submit(p):
     Returns the degradation dict, or {job_id, status, cache_hit}; poll job_result for
     {ok, family, metric, levels: [{label, value, n_cells, cell_size_m, converged,
     case_dir}], grid_convergence: {observed_order, extrapolated_value, gci_pct,
-    monotonic, asymptotic_ratio, warnings, ...}, band_pct, warnings}."""
+    monotonic, asymptotic_ratio, warnings, ...}, band_pct, valid_range_ok, warnings}."""
     info = _require_solver("openfoam")
     if not info["ok"]:                               # graceful degradation (verified)
         return info
@@ -24853,7 +25436,7 @@ def _h_cfd_mesh_independence_submit(p):
                           "end_time": inp["end_time"], "cmds": built["cmds"]})
         family, rho = "external_body", inp["rho"]
         velocity, frontal, dhat = inp["velocity"], inp["frontal"], inp["dhat"]
-        rans, reason = inp["turbulence"] != "laminar", (inp["warnings"] or [None])[0]
+        rans, doubts = inp["turbulence"] != "laminar", list(inp["warnings"])
         key_body = {"nu": inp["nu"], "rho": rho}
     else:
         import math as _math
@@ -24862,13 +25445,7 @@ def _h_cfd_mesh_independence_submit(p):
         mu, rho = _cfd._fluid_props(p.get("fluid", "water-20c"),
                                     p.get("mu_pa_s"), p.get("rho_kg_m3"))
         nu = mu / rho
-        velocity = p.get("velocity_m_s")
-        if velocity is None:
-            if p.get("flow_rate_lpm") is None:
-                raise ValueError("provide velocity_m_s or flow_rate_lpm")
-            velocity = (float(p["flow_rate_lpm"]) / 1000.0 / 60.0) / (
-                _math.pi * D * D / 4.0)
-        velocity = float(velocity)
+        velocity = _cfd.mean_velocity(_math.pi * D * D / 4.0, p.get("velocity_m_s"), p.get("flow_rate_lpm"))
         end_time = int(p.get("end_time", 4000))
         metric = p.get("metric", "pressure_drop_pa")
         if metric != "pressure_drop_pa":
@@ -24876,7 +25453,8 @@ def _h_cfd_mesh_independence_submit(p):
         from ankusdrive.analysis import openfoam as _of0
         rans = _is_rans(p)
         reynolds = velocity * D / nu
-        reason = _regime_reason(reynolds, "kOmegaSST" if rans else "laminar")
+        regime = _regime_reason(reynolds, "kOmegaSST" if rans else "laminar")
+        doubts, fluid = [regime] if regime else [], p.get("fluid", "water-20c")
         n_axial0 = int(p.get("n_axial") or (100 if rans else 120))
         # with wall functions the FINEST mesh is the one that must keep y+ above 30
         n_radial0 = int(p.get("n_radial") or (round(_of0.pipe_rans_radial_cells(
@@ -24904,10 +25482,12 @@ def _h_cfd_mesh_independence_submit(p):
 
     def _work():
         from ankusdrive.analysis import openfoam as _of
+        from ankusdrive.analysis import plausibility as _pl
         from ankusdrive.analysis import verification as _ver
         out = {"ok": True, "family": family, "metric": metric, "levels": [],
                "turbulence": "kOmegaSST" if rans else "laminar",
-               "warnings": [reason] if reason else []}
+               "warnings": []}
+        why, unsettled = list(doubts), None
         for case in cases:
             rc, tail, problem = _foam_mesh_then_solve(
                 case["case_dir"], case["cmds"], env_bashrc,
@@ -24947,11 +25527,11 @@ def _h_cfd_mesh_independence_submit(p):
             })
             if value is None:
                 out["ok"] = False
-                out["warnings"].append(
+                why.append(
                     f"level {case['label']} produced no {metric} (returncode {rc}) — "
                     "the study cannot be completed without it")
             elif (res or {}).get("converged") is False and (settled is None or settled > 0.5):
-                out["warnings"].append(
+                why.append(
                     f"level {case['label']} hit its iteration cap without converging; "
                     "an unconverged level makes the extrapolation meaningless")
 
@@ -24963,14 +25543,18 @@ def _h_cfd_mesh_independence_submit(p):
                 out["grid_convergence"] = gci
                 out["band_pct"] = gci["gci_pct"]
                 out["extrapolated_value"] = gci["extrapolated_value"]
-                out["warnings"].extend(gci["warnings"])
+                if gci["valid_range_ok"] is None:
+                    unsettled = "; ".join(gci["warnings"])
+                else:
+                    (out["warnings"] if gci["valid_range_ok"] else why).extend(gci["warnings"])
             except ValueError as e:
                 out["ok"] = False
-                out["warnings"].append(f"grid convergence could not be computed: {e}")
+                why.append(f"grid convergence could not be computed: {e}")
         if family == "internal_pipe":
+            why += _cfd.pipe_doubts(diameter_mm, velocity, mu, rho, fluid, vals[0], length_mm=length_mm)
             out["hagen_poiseuille_pa"] = hp["hagen_poiseuille_pa"]
             out["correlation_pa"] = hp["pressure_drop_pa"]
-        return out
+        return _pl.undecided(_solve_disown(out, why), unsettled)
 
     return jobs.submit("cfd_mesh_independence", _work, key=key,
                        meta={"family": family, "metric": metric,
@@ -25046,6 +25630,7 @@ def _molding_openinjmoldsim_submit(p, of_bin):
     solver, parses the fill via the molding_fill alpha parser (openInjMoldSim writes
     alpha.poly), and gates it."""
     from ankusdrive import jobs, solvers
+    from ankusdrive.analysis import elmer as _elmer
     case_dir = p["case_dir"]
     env_bashrc = solvers.openinjmoldsim_bashrc()
     nx, ny = int(p.get("nx", 60)), int(p.get("ny", 8))
@@ -25069,7 +25654,9 @@ def _molding_openinjmoldsim_submit(p, of_bin):
             out["gate"] = _mf.fill_gate(
                 parsed, fill_fraction_pass=full,
                 machine_max_pressure_pa=float(p.get("machine_max_pressure_pa", 1.8e8)))
-        return out
+        else:
+            _no_results(out, "openInjMoldSim")
+        return _elmer.prepared_trust(case_dir, "", out) if out["ok"] else _solve_disown(out, [])
 
     return jobs.submit("molding_fill", _work, key=key,
                        meta={"backend": "openInjMoldSim", "case_dir": case_dir})
@@ -25084,6 +25671,9 @@ def _molding_lubrication_submit(p):
     melt_c, mold_c = float(p.get("melt_temp_c", 220.0)), float(p.get("mold_temp_c", 60.0))
     peak = float(p.get("peak_pressure_mpa", 2.0)) * 1e6
     resin, stop_c = p.get("resin", "PS"), 100.0               # no-flow temperature of the solve below
+    machine, full = float(p.get("machine_max_pressure_pa", 1.8e8)), float(p.get("fill_fraction_pass", 0.97))
+    why = _mf.fill_limits(length_mm=length * 1e3, wall_mm=wall * 1e3, peak_pressure_mpa=peak / 1e6, melt_temp_c=melt_c,
+                          mold_temp_c=mold_c, machine_mpa=machine / 1e6, fill_fraction_pass=full, resin=resin)
     # the front must arrive before the wall's middle has cooled to the no-flow temperature
     freeze = None
     if mold_c < stop_c < melt_c:
@@ -25093,14 +25683,14 @@ def _molding_lubrication_submit(p):
     fill = _mf.lubrication_fill(resin=resin, length_m=length, height_m=wall, melt_temp_k=melt_c + 273.15,
                                 peak_pressure_pa=peak, end_time_s=limit)
     fill.update(front_x_frac=fill["filled_fraction"], last_to_fill_x_frac=1.0, max_pressure_pa=peak)
-    gate = _mf.fill_gate(fill, machine_max_pressure_pa=float(p.get("machine_max_pressure_pa", 1.8e8)),
-                         fill_fraction_pass=float(p.get("fill_fraction_pass", 0.97)))
+    gate = _mf.fill_gate(fill, machine_max_pressure_pa=machine, fill_fraction_pass=full)
     gate["fidelity"] = "correlation"
     out = {"ok": True, "backend": "lubrication front equation, Cross-WLF, isothermal",
            "resin": resin, "length_mm": length * 1e3, "wall_thickness_mm": wall * 1e3,
            "peak_pressure_mpa": peak / 1e6, "flow_length_ratio": round(length / wall, 2),
            "freeze_time_s": freeze and round(freeze, 4), "fill": fill, "gate": gate,
            "next": "application='openInjMoldSim' adds wall cooling and compression, 20 min or more"}
+    _solve_disown(out, why)
     return jobs.submit("molding_fill", lambda: out, key=_solve_key(p, "molding_fill", {"quick": True}),
                        meta={"backend": "lubrication"})
 
@@ -25129,7 +25719,11 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
     machine_pmax = float(p.get("machine_max_pressure_pa", 1.8e8))
     fill_pass = float(p.get("fill_fraction_pass", 0.97))
     fill_end = float(p.get("fill_end", 0.98))
-    from ankusdrive.analysis import molding_fill as _mf1
+    from ankusdrive.analysis import molding_fill as _mf1, plausibility
+    if why := _mf1.fill_limits(length_mm=length_m * 1e3, wall_mm=height_m * 1e3, peak_pressure_mpa=peak_pa / 1e6,
+                               melt_temp_c=melt_k - 273.15, mold_temp_c=mold_k - 273.15, machine_mpa=machine_pmax / 1e6,
+                               fill_fraction_pass=fill_pass, resin=resin):
+        raise ValueError("; ".join(why))                     # not worth the hour
     expected = _mf1.lubrication_fill(resin=resin, length_m=length_m, height_m=height_m, melt_temp_k=melt_k,
                                      peak_pressure_pa=peak_pa)["fill_time_s"]
     end_time_s = float(p.get("end_time_s", max(0.6, 2.5 * expected)))   # 0.6 s cut a slow fill short
@@ -25165,6 +25759,12 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
     # mold-shrinkage band for the verdict.
     hold_pa = float(p.get("hold_pressure_pa", peak_pa))
     room_k = float(p.get("room_temp_c", 23.0)) + 273.15
+    plausibility.require("injection_pressure_mpa", hold_pa / 1e6, "hold_pressure_pa / 1e6")
+    if p.get("eject_temp_c") is not None and not max(room_k, mold_k) < eject_k < melt_k:
+        raise ValueError(f"eject_temp_c = {eject_k - 273.15:g} C must lie between the mould's or the room's {max(room_k, mold_k) - 273.15:g} C "
+                         f"and the melt's {melt_k - 273.15:g} C. Check that all are in C, not kelvin")
+    if not -60.0 < room_k - 273.15 < 100.0:
+        raise ValueError(f"room_temp_c = {room_k - 273.15:g} C is no room. Check that it is in C, not kelvin")
     try:
         from ankusdrive.analysis import materials as _materials
         _card = _materials.get(resin) or {}
@@ -25206,6 +25806,8 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
             out["gate"] = _mf.fill_gate(
                 parsed, expected_fill_time_s=expected,
                 machine_max_pressure_pa=machine_pmax, fill_fraction_pass=fill_pass)
+        else:
+            _no_results(out, "openInjMoldSim")
 
         # --- packing / cooling continuation (issue #113) ---------------------
         fe_td = _mf._latest_time_dir(cdir)
@@ -25277,7 +25879,9 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
                         "warps_toward": ("wallLow" if pack_wall_h_low < pack_wall_h_high
                                          else "wallHigh"),
                     }
-        return out
+            if prc or not ppar:
+                out.update(ok=False, reason=f"the packing and cooling run failed (returncode {prc}): see pack_stdout_tail")
+        return _solve_disown(out, [])
 
     # 3 us steps at some 15 ms each on one core
     return jobs.submit("molding_fill", _work, key=key,
@@ -25285,6 +25889,40 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
                              "expected_fill_time_s": expected, "expected_run_min": round(expected / 3e-6 * 0.015 / 60),
                              "resin": resin, "length_mm": length_m * 1000.0,
                              "stages": stages})
+
+
+def _vof_inlet(p):
+    """(length, wall, gate height, inlet speed) of the velocity-driven fill, SI."""
+    length_m, height_m = float(p.get("length_mm", 100.0)) / 1000.0, float(p.get("wall_thickness_mm", 2.0)) / 1000.0
+    gate_m = float(p.get("gate_height_mm", height_m * 500.0)) / 1000.0
+    U = p.get("inject_velocity_m_s")
+    if U is None:
+        q = p.get("flow_rate_cm3_s")
+        U = 0.5 if q is None else float(q) * 1e-6 / (gate_m * float(p.get("depth_mm", 1.0)) / 1000.0)
+    return length_m, height_m, gate_m, float(U)
+
+
+def _refuse_melt(p):
+    """Refuse a velocity-driven fill, minutes of solve, by a melt, a flow or a plaque that cannot be."""
+    from ankusdrive.analysis import molding_fill as _mf, plausibility
+    plausibility.positive(**{k: p.get(k) for k in ("inject_velocity_m_s", "flow_rate_cm3_s", "gate_height_mm", "depth_mm", "end_time_s")})
+    length_m, height_m, gate_m, U = _vof_inlet(p)
+    rho = float(p.get("melt_rho_kg_m3", 900.0))
+    nu = p.get("carreau", {}).get("nu0") if p.get("carreau") else p.get("melt_nu_m2_s")
+    name = "carreau nu0" if p.get("carreau") else "melt_nu_m2_s"
+    nu = float(1.0e-3 if nu is None else nu)
+    why = _mf.fill_limits(length_mm=length_m * 1e3, wall_mm=height_m * 1e3,
+                          machine_mpa=float(p.get("machine_max_pressure_pa", 1.8e8)) / 1e6,
+                          fill_fraction_pass=float(p.get("fill_fraction_pass", 0.97)))
+    why += plausibility.fluid(nu * rho, rho, f"{name} x melt_rho_kg_m3", "melt_rho_kg_m3")
+    if fast := plausibility.compressible(U, 1.2):            # the solver's air cannot be squeezed ahead of the front
+        why.append(f"the melt enters at {U:.3g} m/s, too fast for the air ahead of it: {fast}")
+    re = 2.0 * U * gate_m / nu if nu > 0 else 0.0
+    if re > 2800.0:                                          # on the hydraulic diameter: 1400 on the gap
+        why.append(f"the flow is turbulent, Reynolds number {re:.3g} at {U:.3g} m/s, and this solve is laminar. "
+                   f"{name} is in m2/s: a resin melt is 0.001 to 10")
+    if any(why):
+        raise ValueError("; ".join(w for w in why if w))
 
 
 @handler("molding_fill_submit")
@@ -25311,7 +25949,8 @@ def _h_molding_fill_submit(p):
     The interFoam result: {ok, returncode, backend, case_dir, fill:{filled_fraction,
     filled_cell_fraction, front_x_frac, last_to_fill_x_frac, max_pressure_pa,...},
     gate:{pass, score, fidelity:"solve", band_pct, short_shot, fill_time_s,
-    max_pressure_pa, pressure_ok, warnings}, expected_fill_time_s, stdout_tail}."""
+    max_pressure_pa, pressure_ok, warnings}, expected_fill_time_s, stdout_tail,
+    valid_range_ok, warnings}."""
     from ankusdrive import solvers
 
     app, stages = p.get("application"), p.get("stages", "fill")
@@ -25336,6 +25975,8 @@ def _h_molding_fill_submit(p):
         if unused:
             raise ValueError(f"{', '.join(unused)} are not used by the velocity-driven interFoam fill: leave them "
                              "out, or drop the velocity and melt_nu inputs to run the resin")
+        if not p.get("case_dir"):
+            _refuse_melt(p)
     if app is None and not p.get("case_dir") and stages == "fill" and p.get("wall_h_w_m2k") is None:
         mesh = [k for k in ("nx", "ny", "fill_end") if p.get(k) is not None]
         if mesh:
@@ -25363,6 +26004,7 @@ def _h_molding_fill_submit(p):
     if not info["ok"] and env_bashrc is None:            # graceful degradation
         return info
     from ankusdrive import jobs
+    from ankusdrive.analysis import elmer as _elmer
 
     # prepared case_dir with the ESI interFoam (no openInjMoldSim): run the app
     # against the prepared tree (sourcing the OpenFOAM env), reusing _run_foam.
@@ -25378,25 +26020,19 @@ def _h_molding_fill_submit(p):
 
         def _work_prepared():
             rc, tail = _run_foam(case_dir, steps, env_bashrc, untrusted=True)
-            return {"ok": rc == 0, "returncode": rc, "solver": "openfoam",
-                    "backend": f"interFoam VOF (prepared case, {app})",
-                    "application": app, "case_dir": case_dir, "stdout_tail": tail}
+            return _elmer.prepared_trust(case_dir, "", {
+                "ok": rc == 0, "returncode": rc, "solver": "openfoam",
+                "backend": f"interFoam VOF (prepared case, {app})",
+                "application": app, "case_dir": case_dir, "stdout_tail": tail})
 
         return jobs.submit("molding_fill", _work_prepared, key=key,
                            meta={"backend": "interFoam", "case_dir": case_dir})
 
     # --- build the 2-D interFoam cavity-fill validation case -----------------
-    length_m = float(p.get("length_mm", 100.0)) / 1000.0
-    height_m = float(p.get("wall_thickness_mm", 2.0)) / 1000.0
+    length_m, height_m, gate_m, U = _vof_inlet(p)
     depth_m = float(p.get("depth_mm", 1.0)) / 1000.0
     nx = int(p.get("nx", 120))
     ny = int(p.get("ny", 8))
-    gate_m = float(p.get("gate_height_mm", height_m * 500.0)) / 1000.0
-    U = p.get("inject_velocity_m_s")
-    if U is None:
-        q = p.get("flow_rate_cm3_s")
-        U = 0.5 if q is None else float(q) * 1e-6 / (gate_m * depth_m)
-    U = float(U)
     end_time_s = float(p.get("end_time_s", max(2.0 * length_m * height_m / (gate_m * U), 0.05)))
     melt_rho = float(p.get("melt_rho_kg_m3", 900.0))
     melt_nu = float(p.get("melt_nu_m2_s", 1.0e-3))
@@ -25437,7 +26073,9 @@ def _h_molding_fill_submit(p):
             out["gate"] = _mf.fill_gate(
                 parsed, expected_fill_time_s=built["expected_fill_time_s"],
                 machine_max_pressure_pa=machine_pmax, fill_fraction_pass=fill_pass)
-        return out
+        else:
+            _no_results(out, "interFoam")
+        return _solve_disown(out, [])
 
     return jobs.submit("molding_fill", _work, key=key,
                        meta={"backend": "interFoam", "length_mm": length_m * 1000.0,
@@ -26175,7 +26813,10 @@ def _release_bom_rows(obj, p):
     row = {"part": getattr(obj, "Label", None) or obj.Name, "count": 1,
            "total_volume_mm3": shape.Volume if shape is not None else 0.0}
     if p.get("density") is not None:
-        row["total_mass_kg"] = row["total_volume_mm3"] * float(p["density"])
+        density, why = _density_kg_mm3(p["density"])
+        if why:
+            raise ValueError(why)
+        row["total_mass_kg"] = row["total_volume_mm3"] * density
     return [row]
 
 
@@ -26561,7 +27202,7 @@ def _sheet_locate(handle, ref, width_mm=None, offset_mm=0.0):
     span = math.hypot(b[0] - a[0], b[1] - a[1])
     off = float(offset_mm or 0.0)
     width = span - off if width_mm is None else float(width_mm)
-    if off < -1e-9 or width <= 0 or off + width > span + 1e-9:
+    if not (off >= -1e-9 and width > 0 and off + width <= span + 1e-9):      # NaN fits none
         raise ValueError(
             f"offset_mm={off:g} + width_mm={width:g} does not fit the picked edge "
             f"(usable length {span:.4g} mm)")

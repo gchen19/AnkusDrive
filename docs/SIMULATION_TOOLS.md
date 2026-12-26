@@ -75,7 +75,7 @@ Each family lists: the agent question it answers · backend · new-dependency we
                     method='worstcase'|'rss'|'montecarlo', samples=10000)
   fit_check(hole={nominal,plus,minus}, shaft={nominal,plus,minus})
   fit_class(basic_size, fit='H7/g6')          # ISO 286 lookup
-  gdt_check(feature, control='position'|'flatness'|..., zone, datum_refs)
+  gdt_check(control='position'|'flatness'|..., zone, actual | offset={x,y}, mmc_bonus, datum_refs)
   ```
 - **Result:** `{nominal, worstcase:{min,max}, rss:{sigma,min_3s,max_3s},
   montecarlo:{mean,std,cpk,pct_in_spec}}`; `fit_check` →
@@ -152,7 +152,8 @@ Each family lists: the agent question it answers · backend · new-dependency we
   h_estimate(geometry, characteristic_mm, t_surface_c, …)  # screening h: Churchill–Chu /
     # flat-plate / Hilpert / duct / horizontal-plate / fin-channel correlations + the h_rad
     # screen, fluid by fluid_props name; fidelity='correlation', band_pct ±10–25%, escalate_to=cht_channel_submit (SIMULATION_NEXT.md Tier A)
-  thermal_lumped(mass_g, c_p, power_w, h_conv, area_mm2, t_ambient_c, duration_s)
+  thermal_lumped(mass_g, c_p, power_w, h_conv, area_mm2, t_ambient_c, duration_s, k_w_mk?, density_kg_m3?)
+    # the last two, or a material, settle the Biot number: one temperature holds up to 0.1
   thermal_transient_1d(half_thickness_mm, h_conv, duration_s, k, rho, cp, …)  # Heisler oracle
   body_conduction_submit(bodies, conditions, materials, duration_s, …)  # Elmer, async: heat in
     # one or more CAD solids, a material each, flux/power/convection/radiation/fixed
@@ -201,7 +202,7 @@ Each family lists: the agent question it answers · backend · new-dependency we
   `topopt` / `solidspy` / FEniCS for topology; PSD math on top of `fem_modal`.
 - **Signatures (implemented):**
   ```
-  topology_optimize_submit(body, fixed_faces, loads=[{face, force_n}], keep_fraction, …)  # SIMP on a real part
+  topology_optimize_submit(body, fixed_faces, loads=[{face, force_n}], keep_fraction, yield_mpa?|material?, …)  # SIMP on a real part
   topology_optimize_submit(nelx, nely, nelz?, loads?, fixed_nodes?, keep_out?, keep_in?, load_cases?)  # unit-cell box
   topology_to_solid(job_id)                                # the body, in place, at the requested volume
   random_vibration(analysis|frequencies_hz, psd_profile)   # Miles SRSS on fem_modal results
@@ -383,8 +384,9 @@ Each family lists: the agent question it answers · backend · new-dependency we
   and escalates only what the screen cannot decide or what declares
   `fidelity_floor: 'solver'`), and the trust block above is enforced — a requirement
   asking for `converged: true` or a `band_max_pct` cap can never be satisfied by a solve
-  that did not converge. Gates in `tests/test_performance.py`, including the epic's
-  headline workflow live: declare "Cd ≤ N" on a sphere, verify at solver tier, get a
+  that did not converge. With no such demand it is `indeterminate` too when the solve failed,
+  or when the tool that measured it disowns its number or could not check it. Gates in
+  `tests/test_performance.py`, including the epic's headline workflow live: declare "Cd ≤ N" on a sphere, verify at solver tier, get a
   verdict whose measurement came from a real solve with its trust block attached.
 
   **The contract is consulted at the gates** (issue #261,
@@ -593,14 +595,15 @@ returns life / safety-factor, turning "I drew a gear" into "this gear survives."
     -> {preload_n, bolt_stress_mpa, preload_pct_proof, separation_margin, pass}
   bearing_life(dynamic_load_c_n, equivalent_load_p_n, speed_rpm, kind)   # ISO 281 L10
     -> {l10_million_rev, l10_hours, load_ratio, pass}
-  spring_check(wire_dia_mm, coil_mean_dia_mm, active_coils, force_n, material)  # Wahl
+  spring_check(wire_dia_mm, coil_mean_dia_mm, active_coils, force_n, material,
+               end_condition?)                                            # Wahl
     -> {rate_n_mm, shear_stress_mpa, wahl_factor, deflection_mm, buckling_flag}
   gear_rating(module_mm, teeth, face_width_mm, tangential_force_n|power_w,
-              pinion_speed_rpm, material)                                # Lewis bending
+              pinion_speed_rpm, material, dynamic_factor?)               # Lewis bending
     -> {bending_stress_mpa, bending_sf, pitch_line_velocity_m_s, pass}
   belt_drive(power_w, small_pulley_dia_mm, large_pulley_dia_mm,
              center_distance_mm, small_pulley_rpm, friction_coef,
-             vbelt_groove_deg)                                           # Eytelwein
+             vbelt_groove_deg, belt_mass_kg_m?)                          # Eytelwein
     -> {wrap_angle_deg, belt_speed_m_s, tension_ratio, tight_side_n, slack_side_n}
   press_fit_stress(shaft_dia_mm, hub_outer_dia_mm, interference_mm,
                    engagement_length_mm, material, friction_coef)        # Lamé
@@ -807,7 +810,7 @@ fit_check(hole={nominal,plus,minus}, shaft={nominal,plus,minus})
       min_clearance, max_clearance, prob_interference}
 
 fit_class(basic_size, fit='H7/g6')   -> {hole:{plus,minus}, shaft:{plus,minus}}
-gdt_check(feature, control, zone, datum_refs) -> {pass, actual, margin}
+gdt_check(control, zone, actual | offset={x,y}, mmc_bonus, datum_refs) -> {pass, actual, margin}
 ```
 
 **Dependencies:** none beyond numpy (already in `pyproject.toml`). v1 takes

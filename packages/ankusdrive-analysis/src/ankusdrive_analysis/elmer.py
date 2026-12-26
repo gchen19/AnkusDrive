@@ -29,7 +29,11 @@ end-to-end gate.
 from __future__ import annotations
 
 import glob
+import hashlib
+import json
 import os
+
+from . import plausibility as _pl
 
 # SaveScalars column order is fixed by the .sif below: operator 1 = max, 2 = min.
 _COL_CENTER = 0   # max(Temperature) -> the symmetry plane x=0 (hottest while cooling)
@@ -524,3 +528,37 @@ def parse_radiation_flux(
                 "flux_out_1_w_m2": last[_RAD_FLUX_COL] / area_1_m2}
     except (ValueError, IndexError):
         return None
+
+
+# --- what is known of a case that comes back as a prepared one ---------------------
+
+def _deck_digest(case_dir, sif):
+    """What a case solves: its deck and its mesh nodes, by content."""
+    digest = hashlib.blake2b(digest_size=12)
+    for path in [os.path.join(case_dir, sif), *sorted(glob.glob(os.path.join(case_dir, "*", "mesh.nodes")))]:
+        with open(path, "rb") as f:
+            digest.update(f.read())
+    return digest.hexdigest()
+
+
+def seal(case_dir, sif, out):
+    """Leave the verdict on a built case beside its deck, so the same deck run again as a prepared
+    case carries it; returns ``out``."""
+    if out.get("ok"):
+        with open(os.path.join(case_dir, "trust.json"), "w", encoding="utf-8") as f:
+            json.dump({"deck": _deck_digest(case_dir, sif), "valid_range_ok": out["valid_range_ok"], "warnings": out["warnings"]}, f)
+    return out
+
+
+def prepared_trust(case_dir, sif, out):
+    """The trust fields of a prepared case that ran: those of the build, while its deck is as built; else unsettled."""
+    if not out["ok"]:
+        return _pl.disown(out, [f"the solve failed (returncode {out.get('returncode')})"])
+    try:
+        with open(os.path.join(case_dir, "trust.json"), encoding="utf-8") as f:
+            kept = json.load(f)
+        if kept["deck"] == _deck_digest(case_dir, sif):
+            return {**out, "valid_range_ok": kept["valid_range_ok"], "warnings": kept["warnings"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return _pl.undecided(_pl.disown(out, []), "a prepared case is run as it stands: nothing here checked its numbers, units or regime")

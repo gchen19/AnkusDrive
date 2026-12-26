@@ -478,6 +478,27 @@ def _resin_cross_wlf_tait(resin: str | None):
     return cw, tt
 
 
+def fill_limits(*, length_mm: float, wall_mm: float, peak_pressure_mpa=None, melt_temp_c=None, mold_temp_c=None,
+                machine_mpa=None, fill_fraction_pass: float = 0.97, resin: str | None = None) -> list:
+    """Why a fill of this plaque is not to be relied on: a wall, pressure or temperature no molding
+    has. Raises ``ValueError`` when the mould is as hot as the melt, which then never freezes."""
+    from . import molding, plausibility
+    plausibility.positive(length_mm=length_mm, wall_thickness_mm=wall_mm, peak_pressure_mpa=peak_pressure_mpa)
+    if None not in (melt_temp_c, mold_temp_c) and not mold_temp_c < melt_temp_c:
+        raise ValueError(f"mold_temp_c = {mold_temp_c:g} C is as hot as the melt, {melt_temp_c:g} C: it never freezes. "
+                         "Moulds run at 20 to 120 C; check that it is in C, not kelvin")
+    if not 0.0 < fill_fraction_pass <= 1.0:
+        raise ValueError(f"fill_fraction_pass = {fill_fraction_pass:g} is a fraction, up to 1: 97 % is 0.97")
+    why = [plausibility.outside("molded_wall_mm", wall_mm, "wall_thickness_mm"),
+           molding.flow_too_short(length_mm, wall_mm, "length_mm"),
+           plausibility.outside("injection_pressure_mpa", peak_pressure_mpa, "peak_pressure_mpa"),
+           plausibility.outside("injection_pressure_mpa", machine_mpa, "machine_max_pressure_pa / 1e6"),
+           plausibility.outside("mold_temp_c", mold_temp_c)]
+    if melt_temp_c is not None:
+        why.append(molding.melt_too_hot(melt_temp_c, resin, "melt_temp_c"))
+    return [w for w in why if w]
+
+
 def lubrication_fill(
     *, resin: str = "PS", length_m: float = 0.02, height_m: float = 1e-3,
     melt_temp_k: float = 493.15, peak_pressure_pa: float = 2e6, ramp_time_s: float = 0.12,

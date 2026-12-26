@@ -118,6 +118,72 @@ def test_input_validation():
             raise AssertionError("expected ValueError")
 
 
+def _screen(**kw):
+    out = ac.acoustic_screen(**kw)
+    return out["valid_range_ok"], " ".join(out["warnings"])
+
+
+def test_screen_trusts_ordinary_sizes():
+    for kw in (dict(kind="cavity_modes", lx_mm=165000, ly_mm=40000, lz_mm=20000),
+               dict(kind="cavity_modes", lx_mm=5, ly_mm=4, lz_mm=3),
+               dict(kind="duct_cutoff", duct_diameter_mm=0.5), dict(kind="duct_cutoff", duct_diameter_mm=0.15, c_m_s=1480.0),
+               dict(kind="duct_cutoff", duct_width_mm=300, t_ambient_c=900),
+               dict(kind="helmholtz", neck_area_mm2=0.503, neck_length_mm=1.0, cavity_volume_mm3=2500.0),
+               dict(kind="helmholtz", neck_area_mm2=100.0, neck_length_mm=20.0, cavity_volume_mm3=1e6)):
+        ok, why = _screen(**kw)
+        assert ok is True, (kw, why)
+
+
+def test_screen_disowns_unit_slips():
+    assert _screen(kind="cavity_modes", lx_mm=200000, ly_mm=1000, lz_mm=1000)[0] is True       # a long closed pipe, 0.86 Hz
+    for kw, word in ((dict(kind="cavity_modes", lx_mm=180000, ly_mm=40000, lz_mm=20000), "millimetres"),
+                     (dict(kind="cavity_modes", lx_mm=4000, ly_mm=3000, lz_mm=2500, c_m_s=0.343), "c_m_s"),
+                     (dict(kind="duct_cutoff", duct_width_mm=0.3), "duct_width_mm"),
+                     (dict(kind="duct_cutoff", duct_diameter_mm=0.4), "friction"),
+                     (dict(kind="duct_cutoff", duct_width_mm=300, t_ambient_c=1300), "t_ambient_c"),
+                     (dict(kind="helmholtz", neck_area_mm2=1e-4, neck_length_mm=0.02, cavity_volume_mm3=1e-3), "friction"),
+                     (dict(kind="helmholtz", neck_area_mm2=100.0, neck_length_mm=20.0, cavity_volume_mm3=1000.0), "not a resonator"),
+                     (dict(kind="mass_law", frequency_hz=500.0, surface_density_kg_m2=7850.0), "thickness")):
+        ok, why = _screen(**kw)
+        assert ok is False and word in why, (kw, why)
+    try:
+        _screen(kind="duct_cutoff", duct_width_mm=200, t_ambient_c=-300)
+    except ValueError as e:
+        assert "absolute zero" in str(e)
+    else:
+        raise AssertionError("-300 C was let through")
+
+
+def test_narrow_rooms_and_dead_frequencies():
+    film = dict(kind="cavity_modes", lx_mm=100.0, ly_mm=80.0)
+    assert _screen(**film, lz_mm=0.12)[0] is True
+    ok, why = _screen(**film, lz_mm=0.1)
+    assert ok is False and "narrowest side" in why, why
+    # Stokes: the wave is gone in one wavelength from c^2 / (100 pi nu), 0.25 GHz in air
+    assert ac.sound_dies_out(2.4e8, 343.0) is None and "wavelength" in ac.sound_dies_out(2.6e8, 343.0)
+    assert ac.sound_dies_out(5e9, 1480.0) is None                                 # acoustic microscopes run in water at 1 to 5 GHz
+    for bad in (float("nan"), float("inf"), 0.0, -80.0):
+        try:
+            _screen(**dict(film, ly_mm=bad), lz_mm=2.0)
+        except ValueError as e:
+            assert "ly_mm" in str(e)
+        else:
+            raise AssertionError(f"ly_mm = {bad} was let through")
+
+
+def test_medium_pairs_density_with_sound_speed():
+    for c, rho in ((343, 1.204), (1480, 998), (1007, 0.166), (1310, 0.084), (134, 6.1), (1480, 14.4), (210, 450), (100, 950),
+                   (4600, 2400), (343, None)):       # air, water, He, H2, SF6, H2 at 200 bar, dense CO2, bubbly water, liquid Al
+        assert ac.medium(c, rho) == [], (c, rho, ac.medium(c, rho))
+    for c, rho, word in ((1480, 1.204, "gas's density"), (1480, 0.998, "gas's density"), (343, 998, "liquid's density"), (343.2, 1025, "liquid's density"), (1540, 1.204, "gas's density"), (331.3, 998, "liquid's density"), (34300, 1.2, "c_m_s"), (343, 1.2e-3, "rho")):
+        assert word in " ".join(ac.medium(c, rho)), (c, rho, ac.medium(c, rho))
+    assert ac.room_no_box([500, 24, 20], 343.0, "") and not ac.room_no_box([300, 1, 1], 343.0, "")
+    # warm liquid R410A and R134a, hot hydrogen and helium at 20 bar: real, and just as well a slip
+    for c, rho in ((341, 976), (340, 1053), (1534, 1.2), (1769, 1.07)):
+        assert ac.medium(c, rho) == [] and "which only" in ac.medium_unsure(c, rho), (c, rho)
+    assert ac.medium_unsure(343, 1.204) is None and ac.medium_unsure(1480, 998) is None
+
+
 # --- runner -------------------------------------------------------------------
 
 def _discover():

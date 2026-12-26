@@ -424,10 +424,10 @@ def test_press_fit():
     (interference 0.001–0.035 mm) into a steel hub. A thick hub survives; a thin
     hub yields at max interference; a clearance class is rejected; an over-demanding
     retention torque fails at the guaranteed (min-interference) grip."""
-    def chk(fit, hub_od, min_torque=None):
+    def chk(fit, hub_od, min_torque=None, **more):
         c = {"kind": "press_fit", "shaft": "shaft", "hub": "hub",
              "fit_class": fit, "basic_size_mm": 20.0, "hub_outer_dia_mm": hub_od,
-             "engagement_length_mm": 20.0, "material": "Steel-A36"}
+             "engagement_length_mm": 20.0, "material": "Steel-A36", **more}
         if min_torque is not None:
             c["min_torque_nm"] = min_torque
         return [c]
@@ -436,6 +436,8 @@ def test_press_fit():
         ("H7/p6 thin hub Ø22 yields", chk("H7/p6", 22.0), False, "hub yields"),
         ("clearance class H7/g6 rejected", chk("H7/g6", 40.0), False,
          "not an interference fit"),
+        ("friction in percent is not a hub that yields", chk("H7/p6", 40.0, friction_coef=15), False,
+         "friction_coef"),
         ("retention 50 N·m unmet", chk("H7/p6", 40.0, 50.0), False, "may slip"),
     ]
     for label, check, expect_ok, sub in cases:

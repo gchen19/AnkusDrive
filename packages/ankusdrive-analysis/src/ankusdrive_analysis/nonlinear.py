@@ -34,14 +34,14 @@ from __future__ import annotations
 
 import math
 
-from . import materials
+from . import material_trust, materials, plausibility
+from ._digits import sig
 
 
 def _resolve(explicit, material, accessor, what):
     """Take an explicit value, else pull `accessor` off a Materials-DB card."""
     if explicit is not None:
-        if explicit <= 0:
-            raise ValueError(f"{what} must be > 0")
+        plausibility.positive(**{what: explicit})
         return float(explicit)
     if material:
         try:
@@ -51,6 +51,20 @@ def _resolve(explicit, material, accessor, what):
         if val:
             return val
     raise ValueError(f"provide {what} or a material that carries it")
+
+
+def _sideways_n(length_mm, width_mm, height_mm, e_mpa, support="cantilever"):
+    """The end or central load at which a strip bent on edge tips over and twists (Timoshenko, Theory of Elastic
+    Stability, 6.3 and 6.4); infinite for one bent the flat way."""
+    b, h = width_mm, height_mm
+    if h <= b:
+        return math.inf
+    twist = h * b ** 3 / 3.0 * (1.0 - 0.63 * b / h) / 2.6
+    return {"cantilever": 4.013, "simply_supported": 16.94}[support] * e_mpa * math.sqrt(h * b ** 3 / 12.0 * twist) / length_mm ** 2
+
+
+def _newtons(n):
+    return f"{float(f'{n:.3g}'):g} N"
 
 
 # --- plastic collapse ---------------------------------------------------------
@@ -86,8 +100,7 @@ def plastic_collapse(
     yield_moment_nmm, plastic_moment_nmm, yield_load_n, collapse_load_n,
     applied_moment_nmm, margin_to_yield, margin_to_collapse, regime, fidelity,
     band_pct, valid_range_ok, warnings, escalate_to}."""
-    if min(length_mm, width_mm, height_mm) <= 0:
-        raise ValueError("length_mm, width_mm, height_mm must all be > 0")
+    plausibility.positive(length_mm=length_mm, width_mm=width_mm, height_mm=height_mm, load_n=load_n)
     if support not in ("cantilever", "simply_supported"):
         raise ValueError("support must be 'cantilever' or 'simply_supported'")
     sy = _resolve(yield_mpa, material, "yield_mpa", "yield_mpa")
@@ -103,18 +116,39 @@ def plastic_collapse(
     p_yield = m_yield / lever
     p_collapse = m_plastic / lever
 
-    warnings: list[str] = []
+    warnings: list[str] = material_trust.given_doubts(material, yield_mpa=yield_mpa)
+    warnings += material_trust.size_doubts(length_mm=length_mm, width_mm=width_mm, height_mm=height_mm)
+    if snaps := material_trust.brittle(material):
+        warnings.append(
+            f"no plastic hinge forms in {snaps}, which is brittle: it breaks as its surface reaches its strength, at yield_load_n = "
+            f"{_newtons(p_yield)}, and never carries collapse_load_n")
     if h > L / 4.0:
         warnings.append(
             f"height {h:g} > L/4 — stocky beam, transverse shear is not "
             "negligible; plastic-hinge bending theory under-predicts capacity")
+    # its end turns by s_y L / (E h) before it yields; with no modulus known, 1/2000 is the least yield strain of a metal
+    strain = 1.0 / 2000.0
+    if material:
+        strain = material_trust.yield_strain(material, sy) or strain
+    turn = strain * L / h * (1.0 if support == "cantilever" else 0.5)
+    if turn > 0.5:                                    # the lever is then 7 % shorter
+        warnings.append(
+            f"length / height = {L / h:.4g}: this strip bends by {math.degrees(turn):.0f} degrees before it yields, which "
+            "shortens the lever that this theory keeps. Check that height_mm is in mm, or use elastica_deflection")
+    # as stiff as steel, unless the material says otherwise
+    tips = _sideways_n(L, b, h, materials.numeric(material_trust.named_card(material) or {}, "youngs_mpa") or 210000.0, support)
+    # AISC 360, F11: tipping takes a fifth off the plastic moment where the two are equal and a tenth at twice it
+    if tips < 2.0 * p_collapse:
+        warnings.append(
+            f"bent on edge, this strip buckles sideways at about {_newtons(tips)}, " + (
+                f"before it collapses at {_newtons(p_collapse)}, " if tips < p_collapse else
+                f"so near the {_newtons(p_collapse)} of its collapse that both together take over 10 % off it, ")
+            + "unless it is held sideways along its length. Use fem_buckling")
 
     applied_moment = None
     margin_yield = margin_collapse = None
     regime = None
     if load_n is not None:
-        if load_n <= 0:
-            raise ValueError("load_n must be > 0")
         applied_moment = load_n * lever
         margin_yield = m_yield / applied_moment
         margin_collapse = m_plastic / applied_moment
@@ -127,20 +161,17 @@ def plastic_collapse(
 
     return {
         "support": support,
-        "S_elastic_mm3": round(s_elastic, 4),
-        "Z_plastic_mm3": round(z_plastic, 4),
-        "shape_factor": round(z_plastic / s_elastic, 6),
-        "yield_mpa": round(sy, 4),
-        "yield_moment_nmm": round(m_yield, 4),
-        "plastic_moment_nmm": round(m_plastic, 4),
-        "yield_load_n": round(p_yield, 4),
-        "collapse_load_n": round(p_collapse, 4),
-        "applied_moment_nmm": (round(applied_moment, 4)
-                               if applied_moment is not None else None),
-        "margin_to_yield": (round(margin_yield, 4)
-                            if margin_yield is not None else None),
-        "margin_to_collapse": (round(margin_collapse, 4)
-                               if margin_collapse is not None else None),
+        "S_elastic_mm3": sig(s_elastic, 4),
+        "Z_plastic_mm3": sig(z_plastic, 4),
+        "shape_factor": sig(z_plastic / s_elastic, 6),
+        "yield_mpa": sig(sy, 4),
+        "yield_moment_nmm": sig(m_yield, 4),
+        "plastic_moment_nmm": sig(m_plastic, 4),
+        "yield_load_n": sig(p_yield, 4),
+        "collapse_load_n": sig(p_collapse, 4),
+        "applied_moment_nmm": sig(applied_moment, 4),
+        "margin_to_yield": sig(margin_yield, 4),
+        "margin_to_collapse": sig(margin_collapse, 4),
         "regime": regime,
         "fidelity": "exact",
         "band_pct": None,
@@ -218,19 +249,12 @@ def elastica_deflection(
     direction), tip_x_mm (along undeformed axis), axial_drawin_mm,
     linear_tip_mm, nonlinear_over_linear, youngs_mpa, I_mm4, fidelity,
     band_pct, valid_range_ok, warnings, escalate_to}."""
-    if load_n <= 0:
-        raise ValueError("load_n must be > 0")
-    if length_mm <= 0:
-        raise ValueError("length_mm must be > 0")
+    plausibility.positive(load_n=load_n, length_mm=length_mm, width_mm=width_mm, height_mm=height_mm, i_mm4=i_mm4)
     e_mpa = _resolve(youngs_gpa, material, "youngs_gpa", "youngs_gpa") * 1e3
 
     if i_mm4 is not None:
-        if i_mm4 <= 0:
-            raise ValueError("i_mm4 must be > 0")
         inertia = float(i_mm4)
     elif width_mm and height_mm:
-        if min(width_mm, height_mm) <= 0:
-            raise ValueError("width_mm and height_mm must be > 0")
         inertia = width_mm * height_mm ** 3 / 12.0
     else:
         raise ValueError("give a section: width_mm+height_mm or i_mm4")
@@ -238,7 +262,8 @@ def elastica_deflection(
     L = float(length_mm)
     alpha = load_n * L ** 2 / (e_mpa * inertia)
 
-    warnings: list[str] = []
+    warnings: list[str] = material_trust.given_doubts(material, youngs_gpa=youngs_gpa)
+    warnings += material_trust.size_doubts(length_mm=length_mm, width_mm=width_mm, height_mm=height_mm)
     theta0 = _theta0_from_alpha(alpha)
     if theta0 >= math.radians(80.0):
         warnings.append(
@@ -253,23 +278,40 @@ def elastica_deflection(
     tip_x = x_over_l * L                          # projection on undeformed axis
     axial_drawin = L - tip_x                       # how much the tip pulls back
     linear_tip = alpha / 3.0 * L                   # PL³/3EI
+    open_stress = None
+    if height_mm:
+        root = load_n * tip_x * height_mm / 2.0 / inertia
+        why = material_trust.stress_doubt(root, e_mpa, material, _card_yield(material))
+        if why:
+            warnings.append(f"the elastica is elastic, and at the root it has {why}")
+        open_stress = material_trust.stress_unheld(root, e_mpa, material, _card_yield(material))
+        # shear adds 0.78 (h/L)^2 of the bending deflection
+        if L < 4.0 * height_mm:
+            warnings.append(f"length / height = {L / height_mm:.3g}: a beam this stocky also shears, which adds "
+                            f"{0.78 * (height_mm / L) ** 2:.0%} to its deflection. Use fem_solve")
+    else:
+        open_stress = "the stress at the root was not checked: give height_mm beside i_mm4"
+    solid = width_mm and height_mm and math.isclose(inertia, width_mm * height_mm ** 3 / 12.0, rel_tol=0.02)
+    if solid and load_n > (tips := _sideways_n(L, width_mm, height_mm, e_mpa)):
+        warnings.append(f"bent on edge, this strip buckles sideways at about {_newtons(tips)}, unless it is held sideways along its "
+                        "length. Use fem_buckling")
 
-    return {
-        "alpha": round(alpha, 6),
-        "tip_slope_deg": round(math.degrees(theta0), 4),
-        "tip_disp_mm": round(tip_disp, 6),
-        "tip_x_mm": round(tip_x, 6),
-        "axial_drawin_mm": round(axial_drawin, 6),
-        "linear_tip_mm": round(linear_tip, 6),
-        "nonlinear_over_linear": round(tip_disp / linear_tip, 6),
-        "youngs_mpa": round(e_mpa, 4),
-        "I_mm4": round(inertia, 6),
+    return plausibility.undecided({
+        "alpha": sig(alpha, 6),
+        "tip_slope_deg": sig(math.degrees(theta0), 4),
+        "tip_disp_mm": sig(tip_disp, 6),
+        "tip_x_mm": sig(tip_x, 6),
+        "axial_drawin_mm": sig(axial_drawin, 6) if axial_drawin > 1e-6 * L else round(axial_drawin, 6),
+        "linear_tip_mm": sig(linear_tip, 6),
+        "nonlinear_over_linear": sig(tip_disp / linear_tip, 6),
+        "youngs_mpa": sig(e_mpa, 4),
+        "I_mm4": sig(inertia, 6),
         "fidelity": "exact",
         "band_pct": None,
         "valid_range_ok": not warnings,
         "warnings": warnings,
         "escalate_to": "fem_set_nonlinear_material",
-    }
+    }, open_stress)
 
 
 # --- Hertz contact ------------------------------------------------------------
@@ -277,7 +319,6 @@ def elastica_deflection(
 def _card_yield(material):
     if not material:
         return None
-    from . import materials
     try:
         return materials.numeric(materials.get(material), "yield_mpa")
     except KeyError:
@@ -315,10 +356,11 @@ def hertz_contact(
     Returns {e_star_mpa, effective_radius_mm, contact_radius_mm,
     peak_pressure_mpa, mean_pressure_mpa, approach_mm, a_over_R, fidelity,
     band_pct, valid_range_ok, warnings, escalate_to}."""
-    if load_n <= 0:
-        raise ValueError("load_n must be > 0")
-    if radius_mm <= 0:
-        raise ValueError("radius_mm must be > 0")
+    plausibility.positive(load_n=load_n, radius_mm=radius_mm, length_mm=length_mm)
+    if radius2_mm is not None and not math.isfinite(radius2_mm):
+        raise ValueError("radius2_mm must be finite (omit it for a flat)")
+    material_trust.check_poisson(poisson1, "poisson1")
+    material_trust.check_poisson(poisson2, "poisson2")
     e1 = _resolve(youngs1_gpa, material1, "youngs_gpa", "youngs1_gpa") * 1e3
     nu1 = _resolve(poisson1, material1, "poisson", "poisson1")
     # body 2 defaults to body 1 (e.g. a steel ball on a steel flat) when neither
@@ -350,36 +392,60 @@ def hertz_contact(
         p0 = 3.0 * load_n / (2.0 * math.pi * a ** 2)
         mean, approach = p0 * 2.0 / 3.0, a ** 2 / r_eff
     else:
-        if length_mm <= 0:
-            raise ValueError("length_mm must be > 0")
         a = math.sqrt(4.0 * load_n * r_eff / (math.pi * length_mm * e_star))
         p0 = 2.0 * load_n / (math.pi * a * length_mm)
         mean, approach = p0 * math.pi / 4.0, None
     a_over_r = a / r_eff
 
-    warnings: list[str] = []
+    warnings: list[str] = [
+        *material_trust.given_doubts(material1, {"youngs_gpa": "youngs1_gpa"}, youngs_gpa=youngs1_gpa),
+        *material_trust.given_doubts(material2, {"youngs_gpa": "youngs2_gpa"}, youngs_gpa=youngs2_gpa),
+        *material_trust.size_doubts(radius_mm=radius_mm, radius2_mm=radius2_mm and abs(radius2_mm), length_mm=length_mm)]
     if a_over_r > 0.1:
         warnings.append(
             f"a/R = {a_over_r:.2f} > 0.1 — contact patch is not small vs the "
             "radius; half-space Hertz theory loses accuracy")
+    elif a > 0.3 * radius_mm:                         # in a socket the effective radius says nothing of it
+        warnings.append(
+            f"the patch is {a / radius_mm:.2f} of radius_mm: the ball nearly fills its socket and is no half-space, so "
+            "the real pressure differs. Solve it with contact_setup")
     yields = [_card_yield(m) for m in (material1, material2 or material1)]
     sy = min((y for y in yields if y), default=None)
     if sy and p0 > 1.6 * sy:
         warnings.append(
             f"peak pressure {p0:.0f} MPa is over 1.6 x yield ({sy:.0f} MPa): the softer body "
             "yields under the surface, so the real pressure is lower and a dent stays")
+    # with no yield known: ISO 76 rates bearing steel at 4200 to 4600 MPa, where a dent begins to show;
+    # stiffer bodies are ceramic or carbide, up to 1.6 x the strongest there is
+    hardest = 4600.0 if min(e1, e2) <= 250000.0 else 1.6 * 7000.0
+    if not sy and p0 > hardest:
+        warnings.append(
+            f"peak pressure {p0:.0f} MPa is over the {hardest:.0f} MPa that the hardest material of this stiffness has the "
+            "strength for: it yields, so the real pressure is lower. Name material1 to check its yield")
+    open_pressure = None
+    for material, e, nu in ((material1, e1, nu1), (material2 or material1, e2, nu2)):
+        limit = material_trust.strength({"youngs_mpa": e, "yield_mpa": _card_yield(material)}, material) if material else {}
+        if p0 > 1.6 * limit.get("soft_mpa", math.inf):
+            open_pressure = open_pressure or (
+                f"no yield strength is known for {limit['source']}, so the peak pressure of {p0:.4g} MPa was not held against 1.6 x that, "
+                "where a dent begins. Name a material that has one, or compare it yourself")
+        elif limit.get("kind") == "ultimate" and length_mm is None and (pull := (1.0 - 2.0 * nu) / 3.0 * p0) > limit["limit_mpa"]:
+            # Johnson, Contact Mechanics, 3.4: the tension at the rim
+            open_pressure = open_pressure or (
+                f"around the patch {material} is pulled with {pull:.3g} MPa and {limit['source']} breaks at {limit['limit_mpa']:.4g} MPa, so a ring "
+                "crack can open there. A small ball on a sound surface carries more: test it, or lower the load")
 
-    return {
-        "e_star_mpa": round(e_star, 4),
-        "effective_radius_mm": round(r_eff, 6),
-        "contact_radius_mm": round(a, 6),
-        "peak_pressure_mpa": round(p0, 4),
-        "mean_pressure_mpa": round(mean, 4),
-        "approach_mm": None if approach is None else round(approach, 8),
-        "a_over_R": round(a_over_r, 6),
+    return plausibility.undecided({
+        "e_star_mpa": sig(e_star, 4),
+        "effective_radius_mm": sig(r_eff, 6),
+        "contact_radius_mm": sig(a, 6),
+        "peak_pressure_mpa": sig(p0, 4),
+        "mean_pressure_mpa": sig(mean, 4),
+        "approach_mm": sig(approach, 8),
+        "a_over_R": sig(a_over_r, 6),
         "fidelity": "exact",
         "band_pct": None,
         "valid_range_ok": not warnings,
         "warnings": warnings,
         "escalate_to": "fem_set_nonlinear_material",
-    }
+    }, None if warnings else open_pressure)

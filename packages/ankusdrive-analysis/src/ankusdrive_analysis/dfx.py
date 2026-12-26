@@ -20,7 +20,11 @@ Lengths are mm, masses grams, temperatures °C — matching the rest of
 """
 from __future__ import annotations
 
+import math
+
 from . import materials
+from . import plausibility as P
+from ._digits import sig
 
 
 # --- shared helper ------------------------------------------------------------
@@ -72,6 +76,7 @@ def min_wall(process: str, override: float | None = None) -> float:
     if limit is None:
         raise ValueError("casting has no default minimum wall; pass min_wall_mm (about "
                          "1 for die or investment casting, 3 to 5 for sand)")
+    P.limit("min_wall_mm", limit, 0.01)          # micro-milled walls reach 0.01 mm
     return float(limit)
 
 
@@ -109,6 +114,12 @@ def dfm_check(
     Returns {process, pull_axis, min_wall_mm, draft_violations, undercut_faces,
     min_wall_violations, findings, score, pass, sheet?}."""
     min_wall_mm = min_wall(process, min_wall_mm)
+    if not 0.0 <= min_draft_deg < 90.0:
+        raise ValueError(f"min_draft_deg must be finite, from 0 to 90, not {min_draft_deg}")
+    for f in faces:
+        for k in ("draft_deg", "wall_mm"):
+            if f.get(k) is not None and not math.isfinite(f[k]):
+                raise ValueError(f"{f.get('name')}: {k} must be finite, not {f[k]}")
 
     graded = ("draft_deg", "wall_mm") if process in MOULDED else ("wall_mm",)
     if faces and sheet is None and not any(f.get(k) is not None for f in faces for k in graded):
@@ -123,7 +134,7 @@ def dfm_check(
     def flag(kept, f, code, value, limit, at="at_mm"):
         kept.append(f.get("name"))
         findings.append({"code": code, "severity": "fail", "feature": f.get("name"),
-                         "value": round(value, 4), "limit": limit,
+                         "value": sig(value, 4), "limit": limit,
                          **({"at_mm": f[at]} if f.get(at) else {})})
 
     for f in faces:
@@ -142,7 +153,7 @@ def dfm_check(
     result = {
         "process": process,
         "pull_axis": pull_axis,
-        "min_wall_mm": round(min_wall_mm, 3),
+        "min_wall_mm": sig(min_wall_mm, 3),
         "draft_violations": draft_violations,
         "undercut_faces": undercut_faces,
         "min_wall_violations": min_wall_violations,
@@ -185,7 +196,7 @@ def dfa_check(
     fasteners for the same function score higher. ``handling_difficulty`` follows
     ``insertion_axes`` (1 -> 'low', 2-3 -> 'medium', >=4 -> 'high'), nudged up one
     band when fewer than half the parts are symmetric. ``symmetry_score`` is just
-    the symmetric fraction clamped to [0, 1].
+    the symmetric fraction.
 
     ``assembly_score`` is in [0, 1] and **decreases monotonically** as part_count
     or fastener_count rises: it is the efficiency ratio scaled by a handling
@@ -198,7 +209,8 @@ def dfa_check(
 
     Returns {part_count, fastener_count, insertion_axes, handling_difficulty,
     assembly_efficiency, assembly_score, symmetry_score, fidelity, band_pct}.
-    Raises ValueError on a non-positive part_count or negative counts."""
+    Raises ValueError on a non-positive part_count, negative counts or a symmetric_fraction
+    outside 0 to 1."""
     if part_count <= 0:
         raise ValueError("part_count must be > 0")
     if fastener_count < 0:
@@ -214,7 +226,9 @@ def dfa_check(
     total_ops = part_count + fastener_count
     assembly_efficiency = theoretical_min / total_ops
 
-    sym = max(0.0, min(symmetric_fraction, 1.0))
+    sym = float(symmetric_fraction)
+    if not 0.0 <= sym <= 1.0:
+        raise ValueError(f"symmetric_fraction = {sym:g} is a fraction from 0 to 1, not percent")
 
     if insertion_axes >= 4:
         band = "high"
@@ -272,18 +286,36 @@ def pack_check(
     of the two — what a carrier actually charges.
 
     Returns {fits, void_fraction, dim_weight_kg, actual_mass_kg,
-    billable_weight_kg, pass}. Raises ValueError on a non-positive carton
-    dimension or negative mass."""
+    billable_weight_kg, pass, warnings, valid_range_ok}. valid_range_ok and pass are
+    false when the part would be denser than osmium, the carton over 20 m long or dim_factor
+    not a metric one.
+    Raises ValueError on a non-positive carton dimension or negative mass."""
     if len(part_bbox_mm) != 3 or len(carton_mm) != 3:
         raise ValueError("part_bbox_mm and carton_mm must each be [l, w, h]")
-    if any(c <= 0 for c in (*part_bbox_mm, *carton_mm)):
-        raise ValueError("part_bbox_mm and carton_mm dimensions must be > 0")
-    if mass_g < 0:
-        raise ValueError("mass_g must be >= 0")
+    for name, size in (("part_bbox_mm", part_bbox_mm), ("carton_mm", carton_mm)):
+        for side in size:
+            P.positive(**{name: side})
+    P.positive(dim_factor=dim_factor)
+    if not 0.0 <= mass_g < math.inf:
+        raise ValueError(f"mass_g must be >= 0, not {mass_g}")
 
     part_sorted = sorted(part_bbox_mm)
     carton_sorted = sorted(carton_mm)
     fits = all(p <= c for p, c in zip(part_sorted, carton_sorted))
+    why, soft = [], []
+    # g/mm3 to kg/m3; the bounding box is the most room the part can take
+    density = mass_g / (part_bbox_mm[0] * part_bbox_mm[1] * part_bbox_mm[2]) * 1e6
+    if density > P.BANDS["density_kg_m3"][1]:
+        why.append(f"{mass_g:g} g in {part_bbox_mm} mm is denser than any metal ({density:.3g} kg/m3; osmium is 22600): check "
+                   "that part_bbox_mm is in mm and mass_g in g")
+    elif 0.0 < density < 5.0:
+        soft.append(f"{mass_g:g} g in {part_bbox_mm} mm is lighter than foam ({density:.2g} kg/m3): if the part is no open frame, "
+                    "mass_g is g, not kg")
+    if max(carton_mm) > 20000.0:                    # the longest shipping container is 53 ft, 16.15 m
+        why.append(f"carton_mm = {carton_mm} is longer than a shipping container: check that it is in mm")
+    if not 1000.0 <= dim_factor <= 10000.0:         # carriers use 4000 to 7000 cm3/kg
+        why.append(f"dim_factor = {dim_factor:g} is not in cm3/kg, 5000 or 6000 for most carriers: 139 and 166 are for "
+                   "inches and pounds")
 
     part_vol = part_bbox_mm[0] * part_bbox_mm[1] * part_bbox_mm[2]
     carton_vol = carton_mm[0] * carton_mm[1] * carton_mm[2]
@@ -294,11 +326,12 @@ def pack_check(
     dim_weight_kg = carton_vol_cm3 / dim_factor
     actual_mass_kg = mass_g / 1000.0
     billable_weight_kg = max(actual_mass_kg, dim_weight_kg)
-    return {
+    return P.disown({
         "fits": fits,
         "void_fraction": (round(void_fraction, 4) if void_fraction is not None else None),
-        "dim_weight_kg": round(dim_weight_kg, 4),
-        "actual_mass_kg": round(actual_mass_kg, 4),
-        "billable_weight_kg": round(billable_weight_kg, 4),
+        "dim_weight_kg": sig(dim_weight_kg, 4),
+        "actual_mass_kg": sig(actual_mass_kg, 4),
+        "billable_weight_kg": sig(billable_weight_kg, 4),
         "pass": fits,
-    }
+        "warnings": soft,
+    }, why)

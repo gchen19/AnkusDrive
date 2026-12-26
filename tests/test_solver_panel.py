@@ -164,20 +164,37 @@ def test_panel_design_checks():
 
 
 def test_bench_cases_are_complete():
-    n = 0
-    for family, cases in _bench().load().items():
+    import re
+    n, b = 0, _bench()
+    for family, cases in b.load().items():
         ids = [c["id"] for c in cases]
         assert len(ids) == len(set(ids)), f"{family}: repeated id"
         for c in cases:
             n += 1
             assert c["family"] == family and c["problem"] and c["reference"] and callable(c["run"]), c["id"]
-            if c["want"] != "refuse":
+            assert c.get("kind") in (None, *b.KINDS) and c.get("known_gap") != "", c["id"]
+            assert not c.get("fast") or not c.get("needs"), f"{c['id']}: --fast has no solvers"
+            if "not_trusted" in c["want"]:
+                assert "kind" in c and len(c["want"]) == 1, c["id"]
+                assert not re.search(c["want"]["not_trusted"], "", re.I), f"{c['id']}: matches any words"
+            elif c["want"] != "refuse":
                 assert c["want"], c["id"]
                 for value, tol in c["want"].values():
                     width = float(tol.rstrip("% ")) if isinstance(tol, str) else tol
                     # a count or a yes/no is wanted exactly; a measured number needs a band
                     assert width > 0 or (width == 0 and isinstance(value, (int, bool))), (c["id"], value, tol)
     print(f"    {n} cases")
+
+
+def test_bench_refuses_a_repeated_id():
+    b = _bench()
+    b.refuse_repeats(["a", "b"])
+    try:
+        b.refuse_repeats(["a", "b", "a"])
+    except ValueError as e:
+        assert "share an id: a" in str(e), e
+    else:
+        raise AssertionError("a repeated id was let through")
 
 
 def test_bench_marks_answers():
@@ -198,6 +215,85 @@ def test_bench_marks_answers():
     assert verdict({"__error__": "no"}, "refuse") == "right"
     assert verdict({"status": "done", "result": {"ok": False}}, "refuse") == "right"
     assert verdict({"status": "done", "result": {"ok": True, "x": 1}}, "refuse") == "WRONG"
+
+
+def test_bench_marks_distrust():
+    """What must not be trusted passes only when the tool says no, or disowns its answer, for the right reason."""
+    import contextlib
+    import io
+    import types
+
+    sys.path.insert(0, str(HERE.parent))
+    from ankusdrive.analysis import _unknown_args
+    b = _bench()
+
+    def verdict(reply, **extra):
+        def run(_):
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+        return b.run_case(None, {"id": "c", "family": "f", "run": run, "want": {"not_trusted": "mach|compressib"}, **extra})["verdict"]
+
+    why = ["Mach 0.6: compressible"]
+    for refusal in ({"__error__": why[0]}, {"ok": False, "reason": why[0]}, RuntimeError(why[0]),
+                    {"status": "failed", "error": why[0]}, {"status": "done", "result": {"ok": False, "error": why[0]}}):
+        assert verdict(refusal) == "right", refusal
+    for disowned in ({"gated": False, "warnings": why}, {"valid_range_ok": False, "warnings": why[0]},
+                     {"trust": {"trusted": False, "reasons": why}}, {"in_band": False, "warnings": why},
+                     {"valid_range_ok": False, "pass": False, "warnings": why},
+                     {"status": "done", "result": {"ok": True, "gated": False, "trust": {"trusted": False, "reasons": why}}}):
+        assert verdict(disowned) == "right", disowned
+    for confident in ({"x": 1}, {"x": 1, "warnings": why}, {"gated": True, "warnings": why}, {"pass": False, "warnings": why},
+                      {"valid_range_ok": False, "pass": True, "warnings": why},
+                      {"gated": True, "trust": {"trusted": False, "reasons": why}},
+                      {"gated": False, "warnings": ["the mesh is coarse"]}, {"gated": False},
+                      {"ok": False, "gated": True, "reason": why[0]}, {"status": "failed", "error": why[0], "result": {"pass": True}}):
+        assert verdict(confident) == "WRONG", confident
+    for beside in ({"__error__": "no argument 'velocty'"}, KeyError("mach"), {"available": False, "reason": why[0]}):
+        assert verdict(beside) == "no answer", beside
+        assert verdict(beside, known_gap="a reason") == "no answer", beside            # a gap is an answer, not a crash
+    # the real refusal of a misspelt argument lists every argument's name
+    tool = types.SimpleNamespace(parameters={"properties": {"n_spheres": {}, "friction_deg": {}, "steps": {}}})
+    try:
+        _unknown_args.refuse(tool, "dem_pack_submit", {"stepsx": 1})
+        raise AssertionError("took an unknown argument")
+    except _unknown_args.UnknownArgument as e:
+        misspelt = {"__error__": f"Error executing tool dem_pack_submit: {e}"}
+    schema = {"__error__": '{"code": "invalid_arguments", "message": "friction_deg: Input should be a valid number"}'}
+    gone = {"__error__": 'Unknown tool: friction\n{"error": {"code": "unknown_tool", "message": "Unknown tool: friction"}}'}
+    for reply in (misspelt, schema, gone, {"__error__": "still running after 600 s: friction"}, {"ok": False, "available": False, "reason": "no friction"}):
+        assert b.judge_distrust(reply, "friction")[0] == "no answer", reply
+        assert b.run_case(None, {"id": "c", "family": "f", "run": lambda _, r=reply: r, "want": "refuse"})["verdict"] == "no answer", reply
+    assert b.judge_distrust({"__error__": "friction_deg = 80 is no friction"}, "friction")[0] == "right"
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        assert verdict({"gated": True}, known_gap="a reason") == "known gap" and not out.getvalue()
+        assert verdict({"gated": False, "warnings": why}, known_gap="a reason") == "right" and "drop its known_gap" in out.getvalue()
+
+
+def test_bench_names_who_runs_a_missing_solver():
+    """--no-skips fails on a solver that is not there, unless --elsewhere names it. CI's two lanes
+    between them run every case that needs SU2."""
+    run = _bench()
+
+    class NoSolvers:
+        def __init__(self):
+            self.p = self
+
+        def call(self, *a, **k):
+            return {}
+
+        def poll(self):
+            return None
+
+        close = poll
+
+    run.MCP = NoSolvers
+    case = {"id": "x", "family": "cfd", "want": {}, "needs": ["su2"]}
+    assert [r["excluded"] for r in run.run_family([case])] == [False]
+    assert [r["excluded"] for r in run.run_family([case], ["su2"])] == [True]
+    assert [r["excluded"] for r in run.run_family([dict(case, needs=["su2", "cfd"])], ["su2"])] == [False]
+    lanes = (HERE.parent / ".github" / "workflows" / "heavy-solves.yml").read_text(encoding="utf-8")
+    assert "--no-skips --elsewhere su2" in lanes and "--needs su2 --no-skips" in lanes
 
 
 if __name__ == "__main__":

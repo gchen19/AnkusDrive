@@ -32,7 +32,11 @@ import math
 import os
 import re
 
+from . import material_trust, plausibility
+from ._digits import sig
+
 _HALF_PI = math.pi / 2.0
+TOP_Q = 1e10                        # silicon and sapphire near absolute zero; a quartz crystal has 1e7
 
 
 def _normalize_profile(psd_profile) -> list:
@@ -45,10 +49,11 @@ def _normalize_profile(psd_profile) -> list:
             f, w = bp["hz"], bp["g2_hz"]
         else:
             f, w = bp[0], bp[1]
-        f = float(f)
-        if f <= 0:
-            raise ValueError(f"PSD breakpoint frequency must be > 0 (got {f})")
-        pts.append((f, float(w)))
+        f, w = float(f), float(w)
+        plausibility.positive(**{"PSD breakpoint frequency": f})
+        if not 0.0 <= w < math.inf:
+            raise ValueError(f"a PSD level is in g2/Hz and cannot be {w}")
+        pts.append((f, w))
     if not pts:
         raise ValueError("psd_profile must have at least one breakpoint")
     pts.sort(key=lambda p: p[0])
@@ -84,10 +89,7 @@ def psd_at(psd_profile, f_hz: float) -> float:
 
 def miles_grms(f_n: float, w_g2_hz: float, q: float) -> float:
     """Miles' single-DOF RMS acceleration response (g): sqrt((π/2)·f_n·W·Q)."""
-    if f_n <= 0:
-        raise ValueError("f_n must be > 0")
-    if q <= 0:
-        raise ValueError("q (amplification) must be > 0")
+    plausibility.positive(f_n=f_n, q=q)
     return math.sqrt(_HALF_PI * f_n * max(w_g2_hz, 0.0) * q)
 
 
@@ -107,12 +109,18 @@ _BEAM_BETA_L = {
 }
 
 
+# shear and rotary inertia lower mode n by the factor sqrt(1 + c (beta_n h / L)^2). For hinged ends c = (1 + E / (k G)) / 12 = 0.34;
+# the rest, by mode, solve Timoshenko's beam for a Poisson's ratio of 0.3 and k = 5/6
+_SHEAR = {"simply_supported": (0.34,) * 5, "free_free": (0.34,) * 5, "cantilever": (0.45, 0.50, 0.43, 0.40, 0.39),
+          "clamped_clamped": (0.62, 0.52, 0.47, 0.44, 0.42), "clamped_pinned": (0.52, 0.44, 0.41, 0.39, 0.38)}
+
+
 def beam_natural_frequencies(
     length_mm: float,
     width_mm: float,
     height_mm: float,
     boundary: str = "cantilever",
-    n_modes: int = 3,
+    n_modes: int | None = None,
     youngs_gpa: float | None = None,
     density_kg_m3: float | None = None,
     material: str | None = None,
@@ -124,18 +132,24 @@ def beam_natural_frequencies(
     (βL)_n are the boundary-condition eigenvalues (``cantilever``, ``simply_supported``,
     ``clamped_clamped``, ``free_free``, ``clamped_pinned``). The beam bends in the
     ``height`` direction, so I = width·height³/12 and A = width·height. Slender-beam
-    theory: accurate while L ≫ height (thick beams need a Timoshenko shear correction;
-    higher modes drift first).
+    theory: accurate while L ≫ height; ``n_modes`` (default: up to 3, those that shear lowers by
+    under 10 %) asks for more.
 
     E from ``youngs_gpa`` or a Materials-DB ``material``; ρ from ``density_kg_m3`` or the
     material. Lengths mm. Returns {boundary, n_modes, frequencies_hz, beta_l,
-    first_mode_hz, youngs_gpa, density_kg_m3, area_mm2, I_mm4, slenderness}. Raises
-    ValueError on bad geometry, unknown boundary, n_modes>5, or unresolved E/ρ."""
+    first_mode_hz, youngs_gpa, density_kg_m3, area_mm2, I_mm4, slenderness, warnings,
+    valid_range_ok}. Raises ValueError on bad geometry, unknown boundary, n_modes>5, or unresolved E/ρ."""
     if boundary not in _BEAM_BETA_L:
         raise ValueError(f"boundary must be one of {sorted(_BEAM_BETA_L)}")
-    if length_mm <= 0 or width_mm <= 0 or height_mm <= 0:
-        raise ValueError("length_mm, width_mm, height_mm must be > 0")
+    plausibility.positive(length_mm=length_mm, width_mm=width_mm, height_mm=height_mm, youngs_gpa=youngs_gpa,
+                          density_kg_m3=density_kg_m3)
     betas = _BEAM_BETA_L[boundary]
+    lost = [1.0 - 1.0 / math.sqrt(1.0 + c * (bl * height_mm / length_mm) ** 2) for c, bl in zip(_SHEAR[boundary], betas)]
+    notes = []
+    if n_modes is None:
+        n_modes = max(1, sum(x <= 0.10 for x in lost[:3]))
+        if n_modes < 3:
+            notes.append(f"the modes from {n_modes + 1} on are left out: shear, which this theory lacks, lowers them by over 10 %. Use fem_modal")
     if not 1 <= n_modes <= len(betas):
         raise ValueError(f"n_modes must be in 1..{len(betas)} for {boundary!r}")
 
@@ -146,19 +160,34 @@ def beam_natural_frequencies(
     A = b * h                                            # m²
     I = b * h ** 3 / 12.0                                # m⁴ (bending in height)
     coeff = math.sqrt(E * I / (rho * A * L ** 4)) / (2.0 * math.pi)
-    freqs = [round((bl * bl) * coeff, 4) for bl in betas[:n_modes]]
-    return {
+    freqs = [sig((bl * bl) * coeff, 4) for bl in betas[:n_modes]]
+    doubts = material_trust.given_doubts(material, youngs_gpa=youngs_gpa, density_kg_m3=density_kg_m3)
+    doubts += material_trust.size_doubts(length_mm=length_mm, width_mm=width_mm, height_mm=height_mm)
+    lost = lost[:n_modes]
+    if width_mm < height_mm:
+        notes.append(f"these modes bend across height_mm; the lowest mode bends across width_mm, at {freqs[0] * width_mm / height_mm:.4g} Hz")
+    if lost[0] > 0.05 or lost[-1] > 0.10:
+        doubts.append(f"length / height = {length_mm / height_mm:.3g}: a beam this stocky also shears, which lowers mode 1 by about "
+                      f"{lost[0]:.0%}" + (f" and mode {n_modes} by {lost[-1]:.0%}" if n_modes > 1 else "") + ". "
+                      + ("Use fem_modal" if lost[0] > 0.05 else "Ask for fewer n_modes, or use fem_modal"))
+    # a beam's own weight bends it by about 1.4 g / (2 pi f1)^2
+    sag = 1.4 * 9806.65 / (2.0 * math.pi * coeff * betas[0] ** 2) ** 2
+    if boundary != "free_free" and sag > 10.0 * length_mm:
+        doubts.append(f"length / height = {length_mm / height_mm:.3g}: its own weight would bend this beam by {sag / length_mm:.3g} times "
+                      "its length, so it hangs like a wire. Check that height_mm is in mm")
+    return plausibility.disown({
         "boundary": boundary,
         "n_modes": n_modes,
         "frequencies_hz": freqs,
-        "beta_l": [round(bl, 6) for bl in betas[:n_modes]],
+        "beta_l": [sig(bl, 6) for bl in betas[:n_modes]],
         "first_mode_hz": freqs[0],
-        "youngs_gpa": round(E / 1e9, 4),
-        "density_kg_m3": round(rho, 3),
-        "area_mm2": round(A * 1e6, 4),
-        "I_mm4": round(I * 1e12, 4),
-        "slenderness": round(length_mm / height_mm, 3),
-    }
+        "youngs_gpa": sig(E / 1e9, 4),
+        "density_kg_m3": sig(rho, 3),
+        "area_mm2": sig(A * 1e6, 4),
+        "I_mm4": sig(I * 1e12, 4),
+        "slenderness": sig(length_mm / height_mm, 3),
+        "warnings": notes,
+    }, doubts)
 
 
 def _resolve_beam_material(youngs_gpa, density_kg_m3, material):
@@ -204,13 +233,14 @@ def random_vibration(
 
     Returns ``{rms_g, first_mode_hz, dominant_mode_hz, q, psd_band_hz, miles_grms_g,
     modes: [{mode, frequency_hz, psd_g2_hz, contribution_g, in_band}],
-    rms_stress_mpa, three_sigma_stress_mpa, pass, warnings}``. Raises ValueError on empty
+    rms_stress_mpa, three_sigma_stress_mpa, pass, warnings, valid_range_ok}``. Raises ValueError on empty
     inputs or non-positive q."""
     freqs = [float(f) for f in (frequencies_hz or [])]
     if not freqs:
         raise ValueError("frequencies_hz must be non-empty (run fem_modal first)")
-    if q <= 0:
-        raise ValueError("q (amplification) must be > 0")
+    plausibility.positive(q=q, allowable_stress_mpa=allowable_stress_mpa)
+    if modal_stress_mpa_per_g is not None and not 0.0 <= modal_stress_mpa_per_g < math.inf:
+        raise ValueError(f"modal_stress_mpa_per_g is a von Mises stress per g and cannot be {modal_stress_mpa_per_g}")
     pts = _normalize_profile(psd_profile)
     band = [pts[0][0], pts[-1][0]]
 
@@ -223,9 +253,9 @@ def random_vibration(
         sum_sq += contrib * contrib
         modes.append({
             "mode": i,
-            "frequency_hz": round(f, 3),
-            "psd_g2_hz": round(w, 8),
-            "contribution_g": round(contrib, 4),
+            "frequency_hz": f,
+            "psd_g2_hz": sig(w, 8),
+            "contribution_g": sig(contrib, 4),
             "in_band": band[0] <= f <= band[1],
         })
 
@@ -236,11 +266,11 @@ def random_vibration(
     miles_first = modes[0]["contribution_g"]         # SDOF anchor at the first mode
 
     out = {
-        "rms_g": round(rms_g, 4),
-        "first_mode_hz": round(freqs[0], 3),
+        "rms_g": sig(rms_g, 4),
+        "first_mode_hz": freqs[0],
         "dominant_mode_hz": dominant["frequency_hz"],
         "q": q,
-        "psd_band_hz": [round(band[0], 3), round(band[1], 3)],
+        "psd_band_hz": band,
         "miles_grms_g": miles_first,
         "modes": modes,
         "rms_stress_mpa": None,
@@ -253,12 +283,33 @@ def random_vibration(
     if modal_stress_mpa_per_g is not None:
         rms_stress = rms_g * float(modal_stress_mpa_per_g)
         three_sigma = 3.0 * rms_stress
-        out["rms_stress_mpa"] = round(rms_stress, 3)
-        out["three_sigma_stress_mpa"] = round(three_sigma, 3)
+        out["rms_stress_mpa"] = sig(rms_stress, 3)
+        out["three_sigma_stress_mpa"] = sig(three_sigma, 3)
         if allowable_stress_mpa is not None:
             out["pass"] = bool(three_sigma <= float(allowable_stress_mpa))
 
-    return out
+    doubts = shake_doubts(pts, q, out["three_sigma_stress_mpa"], allowable_stress_mpa)
+    if len(pts) > 1 and not any(m["in_band"] for m in modes):
+        doubts.append(f"no mode is inside the PSD's band of {band[0]:g} to {band[1]:g} Hz, so rms_g = 0 is not the answer: Miles' "
+                      "equation is for a resonance in the band. A part stiffer than the band rides along with the input's own g; "
+                      "pass the analysis and a direction for that")
+    return plausibility.disown(out, doubts)
+
+
+def shake_doubts(profile, q, three_sigma_mpa=None, allowable_mpa=None) -> list:
+    """Why a random-vibration question cannot be meant as given; ``profile`` as [(hz, g2/Hz), ...]."""
+    out = [plausibility.outside("strength_mpa", allowable_mpa, "allowable_stress_mpa")]
+    if not 0.5 <= q <= TOP_Q:
+        out.append(f"q = {q:.3g} is not physical: amplification at resonance runs from 0.5 (critically damped) to 1e10 (a "
+                   "silicon crystal near absolute zero). A bolted part has 5 to 50; from a damping ratio it is 1 / (2 zeta)")
+    top = max(w for _f, w in profile)
+    if top > 1000.0:                                  # rocket-engine components are tested at up to about 10
+        out.append(f"a PSD of {top:.3g} is not physical in g2/Hz: the harshest tests reach about 10. Check the unit: "
+                   "1 g2/Hz is 96.2 (m/s2)2/Hz")
+    if three_sigma_mpa and three_sigma_mpa > plausibility.BANDS["strength_mpa"][1]:
+        out.append(f"a 3-sigma stress of {three_sigma_mpa:.3g} MPa is more than any solid carries: check the unit of the "
+                   "modal stress (MPa per g) and of the PSD (g2/Hz)")
+    return [w for w in out if w]
 
 
 def base_shake(frequencies_hz, psd_profile, q: float) -> dict:
@@ -274,8 +325,10 @@ def base_shake(frequencies_hz, psd_profile, q: float) -> dict:
     lo, hi = pts[0][0], pts[-1][0]
     fn = np.asarray(frequencies_hz, float)
     grid = [np.geomspace(lo, hi, 2000), [p[0] for p in pts]]
-    for f in fn:                                    # each peak is about f/Q wide
-        near = f * (1.0 + np.sinh(np.linspace(-6.0, 6.0, 241)) / (20.0 * q))
+    # each peak is about f/Q wide, and its flanks go down as 1/x^2 until the even grid is fine enough for them
+    reach = max(6.0, math.asinh(20.0 * q * 0.1))
+    for f in fn:
+        near = f * (1.0 + np.sinh(np.linspace(-reach, reach, 2 * math.ceil(20.0 * reach) + 1)) / (20.0 * q))
         grid.append(near[(near > lo) & (near < hi)])
     f = np.unique(np.concatenate(grid))
     psd = np.array([psd_at(psd_profile, x) for x in f])
@@ -326,8 +379,9 @@ def harmonic_response(
     half_power_bandwidth_hz, frequency_ratio, amplification, phase_deg,
     amplitude_mm, fidelity, band_pct, valid_range_ok, warnings, escalate_to}.
     Raises ValueError on non-positive f_n / drive or ζ outside (0, 1)."""
-    if natural_frequency_hz <= 0:
-        raise ValueError("natural_frequency_hz must be > 0")
+    plausibility.positive(natural_frequency_hz=natural_frequency_hz, frequency_hz=frequency_hz)
+    if static_deflection_mm is not None and not math.isfinite(static_deflection_mm):
+        raise ValueError(f"static_deflection_mm must be a finite number, not {static_deflection_mm}")
     if not 0.0 < damping_ratio < 1.0:
         raise ValueError("damping_ratio must be in (0, 1)")
     fn, z = natural_frequency_hz, damping_ratio
@@ -338,12 +392,15 @@ def harmonic_response(
     else:
         q = f_peak = None
         warnings.append("ζ ≥ 1/√2 — overdamped response, no resonant peak")
+    if z < 0.5 / TOP_Q:
+        warnings.append(f"damping_ratio = {z:.3g} is not physical: a silicon crystal near absolute zero has 5e-11, a quartz crystal 5e-8, bare metal 1e-4, "
+                        "a bolted part 0.01 to 0.1")
     out = {
-        "natural_frequency_hz": round(fn, 4),
+        "natural_frequency_hz": fn,
         "damping_ratio": z,
-        "q_factor": (round(q, 4) if q is not None else None),
-        "f_peak_hz": (round(f_peak, 4) if f_peak is not None else None),
-        "half_power_bandwidth_hz": round(2.0 * z * fn, 4),
+        "q_factor": sig(q, 4),
+        "f_peak_hz": sig(f_peak, 4),
+        "half_power_bandwidth_hz": sig(2.0 * z * fn, 4),
         "frequency_ratio": None,
         "amplification": None,
         "phase_deg": None,
@@ -353,18 +410,24 @@ def harmonic_response(
         "escalate_to": "harmonic_response_submit",
     }
     if frequency_hz is not None:
-        if frequency_hz <= 0:
-            raise ValueError("frequency_hz must be > 0")
         r = frequency_hz / fn
         amp = 1.0 / math.sqrt((1.0 - r * r) ** 2 + (2.0 * z * r) ** 2)
-        out["frequency_ratio"] = round(r, 6)
-        out["amplification"] = round(amp, 6)
-        out["phase_deg"] = round(math.degrees(math.atan2(2.0 * z * r, 1.0 - r * r)), 4)
+        out["frequency_ratio"] = sig(r, 6)
+        out["amplification"] = sig(amp, 6)
+        out["phase_deg"] = sig(math.degrees(math.atan2(2.0 * z * r, 1.0 - r * r)), 4)
         if static_deflection_mm is not None:
-            out["amplitude_mm"] = round(static_deflection_mm * amp, 6)
+            out["amplitude_mm"] = sig(static_deflection_mm * amp, 6)
     out["warnings"] = warnings
     out["valid_range_ok"] = not warnings
     return out
+
+
+def check_harmonic_beam(youngs_pa: float = 200e9, density_kg_m3: float = 7850.0, poisson: float = 0.3) -> None:
+    """Raise before the sweep on a modulus, density or Poisson ratio no solid has: Elmer and beam theory
+    would agree on the wrong resonance, and every gate pass."""
+    material_trust.check_poisson(poisson)
+    if doubts := material_trust.given_doubts(youngs_pa=youngs_pa, density_kg_m3=density_kg_m3):
+        raise ValueError("; ".join(doubts))
 
 
 def harmonic_beam_mesh_files(length_m: float, height_m: float, nx: int, ny: int) -> dict:
@@ -416,7 +479,8 @@ def write_harmonic_beam_case(
     ±span_pct% of the Euler-Bernoulli f₁. ResultOutput writes one ASCII .vtu
     per step into the mesh directory. Returns {case_dir, sif, mesh_db, output,
     freqs, f1_eb_hz, static_exact_m, q_factor, damping_ratio, tip_node,
-    n_steps, slenderness, span_pct}."""
+    n_steps, slenderness, span_pct, length_m, height_m, youngs_pa}."""
+    check_harmonic_beam(youngs_pa, density_kg_m3, poisson)
     if min(length_m, height_m) <= 0 or nx < 16 or ny < 2:
         raise ValueError("need positive dimensions and nx >= 16, ny >= 2")
     if not 0.0 < damping_ratio < 0.2:
@@ -522,6 +586,9 @@ End
         "n_steps": len(freqs),
         "slenderness": length_m / height_m,
         "span_pct": span_pct,
+        "length_m": length_m,
+        "height_m": height_m,
+        "youngs_pa": youngs_pa,
     }
 
 
@@ -563,6 +630,20 @@ def judge_harmonic_beam(out: dict, slenderness: float, span_pct: float) -> list:
             if r is None or abs(r - 1.0) > band:
                 bad.append(f"{key} is {r}, outside 1 +/- {band:g}")
     return bad
+
+
+def harmonic_beam_doubts(length_m, height_m, youngs_pa, static_m, q_factor) -> list:
+    """Why a sweep whose own checks pass is of no real beam. Elmer and beam theory are both linear, so
+    they agree on a tip that swings past the beam's own length."""
+    swing = q_factor * abs(static_m)
+    root = 1.758 * youngs_pa * height_m * swing / length_m ** 2 / 1e6      # E h/2 times mode 1's curvature, 3.516 / L^2
+    root_doubt = material_trust.stress_doubt(root, youngs_pa / 1e6) or material_trust.stress_unheld(root, youngs_pa / 1e6, None)
+    return [w for w in (
+        *material_trust.size_doubts(length=1e3 * length_m, height=1e3 * height_m),
+        swing > 0.1 * length_m and (
+            f"at resonance the tip swings by {swing:.3g} m, {swing / length_m:.3g} times the length: past a tenth of it a beam is not "
+            "linear. Lower traction_pa (it is in Pa); the resonance and q_ratio do not depend on it"),
+        root_doubt) if w]
 
 
 def locate_frf_resonance(freqs, tip_re) -> float | None:

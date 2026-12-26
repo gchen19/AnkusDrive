@@ -39,7 +39,10 @@ layers, no edge effects) are stated in each return's ``warnings`` /
 """
 from __future__ import annotations
 
-from . import materials
+import math
+
+from . import material_trust, materials, plausibility
+from ._digits import sig
 
 
 def _pick(d: dict, *keys):
@@ -88,8 +91,6 @@ def _resolve_layer(layer: dict, index: int) -> dict:
     if t is None:
         raise ValueError(f"layer {index} needs a thickness")
     t = float(t)
-    if t <= 0:
-        raise ValueError(f"layer {index} thickness must be > 0")
 
     e = _pick(layer, "E", "youngs_mpa")
     e_gpa = _pick(layer, "youngs_gpa")
@@ -100,14 +101,14 @@ def _resolve_layer(layer: dict, index: int) -> dict:
     if e is None:
         raise ValueError(f"layer {index} needs a modulus (E/youngs_mpa/youngs_gpa or a material)")
     e = float(e)
-    if e <= 0:
-        raise ValueError(f"layer {index} modulus must be > 0")
+    plausibility.positive(**{f"layer {index} thickness": t, f"layer {index} modulus": e})
 
     nu = _pick(layer, "nu", "poisson")
     if nu is None:
         nu = _from_card(card, "poisson")
     nu_assumed = nu is None
     nu = 0.3 if nu_assumed else float(nu)
+    material_trust.check_poisson(nu, f"layer {index} nu")
 
     yld = _pick(layer, "yield_mpa", "yield")
     if yld is None:
@@ -121,6 +122,7 @@ def _resolve_layer(layer: dict, index: int) -> dict:
     kth = _pick(layer, "thermal_conductivity_w_mk", "k")
     if kth is None:
         kth = _from_card(card, "thermal_conductivity_w_mk")
+    plausibility.positive(**{f"layer {index} yield": yld, f"layer {index} density": rho, f"layer {index} conductivity": kth})
 
     return {
         "index": index,
@@ -176,7 +178,7 @@ def laminate_properties(
     `nu`/`poisson`, `yield_mpa`, `cte`/`cte_per_k`, `density_kg_m3`,
     `thermal_conductivity_w_mk`). `width_mm` scales EI / first-ply (per-unit-width
     ABD is width-independent). With `delta_T` (K) the bimetal thermal curvature is
-    computed; with it, `force_n` (in-plane, total across the width) or `moment_nmm`
+    computed; with it, `force_n` (along the neutral axis, total across the width) or `moment_nmm`
     (about the neutral axis) the layer stresses, thermal ones included, and the first-ply
     margin to yield are returned. Layers are isotropic.
 
@@ -203,11 +205,22 @@ def laminate_properties(
     first_ply, fidelity, band_pct, valid_range_ok, warnings, escalate_to}."""
     if not layers:
         raise ValueError("layers must be a non-empty list")
-    if width_mm <= 0:
-        raise ValueError("width_mm must be > 0")
+    plausibility.positive(width_mm=width_mm)
+    for name, value in (("delta_T", delta_T), ("force_n", force_n), ("moment_nmm", moment_nmm)):
+        if value is not None and not math.isfinite(value):
+            raise ValueError(f"{name} must be a finite number, not {value}")
     b = float(width_mm)
     res = [_resolve_layer(layer, i) for i, layer in enumerate(layers)]
-    warnings: list[str] = []
+    warnings: list[str] = [f"layer {lyr['index']}: {why}" for lyr in res for why in (
+        *material_trust.given_doubts(lyr["material"], {"youngs_mpa": "E", "density_kg_m3": "density"}, youngs_mpa=lyr["E_mpa"],
+                                yield_mpa=lyr["yield_mpa"], density_kg_m3=lyr["density_kg_m3"]),
+        plausibility.outside("cte_per_k", lyr["cte_per_k"], "cte"),
+        plausibility.outside("conductivity_w_mk", lyr["thermal_conductivity_w_mk"], "thermal conductivity")) if why]
+
+    warnings += material_trust.size_doubts(width_mm=width_mm, thickness=max(lyr["thickness_mm"] for lyr in res))
+    if delta_T is not None and abs(delta_T) > 4000.0:
+        warnings.append(f"delta_T = {delta_T:.4g} K is not physical: the last solid melts at 4000 C. It is a change of "
+                        "temperature in K, 60 from 20 to 80 C")
 
     h = sum(lyr["thickness_mm"] for lyr in res)            # total thickness
 
@@ -258,8 +271,9 @@ def laminate_properties(
     scale = (A[0][0] * D[0][0]) ** 0.5 or 1.0
     coupling_ratio = b11 / scale
     asymmetric = coupling_ratio > 1e-6
+    notes = []                                             # said beside an answer that holds
     if asymmetric:
-        warnings.append(
+        notes.append(
             f"asymmetric stack: B11 ≠ 0 (coupling ratio {coupling_ratio:.3g}) — "
             "bending–extension coupling; the part warps under in-plane load or ΔT")
 
@@ -302,8 +316,15 @@ def laminate_properties(
     applied_f = float(force_n) if force_n is not None else None
     applied_m = float(moment_nmm) if moment_nmm is not None else None
     layer_stresses = None
-    first_ply = None
+    first_ply = unheld = None
     kappa_applied = eps0 = None
+    # A force along the neutral axis only stretches the stack; one at mid-thickness also bends it by F x their distance
+    offset = mid - na
+    if applied_f and applied_m is None and (bent := abs(offset) * max(na, h - na) * EA / ei_eff) > 0.05:
+        warnings.append(
+            f"force_n is taken along the neutral axis, {na:.4g} mm from the base. If it acts at mid-thickness, {mid:.4g} mm, it bends the "
+            f"stack too and the stress rises by up to {bent:.0%}: pass moment_nmm = {applied_f * offset:.4g} with it, or moment_nmm = 0 "
+            "if both ends are held flat")
     if applied_f is not None or applied_m is not None or eps_base is not None:
         f = applied_f or 0.0
         m = applied_m or 0.0
@@ -336,15 +357,20 @@ def laminate_properties(
                 for s, t in zip(load, heat):
                     if s:
                         lf = min(lf, max((lyr["yield_mpa"] - (t if s > 0 else -t)) / abs(s), 0.0))
+            elif why := next(filter(None, (material_trust.stress_doubt(s, lyr["E_mpa"], lyr["material"]) for s in (sig_lo, sig_hi))), None):
+                warnings.append(f"layer {lyr['index']} has {why}")
+            else:
+                unheld = unheld or next(filter(None, (material_trust.stress_unheld(s, lyr["E_mpa"], lyr["material"]) for s in (sig_lo, sig_hi))), None)
             if lyr["yield_mpa"] is not None and abs(sig_ext) > 0:
                 margin = lyr["yield_mpa"] / abs(sig_ext)
-                entry["margin"] = round(margin, 6)
+                entry["margin"] = sig(margin, 6)
                 if governing is None or margin < governing["margin_raw"]:
                     governing = {"layer": lyr, "sigma": sig_ext, "margin_raw": margin}
             layer_stresses.append(entry)
 
-        if governing is None:
-            warnings.append("no layer carries a yield strength — first-ply margin skipped")
+        if governing is None:                          # brittle layers were held against what they break at
+            if not all(material_trust.strength({"youngs_mpa": lyr["E_mpa"]}, lyr["material"])["kind"] in ("ultimate", "rupture") for lyr in res):
+                unheld = unheld or "no layer carries a yield strength — first-ply margin skipped"
         else:
             margin = governing["margin_raw"]
             first_ply = {
@@ -352,11 +378,11 @@ def laminate_properties(
                 "governing_material": governing["layer"]["material"],
                 "sigma_mpa": round(governing["sigma"], 4),
                 "yield_mpa": governing["layer"]["yield_mpa"],
-                "margin": round(margin, 6),
-                "load_factor_to_yield": round(lf, 6) if lf < float("inf") else None,
-                "force_to_first_yield_n": (round(applied_f * lf, 4)
+                "margin": sig(margin, 6),
+                "load_factor_to_yield": sig(lf, 6) if lf < float("inf") else None,
+                "force_to_first_yield_n": (sig(applied_f * lf, 4)
                                            if applied_f else None),
-                "moment_to_first_yield_nmm": (round(applied_m * lf, 4)
+                "moment_to_first_yield_nmm": (sig(applied_m * lf, 4)
                                               if applied_m else None),
                 "yields": margin <= 1.0,
             }
@@ -368,41 +394,41 @@ def laminate_properties(
                     f"{first_ply['yield_mpa']} MPa (margin {margin:.3f})")
 
     if any(lyr["nu_assumed"] for lyr in res):
-        warnings.append("a layer's Poisson ratio defaulted to 0.30 (none given)")
+        notes.append("a layer's Poisson ratio defaulted to 0.30 (none given): only the A, B and D matrices use it")
 
-    def _mat(m):
-        return [[round(v, 6) for v in row] for row in m]
+    def _mat(m, size):                                 # a symmetric stack's B is zero but for its last bits
+        return [[sig(v, 6) if abs(v) > 1e-9 * size else 0.0 for v in row] for row in m]
 
-    return {
+    return plausibility.undecided({
         "n_layers": len(res),
-        "width_mm": round(b, 6),
-        "total_thickness_mm": round(h, 6),
+        "width_mm": b,
+        "total_thickness_mm": sig(h, 6),
         "layers": [{
             "index": lyr["index"], "material": lyr["material"],
-            "thickness_mm": round(lyr["thickness_mm"], 6),
-            "E_mpa": round(lyr["E_mpa"], 4), "nu": round(lyr["nu"], 4),
+            "thickness_mm": lyr["thickness_mm"],
+            "E_mpa": sig(lyr["E_mpa"], 4), "nu": sig(lyr["nu"], 4),
             "yield_mpa": lyr["yield_mpa"], "cte_per_k": lyr["cte_per_k"],
             "density_kg_m3": lyr["density_kg_m3"],
             "thermal_conductivity_w_mk": lyr["thermal_conductivity_w_mk"],
         } for lyr in res],
-        "E_inplane_mpa": round(e_inplane, 4),
-        "E_through_mpa": round(e_through, 4),
-        "neutral_axis_mm": round(na, 6),
-        "EI_eff_nmm2": round(ei_eff, 4),
-        "E_flex_mpa": round(e_flex, 4),
-        "A_matrix": _mat(A),
-        "B_matrix": _mat(Bm),
-        "D_matrix": _mat(D),
+        "E_inplane_mpa": sig(e_inplane, 4),
+        "E_through_mpa": sig(e_through, 4),
+        "neutral_axis_mm": sig(na, 6),
+        "EI_eff_nmm2": sig(ei_eff, 4),
+        "E_flex_mpa": sig(e_flex, 4),
+        "A_matrix": _mat(A, A[0][0]),
+        "B_matrix": _mat(Bm, scale),
+        "D_matrix": _mat(D, D[0][0]),
         "coupling_ratio": round(coupling_ratio, 9),
         "asymmetric": asymmetric,
-        "rho_eff_kg_m3": (round(rho_eff, 4) if rho_eff is not None else None),
+        "rho_eff_kg_m3": sig(rho_eff, 4),
         "cte_eff_per_k": (cte_eff if cte_eff is None else float(f"{cte_eff:.6g}")),
-        "k_through_w_mk": (round(k_through, 6) if k_through is not None else None),
-        "k_inplane_w_mk": (round(k_inplane, 6) if k_inplane is not None else None),
+        "k_through_w_mk": sig(k_through, 6),
+        "k_inplane_w_mk": sig(k_inplane, 6),
         "delta_T": (float(delta_T) if delta_T is not None else None),
         "thermal_curvature_per_mm": (float(f"{thermal_kappa:.6g}")
                                      if thermal_kappa is not None else None),
-        "radius_of_curvature_mm": (round(radius, 4) if radius is not None else None),
+        "radius_of_curvature_mm": sig(radius, 4),
         "timoshenko_curvature_per_mm": (float(f"{timoshenko_kappa:.6g}")
                                         if timoshenko_kappa is not None else None),
         "applied_force_n": applied_f,
@@ -415,6 +441,6 @@ def laminate_properties(
         "fidelity": "exact",
         "band_pct": None,
         "valid_range_ok": not warnings,
-        "warnings": warnings,
+        "warnings": warnings + notes,
         "escalate_to": "fem_run",
-    }
+    }, unheld)

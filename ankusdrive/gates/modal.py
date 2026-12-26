@@ -9,7 +9,8 @@ third into "the part failed" is what let a busy CI runner block PR #241:
   * the solve completed, f1 below the floor      -> ``FAIL`` — a real VERDICT:
     the part is too floppy, and it fails the merge. Nothing here may soften it.
   * the solve produced no frequency at all — ccx absent, ccx killed, the mesh
-    never solved, or the caller's wall-clock budget ran out -> ``INCOMPLETE``:
+    never solved, the caller's wall-clock budget ran out — or one at/above the
+    floor that it could not check -> ``INCOMPLETE``:
     NO verdict. The gate has learned nothing about the part, and must say so.
 
 ``INCOMPLETE`` is reported through the vocabulary this gate already has for "the
@@ -36,7 +37,7 @@ PASS = "pass"                    # solved, at/above the floor
 FAIL = "fail"                    # solved, below the floor -> fails the merge
 INCOMPLETE = "incomplete"        # no measurement: solver absent / failed / timed out
 NOT_DECLARED = "not_declared"    # no fixture / bare number / bonding != fused
-ERROR = "error"                  # declared but unmodellable -> fails the merge
+ERROR = "error"                  # unmodellable, or the solve disowns its number -> fails the merge
 NOT_GATED = "not_gated"          # the manifest never asked for this gate
 
 #: Outcomes that are a statement about the PART (and so decide a merge). The
@@ -47,17 +48,18 @@ VERDICTS = (PASS, FAIL)
 SOLVER_ABSENT = "solver_absent"      # CalculiX not found at solve time
 SOLVE_FAILED = "solve_failed"        # ccx ran but produced no frequencies
 TIMED_OUT = "timed_out"              # the caller's wall-clock budget ran out
+UNSETTLED = "unsettled"              # the solve could not check that its own answer holds
 NO_MEASUREMENT = "no_measurement"    # report has no f1 and doesn't say why
 
 _CAUSE_TEXT = {
     SOLVER_ABSENT: "modal solve did not run — CalculiX (ccx) not found",
     SOLVE_FAILED: "modal solve did not complete",
     TIMED_OUT: "modal solve exceeded its wall-clock budget",
+    UNSETTLED: "modal solve finished, but could not check that its answer holds",
     NO_MEASUREMENT: "modal gate returned no first-mode measurement and no reason",
 }
 
-_NO_VERDICT = ("no first-mode measurement, so the gate has NO verdict on this "
-               "part (not a pass, not a failure)")
+_NO_VERDICT = "the gate has NO verdict on this part (not a pass, not a failure)"
 
 
 def incomplete_reason(cause, detail="", elapsed_s=None):
@@ -129,8 +131,8 @@ def classify(merge_report):
 
     min_hz = fm.get("min_hz")
     measured = fm.get("measured_first_mode_hz")
-    if measured is not None:
-        # A completed solve. This is the branch that must stay strict.
+    if measured is not None and fm.get("solve") != ERROR:
+        # A completed solve that stands behind its number. This is the branch that must stay strict.
         if "pass" in fm:
             passed = bool(fm["pass"])
         else:

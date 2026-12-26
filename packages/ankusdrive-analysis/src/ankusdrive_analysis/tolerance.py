@@ -31,6 +31,8 @@ import math
 import random
 import statistics
 
+from . import plausibility
+
 
 # --- dimension parsing --------------------------------------------------------
 
@@ -60,10 +62,41 @@ def _devs(dim: dict) -> tuple[float, float, float, int]:
             f"plus and minus are both {plus:+g}: deviations are signed, so that is a "
             f"zero-width band. For ±{abs(plus):g} pass tol={abs(plus):g} or "
             f"plus=+{abs(plus):g}, minus=-{abs(plus):g}")
+    if not all(map(math.isfinite, (nominal, plus, minus))):
+        raise ValueError(f"{dim.get('name', nominal)}: nominal and tolerances must be finite numbers")
     direction = int(dim.get("direction", 1))
     if direction not in (1, -1):
         raise ValueError(f"direction must be +1 or -1, got {direction}")
     return nominal, plus, minus, direction
+
+
+def _off_nominal(nominal: float, plus: float, minus: float) -> bool:
+    """Whether a band lies so far to one side of its nominal that its ends are limits of size (50.1 and 49.9
+    on 50) or micrometres (-7 and -20 on 20). Its near end is past half the size: ISO 286's loosest shaft,
+    a11, is 0.27 mm off, a quarter of 1 mm. Or its far end is, and past 10 mm: a forging has 5 to 11 on 30."""
+    near, far = sorted((abs(plus), abs(minus)))
+    size = abs(nominal)
+    return size > 0 and plus * minus > 0 and (near > 0.5 * size or far >= 10.0 and far >= 0.5 * size)
+
+
+def misread_bands(chain: list) -> list:
+    """Why a tolerance in ``chain`` looks like limits of size (``_off_nominal``) or micrometres in a
+    millimetre field: half of its dimension or
+    more each way and 10 mm, coarser than sand castings, flame cuts and grout are held to, or all of
+    its dimension and over 1 mm, so that the part could be nothing."""
+    out = []
+    for i, dim in enumerate(chain):
+        nominal, plus, minus, _ = _devs(dim)
+        half = (plus - minus) / 2.0
+        size = abs(nominal)
+        name = dim.get("name") or f"link {i + 1}"
+        if _off_nominal(nominal, plus, minus):
+            out.append(f"{name}: plus {plus:g} and minus {minus:g} on a dimension of {nominal:g} are no deviations from it: give them "
+                       "in mm from the nominal (0.1 and -0.1), not as limits of size (50.1 and 49.9 on 50) nor in um")
+        elif size and (half >= 10.0 and half >= 0.5 * size or half > 1.0 and half >= size):
+            out.append(f"{name}: +/-{half:g} on a dimension of {nominal:g} is no tolerance: it has the "
+                       "unit of the dimension, mm and not um (0.05, not 50)")
+    return out
 
 
 def _interval(dim: dict) -> tuple[float, float, float]:
@@ -101,12 +134,19 @@ def stackup(
     bare call still reports a meaningful capability vs. the conservative envelope).
 
     Returns {nominal, units_note, worstcase:{min,max,spread}, rss:{sigma,min_3s,
-    max_3s} (rss/mc only), montecarlo:{mean,std,cpk,pct_in_spec,spec} (mc only)}.
-    Raises ValueError on an empty chain or an unknown method."""
+    max_3s} (rss/mc only), montecarlo:{mean,std,cpk,pct_in_spec,spec} (mc only),
+    warnings, valid_range_ok}; the last is false for a tolerance as large as its dimension
+    and over 1 mm, for limits of size given as deviations, or for fewer than 1000 ``samples``. Raises ValueError on an empty chain, an
+    unknown method, or limits that are not finite or not in order."""
     if not chain:
         raise ValueError("chain must contain at least one dimension")
     if method not in ("worstcase", "rss", "montecarlo"):
         raise ValueError(f"unknown method {method!r}: worstcase | rss | montecarlo")
+    for name, limit in (("spec_min", spec_min), ("spec_max", spec_max)):
+        if limit is not None and not math.isfinite(limit):
+            raise ValueError(f"{name} must be finite, not {limit}")
+    if spec_min is not None and spec_max is not None and spec_min >= spec_max:
+        raise ValueError(f"spec_min = {spec_min:g} must be below spec_max = {spec_max:g}")
 
     nominal = sum(_devs(d)[0] * _devs(d)[3] for d in chain)
     intervals = [_interval(d) for d in chain]
@@ -122,6 +162,7 @@ def stackup(
             "spread": round(wc_max - wc_min, 6),
         },
     }
+    plausibility.disown(out, misread_bands(chain))
     if method == "worstcase":
         return out
 
@@ -137,6 +178,10 @@ def stackup(
     if method == "rss":
         return out
 
+    plausibility.positive(samples=samples)
+    if samples < 1000:                          # a 3 sigma band loses 3 parts in 1000
+        plausibility.disown(out, [f"samples = {samples}: too few for a cpk, which they give to +/-{150 / math.sqrt(samples / 2):.0f} % "
+                                  "at best, or to see one reject. Take 10000"])
     lsl = spec_min if spec_min is not None else wc_min
     usl = spec_max if spec_max is not None else wc_max
     rng = random.Random(seed)
@@ -182,11 +227,20 @@ def fit_check(hole: dict, shaft: dict) -> dict:
 
     ``prob_interference`` is the analytical fraction of assemblies that interfere,
     modelling each part as normal with its half-band = 3σ. Returns {fit_class,
-    min_clearance, max_clearance, nominal_clearance, prob_interference}."""
+    min_clearance, max_clearance, nominal_clearance, prob_interference, warnings,
+    valid_range_ok}; the last is false for deviations or nominals that are not both in mm."""
     h_nom, h_plus, h_minus, _ = _devs(hole)
     s_nom, s_plus, s_minus, _ = _devs(shaft)
     hole_min, hole_max = h_nom + h_minus, h_nom + h_plus
     shaft_min, shaft_max = s_nom + s_minus, s_nom + s_plus
+    why = []
+    for name, nom, *devs in (("hole", h_nom, h_plus, h_minus), ("shaft", s_nom, s_plus, s_minus)):
+        far = max(devs, key=abs)
+        if abs(far) > max(2.0, 0.05 * abs(nom)) or _off_nominal(nom, *devs):    # a cored hole of 20 mm is held to +/-2
+            why.append(f"{name}: a deviation of {far:+g} on {nom:g} is no fit: deviations are mm from the nominal, not um (0.021, "
+                       "not 21) and not a limit of size")
+    if min(h_nom, s_nom) <= 0 or not 1 / 3 <= h_nom / s_nom <= 3.0:
+        why.append(f"a hole of nominal {h_nom:g} and a shaft of {s_nom:g} make no fit: give both in mm")
 
     min_clear = hole_min - shaft_max   # tightest fit
     max_clear = hole_max - shaft_min   # loosest fit
@@ -209,13 +263,13 @@ def fit_check(hole: dict, shaft: dict) -> dict:
     else:
         prob_interf = 1.0 if nom_clear < 0 else 0.0
 
-    return {
+    return plausibility.disown({
         "fit_class": fit,
         "min_clearance": round(min_clear, 6),
         "max_clearance": round(max_clear, 6),
         "nominal_clearance": round(nom_clear, 6),
         "prob_interference": round(prob_interf, 6),
-    }
+    }, why)
 
 
 # --- 3. ISO 286 limits --------------------------------------------------------
@@ -339,7 +393,8 @@ def fit_class(basic_size: float, fit: str = "H7/g6") -> dict:
     ``interference_mm`` from that band to size contact pressure / torque).
 
     Returns {basic_size, fit, hole:{upper_dev,lower_dev,min,max}, shaft:{...},
-    ...fit_check fields, interference:{...} (transition/interference only)}.
+    ...fit_check fields, interference:{...} (transition/interference only), warnings,
+    valid_range_ok (false when the tolerance is over a tenth of the size)}.
     Non-H holes and unknown letters raise NotImplementedError naming the
     supported set; out-of-table sizes raise ValueError."""
     idx = _band_index(basic_size)
@@ -399,7 +454,9 @@ def fit_class(basic_size: float, fit: str = "H7/g6") -> dict:
                 "use max(0, min_mm) as the lower bound for a guaranteed press fit"
             ),
         }
-    return result
+    return plausibility.disown(result, [] if hole_es <= 0.1 * basic_size else [
+        f"a {hole_code} tolerance is {hole_es * 1000:g} um, {hole_es / basic_size:.0%} of a {basic_size:g} mm size: check that "
+        "basic_size is in mm"])
 
 
 # --- 3b. ISO 2768-1 general tolerances (linear dimensions) ---------------------
@@ -457,6 +514,35 @@ _FORM_CONTROLS = {
 }
 
 
+# ASME Y14.5: these hold regardless of feature size, so no material condition adds to their zone.
+_NO_BONUS = {"circularity", "cylindricity", "concentricity", "runout", "total_runout", "profile_line", "profile_surface"}
+
+
+def check_bonus(control: str, mmc_bonus: float) -> None:
+    """Raise ValueError for a bonus on a control that takes no material condition modifier (ASME Y14.5)."""
+    if mmc_bonus and control in _NO_BONUS:
+        more = (". A coaxiality at MMC (ISO 2692) is checked as control='position'" if control == "concentricity" else
+                ". MMC on its datum may shift the zone, not widen it" if control.startswith("profile") else "")
+        raise ValueError(f"{control} has no mmc_bonus: ASME Y14.5 applies it regardless of feature size. Leave mmc_bonus at 0{more}")
+
+
+def bonus_doubt(control: str, zone: float, actual: float, mmc_bonus: float) -> str | None:
+    """Why a pass that hangs on the bonus is undecided for ``flatness`` and ``straightness``: Y14.5 gives a bonus to
+    the median plane or axis of a feature of size, and none to a surface. None if it passes or fails either way."""
+    if control not in ("flatness", "straightness") or not zone < actual <= zone + mmc_bonus:
+        return None
+    return (f"it passes only by the mmc_bonus, which ASME Y14.5 gives the {control} of a feature of size (the median plane of a slab "
+            "or the axis of a pin, the frame beside its size) and not that of a surface, which fails here")
+
+
+def position_deviation(offset: dict) -> float:
+    """The diametral deviation 2·√(x²+y²) of a measured ``{x, y}`` offset; an axis left out is 0. Raises
+    ValueError on any other key, which would count as no error."""
+    if not offset or not set(offset) <= {"x", "y"}:
+        raise ValueError(f"offset takes the measured x and y, in mm; got {', '.join(map(str, offset)) or 'nothing'}")
+    return 2.0 * math.hypot(float(offset.get("x", 0.0)), float(offset.get("y", 0.0)))
+
+
 def gdt_check(
     control: str,
     zone: float,
@@ -470,31 +556,50 @@ def gdt_check(
     ``actual`` is the measured deviation in the zone's units (mm). For
     ``position`` you may instead pass ``offset={'x':..,'y':..}`` and the diametral
     deviation 2·√(x²+y²) is used. ``mmc_bonus`` adds material-condition bonus
-    tolerance to the zone. ``datum_refs`` is recorded but not resolved in v1.
+    tolerance to the zone, which may itself be 0 at MMC: for position, perpendicularity, parallelism and
+    angularity, and for the flatness or straightness of a feature of size (ASME Y14.5). ``datum_refs``
+    is recorded but not resolved in v1.
 
-    Returns {control, zone, effective_zone, actual, margin, pass, datum_refs}.
-    Raises ValueError on an unknown control or missing measurement."""
+    Returns {control, zone, effective_zone, actual, margin, pass, datum_refs, warnings,
+    valid_range_ok}; the last and pass are false for a zone that reads as um (10 mm and 100 times the
+    deviation, or 100 mm and 10 times), and None for one that may be (10 mm and 10 times) or a
+    flatness or straightness that only the bonus saves. Raises
+    ValueError on an unknown control, a bonus on another control, a missing measurement, an offset with other keys
+    than x and y or that contradicts ``actual``, or a negative or non-finite number."""
     if control not in _FORM_CONTROLS:
         raise ValueError(
             f"unknown control {control!r}; supported: {sorted(_FORM_CONTROLS)}"
         )
     if actual is None:
         if control == "position" and offset is not None:
-            actual = 2.0 * math.hypot(float(offset.get("x", 0.0)),
-                                      float(offset.get("y", 0.0)))
+            actual = position_deviation(offset)
         else:
             raise ValueError("provide actual (or offset={x,y} for position)")
-    if actual < 0:
-        raise ValueError("actual deviation must be >= 0")
+    elif control == "position" and offset is not None:
+        across = position_deviation(offset)
+        if not abs(across - actual) <= max(0.02 * across, 0.001):       # a radial figure is half the diametral one
+            raise ValueError(f"actual = {actual:g} is not the {across:.4g} mm across that this offset makes, 2 hypot(x, y): give one of them")
+    for name, value in (("zone", zone), ("actual", actual), ("mmc_bonus", mmc_bonus)):
+        if not 0.0 <= value < math.inf:
+            raise ValueError(f"{name} = {value:g} must be >= 0 and finite")
+    check_bonus(control, mmc_bonus)
 
-    effective = zone + max(0.0, mmc_bonus)
+    effective = zone + mmc_bonus
     margin = effective - actual
-    return {
+    # weldments and hulls do have zones past 10 mm, and are out by millimetres too
+    wide = effective >= 10.0 and actual < 0.1 * effective and (
+        f"a zone of {effective:g} mm for a deviation of {actual:g}: zone and mmc_bonus are in mm, not um (0.2, not 200)")
+    # no feature's own size varies by 10 mm, and nobody sets a zone 100 times what the part holds
+    um = effective >= 100.0 or mmc_bonus >= 10.0 or actual < 0.01 * effective
+    unsettled = bonus_doubt(control, zone, actual, mmc_bonus)
+    if wide and not um:
+        unsettled = f"{unsettled}. Also, {wide}" if unsettled else wide
+    return plausibility.undecided(plausibility.disown({
         "control": control,
         "zone": round(zone, 6),
         "effective_zone": round(effective, 6),
         "actual": round(actual, 6),
         "margin": round(margin, 6),
-        "pass": margin >= 0,
+        "pass": None if unsettled else margin >= 0,
         "datum_refs": datum_refs or [],
-    }
+    }, [wide or None] if um else []), unsettled)

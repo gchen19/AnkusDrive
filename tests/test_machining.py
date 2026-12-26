@@ -415,6 +415,29 @@ def test_time_model_rejects_impossible_inputs():
                                       setups=0))
 
 
+def test_removal_rate_in_the_wrong_unit():
+    print("test_removal_rate_in_the_wrong_unit")
+    block = {"part_volume_mm3": 1000.0, "bbox_mm": [10, 10, 10], "machined_area_mm2": 0.0}
+    res = mc.machining_time(**block, material="Steel-1045", mrr_cm3_min=12000.0)
+    _ok("mm3/min in a cm3/min field is disowned", res["valid_range_ok"] is False and "mrr_cm3_min" in res["warnings"][0], res["warnings"])
+    res = mc.machining_time(**block, material="Steel-1045", mrr_cm3_min=12000.0, finish_cm2_min=10.0)
+    _ok("and with both rates given", res["valid_range_ok"] is False, res["warnings"])
+    res = mc.machining_time(**block, material="AL6061-T6", mrr_cm3_min=10000.0)
+    _ok("a 100 kW spindle in aluminium stands", res["valid_range_ok"] is True, res["warnings"])
+    small = {"part_volume_mm3": 40.0, "bbox_mm": [5, 5, 2], "machined_area_mm2": 90.0}
+    for alloy, rate in (("AL6061-T6", 0.02), ("Steel-1045", 0.0006)):
+        res = mc.machining_time(**small, material=alloy, mrr_cm3_min=rate, stock_allowance_mm=0.2)
+        _ok(f"a micro cutter in {alloy} stands with a note", res["valid_range_ok"] is True and "micro cutter" in res["warnings"][0], res)
+    res = mc.machining_time(100000.0, [100, 100, 100], 0.0, "AL6061-T6", mrr_cm3_min=0.02)
+    _ok("a month at that rate does not", res["valid_range_ok"] is False, res["warnings"])
+    for slip in ({"min_wall_mm": 0.0008}, {"min_tool_radius_mm": 0.0005}):
+        _raises(f"a limit in metres, {slip}", lambda slip=slip: mc.machinability_screen([], **slip))
+    _ok("no limit at all is one", mc.machinability_screen([], wall_samples=[0.1], min_wall_mm=0, min_tool_radius_mm=0)["pass"] is True)
+    _raises("a wall limit of NaN", lambda: mc.machinability_screen([], min_wall_mm=float("nan")))
+    _raises("a box of NaN", lambda: mc.machining_time(1.0, [float("nan"), 5, 2], material="AL6061-T6"))
+    _raises("a setup of NaN minutes", lambda: mc.machining_time(**block, material="AL6061-T6", setup_min=float("nan")))
+
+
 def test_missing_machined_area_warns_instead_of_guessing_silently():
     print("test_missing_machined_area_warns_instead_of_guessing_silently")
     res = mc.machining_time(part_volume_mm3=60000.0, bbox_mm=[100.0, 60.0, 20.0],
@@ -494,6 +517,7 @@ def main():
         test_the_band_is_derived_and_tightens_when_mrr_is_measured,
         test_material_class_resolution_and_its_refusals,
         test_time_model_rejects_impossible_inputs,
+        test_removal_rate_in_the_wrong_unit,
         test_missing_machined_area_warns_instead_of_guessing_silently,
         test_cost_estimate_with_the_new_time_stays_in_its_declared_band,
         test_the_two_tolerance_paths_agree_on_the_same_factor,

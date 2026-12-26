@@ -2190,7 +2190,8 @@ def register_handle(object: str, prefix: str = "manual") -> dict:
 def mass_properties(handle: str, density: float | None = None) -> dict:
     """Mass properties of a shaped object: volume (mm³), surface area (mm²),
     centroid, bounding box, inertia tensor. If density (kg/mm³) is given,
-    also returns mass (kg). Steel = 7.9e-6, aluminum = 2.7e-6, ABS = 1.05e-6.
+    also returns mass (kg) and valid_range_ok (false: no material has it, so check the
+    unit). Steel = 7.9e-6, aluminum = 2.7e-6, ABS = 1.05e-6.
     """
     params = {"handle": handle}
     if density is not None:
@@ -2962,7 +2963,7 @@ def add_gdt_callout(page: str, control: str, zone: float,
     datums: ordered datum reference frame, e.g. ["A", "B", "C"]. With datums the
         plan routes it to CMM; datum-free form controls go to the surface plate.
     feature: optional enumerated feature id (drawing_gate `enumerated_features`).
-    mmc_bonus: material-condition bonus tolerance, mm.
+    mmc_bonus: material-condition bonus tolerance, mm, for the controls gdt_check gives one.
     modifier: free text in the tolerance compartment (e.g. "Ⓜ").
     x / y: page position mm (origin bottom-left, +Y up).
 
@@ -3184,8 +3185,8 @@ def render_fem_results(
     displacement as ~8% of the model diagonal; a number is used verbatim; '0' hides the
     deformed shape.
 
-    Returns {image, width, height, field, units, min, max, view, node_count, triangle_count}.
-    """
+    Returns {image, width, height, field, units, min, max, view, node_count, triangle_count, trust,
+    valid_range_ok?, warnings?}, the last three as in fem_run."""
     surf = _call("fem_field_surface", analysis=analysis, field=field)
 
     # A custom camera may arrive as "az,el"; presets stay strings.
@@ -3217,6 +3218,7 @@ def render_fem_results(
         "view": view,
         "node_count": surf["node_count"],
         "triangle_count": surf["triangle_count"],
+        **{k: surf[k] for k in ("trust", "valid_range_ok", "warnings") if k in surf},
     }
 
 
@@ -3481,8 +3483,8 @@ def fem_solve(
     probes: list of [x, y, z] or {handle, face}, each with an optional field.
 
     Returns {analysis, meshes, result (as fem_results, fem_modal_results or
-    fem_buckling_results), probes?, change_pct between the last two meshes, converged (true only
-    if every value is; warnings name those that are not), warnings?}."""
+    fem_buckling_results), trust, valid_range_ok? (as in fem_run), probes?, change_pct between the
+    last two meshes, converged (true only if every value is; warnings name those that are not), warnings?}."""
     params = {"bodies": bodies, "materials": materials, "conditions": conditions, "study": study,
               "n_modes": n_modes, "large_deflection": large_deflection}
     for key, v in (("char_length", char_length), ("probes", probes), ("contacts", contacts)):
@@ -3531,7 +3533,9 @@ def fem_set_material(
     material: at least {"Name": "Steel-Generic", "YoungsModulus": "210000 MPa",
     "PoissonRatio": "0.30", "Density": "7900 kg/m^3"}, or a whole material_get card. Values
     carry their unit. Calling again for the same solids replaces it. A thermal run also needs
-    "ThermalConductivity" ('167 W/m/K'), "SpecificHeat" ('896 J/kg/K') and "ThermalExpansionCoefficient" ('23.6e-6 1/K')."""
+    "ThermalConductivity" ('167 W/m/K'), "SpecificHeat" ('896 J/kg/K') and "ThermalExpansionCoefficient" ('23.6e-6 1/K').
+    "yield_strength" ('250 MPa') is what results are checked against; brittle: ultimate_strength,
+    compressive_strength. A value that looks like a unit slip: valid_range_ok false and warnings."""
     params = {"analysis": analysis, "body": body, "material": material, "name": name}
     if solids is not None:
         params["solids"] = solids
@@ -3566,7 +3570,8 @@ def fem_add_constraint(
     stiffness: float | None = None,
 ) -> dict:
     """Add a support or load. refs: [{handle, tag}], a face (f_...) or edge (e_...) tag;
-    after step_open: {"region": name}. Temperatures are °C, or a string such as '298 K'.
+    after step_open: {"region": name}. Temperatures are °C, or a string such as '298 K'. A
+    value that looks like a unit slip comes back with valid_range_ok: false and warnings.
 
     kind, and what it takes:
       fixed
@@ -3652,7 +3657,8 @@ def fem_modal_results(analysis: str | None = None, job_id: str | None = None) ->
     """Natural frequencies of a completed modal run.
     Pass `analysis`, or the `job_id` of a finished fem_run_submit.
     Returns {frequencies_hz, modes: [{mode, frequency_hz, max_displacement_mm}, ...],
-    prestressed, rigid_body_modes?}; max_displacement_mm is the mode shape's arbitrary scale."""
+    prestressed, rigid_body_modes?, trust, valid_range_ok? as in fem_run};
+    max_displacement_mm is the mode shape's arbitrary scale."""
     return _call("fem_modal_results", **_fem_source(analysis, job_id))
 
 
@@ -3705,7 +3711,8 @@ def fem_set_nonlinear_material(
     more `ramp_increments` help convergence. Compare `plastic_collapse`.
 
     Returns {handle, name, hardening, yield_points, n_points,
-    solver_material_nonlinear, solver_geometric_nonlinear, ramp_increments}."""
+    solver_material_nonlinear, solver_geometric_nonlinear, ramp_increments}, and
+    valid_range_ok: false with warnings when the curve looks like a unit slip."""
     params = {"analysis": analysis, "base_material": base_material,
               "max_plastic_strain": max_plastic_strain, "hardening": hardening,
               "geometric_nonlinearity": geometric_nonlinearity,
@@ -3730,7 +3737,8 @@ def fem_buckling_results(analysis: str | None = None, job_id: str | None = None)
     """Buckling load multipliers of a completed buckling run.
     Pass `analysis`, or the `job_id` of a finished fem_run_submit.
     Returns {buckling_factors: lowest first, modes: [{mode, factor}, ...],
-    applied_force_n, note?}; negative: buckles only if the load is reversed."""
+    applied_force_n, note?, trust (false: it yields first), valid_range_ok? as in fem_run};
+    negative: buckles only if the load is reversed."""
     return _call("fem_buckling_results", **_fem_source(analysis, job_id))
 
 
@@ -3740,7 +3748,7 @@ def fem_thermal_results(
 ) -> dict:
     """Temperatures at the end of a completed thermal run.
     Pass `analysis`, or the `job_id` of a finished fem_run_submit.
-    Returns {temperatures_c: {min, max, mean}, top_n_hot_nodes: [...]}, plus {time_s,
+    Returns {temperatures_c: {min, max, mean}, top_n_hot_nodes: [...], trust, valid_range_ok? as in fem_run}, plus {time_s,
     history: [{t_s, min, max, mean}]} for a transient."""
     return _call("fem_thermal_results", top_n=top_n, **_fem_source(analysis, job_id))
 
@@ -3819,7 +3827,9 @@ def fem_run(analysis: str, workdir: str | None = None) -> dict:
     Name a `workdir` to keep the .inp/.frd/.dat. Raises if ccx fails (with its *ERROR
     lines), if forces do not balance, or if fem_run_submit is still running on this analysis.
     Returns {workdir, status: 'ok', returncode, analysis_type, applied_force_n,
-    reaction_force_n, reactions_n, result_objects, analysis}."""
+    reaction_force_n, reactions_n, result_objects, analysis, trust: {trusted, reasons,
+    not_checked?}, valid_range_ok?}. trusted false: past yield, large deflection or locked
+    linear tets, and what to do. valid_range_ok null: a strength nobody gave decides."""
     params = {"analysis": analysis}
     if workdir is not None:
         params["workdir"] = workdir
@@ -3852,7 +3862,8 @@ def fem_results(analysis: str | None = None, top_n: int = 5, job_id: str | None 
     displacement_mm}, ...], applied_force_n, reaction_force_n, reactions_n: {support:
     [x, y, z]}, bolts?: [{name, preload_n, force_n (with the loads), shear_n}], contacts_n?:
     {contact: pressing force}}, and `warnings` when the mesh is too coarse at the peak to
-    trust the stress. Refused after a modal or buckling run (a mode shape's stress).
+    trust the stress; trust, valid_range_ok? as in fem_run. Refused after a modal or buckling run (a mode
+    shape's stress).
     """
     return _call("fem_results", top_n=top_n, **_fem_source(analysis, job_id))
 
@@ -3880,7 +3891,8 @@ def fem_result_probe(
 
     Returns {mode:'point', method, distance_mm, vonmises_mpa?, principal_max_mpa?,
     displacement_mm?, displacement_vector?, temperature_c?, ...} or {mode:'face', node_count,
-    vonmises_mpa?: {min, max, mean}, ...}, with warnings? when not to trust it."""
+    vonmises_mpa?: {min, max, mean}, ...}, with trust, valid_range_ok? as in fem_run, and
+    warnings? when not to trust it."""
     params: dict = {"field": field, **_fem_source(analysis, job_id)}
     if point is not None:
         params["point"] = point
@@ -3901,7 +3913,7 @@ def fem_cantilever_demo(
     workdir: str | None = None,
 ) -> dict:
     """Run a built-in cantilever FEM demo in a new document that becomes active. mm, N. Returns {nodes, tets, max_displacement_mm,
-    max_vonmises_mpa, workdir}.
+    max_vonmises_mpa, workdir, trust, valid_range_ok? as in fem_run}.
     """
     return _call(
         "fem_cantilever_demo",
@@ -4001,7 +4013,9 @@ def tolerance_stackup(
     method: worstcase | rss | montecarlo (each adds a deeper block). Half-bands
     are read as 3-sigma; cpk/pct_in_spec use spec_min/spec_max if given, else the
     worst-case bounds. Returns {nominal, worstcase:{min,max,spread},
-    rss:{sigma,min_3s,max_3s}, montecarlo:{mean,std,cpk,pct_in_spec,spec}}.
+    rss:{sigma,min_3s,max_3s}, montecarlo:{mean,std,cpk,pct_in_spec,spec}, warnings,
+    valid_range_ok (false: a tolerance as large as its dimension, limits of size
+    given as deviations, or under 1000 samples)}.
 
     Instead of a hand-built chain, pass a live `handle` (+ `axis`, '+z'/'-x'/… or
     [x,y,z]) and the chain is derived off the solid: planar step faces
@@ -4033,7 +4047,8 @@ def fit_check(hole: dict, shaft: dict) -> dict:
     """Classify a hole/shaft pair. hole and shaft are {nominal, plus, minus}
     (signed deviations) or {nominal, tol}. Returns {fit_class:'clearance'|
     'transition'|'interference', min_clearance, max_clearance, nominal_clearance,
-    prob_interference} (prob from a normal model with half-band = 3-sigma)."""
+    prob_interference (normal model, half-band = 3-sigma), warnings, valid_range_ok
+    (false: not all in mm)}."""
     return _call("fit_check", hole=hole, shaft=shaft)
 
 
@@ -4043,7 +4058,7 @@ def fit_class(basic_size: float, fit: str = "H7/g6") -> dict:
     H with shaft letters e to h (clearance), js, k, m, n (transition) and p, r, s
     (interference). Returns {basic_size, fit,
     hole:{upper_dev,lower_dev,min,max}, shaft:{...}, fit_class, min_clearance,
-    max_clearance, prob_interference}. Errors on an out-of-table size (>500 mm) or
+    max_clearance, prob_interference, warnings, valid_range_ok}. Errors on an out-of-table size (>500 mm) or
     an unsupported code (a non-H hole, or another shaft letter)."""
     return _call("fit_class", basic_size=basic_size, fit=fit)
 
@@ -4078,7 +4093,7 @@ def acoustic_radiation_submit(
 
     Returns a job_id; job_result has {ok, ka, radiated_power_w, farfield_pressure_abs (at r_m),
     farfield_pressure_x_r, surface_pressure_abs_mean, n_elements,
-    elements_per_wavelength, wall_s} or, for scattering, {results:[{ka,
+    elements_per_wavelength, valid_range_ok, warnings, wall_s} or, for scattering, {results:[{ka,
     form_function_abs:{angle: value}, backscatter_abs, n_elements}]}."""
     params = {"problem": problem, "freq_hz": freq_hz, "u_amp": u_amp, "rho": rho, "c": c,
               "h_per_wl": h_per_wl, "scale_to_m": scale_to_m}
@@ -4126,7 +4141,7 @@ def em_fullwave_submit(
     job_result for {fc_analytic_ghz, freq_ghz[], s21_db[], alpha_fdtd, alpha_exact, alpha_ratio,
     fc_ratio, mesh_res_mm, n_cells, ...} (waveguide) or {freq_ghz[], s11_db[], resonance_ghz
     (deepest S11; null with a warning when the window holds no dip), resonance_s11_db,
-    reactance_zero_ghz, zin_at_resonance_ohm} (dipole)."""
+    reactance_zero_ghz, zin_at_resonance_ohm} (dipole), and valid_range_ok and warnings."""
     params = {"problem": problem, "a_mm": a_mm, "eps_r": eps_r, "timeout": timeout}
     for k, v in (("b_mm", b_mm), ("length_mm", length_mm),
                  ("f_start_ghz", f_start_ghz), ("f_stop_ghz", f_stop_ghz),
@@ -4160,14 +4175,15 @@ def fsi_pressure_plate_submit(
     The geometry is fixed: a flap 1 m high, 0.1 m thick and 1 m deep, clamped to the floor
     of a channel 6 m long and 4 m high (preCICE's perpendicular flap); no `model` is read.
     `inlet_velocity_m_s`, `nu_m2_s`, `rho_kg_m3`: fluid, laminar. `youngs_pa`, `poisson`,
-    `density_kg_m3`: solid. `end_time_s`, `time_window_s`, `max_iterations`: coupling. The
+    `density_kg_m3`: solid. Refused past Re 3000 (velocity x 4 m / nu): turbulent.
+    `end_time_s`, `time_window_s`, `max_iterations`: coupling. The
     flow starts at once, so the flap swings about its steady position.
 
     Returns a job_id; job_result has {ok, time_windows, tip_disp_m (at the end), tip_peak_m,
     tip_history: [[t, dx, dy]], coupling_converged, unconverged_windows, force_balance:
     {fluid_force_n, solid_load_n, interface_error_pct, load_impulse_ns, clamp_impulse_ns,
     flap_moved_mm, flap_expected_mm, momentum_error_pct, momentum_settled (false: the run is too
-    short to judge it), balanced}, case_dir}."""
+    short to judge it), balanced}, reynolds, valid_range_ok, warnings, case_dir}."""
     return _call("fsi_pressure_plate_submit",
                  inlet_velocity_m_s=inlet_velocity_m_s, nu_m2_s=nu_m2_s,
                  rho_kg_m3=rho_kg_m3, youngs_pa=youngs_pa, poisson=poisson,
@@ -4223,7 +4239,8 @@ def impact_dynamics_submit(
     contact_duration_s (main strike), strikes, separated,
     arrested, restitution, spin_rad_s, second_hit_expected, energy_end_ratio,
     peak_von_mises_mpa, peak_stress_location_mm, bar_stress_mpa, force_history,
-    gate: {pass, score, band_pct, checks, utilisation, warnings}}."""
+    gate: {pass, score, band_pct, checks, utilisation, warnings}, valid_range_ok (false: pass
+    is null), warnings}."""
     params: dict = {"body": body, "direction": direction, "method": method,
                     "plastic": plastic, "gravity": gravity}
     for k, v in (("contact", contact),
@@ -4269,11 +4286,12 @@ def thermal_transient_submit(
     - `body` + `convection_faces` (1-based face indices; other faces are insulated), with
       `char_length_mm` and `element_order` ('1st'|'2nd', the default). Returns {t_max_c, t_min_c, history, nodes, tets}; ok:false when the mesh is
       too coarse for the time step.
-    - `case_dir` with its own `.sif` + mesh, run as it is. Returns {scalars_final}.
+    - `case_dir` with its own `.sif` + mesh, run as it is. Returns {scalars_final}, valid_range_ok
+      null: only a deck this tool built, unedited, is vouched for.
 
     The first two need `h_conv` (W/m2K), `duration_s`, and `material` or `k`+`rho`+`cp` (SI).
     Returns {job_id, status, cache_hit}, or {ok:false, reason, install} without ElmerSolver;
-    poll job_result."""
+    poll job_result, which has valid_range_ok and warnings too."""
     params = {"sif": sif, "t_initial_c": t_initial_c, "t_ambient_c": t_ambient_c,
               "n_elements": n_elements, "n_steps": n_steps}
     for key, v in (("case_dir", case_dir), ("half_thickness_mm", half_thickness_mm),
@@ -4350,7 +4368,8 @@ def body_conduction_submit(
     Returns {job_id, ...}, or {ok:false, reason, install} without Elmer; poll job_result for
     {t_max_c, t_min_c, t_mean_c, conditions: [{condition (nth), area_mm2, t_mean_c, t_max_c}], history} |
     {resistance_ohm, current_a, joule_w} | {capacitance_f, energy_j}, plus nodes, tets,
-    warnings. Halve char_length_mm to check convergence."""
+    valid_range_ok (false on input or temperatures no solid has, null: could not tell), warnings. Halve
+    char_length_mm to check convergence."""
     params = {"bodies": bodies, "conditions": conditions, "materials": materials,
               "physics": physics, "t_initial_c": t_initial_c, "n_steps": n_steps,
               "element_order": element_order}
@@ -4385,7 +4404,8 @@ def thermal_radiation_submit(
     Returns {job_id, status, cache_hit}, or {ok:false, reason, install} without Elmer; poll
     job_result for {flux_w_m2 (net, reaching plate 2), flux_out_1_w_m2 (leaving plate 1),
     q_net_w, view_factor, two_plate_flux_w_m2 (infinite plates), oracle_ratio (against the
-    crossed-strings network, near 1)}, or {scalars_final} for a case_dir."""
+    crossed-strings network, near 1), valid_range_ok, warnings}, or {scalars_final,
+    valid_range_ok null: not checked} for a case_dir."""
     params = {"emissivity_1": emissivity_1, "emissivity_2": emissivity_2, "sif": sif,
               "width_m": width_m, "gap_m": gap_m,
               "plate_thickness_m": plate_thickness_m, "n_x": n_x, "k_plate": k_plate,
@@ -4411,7 +4431,7 @@ def thermal_composite_wall(
     (W/m²K).
 
     Returns {u_w_m2k, r_total_m2k_w, q_w_m2, q_w, layer_resistances_m2k_w, interface_temps_c
-    (inner surface → outer), t_in_c, t_out_c, area_m2}."""
+    (inner surface → outer), t_in_c, t_out_c, area_m2, valid_range_ok, warnings}."""
     params = {"layers": layers, "t_in_c": t_in_c, "t_out_c": t_out_c,
               "area_m2": area_m2}
     for k, v in (("h_in", h_in), ("h_out", h_out)):
@@ -4446,14 +4466,15 @@ def cht_channel_submit(
 
     `flux_w_m2` enters the wall's outer face, fluid enters at `t_in_c`, all else is
     adiabatic. `profile` 'laminar' is the developed parabola of mean `velocity_m_s`, 'plug'
-    a uniform velocity; `mu_fluid` has the Reynolds number checked (> 2300 is refused). The
+    a uniform velocity; a Reynolds number > 2300 by `mu_fluid` is refused. The
     outlet bulk temperature and the wall's drop have exact values, and a result more than
     3 % off either comes back ok:false. Also accepts a prepared `case_dir`.
 
     Returns the degradation dict or {job_id, status, cache_hit}; poll job_result for {ok,
     t_interface_mean_c, t_outer_mean_c, t_outlet_mean_c (flow-weighted), t_out_exact_c,
-    energy_balance_ratio, dt_solid_k, dt_solid_exact_k, solid_drop_ratio, warnings,
-    case_dir}."""
+    energy_balance_ratio, dt_solid_k, dt_solid_exact_k, solid_drop_ratio, valid_range_ok (null:
+    laminar or not depends on the mu_fluid not given, or a prepared case),
+    warnings, case_dir}."""
     params = {"flux_w_m2": flux_w_m2, "velocity_m_s": velocity_m_s,
               "t_in_c": t_in_c, "length_m": length_m,
               "fluid_height_m": fluid_height_m,
@@ -4500,7 +4521,7 @@ def cht_graetz_submit(
 
     Returns the degradation dict or {job_id, status, cache_hit}; poll job_result
     for {ok, u_max_over_mean (≈1.5), nu_fit, nu_exact, nu_ratio (≈1, ±10 %),
-    nu_slug, reynolds, prandtl, pe_cell, case_dir}."""
+    nu_slug, reynolds, prandtl, pe_cell, valid_range_ok (null: a prepared case), warnings, case_dir}."""
     params = {}
     if case_dir is not None:
         params.update({"case_dir": case_dir, "sif": sif})
@@ -4540,7 +4561,8 @@ def acoustic_fem_submit(
     kind='body': the first `n_modes` eigenfrequencies of a CAD air volume (`body`: a solid
     of the AIR inside the enclosure, duct or room, not its walls). Walls are rigid;
     `open_faces` (1-based) are held at p=0, an opening without end correction. Needs no
-    solver install. Returns {f_hz:[...], nodes, tets, element_mm}.
+    solver install. Returns {f_hz:[...], nodes, tets, element_mm}. Every kind has
+    valid_range_ok and warnings: false for a room of kilometres or a sound speed no fluid has.
 
     The other kinds check Elmer (needs ElmerSolver) against closed forms. 'duct': a
     closed duct driven p=1 at x=0 at f = kl·c/(2π·length_m): {p_end_re, p_end_exact
@@ -4548,7 +4570,8 @@ def acoustic_fem_submit(
     lx_m x ly_m rectangle swept up to ±span_pct% about mode (mode_nx, mode_ny), narrower
     when another mode is near: {f_solved_hz, f_exact_hz, mode_ratio}. `n_elements`, `nx`,
     `ny` are minimums, raised to resolve the wave. ok is false when a ratio is off by
-    over 2 % (duct) or 0.5 % (cavity). `case_dir`+`sif` runs a prepared Elmer case."""
+    over 2 % (duct) or 0.5 % (cavity). `case_dir`+`sif` runs a prepared Elmer case
+    (valid_range_ok null, unless built here and unedited)."""
     params = {"kind": kind, "c_m_s": c_m_s}
     if case_dir is not None:
         params.update({"case_dir": case_dir, "sif": sif})
@@ -4595,7 +4618,7 @@ def harmonic_response_submit(
     Returns the degradation dict or {job_id, status, cache_hit}; poll job_result
     for {ok, f1_solved_hz, f1_eb_hz, f1_ratio, static_solved_m, static_exact_m,
     static_ratio, peak_over_static, q_factor, q_ratio, frf:[[f_hz, tip_re_m]],
-    case_dir}."""
+    valid_range_ok (false: the tip swings past length/10, null: a prepared case), warnings, case_dir}."""
     params = {}
     if case_dir is not None:
         params.update({"case_dir": case_dir, "sif": sif})
@@ -4620,7 +4643,7 @@ def em_skin_depth(
     steel-mild, stainless-304), whose μ_r is used too unless `mu_r` is given.
 
     Returns {skin_depth_m, skin_depth_mm, surface_resistance_ohm, angular_frequency_rad_s,
-    conductivity_s_m, mu_r}, plus warnings for a ferromagnetic conductor."""
+    conductivity_s_m, mu_r, valid_range_ok (null: could not tell, see warnings), warnings}."""
     params = {"frequency_hz": frequency_hz}
     for k, v in (("conductivity_s_m", conductivity_s_m), ("conductor", conductor),
                  ("mu_r", mu_r)):
@@ -4641,7 +4664,8 @@ def em_dc_resistance(
     `voltage_v` is given. σ from `conductivity_s_m` or a `conductor` name. For holes, notches
     or bends use `body_conduction_submit` (physics='current').
 
-    Returns {resistance_ohm, conductivity_s_m, length_m, area_m2, current_a?, joule_w?}."""
+    Returns {resistance_ohm, conductivity_s_m, length_m, area_m2, current_a?, joule_w?,
+    valid_range_ok (null: could not tell, see warnings), warnings}."""
     params = {"length_mm": length_mm, "area_mm2": area_mm2}
     for k, v in (("conductivity_s_m", conductivity_s_m), ("conductor", conductor),
                  ("voltage_v", voltage_v)):
@@ -4664,9 +4688,9 @@ def em_field(
     wire at `distance_mm`; `kind='solenoid'`, the centre of a coil with `turns_per_m`, its
     `length_mm` and `radius_mm` (without them an infinitely long coil). `mu_r` > 1 fills the
     bore with a linear core, an estimate when the rod is short; refused above 1.6 T, where
-    iron saturates.
+    iron saturates, and valid_range_ok false from 1.3 unless steel has that mu_r there (null: only grain-oriented steel).
 
-    Returns {b_t, b_mt, …}."""
+    Returns {b_t, b_mt, …, valid_range_ok, warnings}."""
     params = {"kind": kind, "current_a": current_a, "mu_r": mu_r}
     for k, v in (("distance_mm", distance_mm), ("turns_per_m", turns_per_m),
                  ("length_mm", length_mm), ("radius_mm", radius_mm)):
@@ -4740,7 +4764,7 @@ def em_magnetostatic_submit(
       axis passes through the hole at the solid's centre, or at center_mm. toroidal true: a hollow
       ring wound round a ring core; current runs along the axis through the hole.
     - iron [{handle, steel | bh | mu_r}]: steel 'ss400' (structural), 'm400-50a', 'm19'
-      (electrical sheet); bh [[H A/m, B T], ...] rising; mu_r never saturates.
+      (electrical sheet); bh [[H A/m, B T], ...] rising; mu_r never saturates (gated false past 1.5 to 2 T, null if only grain-oriented steel could be it).
     - magnets [{handle, br_t, direction (S to N), mu_r (1.05)}].
     - forces_on: handles, or lists of handles moving as one; name those that matter, or [] for none.
       Default: each group of touching bodies. A touching pair cannot be split: leave the real gap.
@@ -4785,7 +4809,7 @@ def em_induction_submit(
 
     Returns {job_id, status, cache_hit}, or {ok:false, reason, install} without Elmer; poll
     job_result for {ok, skin_depth_exact_m, mu_r, decay_length_m, phase_length_m, decay_ratio,
-    phase_ratio (both near 1), case_dir}."""
+    phase_ratio (both near 1), valid_range_ok, warnings, case_dir}."""
     params = {"frequency_hz": frequency_hz, "conductor": conductor,
               "depths": depths, "nx": nx, "ny": ny}
     for k, v in (("conductivity_s_m", conductivity_s_m), ("mu_r", mu_r)):
@@ -4822,7 +4846,9 @@ def em_induction_heating_submit(
     Returns {job_id, status, cache_hit}, or {ok:false, reason, install} without Elmer; poll
     job_result for {ok, t_mean_final_k and t_surface_final_k (rises above the start),
     eddy_power_w_m, joule_power_ratio and energy_balance_ratio (against closed forms, near 1),
-    skin_depth_m, properties, case_dir}."""
+    skin_depth_m, properties, valid_range_ok (false where mu_r would saturate, null: a
+    prepared case), warnings,
+    case_dir}."""
     params = {}
     if case_dir is not None:
         params.update({"case_dir": case_dir, "sif": sif})
@@ -4967,7 +4993,8 @@ def verify_performance(handle: str, tier: str = "auto") -> dict:
 
     Trust is part of the measurement, not a footnote: `trust: {converged: true}` or a
     `band_max_pct` cap makes an unconverged (or insufficiently mesh-converged) solve
-    come back `indeterminate` with the reason, never `pass`.
+    come back `indeterminate` with the reason, never `pass`. So does a solve that failed, and
+    a number its own tool disowns or could not check (valid_range_ok false or null).
 
     Solver-tier measurements are asynchronous, so this returns EITHER the finished
     verdict (screen-only, or everything already decided) or {job_id, status, pending,
@@ -4983,7 +5010,7 @@ def verify_performance(handle: str, tier: str = "auto") -> dict:
 
     Returns {handle, tier, ok, n_requirements, passed, failed, indeterminate, escalate,
     results: [{name, tier, metric, state, measured, limit, band_pct, worst_case,
-    best_case, margin, margin_pct, detail, trust_reasons?, screen?, job_id?}]}."""
+    best_case, margin, margin_pct, detail, trust_reasons?, valid_range_ok?, screen?, job_id?}]}."""
     return _call("verify_performance", handle=handle, tier=tier)
 
 
@@ -5030,7 +5057,8 @@ def study_submit(
     point that failed is a row with ok: false. Result: {ok, n_points, n_evaluated, n_cached,
     n_failed, points: [{index, params, handle?, ok, responses: {name: {ok, value, band_pct?,
     converged?, state?, detail?}}, warnings}], responses: {name: {n, n_missing, min, max, mean,
-    argmin, argmax}}, best?, warnings?}."""
+    argmin, argmax}}, best?, valid_range_ok (false: it rests on a number its own tool disowns,
+    null: on one it could not check), warnings}."""
     params = {"variables": variables, "responses": responses,
               "max_points": max_points}
     _check_conditions(*(responses if isinstance(responses, list) else [responses]))
@@ -5080,7 +5108,8 @@ def optimize_submit(
     Returns {job_id, status}; job_result has {ok, proven, optimum, stop_reason, best_params,
     best_value, objective, constraints: [{name, state, measured, limit, band_pct, margin_pct,
     detail, unverified?}], phases, history: [{i, tier, params, value, violation, feasible,
-    cached}], n_evals, n_cached, budget, warnings}."""
+    cached}], n_evals, n_cached, budget, valid_range_ok (false when the winner rests on a number
+    its own tool disowns, null when on one it could not check), warnings}."""
     params = {"variables": variables, "objective": objective, "tier": tier}
     _check_conditions(objective, *(constraints if isinstance(constraints, list) else [constraints]))
     for k, v in (("constraints", constraints), ("budget", budget),
@@ -5142,7 +5171,8 @@ def cfd_mesh_independence_submit(
     {ok, family, metric, levels: [{label, value, cell_size_m, n_cells, converged,
     returncode, case_dir}], grid_convergence: {observed_order, extrapolated_value,
     gci_pct, monotonic, asymptotic_ratio, order_clamped, warnings, ...}, band_pct,
-    extrapolated_value, hagen_poiseuille_pa (pipe family), warnings}."""
+    extrapolated_value, hagen_poiseuille_pa (pipe family), valid_range_ok (as in
+    grid_convergence), warnings}."""
     params = {"levels": levels, "refinement_ratio": refinement_ratio,
               "turbulence": turbulence}
     for k, v in (("fluid", fluid), ("model", model), ("body", body), ("velocity_m_s", velocity_m_s),
@@ -5186,13 +5216,15 @@ def cfd_body_drag(
       1.45 at Re=100, 1.2 at Re=1e5. Pass `diameter_mm`, `velocity_m_s`, optional
       `length_mm` (default 1 m, i.e. drag per unit span; L/D<10 warns about end relief).
     - a tabulated bluff/streamlined shape — 'cube_face_on', 'flat_plate_normal',
-      'hemisphere_open_back', 'streamlined_body', 'car_modern', … (`shape='list'`
-      returns the whole table). Needs `frontal_area_mm2` (or a `model` handle, whose
+      'hemisphere_open_front' (open side facing the flow: a cup, a parachute),
+      'hemisphere_open_back' (dome facing it), 'streamlined_body', 'car_modern', …
+      (`shape='list'` returns the whole table). Needs `frontal_area_mm2` (or a `model` handle, whose
       silhouette along `flow_direction` is measured off the live solid) + `velocity_m_s`;
       `cd` overrides the table with a known value.
 
     Fidelity: sphere/cylinder are correlations with band_pct 10/15; the table is
-    band_pct 20 and only valid for Re ≈ 1e4–1e6 on a shape that genuinely matches.
+    band_pct 20, for a shape that genuinely matches, at the Re its Cd was measured at
+    (edged bodies any over 1e4, a car 8e5–2e7). An argument the shape has no use for is an error.
 
     Returns {cd, drag_force_n, frontal_area_m2, dynamic_pressure_pa, velocity_m_s,
     reynolds, valid_range_ok, warnings, fidelity, band_pct, escalate_to} — or {shapes: {name: cd}} for shape='list'."""
@@ -5353,7 +5385,8 @@ def molding_fill_submit(
     `machine_max_pressure_pa` (180 MPa) and `fill_fraction_pass` (0.97) set the gate.
     Returns a job_id; job_result has {ok, backend, fill:{filled_fraction, front_x_frac, max_pressure_pa,
     ...}, gate:{pass, score, fidelity, short_shot, fill_time_s (null on a short shot),
-    expected_fill_time_s, max_pressure_pa, pressure_ok, warnings}, flow_length_ratio}."""
+    expected_fill_time_s, max_pressure_pa, pressure_ok, warnings}, flow_length_ratio, valid_range_ok
+    (false: pass is null, see warnings; null: a prepared case, not checked), warnings}."""
     params: dict = {}
     for k, v in (("length_mm", length_mm), ("wall_thickness_mm", wall_thickness_mm),
                  ("depth_mm", depth_mm), ("nx", nx), ("ny", ny),
@@ -5423,7 +5456,7 @@ def molding_warpage_submit(
     solution), score, band_pct, max_warp_mm (out of plane from the three pinned corners;
     with walls facing several ways, what is left after the best rigid fit),
     flatness_tol_mm, warp_per_span, max_disp_mm, warp_faithful, analytic_bow_mm (flat
-    plates), warnings}}."""
+    plates), warnings}, valid_range_ok (false: pass is null, see warnings), warnings}."""
     params: dict = {"body": body}
     for k, v in (("dT_through_k", dT_through_k),
                  ("material", material), ("youngs_mpa", youngs_mpa),
@@ -5463,7 +5496,8 @@ def random_vibration(
 
     Returns {rms_g, first_mode_hz, dominant_mode_hz, q, psd_band_hz, miles_grms_g,
     modes: [{mode, frequency_hz, psd_g2_hz, contribution_g, in_band, participation?}],
-    rms_stress_mpa, three_sigma_stress_mpa, pass, warnings}, and for a part direction,
+    rms_stress_mpa, three_sigma_stress_mpa, pass, warnings, valid_range_ok (null: could not tell,
+    see warnings)}, and for a part direction,
     rms_g_at_mm, rms_stress_at_mm, input_rms_g, effective_mass_fraction."""
     params = {"psd_profile": psd_profile, "q": q}
     for k, v in (("analysis", analysis), ("frequencies_hz", frequencies_hz),
@@ -5570,8 +5604,9 @@ def optics_lens_design(
     `fno`. `wavelengths_um` (first is primary, [0.5876]), `field_angles_deg` ([0]).
     `image_solve` puts the image at the paraxial focus.
 
-    Returns {ok, efl_mm, bfl_mm, fno, n_surfaces, rms_spot_um: [per field, all
-    wavelengths together], oracle_efl_mm and oracle_dev_pct (lensmaker, single lens)}."""
+    Returns {ok, efl_mm, bfl_mm, fno, n_surfaces, rms_spot_um: [per field, all wavelengths
+    together; an index has no dispersion, so name the glass], oracle_efl_mm and
+    oracle_dev_pct (lensmaker, single lens), valid_range_ok, warnings}."""
     params: dict = {"surfaces": surfaces, "image_solve": image_solve,
                     "want_spot": want_spot}
     for k, v in (("epd", epd), ("fno", fno), ("wavelengths_um", wavelengths_um),
@@ -5601,7 +5636,8 @@ def optics_lens_optimize(
 
     Returns {ok, converged, n_fev, before:{efl_mm, rss}, after:{efl_mm, rss}, targets:
     [{operand, target, value}], surfaces: [optimized]}; ok is false, with a reason, when a
-    target is missed by over 1 % (spot target 0: as small as it gets)."""
+    target is missed by over 1 % (spot target 0: as small as it gets). Also valid_range_ok,
+    warnings."""
     params: dict = {"surfaces": surfaces, "variables": variables, "targets": targets,
                     "maxiter": maxiter}
     for k, v in (("epd", epd), ("wavelengths_um", wavelengths_um),
@@ -5634,7 +5670,8 @@ def optics_solid_trace(
     valid_fraction (exited/launched), mean_turn_deg, max_turn_deg, rays:[{status:
     'exited'|'missed'|'trapped', exit_point, exit_dir, turn_deg (input to exit bend),
     n_tir, transmission (1 minus the Fresnel losses)}]}; `want_paths` adds `paths`,
-    each ray's origin and surface hits. ok is false when every ray missed."""
+    each ray's origin and surface hits. ok and `valid_range_ok` are false when every ray missed,
+    `valid_range_ok` (`warnings`) also when the part is some wavelengths across."""
     params: dict = {"rays": rays, "wavelength_um": wavelength_um}
     for k, v in (("model", model), ("stl_path", stl_path), ("glass", glass),
                  ("n_refractive", n_refractive)):
@@ -5688,8 +5725,8 @@ def granular_screen(
       'beverloo_exponent' (outlet1_m, flow1_kg_s, outlet2_m, flow2_kg_s
           [, particle_d_m]) — recover the log-log flow exponent from two
           (outlet, flow) points; granular 2.5 (band 2.2–2.8) vs Torricelli 2.0.
-      'repose' (friction_coeff[, saturation]) — poured-pile repose angle
-          θ ≈ atan(μ) + ±25% band.
+      'repose' (friction_coeff[, saturation: the share of it a pile shows, 0.8-1]) —
+          poured-pile repose angle θ ≈ atan(μ) + ±25% band.
       'repose_monotone' (mu_low, repose_low_deg, mu_high, repose_high_deg) —
           the steeper-with-friction monotonicity gate.
 
@@ -5724,11 +5761,12 @@ def dem_pack_submit(
     shapes, cohesion or rolling resistance.
 
     `box_m` = [Lx, Ly] floor (default [0.06, 0.06]); the column is sized to hold n_spheres.
-    `friction_deg` grain friction angle, `young_pa` contact modulus, `density` of the grain.
+    `friction_deg` friction angle of a contact (glass 15, sand 30), `young_pa` contact modulus (overlaps
+    over 1 % are disowned), `density` of the grain.
     Returns {job_id, status, oracle}; job_result has {packing_fraction_bulk (clear of walls
     and surface; null when the bed is too small), packing_fraction (whole bed), in_band
     (against the band grains of this friction settle in), gated_on, oracle, n_settled,
-    settled_height_m, mean_coordination, positions: [[x,y,z,r]], warnings}. Without YADE:
+    settled_height_m, mean_coordination, positions: [[x,y,z,r]], valid_range_ok, warnings}. Without YADE:
     {ok: false, reason, install, oracle}."""
     params = {"n_spheres": n_spheres, "radius_m": radius_m,
               "box_m": box_m or [0.06, 0.06], "friction_deg": friction_deg,
@@ -5757,7 +5795,7 @@ def dem_flow_submit(
     Returns {job_id, status, oracle}; job_result has {mass_flow_kg_s (slope while 15-50 % of
     the bed drains; 0 when jammed), ratio_to_beverloo, oracle (Beverloo at the measured bulk
     density), flow_window_s, n_in_window, n_placed, bed_height_m, bulk_density_kg_m3,
-    n_discharged, jammed, drained, restitution, positions, warnings}. Without YADE:
+    n_discharged, jammed, drained, restitution, positions, valid_range_ok, warnings}. Without YADE:
     {ok: false, reason, install, oracle}."""
     params = {"n_spheres": n_spheres, "radius_m": radius_m,
               "box_m": box_m or [0.10, 0.10, 0.20], "outlet_m": outlet_m,
@@ -5849,7 +5887,7 @@ def tolerance_cost_check(
     index is dimensionless and is not money. Returns {process, links:[{name,
     nominal_mm, band_mm, it_grade, cost_index, verdict, cheapest_operation,
     natural_it, note}], n_links, total_cost_index, mean_cost_index, flagged, pass,
-    fidelity, band_pct, basis, escalate_to}."""
+    fidelity, band_pct, basis, escalate_to, warnings, valid_range_ok}."""
     params: dict = {"process": process}
     if chain is not None:
         params["chain"] = chain
@@ -6044,7 +6082,7 @@ def cnc_time_estimate(
     cutting_min, setup_min_total, removed_volume_mm3, stock_volume_mm3,
     removal_fraction, machined_area_mm2, setups, setups_basis, material_class,
     material_basis, mrr_cm3_min, finish_cm2_min, utilisation, tolerance, bbox_mm,
-    part_volume_mm3, setup_axes, fidelity, band_pct, basis, warnings, next}."""
+    part_volume_mm3, setup_axes, fidelity, band_pct, basis, warnings, valid_range_ok, next}."""
     params: dict = {"model": model, "material": material,
                     "stock_allowance_mm": stock_allowance_mm,
                     "setup_min": setup_min, "utilisation": utilisation}
@@ -6066,7 +6104,7 @@ def slice_gcode_submit(
     layer_height_mm: float = 0.2,
     infill_fraction: float = 0.2,
     supports: bool = False,
-    material: str = "PLA",
+    material: str | None = None,
     density_g_cc: float | None = None,
     extra_args: list | None = None,
 ) -> dict:
@@ -6078,7 +6116,7 @@ def slice_gcode_submit(
 
     Pass a `body` handle (exported to STL in the modeller) or a prepared
     `stl_path`. `infill_fraction` is 0..1 (full infill auto-switches the fill
-    pattern — PrusaSlicer's default refuses 100%); `material`/`density_g_cc` set
+    pattern — PrusaSlicer's default refuses 100%); `material` (PLA) or `density_g_cc` sets
     the filament density used to turn the sliced volume into grams. With a `body`
     the result also carries the analytic estimate and the `deposited_ratio`
     between them (a 20 mm cube at 100% lands ~1.008 — the skirt).
@@ -6087,12 +6125,11 @@ def slice_gcode_submit(
     for {ok, warnings (the slicer's own print warnings, and a part off the bed),
     gcode_path, filament_mm, filament_cm3, filament_g, support_cm3, print_time_s,
     print_time_text, layer_count, printer {profile, bed_mm, max_height_mm}, config (the
-    slicer's echoed settings), analytic?, deposited_ratio?}. Load a printer profile with
+    slicer's echoed settings), valid_range_ok, analytic?, deposited_ratio?}. Load a printer profile with
     extra_args=["--load", "profile.ini"]."""
     params = {"layer_height_mm": layer_height_mm,
-              "infill_fraction": infill_fraction, "supports": supports,
-              "material": material}
-    for k, v in (("body", body), ("stl_path", stl_path),
+              "infill_fraction": infill_fraction, "supports": supports}
+    for k, v in (("body", body), ("stl_path", stl_path), ("material", material),
                  ("density_g_cc", density_g_cc), ("extra_args", extra_args)):
         if v is not None:
             params[k] = v
@@ -6125,7 +6162,7 @@ def mechanism_kinematics(
       coupler_path [[x,y]...], reachable_bbox_mm}. `config` 'open'|'crossed'. `coupler_point`
       [along, across] in coupler lengths picks the traced point, default [0.5, 0].
     - 'slider_crank': crank_mm/conrod_mm (+ wrist_offset_mm) -> {stroke_mm (exactly 2·R
-      in-line), x_tdc_mm, x_bdc_mm, inline_stroke_exact}.
+      in-line), x_tdc_mm, x_bdc_mm, inline_stroke_exact}. Both add valid_range_ok, false for mixed units.
     - 'gruebler': n_links (incl. ground) + joints ([{type}...], planar=False for
       spatial ones) -> {mobility_dof}.
 
@@ -6210,8 +6247,9 @@ def mechanism_simulate_submit(
     max_depth_m, peak_force_n}], reachable_envelope (of link centres), mobility_dof,
     series {columns, rows} (`samples` rows; angles, speeds, drive loads), max_torques,
     gates {loops_closed, energy_balance, time_step, not_locked}, gated, warnings}. `gated` true
-    means the loops stayed shut, energy balanced within 1 % and halving the step moved the
-    answer under 2 %. `poses` adds trajectories and quaternions."""
+    means the loops stayed shut, energy balanced within 1 %, halving the step moved the
+    answer under 2 % (`check_dt` false: links turn under 3 degrees a step, no contact) and no
+    input is one no real mechanism has, as a wrong unit gives. `poses` adds trajectories and quaternions."""
     params = {"links": links, "duration_s": duration_s, "self_collision": self_collision,
               "friction": friction, "contact_time_s": contact_time_s, "samples": samples,
               "poses": poses, "check_dt": check_dt}
@@ -6273,9 +6311,9 @@ def mechanism_flex_submit(
     end_departure_mm (from the rigid motion), after_stop {amplitude_mm, hz, settles_to_5pct_s}}],
     drives [{peak, rms, unit, peak_if_rigid}], joints [{peak_reaction_n, peak_bending_moment_nm}],
     closures, mobility_dof, checks, gates {elements, time_step, energy_balance, loops_closed,
-    reactions, small_strain, slender, no_buckling}, gated, series {columns, rows}, warnings}. `gated` true
+    reactions, small_strain, slender, no_buckling, within_yield}, gated, series {columns, rows}, warnings}. `gated` true
     means twice the elements and half the step each moved the peaks, reactions too, under 2 %, energy balanced
-    within 1 %, strain stayed under 1 %, no link was held past its buckling load and all are slender enough for
+    within 1 %, strain stayed under 1 % and stress under a given yield, no link was held past its buckling load and all are slender enough for
     beam theory. checks.buckling_load_fraction is how near one came. Stress is that of the plain
     section: no holes, fillets or lugs."""
     params = {"links": links, "duration_s": duration_s, "settle_s": settle_s, "damping_ratio": damping_ratio,
@@ -6308,13 +6346,16 @@ def topology_optimize_submit(
     cell_mm: float | None = None,
     fixed_faces: list | None = None,
     youngs_gpa: float | None = None,
+    yield_mpa: float | None = None,
+    material: str | None = None,
 ) -> dict:
     """Stiffest layout using `keep_fraction` of the design space (SIMP, in-house). Build the
     result with topology_to_solid(job_id=...).
 
     A real part: `body` (the design space), `fixed_faces`=[tag], `loads`=[{"face": tag,
     "force_n": [Fx,Fy,Fz]}] (the cells behind a loaded face stay solid), optional `keep_out`/`keep_in`=[body handle], `cell_mm`
-    (default ~3000 cells; about a minute), `youngs_gpa` (gives deflection_mm).
+    (default ~3000 cells; about a minute), `youngs_gpa` (gives deflection_mm), `yield_mpa`, or a
+    `material` that has both.
 
     Or a box of unit cells, E=1: 2-D `nelx`×`nely` (default 60×20), 3-D with `nelz`
     (16×8). Default: x=0 face clamped, unit load down at mid far face. Indices count from
@@ -6326,18 +6367,19 @@ def topology_optimize_submit(
 
     `loads` act together; alternatives go in `load_cases`=[{"loads": [...], "weight": 1}].
     `penal` SIMP penalty, `rmin` filter radius in cells (>=1). Minimizes compliance only:
-    no stress limit.
+    a body's stress is compared with yield afterwards.
 
     Returns {job_id, status}; job_result has {density (2-D rows top to bottom; 3-D
     density[k][j][i]), mass_fraction, compliance, compliance_per_case, deflection_mm,
-    iterations, converged, gray_fraction, warnings}."""
+    max_von_mises_mpa, strength, valid_range_ok (body), iterations, converged, gray_fraction,
+    warnings}."""
     params = {"keep_fraction": keep_fraction,
               "penal": penal, "rmin": rmin, "max_iter": max_iter, "tol": tol}
     for k, v in (("nelx", nelx), ("nely", nely), ("nelz", nelz), ("load", load),
                  ("fixed_dofs", fixed_dofs), ("loads", loads), ("fixed_nodes", fixed_nodes),
                  ("keep_out", keep_out), ("keep_in", keep_in), ("load_cases", load_cases),
                  ("body", body), ("cell_mm", cell_mm), ("fixed_faces", fixed_faces),
-                 ("youngs_gpa", youngs_gpa)):
+                 ("youngs_gpa", youngs_gpa), ("yield_mpa", yield_mpa), ("material", material)):
         if v is not None:
             params[k] = v
     return _call("topology_optimize_submit", **params)
@@ -6364,7 +6406,7 @@ def topology_to_solid(
     The body is stair-stepped cells: use it for stiffness and as a guide to remodel; peak
     stress on it depends on the mesh. Returns {handle, volume (mm³), solid_cells,
     total_cells, mass_fraction, n_solids (>1 = split load path), threshold, bbox_mm,
-    warnings}."""
+    warnings, valid_range_ok? (the job's)}."""
     params = {}
     for k, v in (("density", density), ("threshold", threshold), ("cell_mm", cell_mm),
                  ("thickness_mm", thickness_mm), ("name", name), ("placement", placement),
@@ -6650,7 +6692,7 @@ def substitutability_check(manifest: str, slot: str, variant: dict,
     null), verdict ('substitutable' | 'not_substitutable' | 'baseline_not_green' |
     'performance_unproven'), broken_gates (the NAMED gate(s) the swap broke), broken
     (gate→violations), classification (compatibility/semver/decision), performance?
-    (only when a component declares a contract), reports}."""
+    (only when a component declares a contract), undecided? (what has no verdict), reports}."""
     return _call("substitutability_check", manifest=manifest, slot=slot,
                  variant=variant, verify_baseline=verify_baseline)
 # --- revision + lifecycle state machine + F3 predicate (issue #141, C2) --------

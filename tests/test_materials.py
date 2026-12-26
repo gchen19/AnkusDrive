@@ -94,6 +94,15 @@ def test_filter_is_a_hard_gate():
     assert all(c["yield_mpa"] >= 500 for c in res["candidates"]), names
     impossible = materials.select(criteria={"min_yield_mpa": 99999})
     assert impossible["count"] == 0 and impossible["candidates"] == []
+    assert res["warnings"] == [] and "yield_mpa over 99999" in impossible["warnings"][0], impossible["warnings"]
+    assert "density_kg_m3 under 2.8" in materials.select(criteria={"max_density_kg_m3": 2.8})["warnings"][0]
+    for bad in (float("nan"), float("inf")):
+        try:
+            materials.select(criteria={"min_yield_mpa": bad})
+        except ValueError as e:
+            assert "min_yield_mpa" in str(e), e
+        else:
+            raise AssertionError(f"a bound of {bad} filtered nothing")
 
 
 def test_list_by_category():

@@ -652,6 +652,46 @@ def test_a_metric_that_is_absent_or_null_is_not_a_pass():
         assert any("hub_outer_dia_mm" in m for m in got["warnings"]), got["warnings"]
 
 
+def test_a_metric_that_is_nan_is_not_measured():
+    """NaN breaks no limit and beats no score, so it was a feasible winner."""
+    from ankusdrive import Worker
+
+    nan = {"tool": "beam_buckling", "metric": "safety_factor", "conditions": {
+        "length_mm": 1500, "diameter_mm": "$w", "youngs_gpa": 210, "yield_mpa": 250, "load_n": float("nan")}}
+    with Worker() as w:
+        got = _await(w, w.call("optimize_submit", variables=[{"name": "w", "min": 10, "max": 60}], objective=nan,
+                               budget={"max_evals": 5})["job_id"])
+        assert not got["ok"] and not got["valid_range_ok"], got["warnings"]
+        table = w.call("study_submit", variables=[{"name": "w", "values": [10, 20]}], responses=[{"name": "v", **nan}])
+        assert table["n_failed"] == 2 and table["valid_range_ok"] is False, table["warnings"]
+
+
+def test_a_winner_its_own_tool_disowns_is_not_proven():
+    """The outlet in mm for m: every hopper passes 0.3 kg/s, and the smallest was proven."""
+    from ankusdrive import Worker
+
+    flow = {"tool": "granular_screen", "metric": "mass_flow_kg_s", "conditions": {
+        "problem": "beverloo", "outlet_m": "$D", "particle_d_m": 0.003, "bulk_density_kg_m3": 1400}}
+
+    def smallest(w, low, high, limit, **con):
+        return _await(w, w.call(
+            "optimize_submit", variables=[{"name": "D", "min": low, "max": high}], objective={**flow, "metric": "outlet_m"},
+            constraints=[{"name": "flow", "limit": {"min": limit}, **flow, **con}], budget={"max_evals": 30})["job_id"])
+
+    with Worker() as w:
+        bad = smallest(w, 20, 60, 0.3)
+        assert bad["valid_range_ok"] is False and bad["proven"] is False, bad["warnings"]
+        assert any("the objective and constraint 'flow'" in m and "outlet_m = 20" in m for m in bad["warnings"]), bad["warnings"]
+        assert bad["constraints"][0]["state"] == "indeterminate" and all(h["disowned"] for h in bad["history"])
+        # a band of the caller's own does not buy the proof back
+        assert smallest(w, 20, 60, 0.3, band_pct=0)["proven"] is False
+        good = smallest(w, 0.02, 0.06, 0.3, band_pct=0)
+        assert good["valid_range_ok"] and good["proven"] and "disowned" not in good["history"][-1], good["warnings"]
+        # the correlation is good to 20 %, so a winner on its limit is inside the noise
+        noisy = smallest(w, 0.02, 0.06, 0.3)
+        assert noisy["valid_range_ok"] and not noisy["proven"], noisy["constraints"]
+
+
 def test_a_discrete_space_is_measured_whole():
     """Lightest stock size with a safety factor of 2: side >= (12 F S L^2 / (pi^2 E))^(1/4)
     = 26.87 mm, so 28 of these."""

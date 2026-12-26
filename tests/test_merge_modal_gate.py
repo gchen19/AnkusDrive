@@ -206,6 +206,27 @@ def test_floppy_fork_is_rejected():
         _check("measured f1 is below the floor", f1 < _FLOOR_HZ, True)
 
 
+def test_a_first_mode_its_solve_disowns_fails_the_merge():
+    """The floppy fork again, its density of 7.9 g/cm3 typed into kg/m^3: the solve gives 31.6 times
+    304 Hz, far above the floor, and says that no solid weighs 7.9 kg/m3."""
+    with tempfile.TemporaryDirectory() as td:
+        req = {"min_first_mode_hz": {"value": _FLOOR_HZ, "fixture": _FIXTURE, "bonding": "fused",
+                                     "material": {**STEEL, "Density": "7.9 kg/m^3"}, "mesh_size_mm": 3.5}}
+        m = _fork_manifest(Path(td), 90.0, req)
+        with Worker() as w:
+            rep, outcome = _merge_with_deadline(w, m)
+        if outcome["outcome"] == modal_gate.INCOMPLETE:
+            _skip("mistyped density", outcome["reason"])
+            return
+        fm, v = rep["requirements"]["report"]["first_mode"], rep["gates"]["requirements"]
+        print(f"    mistyped density: FEM f1={fm['measured_first_mode_hz']:.1f} Hz")
+        _check("a disowned first mode -> NOT ok", rep["ok"], False)
+        _check("it is above the floor all the same", fm["measured_first_mode_hz"] > _FLOOR_HZ, True)
+        _check("no pass, and not in range", (fm["pass"], fm["valid_range_ok"]), (None, False))
+        _check("the violation names the density", bool(v) and "Density = 7.9" in v[0]["error"], True)
+        _check("no verdict on the part", outcome["outcome"], modal_gate.ERROR)
+
+
 def test_bare_requirement_still_skipped():
     """A bare `min_first_mode_hz` number (no fixture / bonding) declares no
     modelling assumptions — it must stay `skipped`, never a silent pass, and never
@@ -331,7 +352,8 @@ def main():
              test_tied_bonding_is_skipped_stub,
              test_incomplete_solve_is_never_a_verdict)
     heavy = (test_stiff_fork_passes_and_oracle_brackets,
-             test_floppy_fork_is_rejected)
+             test_floppy_fork_is_rejected,
+             test_a_first_mode_its_solve_disowns_fails_the_merge)
     tests = light + heavy
     if not _ccx_present():
         print("    SKIP — CalculiX (ccx) not found; running non-solver paths only")
