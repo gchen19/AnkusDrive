@@ -62,6 +62,10 @@ def _sideways_n(length_mm, width_mm, height_mm, e_mpa, support="cantilever"):
     return {"cantilever": 4.013, "simply_supported": 16.94}[support] * e_mpa * math.sqrt(h * b ** 3 / 12.0 * twist) / length_mm ** 2
 
 
+def _newtons(n):
+    return f"{float(f'{n:.3g}'):g} N"
+
+
 # --- plastic collapse ---------------------------------------------------------
 
 def plastic_collapse(
@@ -128,10 +132,13 @@ def plastic_collapse(
             "shortens the lever that this theory keeps. Check that height_mm is in mm, or use elastica_deflection")
     # as stiff as steel, unless the material says otherwise
     tips = _sideways_n(L, b, h, materials.numeric(fem_trust.named_card(material) or {}, "youngs_mpa") or 210000.0, support)
-    if tips < p_collapse:
+    # AISC 360, F11: tipping takes a fifth off the plastic moment where the two are equal and a tenth at twice it
+    if tips < 2.0 * p_collapse:
         warnings.append(
-            f"bent on edge, this strip buckles sideways at about {tips:.3g} N, before it collapses at {p_collapse:.3g} N, "
-            "unless it is held sideways along its length. Use fem_buckling")
+            f"bent on edge, this strip buckles sideways at about {_newtons(tips)}, " + (
+                f"before it collapses at {_newtons(p_collapse)}, " if tips < p_collapse else
+                f"so near the {_newtons(p_collapse)} of its collapse that both together take over 10 % off it, ")
+            + "unless it is held sideways along its length. Use fem_buckling")
 
     applied_moment = None
     margin_yield = margin_collapse = None
@@ -282,8 +289,9 @@ def elastica_deflection(
                             f"{0.78 * (height_mm / L) ** 2:.0%} to its deflection. Use fem_solve")
     else:
         open_stress = "the stress at the root was not checked: give height_mm beside i_mm4"
-    if width_mm and height_mm and i_mm4 is None and load_n > (tips := _sideways_n(L, width_mm, height_mm, e_mpa)):
-        warnings.append(f"bent on edge, this strip buckles sideways at about {tips:.3g} N, unless it is held sideways along its "
+    solid = width_mm and height_mm and math.isclose(inertia, width_mm * height_mm ** 3 / 12.0, rel_tol=0.02)
+    if solid and load_n > (tips := _sideways_n(L, width_mm, height_mm, e_mpa)):
+        warnings.append(f"bent on edge, this strip buckles sideways at about {_newtons(tips)}, unless it is held sideways along its "
                         "length. Use fem_buckling")
 
     return plausibility.undecided({
@@ -412,8 +420,20 @@ def hertz_contact(
         warnings.append(
             f"peak pressure {p0:.0f} MPa is over the {hardest:.0f} MPa that the hardest material of this stiffness has the "
             "strength for: it yields, so the real pressure is lower. Name material1 to check its yield")
+    open_pressure = None
+    for material, e, nu in ((material1, e1, nu1), (material2 or material1, e2, nu2)):
+        limit = fem_trust.strength({"youngs_mpa": e, "yield_mpa": _card_yield(material)}, material) if material else {}
+        if p0 > 1.6 * limit.get("soft_mpa", math.inf):
+            open_pressure = open_pressure or (
+                f"no yield strength is known for {limit['source']}, so the peak pressure of {p0:.4g} MPa was not held against 1.6 x that, "
+                "where a dent begins. Name a material that has one, or compare it yourself")
+        elif limit.get("kind") == "ultimate" and length_mm is None and (pull := (1.0 - 2.0 * nu) / 3.0 * p0) > limit["limit_mpa"]:
+            # Johnson, Contact Mechanics, 3.4: the tension at the rim
+            open_pressure = open_pressure or (
+                f"around the patch {material} is pulled with {pull:.3g} MPa and {limit['source']} breaks at {limit['limit_mpa']:.4g} MPa, so a ring "
+                "crack can open there. A small ball on a sound surface carries more: test it, or lower the load")
 
-    return {
+    return plausibility.undecided({
         "e_star_mpa": round(e_star, 4),
         "effective_radius_mm": round(r_eff, 6),
         "contact_radius_mm": round(a, 6),
@@ -426,4 +446,4 @@ def hertz_contact(
         "valid_range_ok": not warnings,
         "warnings": warnings,
         "escalate_to": "fem_set_nonlinear_material",
-    }
+    }, None if warnings else open_pressure)

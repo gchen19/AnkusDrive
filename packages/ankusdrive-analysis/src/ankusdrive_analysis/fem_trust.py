@@ -32,8 +32,9 @@ ONE_G = (9.8, 9.80665, 9.81, 9800.0, 9806.65, 9810.0)     # 1 g written in m/s2 
 MAX_G = 1e5                 # a gun launch is 2e4 g
 SHANK_MPA = 2000.0          # above any bolt steel (class 14.9 proves at 1300)
 # what a name says of a metal: MPa and kg/m3, then what its strongest grade in bulk (maraging 350, 7068-T6511, beta
-# titanium) and its softest one (annealed 304L, 1100-O, grade 1) yield at, MPa
-_FAMILY = (("steel", 210000.0, 7850.0, 2500.0, 170.0), ("alu", 70000.0, 2700.0, 750.0, 30.0), ("titanium", 114000.0, 4430.0, 1500.0, 170.0))
+# titanium, aged beryllium copper, spring-hard brass) and its softest one (annealed 304L, 1100-O, grade 1, C11000, C26000) yield at, MPa
+_FAMILY = (("steel", 210000.0, 7850.0, 2500.0, 170.0), ("stainless", 195000.0, 7900.0, 2500.0, 170.0), ("alu", 70000.0, 2700.0, 750.0, 30.0),
+           ("titanium", 114000.0, 4430.0, 1500.0, 170.0), ("copper", 117000.0, 8960.0, 1400.0, 33.0), ("brass", 105000.0, 8500.0, 700.0, 70.0))
 MELTS_C = (("steel", 1540.0), ("alu", 660.0), ("titanium", 1670.0), ("copper", 1085.0), ("brass", 940.0))
 # a card of these with a tensile strength and no yield is of a ductile metal or plastic, and not of a brittle one
 _DUCTILE = {"aluminum", "steel", "metal", "polymer", "copper", "magnesium", "titanium"}
@@ -173,7 +174,7 @@ def strength(props, name=""):
         strain["soft_mpa"] = (5e-5 if card else most / 20.0) * e
         metal, stiff, _rho, top, low = _metal(source, _FAMILY) or (None, 0.0, 0.0, 0.0, 0.0)
         if metal and stiff / 2 <= e <= 2 * stiff:       # not one that only stands for something rigid
-            strain.update(limit_mpa=top, soft_mpa=low, metal={"alu": "aluminium"}.get(metal, metal))
+            strain.update(limit_mpa=top, soft_mpa=low, metal={"alu": "aluminium", "stainless": "stainless steel"}.get(metal, metal))
     for key, kind in (("yield_mpa", "yield"), ("uts_mpa", "ultimate")):
         given, known = props.get(key), materials.numeric(card, key) if card else None
         if given or known:
@@ -330,12 +331,20 @@ def volumes(xyz, tets):
     return np.abs(np.linalg.det(q[:, 1:] - q[:, :1])) / 6.0
 
 
+def _split(tets):
+    """Each 10-node tet as eight 4-node ones, so that a cut sees the stress at the mid nodes too."""
+    return tets if tets.shape[1] == 4 else tets[:, [
+        [0, 4, 6, 7], [4, 1, 5, 8], [6, 5, 2, 9], [7, 8, 9, 3], [4, 9, 5, 6], [4, 9, 6, 7], [4, 9, 7, 8], [4, 9, 8, 5]]].reshape(-1, 4)
+
+
 def _cut(xyz, tets, s, p, n):
     """The section of the mesh by the plane through p normal to n: triangles' corners (k, 3, 3),
     stress there (k, 3, 6), and for each corner the mesh edge it lies on."""
     d = (xyz - p) @ n
     d = np.where(d == 0.0, 1e-300, d)
-    c = tets[:, :4]
+    below = (d[tets[:, :4]] < 0).sum(axis=1)
+    c = tets[(below > 0) & (below < 4)]
+    c = _split(c) if len(c) < 1500 else c[:, :4]         # a cut through that many resolves the stress without the mid nodes
     k = (d[c] < 0).sum(axis=1)
     tris = []
     for below, ways in ((1, (((0, 1), (0, 2), (0, 3)),)), (3, (((3, 0), (3, 1), (3, 2)),)),
@@ -363,30 +372,25 @@ def _joined(keys, start):
             return tri
 
 
-def _split(tets):
-    """Each 10-node tet as eight 4-node ones, so that a cut sees the stress at the mid nodes too."""
-    return tets if tets.shape[1] == 4 else tets[:, [
-        [0, 4, 6, 7], [4, 1, 5, 8], [6, 5, 2, 9], [7, 8, 9, 3], [4, 9, 5, 6], [4, 9, 6, 7], [4, 9, 7, 8], [4, 9, 8, 5]]].reshape(-1, 4)
-
-
-def _section_fit(xyz, tets, s, at, p, n, way, arms):
+def _section_fit(xyz, tets, s, at, p, n, way, arms, whole):
     """(thickness, stress): of the wall that the plane through ``p`` normal to ``n`` cuts, and the linear part
     there of the stress at the point ``at``, moved onto the plane along the stress ``way``, so that it keeps its
-    depth. None if the plane misses. ``arms`` go from it to the corners of the elements around it."""
+    depth. None if the plane misses. ``arms`` go from it to the corners of the elements around it. With ``whole``
+    the tets are the whole part, so that what lies across a hole shows."""
     q, v, keys = _cut(xyz, tets, s, p, n)
     if not len(q):
         return None
     part = _joined(keys, int(np.linalg.norm(q.mean(axis=1) - p, axis=1).argmin()))
-    q, v = q[part], v[part]
     area = 0.5 * np.linalg.norm(np.cross(q[:, 1] - q[:, 0], q[:, 2] - q[:, 0]), axis=1)
-    q, v, area = q[area > 0], v[area > 0], area[area > 0]
-    if not len(q):
+    q, v, part, area = q[area > 0], v[area > 0], part[area > 0], area[area > 0]
+    if not part.any():
         return None
     u = np.linalg.svd(n[None])[2][1:]                    # two axes in the plane
     # the middles of a triangle's sides integrate a quadratic exactly
     pts = 0.5 * (q + np.roll(q, 1, axis=1)) @ u.T - u @ (at - (at - p) @ n / (way @ n) * way)
     val, w = 0.5 * (v + np.roll(v, 1, axis=1)).reshape(-1, 6), np.repeat(area / 3.0, 3)
-    far, pts = np.linalg.norm(pts, axis=2).min(axis=1), pts.reshape(-1, 2)
+    far, pts, own = np.linalg.norm(pts, axis=2).min(axis=1), pts.reshape(-1, 2), np.repeat(part, 3)
+    far[~part] = np.inf
     # from the node outward until the piece is wider than thick: a floor is in bending, whatever walls it stands on
     reach, grown = max(1.5 * np.linalg.norm(arms @ u.T, axis=1).max(), 1.01 * far.min()), 0.0
     while reach > 1.01 * grown:
@@ -397,17 +401,32 @@ def _section_fit(xyz, tets, s, at, p, n, way, arms):
         thick = math.sqrt(12.0 * max(spread[0], 0.0))
         reach = max(reach, 2.0 * thick)
     pts, middle = pts @ axes, float(mid @ axes[:, 0])
+    wall = np.abs(pts[:, 0]) <= 1.25 * thick             # it carries by itself
+    own &= wall
 
-    def fit(wide):                                       # over a strip of the wall, which carries by itself
-        keep = (np.abs(pts[:, 0]) <= 1.25 * thick) & (np.abs(pts[:, 1]) <= wide * thick)
+    def fit(keep):
         root = np.sqrt(w[keep])[:, None]
-        return np.linalg.lstsq(np.column_stack([np.ones(len(root)), pts[keep]]) * root, val[keep] * root, rcond=None)[0]
-    # the pull of a hole's edge is taken up by four thicknesses beside it, the bending of a floor by two
-    pull, bend = fit(4.0), fit(2.0)
+        got, _, rank, _ = np.linalg.lstsq(np.column_stack([np.ones(len(root)), pts[keep]]) * root, val[keep] * root, rcond=None)
+        return got if rank == 3 else np.stack([share @ val[near]] + 2 * [np.zeros(6)])           # too few points: their mean
+
+    def pulled(x):
+        return way @ _tensor(x) @ way
+    # the pull of a notch's edge is taken up by four thicknesses beside it, the bending of a floor by two
+    pull, bend = (fit(own & (np.abs(pts[:, 1]) <= wide * thick)) for wide in (4.0, 2.0))
+    if whole:
+        # beside a hole the wall across it is pulled too, and the peak evens out over both sides: it is held to what they
+        # carry together, or the far half of this one, whose own bending is no peak
+        y = pts[:, 1] * (np.sign(pts[own, 1].sum()) or 1.0)
+        low, high, over = y[own].min(), y[own].max(), wall & np.repeat(~part, 3)
+        over &= y < low
+        if over.any() and low - y[over].max() <= 4.0 * (high - low) and (
+                pulled(w[over] @ val[over]) / w[over].sum() / (pulled(w[own] @ val[own]) / w[own].sum()) > 0.5):
+            size = lambda f: abs(pulled(f[0] + middle * f[1]))  # noqa: E731
+            pull = min(pull, max(fit(wall), fit(own & (y > 0.5 * (low + high))), key=size), key=size)
     return thick, pull[0] + middle * (pull[1] - bend[1])
 
 
-def _nominal_at(xyz, tets, s, at, kind):
+def _nominal_at(xyz, tets, s, at, kind, whole):
     """(membrane and bending stress of the wall at the node ``at``, the next nodes either way along the stress)."""
     around = tets[(tets == at).any(axis=1)]
     q, ids = xyz[around[:, :4]], np.unique(around[:, :4])
@@ -416,15 +435,15 @@ def _nominal_at(xyz, tets, s, at, kind):
     c, d = math.cos(math.radians(20.0)), math.sin(math.radians(20.0))
     normals = [way[0]] + [c * way[0] + sign * d * way[i] for i in (1, 2) for sign in (1, -1)]
     p, arms = 0.5 * (xyz[at] + q.mean(axis=(0, 1))), (q - xyz[at]).reshape(-1, 3)
-    out, reach, some = [], 6.0 * np.linalg.norm(arms, axis=1).max(), 0
+    out, reach, some = [], math.inf if whole else 6.0 * np.linalg.norm(arms, axis=1).max(), 0
     while some < len(tets) and not (out and max(t for t, _ in out) * 5.0 <= reach):
         reach = max(reach, *(8.0 * t for t, _ in out)) if out else reach
         close = tets[(np.linalg.norm(xyz - xyz[at], axis=1) <= reach)[tets[:, :4]].any(axis=1)]
         some = len(close)
-        close = _split(close) if some < 5000 else close[:, :4]
-        has = np.flatnonzero(np.bincount(close.ravel()))
-        close = np.searchsorted(has, close)
-        out = [x for x in (_section_fit(xyz[has], close, s[has], xyz[at], p, n, way[0], arms) for n in normals) if x]
+        has, new = np.flatnonzero(np.bincount(close.ravel())), np.zeros(len(xyz), int)
+        new[has] = np.arange(len(has))
+        near = xyz[has], new[close], s[has]
+        out = [x for x in (_section_fit(*near, xyz[at], p, n, way[0], arms, whole) for n in normals) if x]
     along, val = (xyz[ids] - xyz[at]) @ way[0], measure(s[ids], kind)
     beside = [ids[on][val[on].argmax()] for on in (sign * along > 0.5 * np.linalg.norm(xyz[ids] - xyz[at], axis=1) for sign in (1, -1))
               if on.any()]
@@ -432,13 +451,14 @@ def _nominal_at(xyz, tets, s, at, kind):
     return got[min(1, len(got) - 1)] if got else 0.0, beside
 
 
-def nominal(xyz, tets, s, at, kind="yield"):
+def nominal(xyz, tets, s, at, kind="yield", whole=False):
     """The membrane and bending stress of the wall at the node ``at``, across the stress that is largest there: the
     highest of the sections at the node and at the next ones along the stress, since at a sharp corner between a thick
     and a thin wall the stress runs askew. Of sections tilted by 20 degrees either way it is the lowest but one: one
-    that leans into a corner cuts off a wedge that holds the singular peak alone, another runs into the thick wall."""
-    here, beside = _nominal_at(xyz, tets, s, at, kind)
-    return max(here, *(_nominal_at(xyz, tets, s, i, kind)[0] for i in beside))
+    that leans into a corner cuts off a wedge that holds the singular peak alone, another runs into the thick wall.
+    ``whole`` looks at the whole section and not only near the node: slower, and lower beside a hole."""
+    here, beside = _nominal_at(xyz, tets, s, at, kind, whole)
+    return max([here] + [_nominal_at(xyz, tets, s, i, kind, whole)[0] for i in beside])
 
 
 def hot_spots(xyz, tets, value, count=20):
@@ -450,6 +470,21 @@ def hot_spots(xyz, tets, value, count=20):
         out.append(int(ids[0]))
         ids = ids[np.linalg.norm(xyz[ids] - xyz[ids[0]], axis=1) > gap]
     return out
+
+
+def carried(xyz, tets, s, kind="yield", over=0.0, count=20):
+    """(the highest membrane and bending stress of the part, its node): of the ``count`` highest peaks past ``over``,
+    the highest found until one is past twice that; (0, None) if none is."""
+    value, worst, where = measure(s, kind), 0.0, None
+    for i in hot_spots(xyz, tets, np.where(value > over, value, 0.0), count):
+        if value[i] <= over or worst > 2.0 * over > 0.0:
+            break
+        got = nominal(xyz, tets, s, i, kind)
+        if got > max(over, worst) and kind not in ("ultimate", "crushing", "uncrushed"):         # what is brittle evens nothing out
+            got = nominal(xyz, tets, s, i, kind, whole=True)
+        if got > worst:
+            worst, where = got, i
+    return worst, where
 
 
 def _at(q):
@@ -465,15 +500,7 @@ def past_strength(xyz, tets, s, limit):
     top = ids[int(value[ids].argmax())]
     if value[top] <= sy:
         return None, None
-    worst, where = 0.0, top
-    for i in hot_spots(xyz, tets, np.where(value > sy, value, 0.0)):
-        if value[i] <= sy:
-            break
-        got = nominal(xyz, tets, s, i, kind)
-        if got > worst:
-            worst, where = got, i
-        if worst > 2.0 * sy:
-            break
+    worst, where = carried(xyz, tets, s, kind, sy)
     v = volumes(xyz, tets)
     share = float(v[value[tets[:, :4]].mean(axis=1) > sy].sum() / v.sum())
     if worst <= sy and share <= YIELDED_SHARE:
@@ -502,11 +529,9 @@ def past_crushing(xyz, tets, s, limit):
     why, local = past_strength(xyz, tets, s, _pressed(limit))
     if limit["crush_mpa"]:
         return why, local
-    value = measure(s, "crushing")
-    carried = 0.0 if why or value[np.unique(tets)].max() <= uts else max(
-        nominal(xyz, tets, s, i, "crushing") for i in hot_spots(xyz, tets, value, 3))
-    return why, None if carried <= uts else (
-        f"{limit['source']} is pressed with {carried:.4g} MPa and only its tensile strength of {uts:.4g} MPa is known: hold this against "
+    pressed = 0.0 if why else carried(xyz, tets, s, "crushing", uts, 3)[0]
+    return why, None if pressed <= uts else (
+        f"{limit['source']} is pressed with {pressed:.4g} MPa and only its tensile strength of {uts:.4g} MPa is known: hold this against "
         "its compressive one, or give the material its compressive_strength")
 
 
@@ -557,23 +582,21 @@ def _gradient(xyz, tets, move):
     return np.linalg.solve(q[:, 1:] - q[:, :1], u[:, 1:] - u[:, :1]).transpose(0, 2, 1)       # du_i / dx_j
 
 
-def _most(value, volume, small_part=False):
-    """The highest ``value`` of the tets, leaving out the highest 1 % of the volume: a corner or a point load. With
-    ``small_part`` at most 1 % of the value too (and what one node has around it), so that a thin arm on a block that
+def _most(value, volume, share):
+    """The highest ``value`` of the tets, leaving out a corner or a point load: the highest 1 % of the volume, but at most
+    ``share`` of the value summed over the volume (or what one node has around it), so that a thin arm on a block that
     outweighs it a hundred times is not left out."""
     order = np.argsort(-value)
     value, volume = value[order], volume[order]
-    last = np.searchsorted(np.cumsum(volume), 0.01 * volume.sum())
-    if small_part:
-        last = min(last, max(ONE_NODE, np.searchsorted(np.cumsum(volume * value), 0.01 * (volume * value).sum())))
-    return float(value[min(last, len(value) - 1)])
+    last = max(ONE_NODE, np.searchsorted(np.cumsum(volume * value), share * (volume * value).sum()))
+    return float(value[min(last, np.searchsorted(np.cumsum(volume), 0.01 * volume.sum()), len(value) - 1)])
 
 
 def rotation(xyz, tets, move):
     """The largest rotation of the material, rad, by the linear solution."""
     g = _gradient(xyz, tets, move)
     w = g - g.transpose(0, 2, 1)
-    return _most(np.sqrt(w[:, 0, 1] ** 2 + w[:, 0, 2] ** 2 + w[:, 1, 2] ** 2), volumes(xyz, tets), True) / 2.0
+    return _most(np.sqrt(w[:, 0, 1] ** 2 + w[:, 0, 2] ** 2 + w[:, 1, 2] ** 2), volumes(xyz, tets), 0.01) / 2.0
 
 
 def _through(xyz, tets, p, d):
@@ -661,16 +684,16 @@ def _strain(xyz, tets, move, linear=True):
 
 
 def past_curve(xyz, tets, move, end, linear):
-    """Why a plastic solve does not hold: over 1 % of the part is strained past the ``end`` of its yield
+    """Why a plastic solve does not hold: more of the part than one corner is strained past the ``end`` of its yield
     curve, where the solver goes on at constant stress, or past what small strains (``linear``) allow."""
     e, v = _strain(xyz, tets, move, linear), volumes(xyz, tets)
     e = e - np.trace(e, axis1=1, axis2=2)[:, None, None] / 3.0 * np.eye(3)
-    most = _most(np.sqrt(2.0 / 3.0 * (e ** 2).sum(axis=(1, 2))), v)
+    most = _most(np.sqrt(2.0 / 3.0 * (e ** 2).sum(axis=(1, 2))), v, 0.05)                 # the root of a notch strains a lot alone
     if most > end:
-        return (f"Past the yield curve: over 1 % of the part is strained by more than {most:.0%} and the curve ends at a plastic strain of "
+        return (f"Past the yield curve: the part is strained by more than {most:.0%} and the curve ends at a plastic strain of "
                 f"{end:.3g}. The real part necks or breaks there: lower the load, or give the curve further")
     if linear and most > SOFT_STRAIN:
-        return (f"Large strain: over 1 % of the part is strained by more than {most:.0%}, and a small-strain solve is good to about "
+        return (f"Large strain: the part is strained by more than {most:.0%}, and a small-strain solve is good to about "
                 "10 %. Set geometric_nonlinearity=true in fem_set_nonlinear_material")
     return None
 
@@ -753,15 +776,15 @@ def by_material(deck):
 
 def judge(kind, deck, fields, cards, supports=None, linear=True, held=True, inertia=False, heat=False,
           doubts=(), factors=(), modes=()):
-    """({trusted, reasons, not_checked?, unsettled?}, plain warnings) of a finished CalculiX run. ``unsettled``: a
-    strength nobody gave decides, and a warning says which.
+    """({trusted, reasons, not_checked?, unsettled?}, plain warnings) of a finished CalculiX run. ``unsettled``: why
+    a strength nobody gave decides; it is among the warnings too.
 
     ``deck`` is ccx_deck.read's, ``fields`` ccx_deck.read_frd's list of {name: (node ids, values)} in the
     order ccx wrote them; of a buckling run, first the static answer under the loads as applied. ``cards`` is
     {material: {props, name, plastic: the last strain of its yield curve}}, ``supports`` {name: held axes},
     ``linear`` whether the geometry is, ``held`` whether the supports hold the part fully, ``doubts`` what is wrong with the loads."""
     supports = supports or {}
-    why, warnings, skipped, unsettled = list(doubts), [], [], False
+    why, warnings, skipped, unsettled = list(doubts), [], [], None
     used = ("inertia",) * bool(inertia) + ("heat",) * bool(heat)
     for name, card in cards.items():
         others = [c["props"].get("youngs_mpa") or 0.0 for n, c in cards.items() if n != name]
@@ -778,11 +801,11 @@ def judge(kind, deck, fields, cards, supports=None, linear=True, held=True, iner
         why += [w for w in (too_hot(c["name"], hot) for c in cards.values()) if w]
     why = list(dict.fromkeys(why))
     return {"trusted": not why, "reasons": why, **({"not_checked": skipped} if skipped else {}),
-            **({"unsettled": True} if unsettled and not why else {})}, warnings
+            **({"unsettled": unsettled} if unsettled and not why else {})}, warnings
 
 
 def _judge_fields(kind, deck, fields, cards, supports, linear, held, factors, modes):
-    why, warnings, skipped, unsettled = [], [], [], False
+    why, warnings, skipped, unsettled = [], [], [], None
     ids = np.array(sorted({n for e in deck["elems"].values() for n in e}))
     xyz = np.array([deck["nodes"][n] for n in ids.tolist()])
     place = {n: i for i, n in enumerate(ids.tolist())}
@@ -846,8 +869,14 @@ def _judge_fields(kind, deck, fields, cards, supports, linear, held, factors, mo
                                 f"there, and {peak:.4g} MPa as the highest")
         if kind == "buckling":
             if factors:
-                spots = hot_spots(xyz, own, measure(t), 12)
-                why.append(inelastic_buckling(factors[0], max(nominal(xyz, own, t, i) for i in spots), limit))
+                applied = carried(xyz, own, t, count=12)[0]
+                why.append(inelastic_buckling(factors[0], applied, limit))
+                critical = abs(factors[0]) * applied
+                if real and not why[-1] and critical > 0.5 * limit.get("soft_mpa", math.inf):
+                    warnings.append(
+                        f"it buckles as {card['name']} carries {critical:.4g} MPa, and no strength is known for {limit['source']}: if it yields "
+                        f"under twice that, it fails before the factor says. Give the material its yield_strength")
+                    unsettled = unsettled or warnings[-1]
             continue
         hot = [field(f, "NDTEMP", 1)[np.unique(own)].max() - 273.15 for f in fields if "NDTEMP" in f]
         why.append(too_hot(card["name"], max(hot), limit) if hot else None)
@@ -857,9 +886,8 @@ def _judge_fields(kind, deck, fields, cards, supports, linear, held, factors, mo
         elif limit["kind"] == "strain" and card["props"].get("ucs_mpa"):                       # concrete, by its class
             checks.append(past_strength(xyz, own, t, {**limit, "kind": "crushing", "limit_mpa": card["props"]["ucs_mpa"]}))
         if real and not any(doubt for doubt, _ in checks) and measure(t[on[name]]).max() > limit.get("soft_mpa", math.inf):
-            value = measure(t)
-            checks.append((None, unheld(max(nominal(xyz, own, t, i) for i in hot_spots(xyz, own, value, 5)), limit)))
-            unsettled = unsettled or bool(checks[-1][1])
+            checks.append((None, unheld(carried(xyz, own, t, over=limit["soft_mpa"], count=5)[0], limit)))
+            unsettled = unsettled or checks[-1][1]
         why += [doubt for doubt, _ in checks]
         warnings += [local for _, local in checks if local]
     return [w for w in why if w], warnings, skipped, unsettled

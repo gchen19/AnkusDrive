@@ -726,6 +726,27 @@ def arm_on_block(force):
     return run
 
 
+def holed_plate(net_mpa):
+    """A 120 x 50 x 4 plate of 250 MPa steel with a 16 mm hole, pulled: 136 mm2 beside the hole."""
+    def run(m):
+        j = Joint(m)
+        body = j.c("boolean_op", op="cut", base=j.c("add_primitive", kind="box", w=120, d=50, h=4)["handle"],
+                   tool=j.c("add_primitive", kind="cylinder", r=8, h=10, placement=[60, 25, -3])["handle"])["handle"]
+        ends = [{"handle": body, "face": next(f["tag"] for f in rows(j.c("list_faces", handle=body)) if abs(f["centroid"][0] - x) < 1e-6
+                                              and abs(f["centroid"][1] - 25) < 1e-6 and abs(f["centroid"][2] - 2) < 1e-6)} for x in (0, 120)]
+        return m.call("fem_solve", bodies=[body], materials=dict(STEEL, yield_strength="250 MPa"), char_length=[4], conditions=[
+            {"kind": "fixed", "refs": ends[:1]}, {"kind": "force", "refs": ends[1:], "force": 136 * net_mpa, "direction": [1, 0, 0]}])
+    return run
+
+
+def ungraded_modes(m):
+    """The modes of a bar of 'Steel', no yield given, under 400 MPa of pull."""
+    r = solved(STEEL, (100, 10, 10), [{"kind": "fixed", "faces": [1]}, {"kind": "force", "faces": [2], "force": 40000, "direction": [1, 0, 0]}],
+               study="modal", n_modes=2, char_length=[8])(m)
+    return {"trusted": float(r["trust"]["trusted"]), "open": float(any("prestress it: no strength is known" in w for w in r.get("warnings", ()))
+                                                                   and r.get("valid_range_ok", 1) is None)}
+
+
 def modal_under(pull):
     """The modes of a 4140 bar of 100 mm2 while it is pulled."""
     return solved("Steel-4140-QT", (100, 10, 10), [{"kind": "fixed", "faces": [1]}, {"kind": "force", "faces": [2], "force": pull,
@@ -1200,6 +1221,17 @@ CASES = [
          {"Face3": 60})), {"trusted": [1, 0]}, "E a dT = 101 MPa of 250"),
     case("STR-CTL-15-shaken-elastic", "The strip at 1 g2/Hz", control(shaken(1)), {"trusted": [1, 0]},
          "1 sigma is about 40 MPa, 3 sigma under half of yield"),
+    bad("STR-NEW-72-plate-past-its-net-section", OUT, "A 50x4 plate of 250 MPa steel with a 16 mm hole, 320 MPa beside the hole",
+        holed_plate(320), r"section at .* yields at 250", "The net section is past yield"),
+    bad("STR-NEW-73-strip-on-edge-half-plastic", OUT, "plastic_collapse of a 500 mm cantilever strip, 6 wide and 50 high",
+        screen("plastic_collapse", length_mm=500, width_mm=6, height_mm=50, yield_mpa=355), r"so near the 2660 N of its collapse",
+        "AISC 360 F11: L d / t^2 = 694 is between 0.08 and 1.9 E / Fy, which leaves 80 % of the plastic moment", needs=(), fast=True),
+    case("STR-NEW-74-ball-on-glass", "hertz_contact of a 10 mm ball on N-BK7 under 100 N, and on a steel of no grade",
+         lambda m: {f"open{i}": float(screen("hertz_contact", load_n=100, radius_mm=5, material1=k)(m)["valid_range_ok"] is None)
+                    for i, k in enumerate(("N-BK7", "Steel-Generic"))}, {"open0": [1, 0], "open1": [1, 0]},
+         "The rim of the patch is pulled with (1 - 2 nu) / 3 of 1124 MPa, 4 times what glass is designed with", needs=(), fast=True),
+    case("STR-NEW-75-modes-of-a-steel-of-no-grade", "The modes of a bar of 'Steel' pulled at 400 MPa", ungraded_modes,
+         {"trusted": [1, 0], "open": [1, 0]}, "As case 65: the reply has to say what is open"),
     case("STR-CTL-16-tray-floor", "The tray under 1.5 MPa", control(tray(1.5)), {"trusted": [1, 0]}, "143 MPa at the edge of the floor"),
     case("STR-CTL-17-arm-on-a-block", "The PP arm under 0.01 N", control(arm_on_block(0.01)), {"trusted": [1, 0]},
          "5.3 mm, a twentieth of its length"),
@@ -1214,6 +1246,8 @@ CASES = [
     case("STR-CTL-22-rolled-up-plastic", "A mild steel strip bent far past yield, with geometric nonlinearity", control(rolled_up_plastic),
          {"trusted": [1, 0]}, "At most 1.9 % plastic strain on a curve to 5 %; its end moves by half the length"),
     case("STR-CTL-23-two-steels-shaken", "The two halves at 1 g2/Hz", control(shaken_pair(1)), {"trusted": [1, 0]}, "As case 15"),
+    case("STR-CTL-25-plate-with-a-hole", "The plate with a hole at 190 MPa beside it", control(holed_plate(190)), {"trusted": [1, 0]},
+         "Three quarters of yield in the net section; the 2.3 times higher peak at the hole is local"),
     case("STR-CTL-24-strips-and-windows", "Strips on edge that are short enough, a window at 1 bar, one given by its stiffness",
          lambda m: {f"t{i}": screen(t, "ok", **a)(m)["trusted"] for i, (t, a) in enumerate((
              ("plastic_collapse", dict(length_mm=300, width_mm=10, height_mm=20, yield_mpa=250)),

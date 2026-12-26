@@ -359,8 +359,9 @@ def laminate_properties(
                     governing = {"layer": lyr, "sigma": sig_ext, "margin_raw": margin}
             layer_stresses.append(entry)
 
-        if governing is None:
-            warnings.append("no layer carries a yield strength — first-ply margin skipped")
+        if governing is None:                          # brittle layers were held against what they break at
+            if not all(fem_trust.strength({"youngs_mpa": lyr["E_mpa"]}, lyr["material"])["kind"] in ("ultimate", "rupture") for lyr in res):
+                unheld = unheld or "no layer carries a yield strength — first-ply margin skipped"
         else:
             margin = governing["margin_raw"]
             first_ply = {

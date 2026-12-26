@@ -16,6 +16,7 @@ The very first response line is `{"ready": true, "freecad": [...], "python": [..
 emitted before entering the dispatch loop so the host can confirm the worker booted.
 """
 import contextlib
+import functools
 import hashlib
 import itertools
 import json
@@ -15539,11 +15540,13 @@ def _fem_judge(state, run):
         trust, said = judge(state["analysis_type"], fields, doubts=state["load_doubts"], factors=run.get("factors", ()),
                             modes=run.get("modes", ()))
         if applied and state["prestressed"]:
-            under, more = judge("static", applied)
-            plausibility.disown({"trust": trust}, [f"Under the loads that prestress it: {w}" for w in under["reasons"]
-                                                   if w not in trust["reasons"]])
-            said += [f"Under the loads that prestress it: {w}" for w in more]
-            trust.update({k: under[k] for k in ("not_checked", "unsettled") if k in under})
+            (under, more), when = judge("static", applied), "Under the loads that prestress it: "
+            plausibility.disown({"trust": trust}, [when + w for w in under["reasons"] if w not in trust["reasons"]])
+            said += [when + w for w in more]
+            if "not_checked" in under:
+                trust["not_checked"] = under["not_checked"]
+            if trust["trusted"] and "unsettled" in under:
+                trust["unsettled"] = when + under["unsettled"]
         return trust, said
     except Exception as e:  # noqa: BLE001 - the solve stands on its own; say that nobody checked it
         return {"trusted": False, "reasons": [f"the checks on this result did not run ({type(e).__name__}: {e}), so nothing "
@@ -15711,13 +15714,14 @@ def _fem_finish(state, run):
     said += run.get("doubts", ())
     if said:
         out["warnings"] = said
+    unsettled = None
     if "trust" in run:
         out["trust"] = dict(run["trust"])
-        if out["trust"].pop("unsettled", None):          # a warning says why
+        if unsettled := out["trust"].pop("unsettled", None):
             out["valid_range_ok"] = None
     record = dict(out, supports=sorted([*state["supports"], *state["springs"]]),
                   **{k: run[k] for k in ("modes", "factors", "mass_t") if k in run},
-                  free_motions=state["loose"], shanks=shanks, inp=state["inp"])
+                  free_motions=state["loose"], shanks=shanks, inp=state["inp"], unsettled=unsettled)
     _fem_record(analysis, run=record)
     n_results = sum(1 for o in analysis.Group if o.isDerivedFrom("Fem::FemResultObject"))
     return {
@@ -16005,20 +16009,28 @@ def _h_fem_results(p):
 
 
 def _with_run_trust(out, run):
-    """The verdict of the run that these results are of, on the reader's reply."""
+    """The verdict of the run that these results are of, on the reader's reply, and what leaves it open."""
+    why = run.get("unsettled")
+    if why and why not in out.get("warnings", ()):
+        out["warnings"] = [*out.get("warnings", ()), why]
     return {**out, **{k: run[k] for k in ("trust", "valid_range_ok") if k in run}}
 
 
-def _fem_run_parts(analysis, run):
-    """{material object's name: the node ids of each of its elements} of the run these results are of, if it has
-    several and its deck is still there."""
+@functools.lru_cache(maxsize=1)
+def _fem_deck_parts(inp, _written):
+    """{material object's name: the node ids of each of its elements} of a deck. Kept: every probe of a study asks."""
     from ankusdrive.analysis import fem_trust
-    inp = run.get("inp") or ""
-    if sum(o.isDerivedFrom("App::MaterialObject") for o in analysis.Group) < 2 or not os.path.isfile(inp):
-        return {}
     with open(inp, encoding="utf-8") as f:
         deck = _ccx_deck.read(f.read())
     return {name: [deck["elems"][i] for i in own if i in deck["elems"]] for name, own in fem_trust.by_material(deck).items()}
+
+
+def _fem_run_parts(analysis, run):
+    """``_fem_deck_parts`` of the run these results are of, or {} if it has one material or its deck is gone."""
+    inp = run.get("inp") or ""
+    if sum(o.isDerivedFrom("App::MaterialObject") for o in analysis.Group) < 2 or not os.path.isfile(inp):
+        return {}
+    return _fem_deck_parts(inp, os.stat(inp).st_mtime_ns)
 
 
 def _fem_shared_nodes(analysis, run):
@@ -16108,6 +16120,8 @@ def _h_fem_modal_results(p):
               if m["mode"] in shapes else None} for m in found]
     freqs = [m["frequency_hz"] for m in modes]
     out = {"frequencies_hz": freqs, "modes": modes, "prestressed": run.get("prestressed", False)}
+    if run.get("warnings"):
+        out["warnings"] = run["warnings"]
     out = _with_run_trust(out, run)
     if "supports" in run and not run["supports"]:
         # round-off puts a free part's rigid motions near 0 Hz, not at it, and they come first
@@ -16118,8 +16132,9 @@ def _h_fem_modal_results(p):
     if free:
         still = len(freqs) if len(freqs) <= free else min(free, sum(1 for f in freqs if f < 1e-3 * max(freqs)))
         out["rigid_body_modes"] = still
-        out["warnings"] = [f"The supports leave {free} of the part's 6 rigid motions free: the first {still} modes "
-                           "are those, at about 0 Hz, and not vibrations."]
+        out["warnings"] = out.get("warnings", []) + [
+            f"The supports leave {free} of the part's 6 rigid motions free: the first {still} modes "
+            "are those, at about 0 Hz, and not vibrations."]
     if 0.0 in freqs[free:]:
         out["warnings"] = out.get("warnings", []) + [
             "A mode at 0 Hz on a supported part has a negative eigenvalue: the load is past buckling."]
@@ -16199,6 +16214,8 @@ def _h_random_vibration(p):
     limits = {o.Name.upper(): fem_trust.strength(cards[o.Name.upper()], o.Material.get("Name") or o.Label)
               for o in analysis.Group if o.Name.upper() in cards}
     parts, lost = _fem_run_parts(analysis, run), None
+    if not {n for own in parts.values() for e in own for n in e} <= set(ids):          # another run's, in the same workdir
+        parts = {}
     if len(limits) < 2:
         judged = [(rms, limit) for limit in limits.values()]
     elif parts:                                          # each from its own elements: at a bond the nodes hold an average
@@ -16216,6 +16233,7 @@ def _h_random_vibration(p):
     past, high = zip(*(fem_trust.past_strength_shaken(*j) for j in judged)) if judged else ((), ())
     warnings += [w for w in high if w]
     unsettled = [w for w in (lost, *(fem_trust.unheld(3.0 * s, limit) for s, limit in judged)) if w]
+    unsettled += [run["unsettled"]] * bool(run.get("unsettled"))
     out.update({
         "direction": p["direction"],
         "rms_g": round(float(g[top]), 4),
@@ -16623,8 +16641,8 @@ def _h_fem_solve(p):
                 r.pop("trust", None)
                 r.pop("valid_range_ok", None)
                 values.update(_fem_probe_values(i, r, probes[i - 1]["field"] == "auto"))
-            said = result.pop("warnings", []) + [
-                f"probe {i}: {w}" for i, r in enumerate(probed, 1) for w in r.pop("warnings", [])]
+            said = result.pop("warnings", [])
+            said = said + [f"probe {i}: {w}" for i, r in enumerate(probed, 1) for w in r.pop("warnings", []) if w not in said]
         else:
             setup, count, read = _FEM_STUDIES[study]
             HANDLERS[setup]({"analysis": a, count: n_modes})
@@ -16890,11 +16908,9 @@ def _h_fem_result_probe(p):
         vm = maps.get(_FIELD_KEYS["vonmises"]) or {}
         on_face = [n for n in node_ids if n in vm]
         warning = on_face and _peak_stress_warning(femmesh, vm, max(on_face, key=vm.get))
-        out["warnings"] = [warning] * bool(warning)
-        if on_face and max(on_face, key=vm.get) in _fem_shared_nodes(analysis, run):
-            out["warnings"].append(_FEM_SHARED)
-        if not out["warnings"]:
-            del out["warnings"]
+        bonded = on_face and max(on_face, key=vm.get) in _fem_shared_nodes(analysis, run)
+        if warning or bonded:
+            out["warnings"] = [warning] * bool(warning) + [_FEM_SHARED] * bool(bonded)
         return _with_run_trust(out, run)
 
     # --- POINT mode: interpolate within the containing tet --------------------
