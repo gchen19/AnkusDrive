@@ -75,7 +75,8 @@ def test_cost_and_weight_in_small():
     pin = cost.cost_estimate(1.0, "Steel-1045", process="cnc", quantity=1000)                  # a pin of 1 mm3
     _near(pin, mass_kg=pin["breakdown"]["density_kg_m3"] * 1e-9, material_cost=pin["breakdown"]["density_kg_m3"] * 1e-9 * pin["breakdown"]["price_usd_kg"])
     slip = cost.cost_estimate(1.0, "Steel-1045", density_kg_m3=790)
-    assert "0.1 times the" in slip["warnings"][0], slip["warnings"]
+    assert "0.1 times the" in slip["warnings"][0] and slip["valid_range_ok"] is False, slip
+    assert pin["valid_range_ok"] is True and cost.cost_estimate(1.0, "Steel-1045", density_kg_m3=8100)["valid_range_ok"] is True
     box = dfx.pack_check([1, 1, 1], [5, 5, 5], mass_g=0.00785, dim_factor=5000)
     _near(box, actual_mass_kg=7.85e-6, dim_weight_kg=0.125 / 5000, billable_weight_kg=2.5e-5)
 

@@ -160,7 +160,8 @@ def cost_estimate(
     the absolute dollars. Supply ``machine_time_hr`` and the band tightens as above.
 
     Returns {material_cost, process_cost, tooling_amortized, unit_cost, mass_kg,
-    fidelity, band_pct, warnings, breakdown:{volume_mm3, stock_volume_mm3, mass_kg, density_kg_m3,
+    fidelity, band_pct, valid_range_ok (false: density_kg_m3 is not that of the material named),
+    warnings, breakdown:{volume_mm3, stock_volume_mm3, mass_kg, density_kg_m3,
     price_usd_kg, scrap_fraction, process, machine_time_hr, machine_time_basis,
     base_machine_time_hr, tolerance_class, tolerance_factor, tolerance_applied,
     tolerance_basis, machine_rate_usd_hr, setup_min, quantity, setup_amortized,
@@ -276,6 +277,7 @@ def cost_estimate(
         # inputs. A supplied machine_time_hr tightens the band (see docstring).
         "fidelity": "correlation",
         "band_pct": band_pct,
+        "valid_range_ok": doubt is None,
         "warnings": warnings,
         "breakdown": {
             "volume_mm3": sig(volume_mm3, 3),

@@ -581,12 +581,29 @@ def test_spring_index_and_modulus():
     _disowned(rate(n=1.5), "active coils")
     _refused("shear_modulus_mpa", rate, shear_modulus_mpa=79.3e9)
     _disowned(rate(shear_modulus_mpa=79.3), "GPa")
-    _stands(rate(shear_modulus_mpa=1100.0, force_n=5.0))    # acetal
+    _stands(rate(shear_modulus_mpa=1100.0, force_n=5.0, allowable_shear_mpa=40.0))    # acetal, and nothing of the default steel is used
+    _disowned(rate(shear_modulus_mpa=1100.0, force_n=5.0, allowable_shear_mpa=None), "Steel-1045")    # held to 1045's strength
+    for g in (41400.0, 48300.0, 79300.0, 83000.0):          # phosphor bronze, beryllium copper, music wire, tungsten steel
+        _stands(rate(shear_modulus_mpa=g, allowable_shear_mpa=None, force_n=20.0))
+    for g in (7700.0, 11500.0, 193000.0):                   # a digit lost, ksi, E for G
+        _disowned(rate(shear_modulus_mpa=g, material="SS304"), "of SS304: is it in GPa or ksi, or is it E")
+    _stands(rate(shear_modulus_mpa=4000.0, material="POM-Homopolymer-Generic", force_n=5.0, allowable_shear_mpa=40.0))    # with glass in it
     _disowned(rate(0.002, 0.016, force_n=1e-6), "wire_dia_mm")
     # 40 mm free with 20 mm of wire in it
     _stands(rate(force_n=None, deflection_mm=19.9, free_length_mm=40.0))
     _disowned(rate(force_n=None, deflection_mm=20.1, free_length_mm=40.0), "solid")
     _refused("force_n must be > 0", rate, force_n=0)
+
+
+def test_a_gear_wider_than_its_load_spreads():
+    def rate(face, m=2, z=20):
+        return me.gear_rating(m, z, face, power_w=1500 * face / 20, pinion_speed_rpm=1450)
+    _stands(rate(20))
+    _stands(rate(80))                                       # 40 modules, two pitch diameters
+    _stands(rate(48, z=12))
+    for r in (rate(81), rate(200), rate(50, z=12), rate(90, z=60)):
+        assert r["valid_range_ok"] is None and "evenly" in r["warnings"][-1], r
+    _disowned(me.gear_rating(2, 20, 500, power_w=1e5, pinion_speed_rpm=1450), "no gear")
 
 
 def test_press_fit_outside_elastic_theory():
@@ -597,7 +614,15 @@ def test_press_fit_outside_elastic_theory():
     _stands(rate(0.001))
     _disowned(rate(5e-5), "rough")
     _disowned(rate(0.0), "rough")
-    _disowned(rate(50, material="Fused-Silica", youngs_modulus_mpa=73000), "strain", passed=None)     # no yield strength, no verdict to flip
+    _disowned(rate(50, material="Fused-Silica", youngs_modulus_mpa=73000), "strain")
+    # no yield on the card: open until the hub breaks
+    def iron(i, material="CastIron-GrayClass40"):
+        return me.press_fit_stress(40, 80, i, 50, material=material)
+    held = iron(0.15)                                       # 291 of 293 MPa
+    assert held["valid_range_ok"] is True and held["pass"] is None and "not performed" in held["warnings"][0], held
+    _disowned(iron(0.152), "hub bursts")
+    assert me.press_fit_stress(20, 40, 0.05, 30, material="Steel-Generic")["pass"] is None
+    _disowned(iron(1.2, "Steel-Generic"), "hub bursts")
     _refused("clearance", rate, -0.02)
     _disowned(rate(0.05, youngs_modulus_mpa=200), "youngs_modulus_mpa")
     _refused("youngs_modulus_mpa", rate, 0.05, youngs_modulus_mpa=2e11)

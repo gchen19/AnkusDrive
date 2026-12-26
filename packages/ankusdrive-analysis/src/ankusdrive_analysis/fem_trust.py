@@ -93,11 +93,11 @@ def check_poisson(nu, name="poisson", below=0.5000001):
                          "Steel is 0.3; for rubber give 0.49")
 
 
-def _pair_doubts(e, rho, sy):
-    """Why one solid cannot have these together, though each alone is in its band."""
+def _pair_doubts(e, rho, sy, weighs=True):
+    """Why one solid cannot have these together, though each alone is in its band. ``weighs``: the answer depends on the density."""
     if not e:
         return []
-    out = plausibility.solid("this material", e, rho or 0.0, sy)
+    out = plausibility.solid("this material", e, rho or 0.0, sy, weighs)
     if rho and rho > 4000.0 and e < 1.0:             # tungsten-filled rubber is as dense, and over 1 MPa
         out.append(f"a modulus of {e:.3g} MPa with a density of {rho:.3g} kg/m3: something as dense as a metal is not as soft "
                    "as a gel. Check the unit: steel is 210000 MPa (210 GPa) and 7850 kg/m3")
@@ -141,7 +141,7 @@ def card_doubts(props, name="", used=("inertia", "heat"), others=()):
         return [w for w in out if w]
     out = _named_doubts(props, name, used, stand_in)
     if not any(out) and not stand_in:
-        out += _pair_doubts(e, rho, props.get("yield_mpa"))
+        out += _pair_doubts(e, rho, props.get("yield_mpa"), "inertia" in used)
     return [w for w in out if w]
 
 

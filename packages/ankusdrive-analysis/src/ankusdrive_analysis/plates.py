@@ -7,7 +7,8 @@ thin-plate (Kirchhoff) theory:
 
 - **rectangular** (simply supported / clamped, all four edges):
   σ_max = β·q·b²/t², δ_max = α·q·b⁴/(E·t³) with α, β from the ν=0.3 handbook
-  table vs aspect ratio a/b (b the SHORT side), linearly interpolated. The
+  table vs aspect ratio a/b (b the SHORT side), linearly interpolated, and carried
+  exactly to another ν (straight edges: the shape of the plate does not depend on it). The
   a/b → ∞ rows are exactly the 1-D beam-strip closed forms (σ = q·b²·6/(8 or
   12)/t², δ = (5 or 1)·q·b⁴/(384·D)) — the built-in cross-check.
 - **circular** (simply supported / clamped edge): the exact closed forms
@@ -35,6 +36,12 @@ _RECT_SS = (  # simply supported on all four edges; sigma at the center
     (3.0, 0.7134, 0.1335), (4.0, 0.7410, 0.1400), (5.0, 0.7476, 0.1417),
     (float("inf"), 0.7500, 0.1421),
 )
+# (a/b, curvature along the long side over that across the short one at the center, sigma b^2-coefficient of the twist at a
+# held-down corner at nu = 0), from Navier's series: M = D (k_short + nu k_long), and D (1 - nu) w_xy in the corner
+_RECT_SS_NU = (
+    (1.0, 1.0, 0.2784), (1.2, 0.6563, 0.3253), (1.4, 0.4556, 0.3568), (1.6, 0.3278, 0.3768), (1.8, 0.2414, 0.3892),
+    (2.0, 0.1805, 0.3966), (3.0, 0.0466, 0.4064), (4.0, 0.0123, 0.4070), (5.0, 0.0032, 0.4071), (float("inf"), 0.0, 0.4071),
+)
 _RECT_CLAMPED = (  # clamped on all four edges; sigma at mid-long-edge
     (1.0, 0.3078, 0.0138), (1.2, 0.3834, 0.0188), (1.4, 0.4356, 0.0226),
     (1.6, 0.4680, 0.0251), (1.8, 0.4872, 0.0267), (2.0, 0.4974, 0.0277),
@@ -55,6 +62,17 @@ def _interp_coeffs(table, ratio):
             return lo[1] + t * (hi[1] - lo[1]), lo[2] + t * (hi[2] - lo[2])
         lo = hi
     return table[-1][1], table[-1][2]
+
+
+def _at_poisson(beta, alpha, ratio, support, nu):
+    """The nu = 0.3 coefficients at another Poisson's ratio. On straight edges, clamped or hinged, w goes as q / D
+    whatever nu is, and the moment at a clamped edge is the same. At the center of a hinged plate nu adds a share of the long
+    side's curvature; under nu = 0.12 the corners of a square one are pulled harder than its center."""
+    alpha *= (1.0 - nu ** 2) / 0.91
+    if support == "simply_supported":
+        share, corner = _interp_coeffs(_RECT_SS_NU, ratio)
+        beta = max(beta * (1.0 + nu * share) / (1.0 + 0.3 * share), corner * (1.0 - nu))
+    return beta, alpha
 
 
 def _youngs_mpa(youngs_gpa, material):
@@ -97,8 +115,8 @@ def plate_check(
     'simply_supported' | 'clamped' (all edges). E from ``youngs_gpa`` or a
     Materials-DB ``material`` (which also supplies the yield for
     ``yield_safety_factor`` when present). Rectangular coefficients are the
-    ν=0.3 handbook table (interpolated in a/b); circular uses the exact ν-aware
-    closed forms.
+    ν=0.3 handbook table (interpolated in a/b), carried to ``poisson``; circular uses
+    the exact ν-aware closed forms.
 
     Fidelity contract: ``fidelity="exact"`` within thin-plate theory, and the
     theory limits are returned as flags — ``thin_plate_ok`` (span/t ≥ 10) and
@@ -127,13 +145,11 @@ def plate_check(
         ratio = long_ / short
         table = _RECT_SS if support == "simply_supported" else _RECT_CLAMPED
         beta, alpha = _interp_coeffs(table, ratio)
+        if abs(poisson - 0.3) > 1e-9:
+            beta, alpha = _at_poisson(beta, alpha, ratio, support, poisson)
         sigma = beta * q_mpa * short ** 2 / t ** 2
         delta = alpha * q_mpa * short ** 4 / (e_mpa * t ** 3)
         span = short
-        if abs(poisson - 0.3) > 1e-9:
-            warnings.append(
-                "rectangular coefficients are the ν=0.3 handbook table — "
-                f"requested ν={poisson:g} is not applied to them")
     elif shape == "circular":
         if not diameter_mm:
             raise ValueError("circular needs positive diameter_mm")

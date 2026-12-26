@@ -570,4 +570,12 @@ CASES = [
             "Hagen-Poiseuille", ["cfd"]),
     control("channel_defaults", "Drop of the default 10 mm SU2 channel.", "poiseuille_ratio", [1.0, "2%"],
             submit("cfd_internal_flow_submit", channel_height_mm=10), "plane Poiseuille", ["su2"]),
+    case("pipe_water_at_200_m_s", "Drop of water in a D25x1000 pipe at velocity_m_s = 200 (cm/s), and at the 5890 L/min that is.",
+         lambda m: {k: int(r["valid_range_ok"] is None and "cm/s" in str(r["warnings"])) for k, r in (
+             (k, ask(m, "cfd_pipe_flow", diameter_mm=25, length_mm=1000, **a)) for k, a in (("speed", {"velocity_m_s": 200}), ("flow", {"flow_rate_lpm": 5890})))},
+         {"speed": [1, 0], "flow": [1, 0]}, "72 bar for 1600 Pa: only a waterjet nozzle is as fast, and a long pipe is none", [], fast=True),
+    case("fire_monitor_nozzle", "Drop of water at 45 m/s in a D50x300 barrel.",
+         lambda m: (lambda r: {"dp_pa": r["pressure_drop_pa"], "stands": int(r["valid_range_ok"] is True)})(
+             ask(m, "cfd_pipe_flow", diameter_mm=50, length_mm=300, velocity_m_s=45)),
+         {"dp_pa": [colebrook(45 * 0.05 * 998.2 / 1.002e-3) * 6 * 0.5 * 998.2 * 45 ** 2, "3%"], "stands": [1, 0]}, "Colebrook", [], fast=True),
 ]

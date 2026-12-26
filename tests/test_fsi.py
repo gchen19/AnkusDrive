@@ -304,6 +304,16 @@ def test_plate_checks_the_section_and_the_strength():
     _refused(fsi.plate_deflection, "pressure_pa", pressure_pa=float("nan"), youngs_gpa=70.0, **strip)
 
 
+def test_a_cantilever_may_bend_past_its_thickness():
+    flap = fsi.plate_deflection(500, 60, 30, 1, material="PP")
+    assert flap["valid_range_ok"] is True and abs(flap["tip_disp_mm"] - 6.943) < 1e-3 and flap["warnings"] == [], flap
+    assert fsi.plate_deflection(860, 60, 30, 1, youngs_gpa=1.4)["valid_range_ok"] is True               # 0.199 L
+    far = fsi.plate_deflection(870, 60, 30, 1, youngs_gpa=1.4)                                             # 0.201 L
+    assert far["valid_range_ok"] is False and "% of the length" in far["warnings"][0] and "membrane" not in far["warnings"][0], far
+    held = fsi.plate_deflection(500, 200, 30, 1, material="PP", support="clamped-clamped")
+    assert held["valid_range_ok"] is False and "membrane" in held["warnings"][0], held
+
+
 def test_interface_balance_disowns_forces_of_another_pressure():
     patch = dict(pressure_pa=1000.0, length_mm=100.0, width_mm=20.0)              # 2 N
     assert fsi.interface_balance(**patch)["valid_range_ok"] is True

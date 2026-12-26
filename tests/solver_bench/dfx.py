@@ -956,4 +956,41 @@ CASES += [
              lambda m: (m.call("new_document"), (lambda r: {"rough_min": r["roughing_min"], "stands": int(r["valid_range_ok"])})(
                  m.call("cnc_time_estimate", model=_box(m, 5, 5, 2), material="AL6061-T6", mrr_cm3_min=0.02, stock_allowance_mm=0.5)))[1],
              {"rough_min": [(6 * 6 * 3 - 50) / 20, 1e-3], "stands": [1, 0]}, "0.1 x 0.3 mm at 600 mm/min is 18 mm3/min")},
+    # a second fact the call names, or the size beside it, against the number
+    _wrong("press-fit-bursts-cast-iron", "out-of-regime", "Grip of a grey-iron hub, 40 to 80 mm, 0.3 mm over size", "press_fit_stress",
+           {"shaft_dia_mm": 40, "hub_outer_dia_mm": 80, "interference_mm": 0.3, "engagement_length_mm": 50, "material": "CastIron-GrayClass40"},
+           r"hub bursts.*breaks at 293 MPa", "Lame: 581 MPa at the bore of an iron that breaks at 293"),
+    _wrong("press-fit-bursts-steel-of-no-grade", "out-of-regime", "The fit 1.5 mm over size in 'Steel-Generic'", "press_fit_stress",
+           {**FIT, "interference_mm": 1.5, "material": "Steel-Generic"}, r"hub bursts", "Lame: 3750 MPa, and no steel in bulk carries 2500"),
+    _wrong("spring-G-lost-a-digit", "wrong-unit", "An SS304 spring with its shear modulus as 7700", "spring_check",
+           {"wire_dia_mm": 2, "coil_mean_dia_mm": 16, "active_coils": 8, "force_n": 5, "material": "SS304", "shear_modulus_mpa": 7700},
+           r"shear_modulus_mpa.*SS304", "193000 / 2.58 = 74800 MPa: 4.6 N/mm for 0.47"),
+    _wrong("spring-E-for-G", "implausible-magnitude", "The same spring with E, 193000, for its shear modulus", "spring_check",
+           {"wire_dia_mm": 2, "coil_mean_dia_mm": 16, "active_coils": 8, "force_n": 5, "material": "SS304", "shear_modulus_mpa": 193000},
+           r"shear_modulus_mpa.*SS304.*\bE\b", "E / G is 2 (1 + nu) = 2.58, and so is the error of the rate"),
+    _wrong("spring-G-in-ksi", "wrong-unit", "The spring of the default steel with G = 11500 (ksi)", "spring_check",
+           {"wire_dia_mm": 2, "coil_mean_dia_mm": 16, "active_coils": 8, "force_n": 5, "shear_modulus_mpa": 11500},
+           r"shear_modulus_mpa.*ksi", "11500 ksi is 79300 MPa"),
+    _case("gear-face-of-100-modules", "Safety of a module 2, 20 tooth pinion with a face of 200 (20 was meant)", lambda m: (lambda r: {
+        "undecided": int(r["valid_range_ok"] is None and "evenly" in str(r["warnings"]))})(m.call(
+            "gear_rating", module_mm=2, teeth=20, face_width_mm=200, power_w=1500, pinion_speed_rpm=1450)), {"undecided": [1, 0]},
+          "Five pitch diameters wide: the shafts and flanks are not that true, and the safety factor of 122 is not one", fast=True),
+    _wrong("cost-density-lost-a-digit", "wrong-unit", "Cost of a 1045 steel part with its density as 790", "cost_estimate",
+           {"volume_mm3": 1e3, "material": "Steel-1045", "density_kg_m3": 790}, r"density_kg_m3.*unit", "7.85 g of steel priced as 0.79"),
+    _stands("spring-phosphor-bronze", "A spring with G = 41400, against the default steel's 79000", "spring_check",
+            {**SPRING, "force_n": 20, "shear_modulus_mpa": 41400}, {"rate_n_mm": [2.0215, "0.1%"]}, "G d^4 / (8 D^3 n); steel is 1.9 times as stiff"),
+    _stands("spring-of-peek", "A PEEK spring with its own G and allowable, no material named", "spring_check",
+            {"wire_dia_mm": 3, "coil_mean_dia_mm": 20, "active_coils": 6, "force_n": 5, "shear_modulus_mpa": 1300, "allowable_shear_mpa": 50},
+            {"rate_n_mm": [0.27422, "0.1%"]}, "G d^4 / (8 D^3 n)"),
+    _stands("gear-face-of-40-modules", "The widest pinion the books allow: twice its pitch diameter", "gear_rating",
+            {"module_mm": 2, "teeth": 20, "face_width_mm": 80, "power_w": 15000, "pinion_speed_rpm": 1450}, {"bending_stress_mpa": [95.9, "0.2%"]},
+            "F / (b m Y) with Y = 0.322"),
+    {**_case("press-fit-iron-within-its-strength", "The iron hub 0.05 mm over size", lambda m: (lambda r: {
+        "hoop_mpa": r["hub_hoop_stress_mpa"], "stands": int(r["valid_range_ok"]), "pass_open": int(r["pass"] is None)})(m.call(
+            "press_fit_stress", shaft_dia_mm=40, hub_outer_dia_mm=80, interference_mm=0.05, engagement_length_mm=50, material="CastIron-GrayClass40")),
+             {"hoop_mpa": [96.9, "0.1%"], "stands": [1, 0], "pass_open": [1, 0]}, "Lame; iron has no yield to pass by", fast=True)},
+    {**_case("cost-of-a-heavier-grade", "Cost with a density 3 % off the card's", lambda m: (lambda r: {
+        "mass_kg": r["mass_kg"], "stands": int(r["valid_range_ok"])})(m.call(
+            "cost_estimate", volume_mm3=1e3, material="Steel-1045", density_kg_m3=8100)), {"mass_kg": [0.0081, 1e-9], "stands": [1, 0]},
+             "V rho", fast=True)},
 ]

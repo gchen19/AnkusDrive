@@ -666,6 +666,12 @@ ADVERSARIAL = [
          want={"stroke_mm": [4, 1e-6], "trusted": [1, 0]}, reference="twice the crank"),
     dict(id="sim-dtcheck-off-fine-step", needs=["mujoco"], problem="The compressor at its own step with check_dt false", run=lambda m: trusted(crank_drive(m, check_dt=False)),
          want={"trusted": [1, 0]}, reference="0.35 degree a step"),
+    dict(id="bar-density-in-lb-ft3", needs=[], kind="wrong-unit", fast=True, problem="A steel bar at 5 m/s, its density typed in lb/ft3", run=lambda m: m.call(
+             "bar_impact", velocity_m_s=5, length_mm=300, youngs_gpa=205, density_kg_m3=490), want={"not_trusted": r"modulus of 205000 MPa.*490 kg/m3"},
+         reference="200.6 MPa and 5110 m/s, for 50.1 and 20454"),
+    dict(id="bar-of-diamond", needs=[], fast=True, problem="A diamond bar at 1 m/s", run=lambda m: (lambda r: {"wave_m_s": r["wave_speed_m_s"], "trusted": float(r["valid_range_ok"])})(
+             m.call("bar_impact", velocity_m_s=1, length_mm=30, youngs_gpa=1140, density_kg_m3=3515, yield_mpa=2800)),
+         want={"wave_m_s": [18009, "0.1%"], "trusted": [1, 0]}, reference="sqrt(E / rho)"),
 ]
 for c in ADVERSARIAL:
     c.update(family="mbd")

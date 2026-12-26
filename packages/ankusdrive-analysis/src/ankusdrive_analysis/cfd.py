@@ -216,6 +216,16 @@ def pipe_doubts(bore_mm: float, velocity_m_s: float, mu: float, rho: float, flui
     return why
 
 
+def fast_liquid(bore_mm: float, velocity_m_s: float, rho: float) -> str | None:
+    """Why nobody can say whether this speed of a liquid in a pipe was meant. A fire monitor's barrel reaches 45 m/s;
+    a cutting jet makes up to 900, in a bore of 0.1 to 1 mm."""
+    if rho < 300.0 or bore_mm < 2.0 or not velocity_m_s > 50.0:
+        return None
+    return (f"{velocity_m_s:.3g} m/s is the speed of a liquid in a jet's nozzle, not in a bore of {bore_mm:.3g} mm: its velocity head is "
+            f"{0.5 * rho * velocity_m_s ** 2 / 1e5:.3g} bar, and pipes carry 1 to 5 m/s. Check the unit: velocity_m_s is in m/s, not cm/s or "
+            "mm/s, flow_rate_lpm in L/min, the bore in mm")
+
+
 def body_doubts(size_mm: float, velocity_m_s: float, mu: float, rho: float, fluid="") -> list:
     """Why an incompressible, continuum, single-phase answer for the drag of a body of this size
     does not hold. An empty list if it does."""
@@ -310,7 +320,8 @@ def pipe_pressure_drop(
     band returns the laminar f and, as ``pressure_drop_turbulent_pa``, the turbulent bound.
     ``valid_range_ok`` is false, with the reason in ``warnings``, where neither holds: the
     transitional band, a gas whose drop or speed makes it compressible, a pipe too short for
-    developed flow, or an input no pipe or fluid has.
+    developed flow, or an input no pipe or fluid has; None for a liquid past 50 m/s
+    in a bore of 2 mm or more.
 
     Fidelity contract: laminar is exact; the turbulent branch is a correlation
     (fidelity='correlation', band_pct=10 — the Moody-chart scatter). Escalate to
@@ -368,7 +379,7 @@ def pipe_pressure_drop(
 
     entry = (1.25 if regime == "laminar" else 0.5) * rho * V * V / 2.0   # from a tank through a square edge
     short = entry > (0.25 if regime == "laminar" else 1.0) * dp
-    return _judged({
+    return plausibility.undecided(_judged({
         "reynolds": sig(Re, 3),
         "regime": regime,
         "velocity_m_s": sig(V, 6),
@@ -386,7 +397,7 @@ def pipe_pressure_drop(
         "fidelity": fidelity,
         "band_pct": band,
         "escalate_to": "cfd_internal_flow_submit",
-    }, why)
+    }, why), fast_liquid(diameter_mm, V, rho))
 
 
 def stokes_sphere_drag(

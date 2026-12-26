@@ -119,6 +119,14 @@ def test_solids():
         assert P.solid("it", e, rho) == [], (e, rho, P.solid("it", e, rho))
     for e, rho in ((210, 7850), (380, 3900), (110, 4500), (70, 2700), (450, 3200), (460, 2520), (411, 19300), (700, 15600)):
         assert "nothing as dense" in P.solid("it", e, rho)[0] and "filled" in P.solid("it", e, rho)[0], (e, rho)
+    # polyethylene fibre sold and in the laboratory, carbon fibres, beryllium, diamond, boron carbide, balsa, spruce, honeycomb, aluminium foam
+    for e, rho in ((170e3, 970), (264e3, 970), (590e3, 1940), (965e3, 2200), (287e3, 1844), (1220e3, 3515), (460e3, 2520), (6e3, 160), (14e3, 400),
+                   (2.4e3, 130), (5e3, 270)):
+        assert P.solid("it", e, rho) == [], (e, rho, P.solid("it", e, rho))
+    # a digit lost, and lb/ft3: steel, aluminium, titanium, copper, magnesium, glass, molybdenum, tungsten
+    for e, rho in ((210e3, 785), (210e3, 790), (205e3, 490), (69e3, 270), (114e3, 443), (117e3, 896), (45e3, 174), (70e3, 250), (329e3, 1022), (400e3, 1204)):
+        assert "sound would run" in P.solid("it", e, rho)[0] and P.solid("it", e, rho, weighs=False) == [], (e, rho)
+    assert P.solid("it", 210e3, 0.0) == []                  # nobody gave one
 
 
 def test_undecided():

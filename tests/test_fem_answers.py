@@ -458,6 +458,7 @@ def test_a_card_has_to_be_of_a_material():
         assert not doubts({"youngs_mpa": 2.1e8, "density_kg_m3": 7850.0}, name, others=[210000.0]), name
     # a density nothing uses is no reason to doubt a stress
     assert not doubts({**steel, "density_kg_m3": 7.85}, "Generic", used=())
+    assert not doubts({**steel, "density_kg_m3": 790.0}, "Generic", used=()) and "sound would run" in doubts({**steel, "density_kg_m3": 790.0}, "Generic")[0]
     # every material of the library is one
     for card in materials._load_corpus().values():
         props = {k: materials.numeric(card, a) for k, a in (("youngs_mpa",) * 2, ("density_kg_m3",) * 2, ("yield_mpa",) * 2,
