@@ -385,7 +385,8 @@ def select(criteria: dict | None = None, rank_by: str = "specific_strength") -> 
     Returns {rank_by, count, criteria, candidates:[{name, score, ...numerics}, ...],
     warnings} best-first. An empty filter yields candidates:[] (not the closest miss), and
     warnings names each criterion that no card meets, with the range they have, and each
-    property the call needed that a card gives in a form that cannot be read: it counts as missing.
+    property it filters on, ranks by or returns that a card gives in a form that cannot be read:
+    it counts as missing.
     Raises KeyError on an unknown criterion or rank_by, ValueError on a bound that is not finite."""
     criteria = criteria or {}
     corpus = _load_corpus()
