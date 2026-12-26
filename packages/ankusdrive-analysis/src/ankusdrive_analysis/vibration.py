@@ -33,6 +33,7 @@ import os
 import re
 
 from . import fem_trust, plausibility
+from ._digits import sig
 
 _HALF_PI = math.pi / 2.0
 TOP_Q = 1e7                         # a quartz crystal in a vacuum
@@ -153,7 +154,7 @@ def beam_natural_frequencies(
     A = b * h                                            # m²
     I = b * h ** 3 / 12.0                                # m⁴ (bending in height)
     coeff = math.sqrt(E * I / (rho * A * L ** 4)) / (2.0 * math.pi)
-    freqs = [round((bl * bl) * coeff, 4) for bl in betas[:n_modes]]
+    freqs = [sig((bl * bl) * coeff, 4) for bl in betas[:n_modes]]
     doubts = fem_trust.given_doubts(material, youngs_gpa=youngs_gpa, density_kg_m3=density_kg_m3)
     doubts += fem_trust.size_doubts(length_mm=length_mm, width_mm=width_mm, height_mm=height_mm)
     lost = lost[:n_modes]
@@ -172,13 +173,13 @@ def beam_natural_frequencies(
         "boundary": boundary,
         "n_modes": n_modes,
         "frequencies_hz": freqs,
-        "beta_l": [round(bl, 6) for bl in betas[:n_modes]],
+        "beta_l": [sig(bl, 6) for bl in betas[:n_modes]],
         "first_mode_hz": freqs[0],
-        "youngs_gpa": round(E / 1e9, 4),
-        "density_kg_m3": round(rho, 3),
-        "area_mm2": round(A * 1e6, 4),
-        "I_mm4": round(I * 1e12, 4),
-        "slenderness": round(length_mm / height_mm, 3),
+        "youngs_gpa": sig(E / 1e9, 4),
+        "density_kg_m3": sig(rho, 3),
+        "area_mm2": sig(A * 1e6, 4),
+        "I_mm4": sig(I * 1e12, 4),
+        "slenderness": sig(length_mm / height_mm, 3),
         "warnings": notes,
     }, doubts)
 
@@ -246,9 +247,9 @@ def random_vibration(
         sum_sq += contrib * contrib
         modes.append({
             "mode": i,
-            "frequency_hz": round(f, 3),
-            "psd_g2_hz": round(w, 8),
-            "contribution_g": round(contrib, 4),
+            "frequency_hz": f,
+            "psd_g2_hz": sig(w, 8),
+            "contribution_g": sig(contrib, 4),
             "in_band": band[0] <= f <= band[1],
         })
 
@@ -259,11 +260,11 @@ def random_vibration(
     miles_first = modes[0]["contribution_g"]         # SDOF anchor at the first mode
 
     out = {
-        "rms_g": round(rms_g, 4),
-        "first_mode_hz": round(freqs[0], 3),
+        "rms_g": sig(rms_g, 4),
+        "first_mode_hz": freqs[0],
         "dominant_mode_hz": dominant["frequency_hz"],
         "q": q,
-        "psd_band_hz": [round(band[0], 3), round(band[1], 3)],
+        "psd_band_hz": band,
         "miles_grms_g": miles_first,
         "modes": modes,
         "rms_stress_mpa": None,
@@ -276,8 +277,8 @@ def random_vibration(
     if modal_stress_mpa_per_g is not None:
         rms_stress = rms_g * float(modal_stress_mpa_per_g)
         three_sigma = 3.0 * rms_stress
-        out["rms_stress_mpa"] = round(rms_stress, 3)
-        out["three_sigma_stress_mpa"] = round(three_sigma, 3)
+        out["rms_stress_mpa"] = sig(rms_stress, 3)
+        out["three_sigma_stress_mpa"] = sig(three_sigma, 3)
         if allowable_stress_mpa is not None:
             out["pass"] = bool(three_sigma <= float(allowable_stress_mpa))
 
@@ -387,11 +388,11 @@ def harmonic_response(
         warnings.append(f"damping_ratio = {z:.3g} is not physical: a quartz crystal in a vacuum has 5e-8, bare metal 1e-4, "
                         "a bolted part 0.01 to 0.1")
     out = {
-        "natural_frequency_hz": round(fn, 4),
+        "natural_frequency_hz": fn,
         "damping_ratio": z,
-        "q_factor": (round(q, 4) if q is not None else None),
-        "f_peak_hz": (round(f_peak, 4) if f_peak is not None else None),
-        "half_power_bandwidth_hz": round(2.0 * z * fn, 4),
+        "q_factor": sig(q, 4),
+        "f_peak_hz": sig(f_peak, 4),
+        "half_power_bandwidth_hz": sig(2.0 * z * fn, 4),
         "frequency_ratio": None,
         "amplification": None,
         "phase_deg": None,
@@ -403,11 +404,11 @@ def harmonic_response(
     if frequency_hz is not None:
         r = frequency_hz / fn
         amp = 1.0 / math.sqrt((1.0 - r * r) ** 2 + (2.0 * z * r) ** 2)
-        out["frequency_ratio"] = round(r, 6)
-        out["amplification"] = round(amp, 6)
-        out["phase_deg"] = round(math.degrees(math.atan2(2.0 * z * r, 1.0 - r * r)), 4)
+        out["frequency_ratio"] = sig(r, 6)
+        out["amplification"] = sig(amp, 6)
+        out["phase_deg"] = sig(math.degrees(math.atan2(2.0 * z * r, 1.0 - r * r)), 4)
         if static_deflection_mm is not None:
-            out["amplitude_mm"] = round(static_deflection_mm * amp, 6)
+            out["amplitude_mm"] = sig(static_deflection_mm * amp, 6)
     out["warnings"] = warnings
     out["valid_range_ok"] = not warnings
     return out

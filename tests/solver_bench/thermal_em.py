@@ -960,6 +960,15 @@ CASES += [
     good("ok-slab-in-hot-gas", "The same plate solved", stands(
         "thermal_transient_submit", "t_surface_c", half_thickness_mm=10, h_conv=100, duration_s=10, material="Copper", t_initial_c=20, t_ambient_c=1400),
         {"t_surface_c": [20 + 1380 * (1 - math.exp(-100 * 10 / (8960 * 385 * 0.01))), "3%"]}, "as above", ELMER),
+    good("ok-h-estimate-oil-plate", "h of hot engine oil along a 5 m plate at 2 m/s", stands(
+        "h_estimate", "h_conv_w_m2k", geometry="flat_plate", characteristic_mm=5000, t_surface_c=20, t_ambient_c=60, velocity_m_s=2,
+        fluid="engine oil", k_w_mk=0.1444, nu_m2_s=2.485e-4, pr=2962), {"h_conv_w_m2k": [55.2, "1%"]}, "Cengel, Example 7-1: a laminar layer"),
+    good("ok-h-estimate-developed-duct", "h of water at 0.05 m/s in a 5 mm tube, its length not said", stands(
+        "h_estimate", "nusselt", geometry="duct", characteristic_mm=5, t_surface_c=60, t_ambient_c=20, velocity_m_s=0.05, fluid="water",
+        k_w_mk=0.63, nu_m2_s=6.6e-7, pr=4.3), {"nusselt": [3.66, "0.5%"]}, "developed laminar flow at constant wall temperature"),
+    good("ok-h-estimate-board-face-down", "h under a 100 x 100 mm board at 65 C, hot face down", stands(
+        "h_estimate", "nusselt", geometry="horizontal_plate_down", characteristic_mm=25, t_surface_c=65, t_ambient_c=25),
+        {"nusselt": [0.52 * 4.47e4 ** 0.2, "3%"]}, "Incropera 7th ed., eq. 9.32: 0.52 Ra^(1/5) from Ra = 1e4"),
     good("ok-h-estimate-pressurised-water", "h of water at 310 C and 155 bar in a 12 mm channel, 5 m/s, its properties given", stands(
         "h_estimate", "h_conv_w_m2k", geometry="duct", characteristic_mm=12, length_mm=4000, t_surface_c=340, t_ambient_c=310, velocity_m_s=5,
         k_w_mk=0.54, nu_m2_s=1.2e-7, pr=0.92), {"h_conv_w_m2k": [0.023 * 5e5 ** 0.8 * 0.92 ** 0.4 * 0.54 / 0.012, "15%"]}, "Dittus-Boelter"),

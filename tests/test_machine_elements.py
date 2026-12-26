@@ -19,7 +19,7 @@ import _tooldefs  # noqa: E402  (tools from mcp_server.py and the analysis packa
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from ankusdrive.analysis import durability, machine_elements as me  # noqa: E402
+from ankusdrive.analysis import durability, machine_elements as me, standards  # noqa: E402
 
 
 # --- the MCP-visible signature (issue #271) -----------------------------------
@@ -119,8 +119,8 @@ def test_spring_rate_and_stress():
 
 
 def test_spring_buckling_and_material_G():
-    # long free length flags buckling (slenderness > 2.6)
-    r = me.spring_check(2.0, 16.0, 10, force_n=50.0, free_length_mm=60.0)
+    # Shigley Table 10-2: with both ends pivoted a spring is stable to 2.63 D, 42 mm here
+    r = me.spring_check(2.0, 16.0, 10, force_n=50.0, free_length_mm=60.0, end_condition="pinned_pinned")
     assert r["slenderness"] is not None and r["buckling_flag"] is True
     # material-derived G (Steel-1045: E=205000, nu=0.29 -> G=79457) ~ default band
     assert abs(r["rate_n_mm"] - 3.88) < 0.05, r["rate_n_mm"]
@@ -134,12 +134,12 @@ def test_spring_buckling_and_material_G():
 
 
 def test_gear_bending_lewis():
-    # m=4, z=20, b=40, Ft=3000; Y=0.484-2.87/20=0.3405
-    # sigma = Ft/(b m Y) = 3000/(40*4*0.3405) = 55.1 MPa
+    # m=4, z=20, b=40, Ft=3000; Y=0.322 (Shigley Table 14-2)
+    # sigma = Ft/(b m Y) = 3000/(40*4*0.322) = 58.2 MPa
     r = me.gear_rating(module_mm=4.0, teeth=20, face_width_mm=40.0,
                        tangential_force_n=3000.0)
-    assert abs(r["lewis_form_factor"] - 0.3405) < 1e-4, r["lewis_form_factor"]
-    assert abs(r["bending_stress_mpa"] - 55.1) < 0.5, r["bending_stress_mpa"]
+    assert abs(r["lewis_form_factor"] - 0.322) < 1e-4, r["lewis_form_factor"]
+    assert abs(r["bending_stress_mpa"] - 58.2) < 0.5, r["bending_stress_mpa"]
     assert r["pitch_dia_mm"] == 80.0
     assert r["bending_sf"] > 1.0 and r["pass"] is True
 
@@ -523,8 +523,8 @@ def test_gear_dynamic_factor():
     _refused("dynamic_factor", rate, 6000, dynamic_factor=0.45)
     # a verdict that hangs on the static stress says so
     close = rate(1500, 60000.0)
-    _stands(close, bending_sf=1.13)
-    assert "0.7" in close["warnings"][0], close["warnings"]
+    _stands(close, bending_sf=1.07)
+    assert "0.66" in close["warnings"][0], close["warnings"]
 
 
 def test_gear_load_in_the_wrong_unit():
@@ -724,7 +724,7 @@ def test_stress_past_any_solid():
     big = {"module_mm": 3, "teeth": 20, "face_width_mm": 30}
     _disowned(me.gear_rating(**big, power_w=5.5e6, pinion_speed_rpm=1450), "bending stress")
     fast = {**big, "power_w": 20000, "pinion_speed_rpm": 6000}
-    _disowned(me.gear_rating(**fast), "a safety factor of 6.1")
+    _disowned(me.gear_rating(**fast), "a safety factor of 5.8")
     _disowned(me.gear_rating(**fast, dynamic_factor=22), "dynamic_factor")
     _stands(me.gear_rating(**fast, dynamic_factor=5))       # cast teeth
     seg = [((0, 0), (0, 100)), ((60, 0), (60, 100))]
@@ -767,6 +767,63 @@ def test_an_extension_spring_has_no_solid_length():
     pull = {"wire_dia_mm": 1.0, "coil_mean_dia_mm": 10, "active_coils": 40, "deflection_mm": 40, "allowable_shear_mpa": 900}
     _disowned(me.spring_check(**pull, free_length_mm=60), "extension spring leave free_length_mm out")
     _stands(me.spring_check(**pull))
+
+
+def test_a_fine_thread_by_name_has_its_own_stress_area():
+    """ISO 898-1 Table 5 / Shigley Table 8-1, mm2."""
+    def area(**a):
+        return me.bolted_joint_check(preload_n=1000, proof_strength_mpa=970, **a)["tensile_stress_area_mm2"]
+    for name, want in (("M8x1.0", 39.2), ("M10x1.25", 61.2), ("M12x1.25", 92.1), ("M12x1.5", 88.1), ("M16x1.5", 167), ("M20x1.5", 272),
+                       ("M24x2.0", 384), ("M8", 36.6), ("M8x1.25", 36.6)):
+        assert abs(area(bolt_size=name) / want - 1) < 0.004 and abs(standards.tensile_stress_area(name) / want - 1) < 0.004, (name, want)
+    assert area(bolt_size="M8", pitch_mm=1.0) == area(bolt_dia_mm=8, pitch_mm=1.0) == area(bolt_size="M8x1.0")
+    fine = me.bolted_joint_check(bolt_size="M8x1.0", proof_strength_mpa=970, torque_nm=45)
+    _stands(fine, tightening_stress_mpa=916.7)
+    assert me.bolted_joint_check(bolt_size="M8", proof_strength_mpa=970, torque_nm=45)["pass"] is False
+    try:
+        standards.tensile_stress_area("M8x2.0")
+    except standards.StandardNotFound as e:
+        assert "no pitch of an M8" in str(e), e
+    else:
+        raise AssertionError("an M8 with a pitch of 2 mm")
+
+
+def test_spring_buckling_by_how_it_is_seated():
+    """Shigley eq. 10-10, L0 < 2.63 D / alpha: 5.26 D between flat parallel seats, 2.63 D pivoted at both ends."""
+    spring = {"wire_dia_mm": 2.5, "coil_mean_dia_mm": 20, "active_coils": 8, "force_n": 90, "shear_modulus_mpa": 79300,
+              "allowable_shear_mpa": 900}
+    r = me.spring_check(**spring, free_length_mm=64)
+    _stands(r, slenderness=3.2, shear_sf=2.59)
+    assert r["buckling_flag"] is False and r["warnings"] == [], r
+    for ends, limit in (("fixed_fixed", 5.26), ("fixed_pinned", 3.72), ("pinned_pinned", 2.63), ("fixed_free", 1.315)):
+        for k, buckles in ((0.98, False), (1.02, True)):
+            r = me.spring_check(**{**spring, "force_n": 5}, free_length_mm=20 * limit * k, end_condition=ends)
+            assert r["buckling_flag"] is buckles and r["pass"] is not buckles and r["valid_range_ok"] is True, (ends, r)
+            assert ("can buckle" in " ".join(r["warnings"]) and ends in " ".join(r["warnings"])) is buckles, r
+    _refused("end_condition", me.spring_check, **spring, end_condition="welded")
+
+
+def test_lewis_form_factor_is_the_table():
+    """Shigley Table 14-2, linear in the teeth between its rows, and a rack's 0.485 at the end."""
+    y = {z: me.gear_rating(2.0, z, 20.0, tangential_force_n=500.0)["lewis_form_factor"] for z in range(12, 1200)}
+    for z, want in {12: 0.245, 17: 0.303, 18: 0.309, 20: 0.322, 24: 0.337, 30: 0.359, 32: 0.365, 50: 0.409, 100: 0.447, 300: 0.472, 400: 0.480}.items():
+        assert abs(y[z] - want) < 1e-6, (z, y[z], want)
+    assert all(y[z] < y[z + 1] < 0.485 for z in range(12, 1199))
+    assert abs(me._lewis_form_factor(11.999) - 0.245) < 5e-4
+
+
+def test_seal_names_the_band_it_misses():
+    """Parker ORD 5700, reciprocating: a 0.070 in ring in a groove 0.055 to 0.057 in deep, 15 to 25 %."""
+    def seal(w, depth, width, application="dynamic"):
+        return me.seal_check(w, depth, width, application=application)
+    for depth in (1.40, 1.42, 1.45):
+        r = seal(1.78, depth, 2.43)
+        _stands(r)
+        assert r["squeeze_range_pct"] == [10.0, 25.0] and r["warnings"] == [], r
+    for r, words in ((seal(1.78, 1.30, 2.8), "10% to 25%"), (seal(3.53, 2.75, 4.75), "10% to 20%"),
+                     (seal(3.0, 2.0, 3.9, "static_radial"), "15% to 30%"), (seal(3.0, 2.9, 3.9), "it leaks"),
+                     (seal(3.0, 2.4, 2.5, "static_radial"), "over the 90 %")):
+        assert r["pass"] is False and r["valid_range_ok"] is True and words in " ".join(r["warnings"]), (words, r)
 
 
 # --- runner -------------------------------------------------------------------

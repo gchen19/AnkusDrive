@@ -280,6 +280,24 @@ def test_heated_strip_stresses_and_refusals():
         raise AssertionError(f"accepted {bad}")
 
 
+def test_an_unsymmetric_stack_is_answered():
+    """A thermostat strip against Timoshenko's bimetal formula, J. Opt. Soc. Am. 11 (1925) 233."""
+    ea, eb, aa, ab, ta, tb, dt = 141e3, 97e3, 1.3e-6, 20.5e-6, 0.5, 0.5, 20.0
+    m, n, h = ta / tb, ea / eb, ta + tb
+    want = 6 * (ab - aa) * dt * (1 + m) ** 2 / (h * (3 * (1 + m) ** 2 + (1 + m * n) * (m * m + 1 / (m * n))))
+    strip = [{"E": ea, "nu": 0.29, "thickness": ta, "cte": aa, "yield_mpa": 280}, {"E": eb, "nu": 0.33, "thickness": tb, "cte": ab, "yield_mpa": 250}]
+    r = lm.laminate_properties(strip, delta_T=dt)
+    assert r["valid_range_ok"] is True and abs(abs(r["thermal_curvature_per_mm"]) / want - 1) < 1e-4, (want, r)
+    assert r["asymmetric"] is True and "coupling" in r["warnings"][0], r
+    for stack in ([{"material": "AL6061-T6", "thickness": 1}, {"material": "ABS", "thickness": 2}],
+                  [{"material": "Steel-1045", "thickness": 1}, {"E": 450e3, "thickness": 0.003}]):
+        r = lm.laminate_properties(stack)
+        assert r["valid_range_ok"] is True and r["warnings"], r
+    # what does take the answer away still does
+    assert lm.laminate_properties(strip, delta_T=5000)["valid_range_ok"] is False
+    assert lm.laminate_properties([{**strip[0], "cte": None}, strip[1]], delta_T=dt)["valid_range_ok"] is False
+
+
 # --- runner -------------------------------------------------------------------
 
 def _discover():

@@ -35,6 +35,7 @@ from __future__ import annotations
 import math
 
 from . import fem_trust, materials, plausibility
+from ._digits import sig
 
 
 def _resolve(explicit, material, accessor, what):
@@ -156,20 +157,17 @@ def plastic_collapse(
 
     return {
         "support": support,
-        "S_elastic_mm3": round(s_elastic, 4),
-        "Z_plastic_mm3": round(z_plastic, 4),
-        "shape_factor": round(z_plastic / s_elastic, 6),
-        "yield_mpa": round(sy, 4),
-        "yield_moment_nmm": round(m_yield, 4),
-        "plastic_moment_nmm": round(m_plastic, 4),
-        "yield_load_n": round(p_yield, 4),
-        "collapse_load_n": round(p_collapse, 4),
-        "applied_moment_nmm": (round(applied_moment, 4)
-                               if applied_moment is not None else None),
-        "margin_to_yield": (round(margin_yield, 4)
-                            if margin_yield is not None else None),
-        "margin_to_collapse": (round(margin_collapse, 4)
-                               if margin_collapse is not None else None),
+        "S_elastic_mm3": sig(s_elastic, 4),
+        "Z_plastic_mm3": sig(z_plastic, 4),
+        "shape_factor": sig(z_plastic / s_elastic, 6),
+        "yield_mpa": sig(sy, 4),
+        "yield_moment_nmm": sig(m_yield, 4),
+        "plastic_moment_nmm": sig(m_plastic, 4),
+        "yield_load_n": sig(p_yield, 4),
+        "collapse_load_n": sig(p_collapse, 4),
+        "applied_moment_nmm": sig(applied_moment, 4),
+        "margin_to_yield": sig(margin_yield, 4),
+        "margin_to_collapse": sig(margin_collapse, 4),
         "regime": regime,
         "fidelity": "exact",
         "band_pct": None,
@@ -295,15 +293,15 @@ def elastica_deflection(
                         "length. Use fem_buckling")
 
     return plausibility.undecided({
-        "alpha": round(alpha, 6),
-        "tip_slope_deg": round(math.degrees(theta0), 4),
-        "tip_disp_mm": round(tip_disp, 6),
-        "tip_x_mm": round(tip_x, 6),
-        "axial_drawin_mm": round(axial_drawin, 6),
-        "linear_tip_mm": round(linear_tip, 6),
-        "nonlinear_over_linear": round(tip_disp / linear_tip, 6),
-        "youngs_mpa": round(e_mpa, 4),
-        "I_mm4": round(inertia, 6),
+        "alpha": sig(alpha, 6),
+        "tip_slope_deg": sig(math.degrees(theta0), 4),
+        "tip_disp_mm": sig(tip_disp, 6),
+        "tip_x_mm": sig(tip_x, 6),
+        "axial_drawin_mm": sig(axial_drawin, 6) if axial_drawin > 1e-6 * L else round(axial_drawin, 6),
+        "linear_tip_mm": sig(linear_tip, 6),
+        "nonlinear_over_linear": sig(tip_disp / linear_tip, 6),
+        "youngs_mpa": sig(e_mpa, 4),
+        "I_mm4": sig(inertia, 6),
         "fidelity": "exact",
         "band_pct": None,
         "valid_range_ok": not warnings,
@@ -434,13 +432,13 @@ def hertz_contact(
                 "crack can open there. A small ball on a sound surface carries more: test it, or lower the load")
 
     return plausibility.undecided({
-        "e_star_mpa": round(e_star, 4),
-        "effective_radius_mm": round(r_eff, 6),
-        "contact_radius_mm": round(a, 6),
-        "peak_pressure_mpa": round(p0, 4),
-        "mean_pressure_mpa": round(mean, 4),
-        "approach_mm": None if approach is None else round(approach, 8),
-        "a_over_R": round(a_over_r, 6),
+        "e_star_mpa": sig(e_star, 4),
+        "effective_radius_mm": sig(r_eff, 6),
+        "contact_radius_mm": sig(a, 6),
+        "peak_pressure_mpa": sig(p0, 4),
+        "mean_pressure_mpa": sig(mean, 4),
+        "approach_mm": sig(approach, 8),
+        "a_over_R": sig(a_over_r, 6),
         "fidelity": "exact",
         "band_pct": None,
         "valid_range_ok": not warnings,

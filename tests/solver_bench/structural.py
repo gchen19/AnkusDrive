@@ -307,6 +307,13 @@ def heated_laminate(m):
             "steel_free_mpa": steel["sigma_bottom_mpa"]}
 
 
+def thermostat_strip(m):
+    r = ok(m.call("laminate_properties", delta_T=20, layers=[
+        {"thickness": 0.5, "E": 141000, "nu": 0.29, "cte": 1.3e-6, "yield_mpa": 280},
+        {"thickness": 0.5, "E": 97000, "nu": 0.33, "cte": 20.5e-6, "yield_mpa": 250}]))
+    return {"curvature_per_mm": abs(r["thermal_curvature_per_mm"]), "trusted": int(r["valid_range_ok"] is True)}
+
+
 def cross_ply(m):
     ply = {"thickness": 0.25, "E": 140000, "E2": 10000, "nu": 0.3, "G12": 5000}
     return m.call("laminate_properties", layers=[dict(ply, angle_deg=a) for a in (0, 90, 90, 0)])
@@ -925,6 +932,9 @@ CASES = [
          heated_laminate, {"curvature_per_mm": [7.615e-4, "1%"], "steel_joint_mpa": [97.7, "1%"],
                            "steel_free_mpa": [-62.2, "1%"]},
          "Force and moment balance of the two layers, solved by hand", needs=()),
+    case("STR-21-thermostat-strip", "Curvature of a 0.5 + 0.5 mm thermostat strip warmed by 20 K",
+         thermostat_strip, {"curvature_per_mm": [5.7095e-4, "0.1%"], "trusted": [1, 0]},
+         "Timoshenko 1925, equal layers: 24 x 19.2e-6 x 20 / (14 + n + 1/n), n = 141/97", needs=(), fast=True),
     case("STR-28-cross-ply", "In-plane modulus of a 0/90/90/0 carbon laminate", cross_ply, "refuse",
          "The tool has isotropic layers only; 140 GPa would be wrong (rule of mixtures: 75 GPa)", needs=()),
     case("STR-24-loose-bolt", "Is an M10 8.8 bolt tightened to 3.4 Nm good?", loose_bolt,

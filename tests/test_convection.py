@@ -233,11 +233,11 @@ def test_duct_horizontal_plate_and_fin_channel():
     slow = cv.h_estimate("duct", 10, 60, 40, velocity_m_s=0.001, fluid="x", length_mm=1e6,
                          k_w_mk=0.6, nu_m2_s=6e-7, pr=4.0)
     assert abs(slow["nusselt"] - 3.66) < 0.01 and slow["valid_range_ok"], slow
-    # hot side up sheds heat twice as well as hot side down (0.54 against 0.27), and a
+    # hot side up sheds heat better than hot side down (0.54 Ra^(1/4) against 0.52 Ra^(1/5)), and a
     # cold plate facing down is the mirror image of a hot one facing up
     up = cv.h_estimate("horizontal_plate_up", 50, 60, 20)
     down = cv.h_estimate("horizontal_plate_down", 50, 60, 20)
-    assert abs(up["nusselt"] / down["nusselt"] - 2.0) < 1e-3, (up, down)
+    assert abs(up["nusselt"] / down["nusselt"] / (0.54 / 0.52 * up["rayleigh"] ** 0.05) - 1) < 1e-3, (up, down)
     cold = cv.h_estimate("horizontal_plate_down", 50, 20, 60)
     assert abs(cold["nusselt"] - up["nusselt"]) < 1e-9, (cold, up)
     # a wide gap is two isolated plates, a narrow one is choked: Nu -> Ra S/L / 24
@@ -286,6 +286,25 @@ def test_geometry_velocity_mismatch_raises():
             pass
         else:
             raise AssertionError("expected ValueError")
+
+
+def test_each_correlation_ends_where_its_book_ends_it():
+    # Cengel Example 7-1, hot oil along a 5 m plate at 2 m/s: Nu = 0.664 Re^0.5 Pr^(1/3) = 1913, h = 55.2
+    oil = dict(geometry="flat_plate", characteristic_mm=5000, t_surface_c=20, t_ambient_c=60, velocity_m_s=2.0, fluid="engine oil",
+               k_w_mk=0.1444, nu_m2_s=2.485e-4, pr=2962)
+    r = cv.h_estimate(**oil)
+    assert r["valid_range_ok"] is True and abs(r["h_conv_w_m2k"] / 55.2 - 1) < 0.005, r
+    for more in (dict(nu_m2_s=1e-5), dict(pr=0.3)):                                   # a turbulent layer; a Pr below 0.6
+        r = cv.h_estimate(**{**oil, **more})
+        assert r["valid_range_ok"] is False and "Pr = " in " ".join(r["warnings"]), (more, r)
+    # developed laminar flow at a constant wall temperature, Incropera eq. 8.55; its note does not take the answer away
+    duct = cv.h_estimate("duct", 5, 60, 20, velocity_m_s=0.05, fluid="water", k_w_mk=0.63, nu_m2_s=6.6e-7, pr=4.3)
+    assert duct["valid_range_ok"] is True and abs(duct["nusselt"] - 3.66) < 0.01 and "pass length_mm" in duct["warnings"][0], duct
+    # Incropera 7th ed., eq. 9.32: 0.52 Ra^(1/5) for 1e4 <= Ra <= 1e9
+    for size, ok in ((25, True), (12, False), (600, True), (800, False)):
+        r = cv.h_estimate("horizontal_plate_down", size, 65, 25)
+        assert r["valid_range_ok"] is ok is (1e4 <= r["rayleigh"] <= 1e9), r
+        assert abs(r["nusselt"] / (0.52 * r["rayleigh"] ** 0.2) - 1) < 1e-4, r
 
 
 # --- runner -------------------------------------------------------------------

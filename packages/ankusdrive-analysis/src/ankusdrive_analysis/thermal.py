@@ -21,6 +21,7 @@ import math
 
 from . import materials
 from . import plausibility as _pl
+from ._digits import sig
 
 _STEFAN_BOLTZMANN = 5.670374419e-8  # W/m^2/K^4
 
@@ -251,13 +252,13 @@ def thermal_lumped(
                             [card]),
         why if one_temperature is False else None]
     return _pl.undecided(_pl.disown({
-        "t_ambient_c": round(t_ambient_c, 2),
-        "delta_t_steady_k": round(dt_ss, 2),
+        "t_ambient_c": t_ambient_c,
+        "delta_t_steady_k": sig(dt_ss, 2),
         "t_steady_c": round(t_steady, 2),
-        "time_constant_s": round(tau, 2),
+        "time_constant_s": sig(tau, 2),
         "t_final_c": (round(t_final, 2) if t_final is not None else None),
-        "reached_steady_pct": (round(reached_pct, 1) if reached_pct is not None else None),
-        "h_rad_w_m2k": round(h_rad, 3),
+        "reached_steady_pct": sig(reached_pct, 1),
+        "h_rad_w_m2k": sig(h_rad, 3),
         "t_steady_with_radiation_c": round(ts_k - 273.15, 2),
         "t_final_with_radiation_c": (round(t_rad - 273.15, 2) if t_rad is not None else None),
         "radiation_significant": h_rad > 0.1 * h_conv,
@@ -332,13 +333,13 @@ def radiation_exchange(
     return {
         "t1_k": round(t1_k, 4),
         "t2_k": round(t2_k, 4),
-        "view_factor": round(view_factor, 6),
-        "area_1_m2": round(a1, 8),
-        "area_2_m2": round(a2, 8),
-        "q_net_w": round(q_net, 6),
-        "flux_w_m2": round(flux, 6),
-        "two_plate_flux_w_m2": round(two_plate, 6),
-        "h_rad_w_m2k": round(h_rad, 6),
+        "view_factor": view_factor,
+        "area_1_m2": sig(a1, 8),
+        "area_2_m2": sig(a2, 8),
+        "q_net_w": sig(q_net, 6),
+        "flux_w_m2": sig(flux, 6),
+        "two_plate_flux_w_m2": sig(two_plate, 6),
+        "h_rad_w_m2k": sig(h_rad, 6),
     }
 
 
@@ -488,14 +489,14 @@ def thermal_transient_1d(
         if not any(doubts):
             doubts.append(storage_doubt(kk, kk / alpha, "k / alpha_m2_s"))
     return _pl.disown({
-        "biot": round(bi, 5),
-        "fourier": round(fo, 5),
-        "eigenvalue_1": round(zeta1, 5),
-        "c1": round(c1, 5),
+        "biot": sig(bi, 5),
+        "fourier": sig(fo, 5),
+        "eigenvalue_1": sig(zeta1, 5),
+        "c1": sig(c1, 5),
         "t_center_c": round(t_center, 3),
         "t_surface_c": round(t_surface, 3),
         "t_center_lumped_c": round(t_center_lumped, 3),
-        "time_constant_s": round(tau, 3),
+        "time_constant_s": sig(tau, 3),
         "one_term_valid": fo >= 0.2,
         "lumped_agrees": abs(theta_center - theta_lumped) < 0.05,
     }, doubts)

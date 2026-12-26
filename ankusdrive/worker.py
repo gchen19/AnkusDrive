@@ -17828,7 +17828,9 @@ def _h_cfd_body_drag(p):
       * 'cylinder' — Sucker–Brauer crossflow Cd; `diameter_mm`, `velocity_m_s`,
         optional `length_mm` (default 1 m = per unit span).
       * anything in the bluff/streamlined table (`shape='list'` returns it) — a
-        Re-independent textbook Cd on `frontal_area_mm2`, or your own `cd`.
+        textbook Cd on `frontal_area_mm2`, or your own `cd`.
+
+    An argument the shape has no use for is refused by name.
 
     When the caller passes a `model`/`body` handle instead of an area, the frontal
     area is measured off the live solid's tessellated silhouette along `flow_direction`
@@ -17843,30 +17845,18 @@ def _h_cfd_body_drag(p):
     p = dict(p)
     shape = p.pop("shape", "sphere")
     handle = p.pop("model", None) or p.pop("body", None)
-    direction = p.pop("flow_direction", None) or (1.0, 0.0, 0.0)
+    direction = p.pop("flow_direction", None)
     stl_tol = float(p.pop("stl_tolerance_mm", 0.2))
-    # each family takes its own argument set; drop what it cannot accept so a stray
-    # kwarg is an ignorable extra rather than a TypeError from deep inside the core
-    keep = {"sphere": ("diameter_mm", "velocity_m_s", "fluid", "mu_pa_s", "rho_kg_m3"),
-            "cylinder": ("diameter_mm", "length_mm", "velocity_m_s", "fluid",
-                         "mu_pa_s", "rho_kg_m3")}.get(
-        shape, ("frontal_area_mm2", "velocity_m_s", "fluid", "cd", "mu_pa_s",
-                "rho_kg_m3"))
-    if (handle and "frontal_area_mm2" in keep
-            and p.get("frontal_area_mm2") is None):
+    if handle and p.get("frontal_area_mm2") is None and shape not in ("sphere", "cylinder"):
         _, shp = _shape_of(handle)
         tris = []                                    # mm in, so mm^2 out
         for face in shp.Faces:
             pts, idx = face.tessellate(stl_tol)
             tris.extend(tuple((pts[i].x, pts[i].y, pts[i].z) for i in tri)
                         for tri in idx)
-        p["frontal_area_mm2"] = _mb.projected_area(tris, direction)
-    p = {k: v for k, v in p.items() if k in keep}
-    if shape == "sphere":
-        return cfd.sphere_drag(**p)
-    if shape == "cylinder":
-        return cfd.cylinder_crossflow_drag(**p)
-    return cfd.bluff_body_drag(shape, **p)
+        p["frontal_area_mm2"] = _mb.projected_area(tris, direction or (1.0, 0.0, 0.0))
+        handle = direction = None                    # used; what is left over is refused by name
+    return cfd.body_drag(shape, model=handle, flow_direction=direction, **p)
 
 
 @handler("dfm_check")

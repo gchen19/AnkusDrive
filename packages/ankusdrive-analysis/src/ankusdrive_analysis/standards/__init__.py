@@ -32,7 +32,7 @@ transcribed block — see :func:`as568_sizes`.
 Public API:
 
     thread(designation)                  -> thread card
-    tensile_stress_area(designation)     -> At, mm^2 (tabulated)
+    tensile_stress_area(designation)     -> At, mm^2 (tabulated; a fine pitch by formula)
     thread_property_class(cls)           -> {proof/yield/tensile} MPa
     recommended_preload(designation, property_class, fraction=0.75) -> N
     recommended_torque(designation, property_class, ...) -> {torque_nm, preload_n}
@@ -136,9 +136,17 @@ def list_threads(preferred_only: bool = False) -> list[str]:
 
 
 def tensile_stress_area(designation: str) -> float:
-    """Tabulated tensile stress area At (mm^2) for an ISO metric thread.
-    Raises StandardNotFound for an unknown size."""
-    return float(thread(designation)["tensile_stress_area_mm2"])
+    """Tensile stress area At (mm^2) for an ISO metric thread: tabulated for the coarse
+    pitch, pi/4 (d - 0.9382 p)^2 for a finer one named in the designation ('M8x1.0').
+    Raises StandardNotFound for an unknown size or a pitch coarser than coarse."""
+    card, pitch = thread(designation), thread_pitch(designation)
+    if abs(pitch - card["coarse_pitch_mm"]) < 1e-6:
+        return float(card["tensile_stress_area_mm2"])
+    if not 0.0 < pitch < card["coarse_pitch_mm"]:
+        raise StandardNotFound(f"{designation!r}: {pitch:g} mm is no pitch of an {card['designation']}, "
+                               f"which has {card['coarse_pitch_mm']:g} mm or a finer one of {card['fine_pitches_mm']}")
+    from ..machine_elements import tensile_stress_area_mm2
+    return tensile_stress_area_mm2(card["nominal_dia_mm"], pitch)
 
 
 def thread_pitch(designation: str) -> float:

@@ -117,20 +117,24 @@ def spring_check(
     free_length_mm: float | None = None,
     shear_modulus_mpa: float | None = None,
     allowable_shear_mpa: float | None = None,
+    end_condition: str = "fixed_fixed",
 ) -> dict:
     """Rate a helical compression spring (Wahl). rate k=G d^4/(8 D^3 Na); corrected
     shear tau=Kw 8FD/(pi d^3). Pass force_n OR deflection_mm. Returns
     {spring_index, wahl_factor, rate_n_mm, force_n, deflection_mm, shear_stress_mpa,
     slenderness, buckling_flag, allowable_shear_mpa, shear_sf, pass, warnings,
     valid_range_ok}; the last and pass are false for an index outside 3-20 or a spring
-    pushed solid. Leave free_length_mm out for an extension spring.
+    pushed solid. Leave free_length_mm out for an extension spring. buckling_flag is
+    free_length/D over 5.26 for `end_condition` 'fixed_fixed' (flat parallel seats), 3.72
+    'fixed_pinned', 2.63 'pinned_pinned' or 1.32 'fixed_free'.
 
     G and the allowable come from `material` unless overridden. `shear_modulus_mpa`
     sets G directly; `allowable_shear_mpa` replaces the 0.45·UTS estimate, which
     falls back to 700 MPa (spring steel) for a material carrying no UTS — pass it
     explicitly for anything else, since shear_sf and `pass` scale with it."""
     params = {"wire_dia_mm": wire_dia_mm, "coil_mean_dia_mm": coil_mean_dia_mm,
-              "active_coils": active_coils, "material": material}
+              "active_coils": active_coils, "material": material,
+              "end_condition": end_condition}
     for k, v in (("force_n", force_n), ("deflection_mm", deflection_mm),
                  ("free_length_mm", free_length_mm),
                  ("shear_modulus_mpa", shear_modulus_mpa),
@@ -242,7 +246,7 @@ def seal_check(
 ) -> dict:
     """Rate an O-ring gland (pairs with oring_groove): squeeze=W-depth, fill=
     (pi/4 W^2)/(width*depth). Squeeze must sit in the application band (static_radial,
-    static_axial 15-30%; dynamic, i.e. reciprocating, 10-20%; others are refused), fill
+    static_axial 15-30%; dynamic, i.e. reciprocating, 10-20%, to 25% under 2 mm; others are refused), fill
     below max_gland_fill_pct. Returns {squeeze_mm, squeeze_pct, gland_fill_pct,
     squeeze_range_pct, within_squeeze, within_fill, pass, warnings, valid_range_ok}."""
     return _run("seal_check", cross_section_dia_mm=cross_section_dia_mm,

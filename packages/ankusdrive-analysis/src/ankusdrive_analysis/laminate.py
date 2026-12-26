@@ -42,6 +42,7 @@ from __future__ import annotations
 import math
 
 from . import fem_trust, materials, plausibility
+from ._digits import sig
 
 
 def _pick(d: dict, *keys):
@@ -270,8 +271,9 @@ def laminate_properties(
     scale = (A[0][0] * D[0][0]) ** 0.5 or 1.0
     coupling_ratio = b11 / scale
     asymmetric = coupling_ratio > 1e-6
+    notes = []                                             # said beside an answer that holds
     if asymmetric:
-        warnings.append(
+        notes.append(
             f"asymmetric stack: B11 ≠ 0 (coupling ratio {coupling_ratio:.3g}) — "
             "bending–extension coupling; the part warps under in-plane load or ΔT")
 
@@ -354,7 +356,7 @@ def laminate_properties(
                 unheld = unheld or fem_trust.stress_unheld(abs(sig_ext), lyr["E_mpa"], lyr["material"])
             if lyr["yield_mpa"] is not None and abs(sig_ext) > 0:
                 margin = lyr["yield_mpa"] / abs(sig_ext)
-                entry["margin"] = round(margin, 6)
+                entry["margin"] = sig(margin, 6)
                 if governing is None or margin < governing["margin_raw"]:
                     governing = {"layer": lyr, "sigma": sig_ext, "margin_raw": margin}
             layer_stresses.append(entry)
@@ -369,11 +371,11 @@ def laminate_properties(
                 "governing_material": governing["layer"]["material"],
                 "sigma_mpa": round(governing["sigma"], 4),
                 "yield_mpa": governing["layer"]["yield_mpa"],
-                "margin": round(margin, 6),
-                "load_factor_to_yield": round(lf, 6) if lf < float("inf") else None,
-                "force_to_first_yield_n": (round(applied_f * lf, 4)
+                "margin": sig(margin, 6),
+                "load_factor_to_yield": sig(lf, 6) if lf < float("inf") else None,
+                "force_to_first_yield_n": (sig(applied_f * lf, 4)
                                            if applied_f else None),
-                "moment_to_first_yield_nmm": (round(applied_m * lf, 4)
+                "moment_to_first_yield_nmm": (sig(applied_m * lf, 4)
                                               if applied_m else None),
                 "yields": margin <= 1.0,
             }
@@ -385,41 +387,41 @@ def laminate_properties(
                     f"{first_ply['yield_mpa']} MPa (margin {margin:.3f})")
 
     if any(lyr["nu_assumed"] for lyr in res):
-        warnings.append("a layer's Poisson ratio defaulted to 0.30 (none given)")
+        notes.append("a layer's Poisson ratio defaulted to 0.30 (none given): only the A, B and D matrices use it")
 
-    def _mat(m):
-        return [[round(v, 6) for v in row] for row in m]
+    def _mat(m, size):                                 # a symmetric stack's B is zero but for its last bits
+        return [[sig(v, 6) if abs(v) > 1e-9 * size else 0.0 for v in row] for row in m]
 
     return plausibility.undecided({
         "n_layers": len(res),
-        "width_mm": round(b, 6),
-        "total_thickness_mm": round(h, 6),
+        "width_mm": b,
+        "total_thickness_mm": sig(h, 6),
         "layers": [{
             "index": lyr["index"], "material": lyr["material"],
-            "thickness_mm": round(lyr["thickness_mm"], 6),
-            "E_mpa": round(lyr["E_mpa"], 4), "nu": round(lyr["nu"], 4),
+            "thickness_mm": lyr["thickness_mm"],
+            "E_mpa": sig(lyr["E_mpa"], 4), "nu": sig(lyr["nu"], 4),
             "yield_mpa": lyr["yield_mpa"], "cte_per_k": lyr["cte_per_k"],
             "density_kg_m3": lyr["density_kg_m3"],
             "thermal_conductivity_w_mk": lyr["thermal_conductivity_w_mk"],
         } for lyr in res],
-        "E_inplane_mpa": round(e_inplane, 4),
-        "E_through_mpa": round(e_through, 4),
-        "neutral_axis_mm": round(na, 6),
-        "EI_eff_nmm2": round(ei_eff, 4),
-        "E_flex_mpa": round(e_flex, 4),
-        "A_matrix": _mat(A),
-        "B_matrix": _mat(Bm),
-        "D_matrix": _mat(D),
+        "E_inplane_mpa": sig(e_inplane, 4),
+        "E_through_mpa": sig(e_through, 4),
+        "neutral_axis_mm": sig(na, 6),
+        "EI_eff_nmm2": sig(ei_eff, 4),
+        "E_flex_mpa": sig(e_flex, 4),
+        "A_matrix": _mat(A, A[0][0]),
+        "B_matrix": _mat(Bm, scale),
+        "D_matrix": _mat(D, D[0][0]),
         "coupling_ratio": round(coupling_ratio, 9),
         "asymmetric": asymmetric,
-        "rho_eff_kg_m3": (round(rho_eff, 4) if rho_eff is not None else None),
+        "rho_eff_kg_m3": sig(rho_eff, 4),
         "cte_eff_per_k": (cte_eff if cte_eff is None else float(f"{cte_eff:.6g}")),
-        "k_through_w_mk": (round(k_through, 6) if k_through is not None else None),
-        "k_inplane_w_mk": (round(k_inplane, 6) if k_inplane is not None else None),
+        "k_through_w_mk": sig(k_through, 6),
+        "k_inplane_w_mk": sig(k_inplane, 6),
         "delta_T": (float(delta_T) if delta_T is not None else None),
         "thermal_curvature_per_mm": (float(f"{thermal_kappa:.6g}")
                                      if thermal_kappa is not None else None),
-        "radius_of_curvature_mm": (round(radius, 4) if radius is not None else None),
+        "radius_of_curvature_mm": sig(radius, 4),
         "timoshenko_curvature_per_mm": (float(f"{timoshenko_kappa:.6g}")
                                         if timoshenko_kappa is not None else None),
         "applied_force_n": applied_f,
@@ -432,6 +434,6 @@ def laminate_properties(
         "fidelity": "exact",
         "band_pct": None,
         "valid_range_ok": not warnings,
-        "warnings": warnings,
+        "warnings": warnings + notes,
         "escalate_to": "fem_run",
     }, unheld)

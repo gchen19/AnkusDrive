@@ -5208,13 +5208,15 @@ def cfd_body_drag(
       1.45 at Re=100, 1.2 at Re=1e5. Pass `diameter_mm`, `velocity_m_s`, optional
       `length_mm` (default 1 m, i.e. drag per unit span; L/D<10 warns about end relief).
     - a tabulated bluff/streamlined shape — 'cube_face_on', 'flat_plate_normal',
-      'hemisphere_open_back', 'streamlined_body', 'car_modern', … (`shape='list'`
-      returns the whole table). Needs `frontal_area_mm2` (or a `model` handle, whose
+      'hemisphere_open_front' (open side facing the flow: a cup, a parachute),
+      'hemisphere_open_back' (dome facing it), 'streamlined_body', 'car_modern', …
+      (`shape='list'` returns the whole table). Needs `frontal_area_mm2` (or a `model` handle, whose
       silhouette along `flow_direction` is measured off the live solid) + `velocity_m_s`;
       `cd` overrides the table with a known value.
 
     Fidelity: sphere/cylinder are correlations with band_pct 10/15; the table is
-    band_pct 20 and only valid for Re ≈ 1e4–1e6 on a shape that genuinely matches.
+    band_pct 20, for a shape that genuinely matches, at the Re its Cd was measured at
+    (edged bodies any over 1e4, a car 8e5–2e7). An argument the shape has no use for is an error.
 
     Returns {cd, drag_force_n, frontal_area_m2, dynamic_pressure_pa, velocity_m_s,
     reynolds, valid_range_ok, warnings, fidelity, band_pct, escalate_to} — or {shapes: {name: cd}} for shape='list'."""

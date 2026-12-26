@@ -22,6 +22,7 @@ import math
 import re
 
 from . import plausibility
+from ._digits import sig
 
 # (dynamic viscosity μ [Pa·s], density ρ [kg/m³]) at ~20 °C, 1 atm. Constant
 # fallback used when CoolProp (the DEFAULT source, issue #100) is unavailable.
@@ -368,21 +369,19 @@ def pipe_pressure_drop(
     entry = (1.25 if regime == "laminar" else 0.5) * rho * V * V / 2.0   # from a tank through a square edge
     short = entry > (0.25 if regime == "laminar" else 1.0) * dp
     return _judged({
-        "reynolds": round(Re, 3),
+        "reynolds": sig(Re, 3),
         "regime": regime,
-        "velocity_m_s": round(V, 6),
-        "flow_rate_m3_s": round(Q, 10),
-        "friction_factor": round(f, 6),
-        "colebrook_friction_factor": (round(f_colebrook, 6)
-                                      if f_colebrook is not None else None),
-        "relative_roughness": round(rel_rough, 8),
-        "pressure_drop_pa": round(dp, 4),
-        "pressure_drop_turbulent_pa": (round(dp_turbulent, 4)
-                                       if dp_turbulent is not None else None),
+        "velocity_m_s": sig(V, 6),
+        "flow_rate_m3_s": sig(Q, 10),
+        "friction_factor": sig(f, 6),
+        "colebrook_friction_factor": sig(f_colebrook, 6),
+        "relative_roughness": sig(rel_rough, 8),
+        "pressure_drop_pa": sig(dp, 4),
+        "pressure_drop_turbulent_pa": sig(dp_turbulent, 4),
         "warnings": _tiny("diameter_mm", diameter_mm) + (
             [f"a short pipe: fed from a tank it loses about {entry:.3g} Pa more at the entry"] if short else []),
-        "wall_shear_pa": round(tau_w, 5),
-        "hagen_poiseuille_pa": round(dp_hp, 4),
+        "wall_shear_pa": sig(tau_w, 5),
+        "hagen_poiseuille_pa": sig(dp_hp, 4),
         "laminar": regime == "laminar",
         "fidelity": fidelity,
         "band_pct": band,
@@ -418,9 +417,9 @@ def stokes_sphere_drag(
     area = math.pi * R * R
     cd = drag / (0.5 * rho * U * U * area)            # identically 24/Re
     return _judged({
-        "reynolds": round(Re, 6),
-        "cd": round(cd, 6),
-        "cd_stokes": round(24.0 / Re, 6),
+        "reynolds": sig(Re, 6),
+        "cd": sig(cd, 6),
+        "cd_stokes": sig(24.0 / Re, 6),
         "drag_force_n": drag,
         "frontal_area_m2": area,
         "velocity_m_s": U,
@@ -484,12 +483,12 @@ def sphere_drag(
     area = math.pi * (D / 2.0) ** 2
     q = 0.5 * rho * U * U
     return _judged({
-        "reynolds": round(Re, 6),
-        "cd": round(cd, 6),
-        "cd_stokes": round(24.0 / Re, 6),
+        "reynolds": sig(Re, 6),
+        "cd": sig(cd, 6),
+        "cd_stokes": sig(24.0 / Re, 6),
         "drag_force_n": cd * q * area,
         "frontal_area_m2": area,
-        "dynamic_pressure_pa": round(q, 6),
+        "dynamic_pressure_pa": sig(q, 6),
         "velocity_m_s": U,
         "regime": regime,
         "stokes_valid": Re < 1.0,
@@ -558,14 +557,14 @@ def cylinder_crossflow_drag(
     area = D * L
     q = 0.5 * rho * U * U
     return _judged({
-        "reynolds": round(Re, 6),
-        "cd": round(cd, 6),
+        "reynolds": sig(Re, 6),
+        "cd": sig(cd, 6),
         "drag_force_n": cd * q * area,
         "drag_per_length_n_m": cd * q * D,
         "frontal_area_m2": area,
-        "dynamic_pressure_pa": round(q, 6),
+        "dynamic_pressure_pa": sig(q, 6),
         "velocity_m_s": U,
-        "length_over_diameter": round(l_over_d, 4),
+        "length_over_diameter": sig(l_over_d, 4),
         "fidelity": "correlation",
         "band_pct": 15.0,
         "warnings": _tiny("diameter_mm", diameter_mm),
@@ -573,22 +572,25 @@ def cylinder_crossflow_drag(
     }, why + body_doubts(diameter_mm, U, mu, rho, fluid))
 
 
-# Re-independent drag coefficients for bluff/streamlined shapes in the fully
-# turbulent regime (Re ~ 1e4-1e6), on the shape's FRONTAL area. Standard textbook
-# values (Hoerner "Fluid-Dynamic Drag"; White "Fluid Mechanics" Table 7.3). Sphere
-# and cylinder are deliberately absent — they get their Re-resolved correlations
-# above rather than a single plateau number.
+# Drag coefficients of bluff/streamlined shapes on the shape's FRONTAL area, standard textbook values (Hoerner
+# "Fluid-Dynamic Drag"; White "Fluid Mechanics" Table 7.3, "three-dimensional bodies at Re >= 1e4"), and the Reynolds
+# numbers, on the square root of that area, each one holds for. Where the flow leaves at an edge the coefficient does not
+# move with Re, so there is no upper end; a dome may lose its laminar separation as a sphere does. Sphere and cylinder are
+# deliberately absent: they have their Re-resolved correlations above.
 _BLUFF_CD = {
-    "cube_face_on": 1.05,          # cube, face normal to flow
-    "cube_edge_on": 0.80,          # cube rotated 45 deg about the vertical
-    "flat_plate_normal": 1.17,     # square flat plate, face normal to flow
-    "disk_normal": 1.17,           # circular disk, face normal to flow
-    "hemisphere_open_back": 1.42,  # open side downstream (a parachute/cup)
-    "hemisphere_closed": 0.42,     # dome facing the flow
-    "cone_60deg": 0.50,            # 60 deg apex cone, point upstream
-    "streamlined_body": 0.04,      # 4:1 streamlined half-body (the low-drag limit)
-    "airfoil_symmetric": 0.045,    # symmetric section at zero incidence (on frontal)
-    "car_modern": 0.30,            # a contemporary passenger car
+    "cube_face_on": (1.05, 1e4, math.inf),          # cube, face normal to flow
+    "cube_edge_on": (0.80, 1e4, math.inf),          # cube rotated 45 deg about the vertical
+    "flat_plate_normal": (1.17, 1e4, math.inf),     # square flat plate, face normal to flow
+    "disk_normal": (1.17, 1e4, math.inf),           # circular disk, face normal to flow
+    "hemisphere_open_front": (1.42, 1e4, math.inf),   # hollow, open side facing the flow (a cup, a parachute)
+    "hemisphere_open_back": (0.38, 1e4, 1e6),       # hollow, dome facing the flow, open side downstream
+    "hemisphere_closed": (0.42, 1e4, 1e6),          # solid, dome facing the flow
+    "cone_60deg": (0.50, 1e4, math.inf),            # 60 deg apex cone, point upstream
+    "streamlined_body": (0.04, 1e5, 1e7),           # 4:1 streamlined half-body with a turbulent layer; laminar has 0.25
+    # section at zero incidence: cd 0.006 on the chord at a chord Re of 3e6 to 9e6 (Abbott & von Doenhoff), over 12 % thickness
+    "airfoil_symmetric": (0.045, 1e6, 2e7),
+    # a contemporary passenger car. 40 CFR 1037.530 wants Re over 1e6 on a vehicle's width in the tunnel: 8e5 on 2.2 m2
+    "car_modern": (0.30, 8e5, 2e7),
 }
 
 
@@ -602,7 +604,7 @@ def bluff_body_drag(
     rho_kg_m3=None,
 ) -> dict:
     """Drag from a tabulated shape Cd on a frontal area — the coarsest external-flow
-    screen, for shapes whose Cd is essentially Re-independent in the turbulent regime.
+    screen, for shapes whose Cd is essentially Re-independent over the range tabulated with it.
 
     F = Cd·½·ρ·U²·A on the FRONTAL (projected) area. ``shape`` selects a standard
     textbook coefficient (``shape='list'`` returns the table); ``cd`` overrides it with
@@ -611,8 +613,9 @@ def bluff_body_drag(
     resolve Re instead of assuming the plateau.
 
     Fidelity contract: fidelity='correlation', band_pct=20 — a table lookup is the
-    weakest tier in the CFD family, valid only for Re ≈ 10⁴–10⁶ and only for a shape
-    that genuinely matches the tabulated one. Escalate to the solve for anything else.
+    weakest tier in the CFD family, valid only for a shape that genuinely matches the
+    tabulated one and at the Reynolds numbers its Cd was measured at: from 10⁴ up for the
+    edged bodies, 10⁴–10⁶ for the domes, 8·10⁵–2·10⁷ for a car. Escalate to the solve for anything else.
 
     Returns {shape, cd, cd_source ('table'|'override'), drag_force_n, frontal_area_m2,
     dynamic_pressure_pa, velocity_m_s, reynolds (on the square root of the frontal area),
@@ -620,7 +623,7 @@ def bluff_body_drag(
     ``shape='list'``, {shapes: {name: cd}}. Raises ValueError on an unknown shape (the
     message names the known ones) or a missing/non-positive area or velocity."""
     if shape == "list":
-        return {"shapes": dict(sorted(_BLUFF_CD.items()))}
+        return {"shapes": {name: row[0] for name, row in sorted(_BLUFF_CD.items())}}
     if frontal_area_mm2 is None or velocity_m_s is None:
         raise ValueError("frontal_area_mm2 and velocity_m_s are required "
                          "(shape='list' returns the Cd table instead)")
@@ -630,7 +633,7 @@ def bluff_body_drag(
                 f"unknown shape {shape!r}; known: {sorted(_BLUFF_CD)} "
                 "(or pass an explicit cd; use sphere_drag/cylinder_crossflow_drag "
                 "for spheres and cylinders)")
-        cd_value, source = _BLUFF_CD[shape], "table"
+        (cd_value, lowest, highest), source = _BLUFF_CD[shape], "table"
     else:
         cd_value, source = float(cd), "override"
     plausibility.positive(cd=cd, frontal_area_mm2=frontal_area_mm2, velocity_m_s=velocity_m_s)
@@ -640,9 +643,10 @@ def bluff_body_drag(
     q = 0.5 * rho * U * U
     Re = rho * U * math.sqrt(area) / mu
     why = body_doubts(1000.0 * math.sqrt(area), U, mu, rho, fluid)
-    if source == "table" and not 1e4 <= Re <= 1e6:
+    if source == "table" and not lowest <= Re <= highest:
         why.append(
-            f"Re = {Re:.3g} is outside the 1e4-1e6 the shape table holds for"
+            f"Re = {Re:.3g} is outside the {lowest:.0e} {f'to {highest:.0e}' if highest < math.inf else 'and up'} "
+            f"the Cd of {shape!r} was measured at"
             + (": at low Re the real Cd is far higher (about 24/Re below Re = 1)"
                if Re < 1e4 else ""))
     if source == "override" and cd_value > 5.0 and Re > 1e3:
@@ -661,13 +665,13 @@ def bluff_body_drag(
         why.append(f"frontal_area_mm2 = {frontal_area_mm2:.3g} is {area / 1e6:.3g} km2, more than anything built: check the unit")
     return _judged({
         "shape": shape,
-        "cd": round(cd_value, 6),
+        "cd": sig(cd_value, 6),
         "cd_source": source,
         "drag_force_n": cd_value * q * area,
         "frontal_area_m2": area,
-        "dynamic_pressure_pa": round(q, 6),
+        "dynamic_pressure_pa": sig(q, 6),
         "velocity_m_s": U,
-        "reynolds": round(Re, 3),
+        "reynolds": sig(Re, 3),
         "fidelity": "correlation",
         "band_pct": 20.0,
         "warnings": [] if area >= 1e-8 else [
@@ -675,6 +679,27 @@ def bluff_body_drag(
             f"pass {1e6 * frontal_area_mm2:.3g}"],
         "escalate_to": "cfd_external_flow_submit",
     }, why)
+
+
+_DRAG_TAKES = {"sphere": ("diameter_mm",), "cylinder": ("diameter_mm", "length_mm")}
+
+
+def body_drag(shape: str = "sphere", **values) -> dict:
+    """The drag of ``shape`` by the relation it has: ``sphere_drag``, ``cylinder_crossflow_drag`` or, for every other
+    name, ``bluff_body_drag``. ValueError names an argument that shape has no use for."""
+    takes = _DRAG_TAKES.get(shape, ("frontal_area_mm2", "cd")) + ("velocity_m_s", "fluid", "mu_pa_s", "rho_kg_m3")
+    values = {name: value for name, value in values.items() if value is not None}
+    unused = sorted(values.keys() - takes)
+    if unused and shape != "list":
+        raise ValueError(
+            f"{', '.join(unused)}: not used for shape {shape!r}, which takes {', '.join(takes)}. "
+            + ("Its Cd is computed from the Reynolds number; for a Cd of your own give another shape name with cd and frontal_area_mm2"
+               if shape in _DRAG_TAKES else "The area is given, or measured on a model along flow_direction; only a sphere and a cylinder are sized by diameter"))
+    if shape == "sphere":
+        return sphere_drag(**values)
+    if shape == "cylinder":
+        return cylinder_crossflow_drag(**values)
+    return bluff_body_drag(shape, **{name: values[name] for name in takes if name in values})
 
 
 def flat_plate_drag(
@@ -714,11 +739,11 @@ def flat_plate_drag(
         why.append(f"Re_L = {Re_L:.3g} is past transition (5e5): the plate is turbulent and its friction several times this. "
                    "Use the turbulent plate (turbulence='kOmegaSST')")
     return _judged({
-        "reynolds_l": round(Re_L, 3),
-        "cf_avg": round(cf_avg, 8),
+        "reynolds_l": sig(Re_L, 3),
+        "cf_avg": sig(cf_avg, 8),
         "drag_force_n": drag,
         "drag_per_width_n_m": drag_per_width,
-        "dynamic_pressure_pa": round(q, 6),
+        "dynamic_pressure_pa": sig(q, 6),
         "wetted_area_m2": L * b,
         "velocity_m_s": U,
         "laminar": Re_L < 5e5,
@@ -782,14 +807,14 @@ def flat_plate_drag_turbulent(
     q = 0.5 * rho * U * U
     drag_per_width = cf_mixed * q * L
     return _judged({
-        "reynolds_l": round(Re_L, 3),
-        "cf_turbulent": round(cf_turb, 8),
-        "cf_mixed": round(cf_mixed, 8),
+        "reynolds_l": sig(Re_L, 3),
+        "cf_turbulent": sig(cf_turb, 8),
+        "cf_mixed": sig(cf_mixed, 8),
         "transition_re": transition_re,
         "drag_force_n": drag_per_width * b,
         "drag_per_width_n_m": drag_per_width,
-        "cf_laminar_blasius": round(1.328 / math.sqrt(Re_L), 8),
-        "dynamic_pressure_pa": round(q, 6),
+        "cf_laminar_blasius": sig(1.328 / math.sqrt(Re_L), 8),
+        "dynamic_pressure_pa": sig(q, 6),
         "wetted_area_m2": L * b,
         "velocity_m_s": U,
         "fidelity": "correlation",

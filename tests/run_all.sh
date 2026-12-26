@@ -265,6 +265,10 @@ echo "== Magnitude bands: no shipped material outside, no unit slip inside =="
 python3 tests/test_plausibility.py
 
 echo
+echo "== Small parts: an answer keeps its digits =="
+python3 tests/test_digits.py
+
+echo
 echo "== Solver benchmark, fast tier: impossible input to the hand calculations (no solver) =="
 if $VENV_PY -c "import mcp" 2>/dev/null; then
     $VENV_PY tests/solver_bench/run.py --fast
