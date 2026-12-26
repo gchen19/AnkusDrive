@@ -56,8 +56,9 @@ def property_doubts(material: str | dict | None = None, names: dict | None = Non
         names = names or {}
         name = f"{names.get('rho', 'rho')} x {names.get('cp', 'cp')}"
         why.append(storage_doubt(given.get("k"), rho * cp, name, cold=t_c < _CRYOGENIC_C))
-        # an evacuated panel, 200 kg/m3, has 2.5e-8 m2/s, a melting wax less for a while; plastics conduct over 0.1, powders in air 0.15
-        if rho >= 500.0 and 0.0 < k < 0.1 and t_c >= _CRYOGENIC_C and (
+        # metals but magnesium, ceramics and glass are over 2100 kg/m3. Lighter, dust in a vacuum is as slow (the Moon's soil 1e-8 m2/s),
+        # and an evacuated panel 2.5e-8; plastics conduct over 0.1, powders in air 0.15
+        if rho >= 2100.0 and 0.0 < k < 0.1 and t_c >= _CRYOGENIC_C and (
                 slow := _pl.outside("thermal_diffusivity_m2_s", k / (rho * cp), f"{names.get('k', 'k')} / ({name})")):
             why.append(f"{slow}. Is {names.get('k', 'k')} = {k:.3g} in W/mm/K? Steel is 50 W/m/K, which is 0.05")
     return [w for w in why if w]

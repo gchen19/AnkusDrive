@@ -1041,6 +1041,8 @@ CASES += [
         "em_dc_resistance", length_mm=1000, area_mm2=2.5e-6, conductor="copper", voltage_v=1), r"area_mm2.*m2", "6.9 mohm, and came out 6900 ohm"),
     good("ok-transient-1d-vacuum-panel", "An evacuated panel, k 0.0045", stands(
         "thermal_transient_1d", half_thickness_mm=10, h_conv=8, duration_s=3600, k=0.0045, rho=200, cp=800), {}, "fumed silica, 2.8e-8 m2/s"),
+    good("ok-transient-1d-moon-soil", "The Moon's soil, k 0.01 at 1700 kg/m3", stands(
+        "thermal_transient_1d", half_thickness_mm=100, h_conv=5, duration_s=86400, k=0.01, rho=1700, cp=750), {}, "dust in a vacuum, 7.8e-9 m2/s"),
     good("ok-transient-1d-steel-powder", "A bed of steel powder, k 0.2", stands(
         "thermal_transient_1d", half_thickness_mm=5, h_conv=20, duration_s=600, k=0.2, rho=4300, cp=500), {}, "a laser printer's, 9e-8 m2/s"),
     good("ok-transient-1d-foams", "Aluminium foam, k 8 at 270 kg/m3", stands(

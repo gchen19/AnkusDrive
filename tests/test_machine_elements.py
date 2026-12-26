@@ -587,6 +587,8 @@ def test_spring_index_and_modulus():
         _stands(rate(shear_modulus_mpa=g, allowable_shear_mpa=None, force_n=20.0))
     for g in (7700.0, 11500.0, 193000.0):                   # a digit lost, ksi, E for G
         _disowned(rate(shear_modulus_mpa=g, material="SS304"), "of SS304: is it in GPa or ksi, or is it E")
+    for g, laid in ((4500.0, "GFRP-EGlass-Epoxy-UD"), (5000.0, "CFRP-Carbon-Epoxy-UD"), (30000.0, "CFRP-Carbon-Epoxy-UD")):
+        _stands(rate(shear_modulus_mpa=g, material=laid, force_n=5.0))    # along the fibre, and wound at 45 degrees
     _stands(rate(shear_modulus_mpa=4000.0, material="POM-Homopolymer-Generic", force_n=5.0, allowable_shear_mpa=40.0))    # with glass in it
     _disowned(rate(0.002, 0.016, force_n=1e-6), "wire_dia_mm")
     # 40 mm free with 20 mm of wire in it

@@ -163,8 +163,9 @@ def solid(name: str, youngs_mpa, density_kg_m3, yield_mpa=None, weighs: bool = T
                    "filled with metal: check for GPa given as MPa (steel is 210000 MPa, 210 GPa) and the density (steel is 7850 "
                    "kg/m3, 7.85 g/cm3)")
     # sqrt(E / rho) in km/s: metals 5, wood 6, polyethylene fibre (170 GPa, 970 kg/m3; 264 in the laboratory) 13 to 16.5, carbon fibre of
-    # 590 to 965 GPa 17 to 21, diamond 18.6. Under 950 kg/m3 there are only wood, foam and soft plastic; a metal a digit short would have 16
-    fastest, what = ((10.0, "wood, the stiffest solid that light, has 6") if rho < 950 else (17.0, "polymer fibre, the stiffest solid that light, "
+    # 590 to 965 GPa 17 to 21, diamond 18.6. Under 950 kg/m3 there are wood, foam, and tubes and sandwich panels given as a solid of the same
+    # stiffness and weight: 7 of aluminium, 14 of carbon fibre along the beam. Steel, aluminium or titanium a digit short would have 15.5 to 16.5
+    fastest, what = ((15.0, "wood, the stiffest solid that light, has 6, a carbon-fibre tube or sandwich panel taken as solid 14") if rho < 950 else (17.0, "polymer fibre, the stiffest solid that light, "
                      "has 13") if rho < 1700 else (21.5, "diamond has 18.6"))
     if weighs and rho > 0 and (speed := math.sqrt(1e6 * e / rho) / 1e3) > fastest:
         why.append(f"{name} has a modulus of {e:.6g} MPa at {rho:.4g} kg/m3: sound would run at {speed:.3g} km/s in it, and {what}. Check the "

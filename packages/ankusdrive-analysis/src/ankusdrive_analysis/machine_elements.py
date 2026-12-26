@@ -80,11 +80,11 @@ def _mat_value(material: str | None, accessor: str):
         return None
 
 
-def _is_polymer(material: str) -> bool:
+def _category(material: str) -> str | None:
     try:
-        return materials.get(material).get("category") == "polymer"
+        return materials.get(material).get("category")
     except materials.MaterialNotFound:
-        return False
+        return None
 
 
 def tensile_stress_area_mm2(dia_mm: float, pitch_mm: float | None = None) -> float:
@@ -429,10 +429,12 @@ def spring_check(
 
     e, nu = _mat_value(material, "youngs_mpa"), _mat_value(material, "poisson")
     # the default steel is only named where its strength is used too. Metals keep within 2 times each other's G by grade; nylon moves
-    # that far with its water, and 9 times with glass
-    if e and nu and (shear_modulus_mpa or 0.0) >= 200.0 and not (material == _SPRING_STEEL and allowable_shear_mpa):
+    # that far with its water, and 9 times with glass. A card's E of wood or a laminate is along the fibre and says nothing of G
+    kind = _category(material)
+    if (e and nu and (shear_modulus_mpa or 0.0) >= 200.0 and kind not in ("composite", "wood")
+            and not (material == _SPRING_STEEL and allowable_shear_mpa)):
         why.append(P.far_from("shear_modulus_mpa", shear_modulus_mpa, e / (2 * (1 + nu)), material, "MPa",
-                              9.0 if _is_polymer(material) else 2.0,
+                              9.0 if kind == "polymer" else 2.0,
                               "is it in GPa or ksi, or is it E, which is 2 (1 + nu) times G? Leave it out to take the material's, or name the "
                               "material it belongs to"))
     if shear_modulus_mpa is None:

@@ -168,8 +168,7 @@ def _contradictions(fluid: str, state: dict, props: dict, heat_per_volume: float
     # a liquid holds the same heat per volume hot or cold, within some 20 %; nu and Pr, both of its viscosity, move together
     if not any(why) and state["density"] > 300.0 and state.get("cp"):
         why.append(_pl.far_from("k_w_mk x pr / nu_m2_s", heat_per_volume, state["density"] * state["cp"], fluid, "J/m3K", factor=3.0,
-                                fix=f"one of the three is not this fluid's at this temperature, where pr is {state['prandtl']:.2g} (a gas has 0.7)"
-                                if state.get("prandtl") else "one of the three is not this fluid's at this temperature (a gas has a pr of 0.7)"))
+                                fix="one of the three is not this fluid's (a gas has a pr of 0.7, water 7 at 20 C and 1.8 at 100)"))
     return [w for w in why if w]
 
 
