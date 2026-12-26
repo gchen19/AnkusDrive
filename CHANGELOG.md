@@ -140,19 +140,27 @@ refusals changed; read the "Changed" list before upgrading.
 - Nearly every tool that calculates now says whether it stands behind its answer:
   `valid_range_ok` (or `trust`, or `gated`) with the reasons in `warnings`. Out of regime or with a
   value that looks like a unit slip, the number still comes back, marked false, and a `pass` beside
-  it is false too. Null means that something needed to judge was not given.
+  it is not true: false, or null where a solver's gate then gives no verdict or no limit was given.
+  `valid_range_ok: null` means that something needed to judge was not given.
 - The tools that calculate refuse NaN, infinite and negative sizes, speeds, limits and properties
   by name. Several returned them as a valid answer or a pass, and a few ran without end.
 - `verify_performance`, `study_submit` and `optimize_submit` no longer count a number as proof when
   its solve failed or the tool that gave it does not stand behind it. When the tool could not tell
   (`valid_range_ok: null`), the requirement is `indeterminate`.
+- `merge_assembly` does the same for `min_first_mode_hz`: a first mode its own solve disowns fails the
+  merge (steel typed as 7.9 kg/m3 passed at half the frequency asked for), and one it could not check
+  is `skipped`. A `bore_fit` or `sliding` check whose `basic_size_mm` is not in mm fails too.
+- `substitutability_check` gives no verdict when the modal floor, or a requirement inside a swapped
+  subassembly, was left undecided. `merge_assembly` lists the latter under `children`.
+- `render_fem_results` returns the run's `trust` with the picture.
 - A solver that exits cleanly and writes nothing is `ok: false`, and a failed solve no longer comes
   back marked trusted. `molding_fill_submit` with `stages='fill_pack'` fails when its packing run does.
 - `sheet_*` tools refuse a K-factor outside 0 to 1. `gdt_check` refuses an `offset` with keys other
   than x and y, which it read as zero and passed. `dfa_check` refuses a `symmetric_fraction` outside
   0 to 1. `dfm_check` and `cnc_machinability_check` refuse limits given in metres.
 - `mass_properties`, `gdt_check`, `fit_check` and `grid_convergence` return `valid_range_ok`: false for
-  a density in kg/m3, a zone or deviation in um, mesh levels that diverge or oscillate.
+  a density in kg/m3, a zone or deviation in um, mesh levels that diverge or oscillate by more than 5 %.
+  Levels that diverge by 0.5 to 5 % give null. The band of levels that oscillate covers their spread.
 - `beam_modal` returns by default only the modes its theory holds for, up to three.
 - Glass is taken as 70 GPa and 2500 kg/m3 (was 72 and 2520), and has a strength.
 - CFD: a gas above Mach 0.3 or losing over a tenth of its pressure, a laminar solve of a turbulent

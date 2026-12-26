@@ -3185,8 +3185,8 @@ def render_fem_results(
     displacement as ~8% of the model diagonal; a number is used verbatim; '0' hides the
     deformed shape.
 
-    Returns {image, width, height, field, units, min, max, view, node_count, triangle_count}.
-    """
+    Returns {image, width, height, field, units, min, max, view, node_count, triangle_count, trust,
+    valid_range_ok?, warnings?}, the last three as in fem_run."""
     surf = _call("fem_field_surface", analysis=analysis, field=field)
 
     # A custom camera may arrive as "az,el"; presets stay strings.
@@ -3218,6 +3218,7 @@ def render_fem_results(
         "view": view,
         "node_count": surf["node_count"],
         "triangle_count": surf["triangle_count"],
+        **{k: surf[k] for k in ("trust", "valid_range_ok", "warnings") if k in surf},
     }
 
 
@@ -3482,8 +3483,8 @@ def fem_solve(
     probes: list of [x, y, z] or {handle, face}, each with an optional field.
 
     Returns {analysis, meshes, result (as fem_results, fem_modal_results or
-    fem_buckling_results), trust (as in fem_run), probes?, change_pct between the last two meshes, converged (true only
-    if every value is; warnings name those that are not), warnings?}."""
+    fem_buckling_results), trust, valid_range_ok? (as in fem_run), probes?, change_pct between the
+    last two meshes, converged (true only if every value is; warnings name those that are not), warnings?}."""
     params = {"bodies": bodies, "materials": materials, "conditions": conditions, "study": study,
               "n_modes": n_modes, "large_deflection": large_deflection}
     for key, v in (("char_length", char_length), ("probes", probes), ("contacts", contacts)):
@@ -3656,7 +3657,8 @@ def fem_modal_results(analysis: str | None = None, job_id: str | None = None) ->
     """Natural frequencies of a completed modal run.
     Pass `analysis`, or the `job_id` of a finished fem_run_submit.
     Returns {frequencies_hz, modes: [{mode, frequency_hz, max_displacement_mm}, ...],
-    prestressed, rigid_body_modes?, trust}; max_displacement_mm is the mode shape's arbitrary scale."""
+    prestressed, rigid_body_modes?, trust, valid_range_ok? as in fem_run};
+    max_displacement_mm is the mode shape's arbitrary scale."""
     return _call("fem_modal_results", **_fem_source(analysis, job_id))
 
 
@@ -3735,7 +3737,8 @@ def fem_buckling_results(analysis: str | None = None, job_id: str | None = None)
     """Buckling load multipliers of a completed buckling run.
     Pass `analysis`, or the `job_id` of a finished fem_run_submit.
     Returns {buckling_factors: lowest first, modes: [{mode, factor}, ...],
-    applied_force_n, note?, trust (false: it yields first)}; negative: buckles only if the load is reversed."""
+    applied_force_n, note?, trust (false: it yields first), valid_range_ok? as in fem_run};
+    negative: buckles only if the load is reversed."""
     return _call("fem_buckling_results", **_fem_source(analysis, job_id))
 
 
@@ -3745,7 +3748,7 @@ def fem_thermal_results(
 ) -> dict:
     """Temperatures at the end of a completed thermal run.
     Pass `analysis`, or the `job_id` of a finished fem_run_submit.
-    Returns {temperatures_c: {min, max, mean}, top_n_hot_nodes: [...], trust}, plus {time_s,
+    Returns {temperatures_c: {min, max, mean}, top_n_hot_nodes: [...], trust, valid_range_ok? as in fem_run}, plus {time_s,
     history: [{t_s, min, max, mean}]} for a transient."""
     return _call("fem_thermal_results", top_n=top_n, **_fem_source(analysis, job_id))
 
@@ -3859,7 +3862,7 @@ def fem_results(analysis: str | None = None, top_n: int = 5, job_id: str | None 
     displacement_mm}, ...], applied_force_n, reaction_force_n, reactions_n: {support:
     [x, y, z]}, bolts?: [{name, preload_n, force_n (with the loads), shear_n}], contacts_n?:
     {contact: pressing force}}, and `warnings` when the mesh is too coarse at the peak to
-    trust the stress; trust as in fem_run. Refused after a modal or buckling run (a mode
+    trust the stress; trust, valid_range_ok? as in fem_run. Refused after a modal or buckling run (a mode
     shape's stress).
     """
     return _call("fem_results", top_n=top_n, **_fem_source(analysis, job_id))
@@ -3888,7 +3891,8 @@ def fem_result_probe(
 
     Returns {mode:'point', method, distance_mm, vonmises_mpa?, principal_max_mpa?,
     displacement_mm?, displacement_vector?, temperature_c?, ...} or {mode:'face', node_count,
-    vonmises_mpa?: {min, max, mean}, ...}, with trust, and warnings? when not to trust it."""
+    vonmises_mpa?: {min, max, mean}, ...}, with trust, valid_range_ok? as in fem_run, and
+    warnings? when not to trust it."""
     params: dict = {"field": field, **_fem_source(analysis, job_id)}
     if point is not None:
         params["point"] = point
@@ -3909,7 +3913,7 @@ def fem_cantilever_demo(
     workdir: str | None = None,
 ) -> dict:
     """Run a built-in cantilever FEM demo in a new document that becomes active. mm, N. Returns {nodes, tets, max_displacement_mm,
-    max_vonmises_mpa, workdir, trust}.
+    max_vonmises_mpa, workdir, trust, valid_range_ok? as in fem_run}.
     """
     return _call(
         "fem_cantilever_demo",
@@ -4010,7 +4014,8 @@ def tolerance_stackup(
     are read as 3-sigma; cpk/pct_in_spec use spec_min/spec_max if given, else the
     worst-case bounds. Returns {nominal, worstcase:{min,max,spread},
     rss:{sigma,min_3s,max_3s}, montecarlo:{mean,std,cpk,pct_in_spec,spec}, warnings,
-    valid_range_ok (false: a tolerance as large as its dimension)}.
+    valid_range_ok (false: a tolerance as large as its dimension, or
+    under 1000 samples)}.
 
     Instead of a hand-built chain, pass a live `handle` (+ `axis`, '+z'/'-x'/… or
     [x,y,z]) and the chain is derived off the solid: planar step faces
@@ -4363,7 +4368,7 @@ def body_conduction_submit(
     Returns {job_id, ...}, or {ok:false, reason, install} without Elmer; poll job_result for
     {t_max_c, t_min_c, t_mean_c, conditions: [{condition (nth), area_mm2, t_mean_c, t_max_c}], history} |
     {resistance_ohm, current_a, joule_w} | {capacitance_f, energy_j}, plus nodes, tets,
-    valid_range_ok (false on input or temperatures no solid has), warnings. Halve
+    valid_range_ok (false on input or temperatures no solid has, null: could not tell), warnings. Halve
     char_length_mm to check convergence."""
     params = {"bodies": bodies, "conditions": conditions, "materials": materials,
               "physics": physics, "t_initial_c": t_initial_c, "n_steps": n_steps,
@@ -4399,7 +4404,8 @@ def thermal_radiation_submit(
     Returns {job_id, status, cache_hit}, or {ok:false, reason, install} without Elmer; poll
     job_result for {flux_w_m2 (net, reaching plate 2), flux_out_1_w_m2 (leaving plate 1),
     q_net_w, view_factor, two_plate_flux_w_m2 (infinite plates), oracle_ratio (against the
-    crossed-strings network, near 1), valid_range_ok, warnings}, or {scalars_final} for a case_dir."""
+    crossed-strings network, near 1), valid_range_ok, warnings}, or {scalars_final,
+    valid_range_ok null: not checked} for a case_dir."""
     params = {"emissivity_1": emissivity_1, "emissivity_2": emissivity_2, "sif": sif,
               "width_m": width_m, "gap_m": gap_m,
               "plate_thickness_m": plate_thickness_m, "n_x": n_x, "k_plate": k_plate,
@@ -4467,7 +4473,7 @@ def cht_channel_submit(
     Returns the degradation dict or {job_id, status, cache_hit}; poll job_result for {ok,
     t_interface_mean_c, t_outer_mean_c, t_outlet_mean_c (flow-weighted), t_out_exact_c,
     energy_balance_ratio, dt_solid_k, dt_solid_exact_k, solid_drop_ratio, valid_range_ok (null:
-    laminar or not depends on the mu_fluid not given),
+    laminar or not depends on the mu_fluid not given, or a prepared case),
     warnings, case_dir}."""
     params = {"flux_w_m2": flux_w_m2, "velocity_m_s": velocity_m_s,
               "t_in_c": t_in_c, "length_m": length_m,
@@ -4515,7 +4521,7 @@ def cht_graetz_submit(
 
     Returns the degradation dict or {job_id, status, cache_hit}; poll job_result
     for {ok, u_max_over_mean (≈1.5), nu_fit, nu_exact, nu_ratio (≈1, ±10 %),
-    nu_slug, reynolds, prandtl, pe_cell, valid_range_ok, warnings, case_dir}."""
+    nu_slug, reynolds, prandtl, pe_cell, valid_range_ok (null: a prepared case), warnings, case_dir}."""
     params = {}
     if case_dir is not None:
         params.update({"case_dir": case_dir, "sif": sif})
@@ -4612,7 +4618,7 @@ def harmonic_response_submit(
     Returns the degradation dict or {job_id, status, cache_hit}; poll job_result
     for {ok, f1_solved_hz, f1_eb_hz, f1_ratio, static_solved_m, static_exact_m,
     static_ratio, peak_over_static, q_factor, q_ratio, frf:[[f_hz, tip_re_m]],
-    case_dir}."""
+    valid_range_ok (null: a prepared case), warnings, case_dir}."""
     params = {}
     if case_dir is not None:
         params.update({"case_dir": case_dir, "sif": sif})
@@ -4637,7 +4643,7 @@ def em_skin_depth(
     steel-mild, stainless-304), whose μ_r is used too unless `mu_r` is given.
 
     Returns {skin_depth_m, skin_depth_mm, surface_resistance_ohm, angular_frequency_rad_s,
-    conductivity_s_m, mu_r, valid_range_ok, warnings}."""
+    conductivity_s_m, mu_r, valid_range_ok (null: could not tell, see warnings), warnings}."""
     params = {"frequency_hz": frequency_hz}
     for k, v in (("conductivity_s_m", conductivity_s_m), ("conductor", conductor),
                  ("mu_r", mu_r)):
@@ -4659,7 +4665,7 @@ def em_dc_resistance(
     or bends use `body_conduction_submit` (physics='current').
 
     Returns {resistance_ohm, conductivity_s_m, length_m, area_m2, current_a?, joule_w?,
-    valid_range_ok, warnings}."""
+    valid_range_ok (null: could not tell, see warnings), warnings}."""
     params = {"length_mm": length_mm, "area_mm2": area_mm2}
     for k, v in (("conductivity_s_m", conductivity_s_m), ("conductor", conductor),
                  ("voltage_v", voltage_v)):
@@ -4840,7 +4846,8 @@ def em_induction_heating_submit(
     Returns {job_id, status, cache_hit}, or {ok:false, reason, install} without Elmer; poll
     job_result for {ok, t_mean_final_k and t_surface_final_k (rises above the start),
     eddy_power_w_m, joule_power_ratio and energy_balance_ratio (against closed forms, near 1),
-    skin_depth_m, properties, valid_range_ok (false where mu_r would saturate), warnings,
+    skin_depth_m, properties, valid_range_ok (false where mu_r would saturate, null: a
+    prepared case), warnings,
     case_dir}."""
     params = {}
     if case_dir is not None:
@@ -5164,7 +5171,8 @@ def cfd_mesh_independence_submit(
     {ok, family, metric, levels: [{label, value, cell_size_m, n_cells, converged,
     returncode, case_dir}], grid_convergence: {observed_order, extrapolated_value,
     gci_pct, monotonic, asymptotic_ratio, order_clamped, warnings, ...}, band_pct,
-    extrapolated_value, hagen_poiseuille_pa (pipe family), valid_range_ok, warnings}."""
+    extrapolated_value, hagen_poiseuille_pa (pipe family), valid_range_ok (as in
+    grid_convergence), warnings}."""
     params = {"levels": levels, "refinement_ratio": refinement_ratio,
               "turbulence": turbulence}
     for k, v in (("fluid", fluid), ("model", model), ("body", body), ("velocity_m_s", velocity_m_s),
@@ -5486,7 +5494,8 @@ def random_vibration(
 
     Returns {rms_g, first_mode_hz, dominant_mode_hz, q, psd_band_hz, miles_grms_g,
     modes: [{mode, frequency_hz, psd_g2_hz, contribution_g, in_band, participation?}],
-    rms_stress_mpa, three_sigma_stress_mpa, pass, warnings, valid_range_ok}, and for a part direction,
+    rms_stress_mpa, three_sigma_stress_mpa, pass, warnings, valid_range_ok (null: could not tell,
+    see warnings)}, and for a part direction,
     rms_g_at_mm, rms_stress_at_mm, input_rms_g, effective_mass_fraction."""
     params = {"psd_profile": psd_profile, "q": q}
     for k, v in (("analysis", analysis), ("frequencies_hz", frequencies_hz),
@@ -6682,7 +6691,7 @@ def substitutability_check(manifest: str, slot: str, variant: dict,
     null), verdict ('substitutable' | 'not_substitutable' | 'baseline_not_green' |
     'performance_unproven'), broken_gates (the NAMED gate(s) the swap broke), broken
     (gate→violations), classification (compatibility/semver/decision), performance?
-    (only when a component declares a contract), reports}."""
+    (only when a component declares a contract), undecided? (what has no verdict), reports}."""
     return _call("substitutability_check", manifest=manifest, slot=slot,
                  variant=variant, verify_baseline=verify_baseline)
 # --- revision + lifecycle state machine + F3 predicate (issue #141, C2) --------

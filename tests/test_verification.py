@@ -155,6 +155,20 @@ def test_a_study_that_goes_nowhere_is_disowned():
     assert ver.grid_convergence([1.0, 1.2], cell_sizes=[1.0, 1.5])["valid_range_ok"] is True      # an honest, wide band
 
 
+def test_a_small_wander_gets_a_band_that_means_something():
+    sizes = [1.0, 2.0, 4.0]
+    # growing apart by 0.5 to 5 %: too little to call void, and no band holds the next level
+    for vals in ([1.0, 1.04, 1.049], [1.0, 1.04, 1.039], [1.0, 1.02, 1.03], [1.03, 1.0, 1.0], [1.0, 1.0052, 1.006]):
+        r = ver.grid_convergence(vals, cell_sizes=sizes)
+        assert r["valid_range_ok"] is None and any(w in str(r["warnings"]) for w in ("DIVERGING", "Refine once more")), (vals, r)
+    # an oscillation that dies out, and levels within the scatter of the solves: the band holds every level
+    for vals in ([0.301, 0.303, 0.297], [1.052, 1.0523, 1.0519], [1.052, 1.0524, 1.0523], [1.0, 1.004, 1.0045], [7.001, 7.0, 7.0]):
+        r = ver.grid_convergence(vals, cell_sizes=sizes)
+        assert r["valid_range_ok"] is True and r["gci_pct"] == r["band_pct"], (vals, r)
+        assert all(abs(v / vals[0] - 1) * 100 <= r["gci_pct"] + 1e-9 for v in vals), (vals, r)
+        assert not any(w in str(r["warnings"]) for w in ("not an error bound", "not meaningful")), (vals, r)
+
+
 def test_a_divergence_is_fitted_on_unequal_refinement():
     """5 h^-0.45 on ratios 1.3 and 2: the fixed point ran away and raised OverflowError."""
     sizes = [1.0, 1.3, 2.6]

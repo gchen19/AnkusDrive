@@ -186,6 +186,17 @@ def test_bench_cases_are_complete():
     print(f"    {n} cases")
 
 
+def test_bench_refuses_a_repeated_id():
+    b = _bench()
+    b.refuse_repeats(["a", "b"])
+    try:
+        b.refuse_repeats(["a", "b", "a"])
+    except ValueError as e:
+        assert "share an id: a" in str(e), e
+    else:
+        raise AssertionError("a repeated id was let through")
+
+
 def test_bench_marks_answers():
     b = _bench()
     want = {"x": [10.0, "5%"]}

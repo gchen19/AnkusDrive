@@ -319,6 +319,17 @@ def test_performance_is_part_of_the_swap_verdict():
         assert cls["compatibility"] == "undecided" and cls["semver"] is None, cls
         assert "verify_performance" in cls["decision"], cls
 
+        assert unproven["undecided"] == ["peg:dp"], unproven
+
+        # a modal floor whose solve gave no answer, and what a swapped subassembly left open: no verdict either
+        open_ = _merge_report(ok=True)
+        open_["requirements"] = {"report": {"first_mode": {"min_hz": 600.0, "solve": "incomplete", "cause": "unsettled",
+                                                           "skipped_reason": "not checked"}}, "skipped": ["min_first_mode_hz"]}
+        inside = {**_merge_report(ok=True), "children": {"peg": {"ok": True, "skipped": ["pin:dp"]}}}
+        for rep, names in ((open_, ["min_first_mode_hz"]), (inside, ["peg:pin:dp"])):
+            r = _swap(tmp, _merge_report(ok=True), rep)
+            assert r["substitutable"] is None and r["undecided"] == names, r
+
         # 4. no component declares a contract -> the pre-#261 report exactly
         plain = _swap(tmp, _merge_report(ok=True), _merge_report(ok=True))
         assert plain["substitutable"] is True, plain

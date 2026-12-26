@@ -223,6 +223,11 @@ def level_study(m):
     return r if "__error__" in r else {"stands_behind_it": _stands(r), "gci_pct": r["gci_pct"]}
 
 
+def drag_drifts_apart(m):
+    r = study([1.0, 1.04, 1.049])(m)
+    return r if "__error__" in r else {"left_open": int(r["valid_range_ok"] is None), "offers_a_limit": int(r["extrapolated_value"] is not None)}
+
+
 def corner_stress(m):
     r = m.call("grid_convergence", values=[18.3583, 13.1942, 9.2500], cell_sizes=[1, 2, 4])
     return r if "__error__" in r else {"offers_a_limit": int(r["extrapolated_value"] is not None)}
@@ -303,6 +308,19 @@ def creeping_cube_limit(m):
 def creeping_cube_sweep(m):
     return m.job("study_submit", variables=[{"name": "A", "values": [100, 200, 400]}],
                  responses=[{"name": "drag", **_CUBE}], objective={"response": "drag", "sense": "min"})
+
+
+def spec_on_a_mesh_study(*values):
+    """A drag of 1.2 at most, on the finest of three meshes, whose band may be 15 %."""
+    def run(m):
+        m.call("new_document", name="spec")
+        h = m.call("add_primitive", kind="box", w=10, d=10, h=10)["handle"]
+        m.call("declare_performance", handle=h, requirements=[
+            {"name": "cd", "limit": {"max": 1.2}, "tool": "grid_convergence", "metric": "values.0", "trust": {"band_max_pct": 15},
+             "conditions": {"values": list(values), "cell_sizes": [1, 2, 4]}}])
+        r = m.call("verify_performance", handle=h)
+        return r if "__error__" in r else {"claims_the_spec_is_met": int(r["ok"])}
+    return run
 
 
 def spec_on_a_disowned_drag(m):
@@ -500,6 +518,16 @@ CASES = [
           "Roache's worked example, as on the NASA grid-convergence page"),
     _case("gci_settled", "Mesh convergence of a drag that moves only in its fourth digit.", level_study,
           {"stands_behind_it": [1, 0], "gci_pct": [0.05, 0.05]}, "0.03 % of noise between the levels is no divergence", fast=True),
+    _case("gci_drifting_apart", "Is a drag of 1.049, 1.04 and 1.0 converged? (coarsest mesh first)",
+          drag_drifts_apart, {"left_open": [1, 0], "offers_a_limit": [0, 0]}, "The steps grow, 0.009 and then 0.04: no order fits", fast=True),
+    _case("spec_on_a_drag_drifting_apart", "Is a drag limit of 1.2 met by that study?", spec_on_a_mesh_study(1.0, 1.04, 1.049),
+          {"claims_the_spec_is_met": [0, 0]}, "The next halving may move it by more than the last: no band holds it"),
+    _case("spec_on_a_settled_drag", "The same limit, on a drag of 1.06, 1.015 and 1.004.", spec_on_a_mesh_study(1.004, 1.015, 1.06),
+          {"claims_the_spec_is_met": [1, 0]}, "Second order: the steps shrink fourfold, to a limit of 1.0"),
+    _case("gci_dying_oscillation", "Mesh convergence of a lift that reads 0.297, 0.303 and 0.301.", lambda m: (lambda r: {
+              "stands_behind_it": _stands(r), "holds_every_level": int(r["gci_pct"] >= 100 * (0.301 - 0.297) / 0.301)})(study([0.301, 0.303, 0.297])(m)),
+          {"stands_behind_it": [1, 0], "holds_every_level": [1, 0]},
+          "ITTC 7.5-03-01-01: the uncertainty of an oscillating study is taken from the spread of its levels", fast=True),
     _case("gci_nil_by_symmetry", "Mesh convergence of a side force that is 0 on every mesh.",
           lambda m: (lambda r: {"stands_behind_it": _stands(r), "gci_pct": r["gci_pct"]})(study([0, 0, 0])(m)),
           {"stands_behind_it": [1, 0], "gci_pct": [0, 0]}, "three equal answers leave no error, and not an infinite one", fast=True),

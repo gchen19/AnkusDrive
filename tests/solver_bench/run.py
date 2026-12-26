@@ -45,6 +45,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -138,7 +139,15 @@ def load():
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         out[f.stem] = mod.CASES
+    refuse_repeats(c["id"] for cases in out.values() for c in cases)
     return out
+
+
+def refuse_repeats(ids):
+    """--case ID picks one case, so an id is one case's."""
+    seen = Counter(ids)
+    if twice := sorted(i for i, n in seen.items() if n > 1):
+        raise ValueError(f"two cases share an id: {', '.join(twice)}")
 
 
 def within(got, want):

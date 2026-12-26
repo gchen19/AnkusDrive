@@ -23,7 +23,9 @@ for _name in ("FreeCAD", "Part", "ObjectsFem", "Sketcher"):
 sys.modules["FreeCAD"].Version.return_value = ["1", "1", "0", "no CAD"]
 
 from ankusdrive import jobs, solvers  # noqa: E402
-from ankusdrive.analysis import acoustics, cht, fsi_case, molding_fill, performance, su2_case  # noqa: E402
+from ankusdrive.analysis import (acoustics, cfd, cht, fsi_case, molding_fill, openfoam, performance,  # noqa: E402
+                                 su2_case, vibration)
+from ankusdrive.gates import modal  # noqa: E402
 
 _stdin, sys.stdin = sys.stdin, io.StringIO()          # the worker serves its stdin at import, to the end
 from ankusdrive import worker as W  # noqa: E402
@@ -91,6 +93,7 @@ BUILT = {
     "duct": ("acoustic_fem_submit", dict(kind="duct")),
     "cavity": ("acoustic_fem_submit", dict(kind="cavity")),
     "heating": ("em_induction_heating_submit", dict(frequency_hz=10000, conductor="copper")),
+    "harmonic": ("harmonic_response_submit", {}),
     "skin": ("em_induction_submit", dict(frequency_hz=50, conductor="copper")),
     "fill": ("molding_fill_submit", dict(inject_velocity_m_s=0.5)),
     "pipe": ("cfd_internal_flow_submit", dict(diameter_mm=10, length_mm=500, velocity_m_s=0.05)),
@@ -234,6 +237,11 @@ def test_a_prepared_case_carries_the_verdict_of_its_build():
             again = reply("acoustic_fem_submit", case_dir=built["case_dir"])
             assert built["ok"] and built["valid_range_ok"] is ok is again["valid_range_ok"], (built, again)
             assert again["warnings"] == built["warnings"], again
+    tips = [1.0, 1.1, 5.0, -5.0, -1.0]
+    with patched((vibration, "parse_harmonic_beam", lambda *a, **k: list(tips)), (vibration, "judge_harmonic_beam", lambda *a: [])):
+        built = reply("harmonic_response_submit")
+        again = reply("harmonic_response_submit", case_dir=built["case_dir"])
+        assert built["ok"] and built["valid_range_ok"] is True is again["valid_range_ok"] and built["warnings"] == [], (built, again)
     # one nobody built here: not checked, and a failed run of it is no answer
     with tempfile.TemporaryDirectory() as d:
         os.makedirs(os.path.join(d, "system"))
@@ -334,6 +342,81 @@ def test_a_study_with_one_bad_point_keeps_its_range():
         {"name": "dp", "tool": "cfd_pipe_flow", "metric": "pressure_drop_pa",
          "conditions": {"diameter_mm": 25, "length_mm": "$L", "velocity_m_s": 0.02}}])
     assert s["ok"] is False and s["n_failed"] == 1 and s["valid_range_ok"] is True, s
+
+
+# --- the gates and pictures that read a solve ---------------------------------------
+
+NO_SOLID = "Steel: Density = 7.9 kg/m3 is not physical"
+GOOD, BAD = {"trust": {"trusted": True, "reasons": []}}, {"trust": {"trusted": False, "reasons": [NO_SOLID]}}
+OPEN = {**GOOD, "valid_range_ok": None, "warnings": ["nobody gave a strength"]}
+
+
+def first_mode(f1, verdict):
+    """merge_assembly's modal gate, on a solve that gave f1 and this verdict: (gate, its classified outcome)."""
+    spec = {"value": 600.0, "fixture": {"clamp": {"axis": "z"}}, "material": {"Density": "7900 kg/m^3"}}
+    with patched((W, "_fixture_world_plane", lambda *a: ([0, 0, 0], [0, 0, 1], 0.5)), (W, "_faces_on_world_plane", lambda *a: ["Face1"]),
+                 (W, "_solve_fused_first_mode", lambda *a: (f1, {"frequencies_hz": [f1], **verdict}, {"nodes": 9}))):
+        solid = MagicMock()
+        solid.isNull.return_value = False
+        r = W._first_mode_requirement("a", spec, [("part", solid)], {})
+    return r, modal.classify({"gates": {"requirements": [r["violation"]] if r.get("violation") else []}, "requirements": {
+        "report": {"first_mode": r["report"]}, "skipped": ["min_first_mode_hz"] if r.get("skipped") else []}})
+
+
+def test_a_modal_floor_is_not_met_by_a_mode_its_solve_disowns():
+    for f1, verdict, outcome in ((700.0, GOOD, "pass"), (300.0, GOOD, "fail"), (9000.0, BAD, "error"), (300.0, BAD, "error"),
+                                 (700.0, OPEN, "incomplete"), (300.0, OPEN, "fail")):
+        r, got = first_mode(f1, verdict)
+        assert got["outcome"] == outcome, (f1, verdict, r)
+        assert bool(r.get("violation")) is (outcome in ("fail", "error")) and bool(r.get("skipped")) is (outcome == "incomplete"), r
+        assert (r["report"].get("pass") is True) is (outcome == "pass"), r
+        said = {"error": NO_SOLID, "incomplete": "nobody gave a strength"}.get(outcome)
+        assert not said or said in got["reason"], got
+
+
+def test_a_merge_says_what_a_subassembly_left_undecided():
+    child = {"requirements": {"skipped": ["min_first_mode_hz"]}, "performance": {"skipped": ["pump:dp"]},
+             "children": {"valve": {"skipped": ["seat:leak"]}, "shaft": {}}}
+    assert W._merge_undecided(child) == ["min_first_mode_hz", "pump:dp", "valve:seat:leak"]
+    assert W._merge_undecided({"ok": True}) == []
+
+
+def test_a_clearance_gate_does_not_take_a_band_for_a_size_in_metres():
+    lo, hi, _ = W._resolve_fit_band({"fit_class": "H7/g6", "basic_size_mm": 20})
+    assert abs(lo - 0.0035) < 1e-9 and abs(hi - 0.0205) < 1e-9, (lo, hi)            # ISO 286: 7 to 41 um on the diameter
+    W._resolve_fit_band({"fit_class": "H7/g6", "basic_size_mm": 0.5})               # a watch pivot
+    try:
+        W._resolve_fit_band({"fit_class": "H7/g6", "basic_size_mm": 0.02})
+    except ValueError as e:
+        assert "mm" in str(e), e
+    else:
+        raise AssertionError("a 20 mm bore typed as 0.02 took the clearance of a 0.02 mm one")
+
+
+def test_the_picture_of_a_run_carries_its_verdict():
+    mesh = SimpleNamespace(Volumes=[1], getElementNodes=lambda e: (1, 2, 3, 4),
+                           Nodes={i: SimpleNamespace(x=float(i), y=0.0, z=0.0) for i in range(1, 5)})
+    for verdict in (GOOD, BAD, OPEN):
+        run = {k: v for k, v in verdict.items() if k != "warnings"}
+        with patched((W, "_resolve_analysis", lambda h: None), (W, "_select_final_mech_result", lambda a: None),
+                     (W, "_result_femmesh", lambda a, r: mesh), (W, "_fem_record", lambda a: {"run": run}),
+                     (W, "_result_field_maps", lambda r, want: ({"vonmises_mpa": {i: 1.0 for i in range(1, 5)}}, {}))):
+            r = W.HANDLERS["fem_field_surface"]({"analysis": "a"})
+        assert r["triangle_count"] == 4 and r["trust"] == run["trust"] and r.get("valid_range_ok", 1) == run.get("valid_range_ok", 1), r
+
+
+def test_a_mesh_study_that_drifts_apart_is_left_open():
+    pipe = dict(diameter_mm=10, length_mm=500, velocity_m_s=0.05)
+    for values, verdict in (([4.0, 4.01, 4.05], True), ([4.0, 4.16, 4.196], None), ([4.0, 5.2, 3.6], False)):
+        left = iter(values)
+        with patched((openfoam, "parse_pressure_drop", lambda d, **k: {"dp_developed_pa": next(left), "n_cells": 10}),
+                     (openfoam, "parse_residuals", lambda d: {"converged": True}),
+                     (cfd, "pipe_doubts", lambda *a, **k: []), (openfoam, "parse_checkmesh", lambda d: None)):
+            r = reply("cfd_mesh_independence_submit", **pipe)
+        assert r["ok"] and [lv["value"] for lv in r["levels"]] == values, r
+        assert r["valid_range_ok"] is verdict is r["grid_convergence"]["valid_range_ok"], (values, r)
+        said = {None: "DIVERGING", False: "NOT monotone"}.get(verdict, "")
+        assert said in " ".join(r["warnings"]), r
 
 
 def _discover():

@@ -465,7 +465,8 @@ def plate_check(
 
     Returns {shape, support, aspect_ratio, beta, alpha, sigma_max_mpa,
     deflection_max_mm, yield_safety_factor, thin_plate_ok, small_deflection_ok,
-    fidelity, band_pct, valid_range_ok, warnings, escalate_to}."""
+    fidelity, band_pct, valid_range_ok (null: could not tell,
+    see warnings), warnings, escalate_to}."""
     params = {"shape": shape, "thickness_mm": thickness_mm,
               "pressure_kpa": pressure_kpa, "support": support, "poisson": poisson}
     for k, v in (("a_mm", a_mm), ("b_mm", b_mm), ("diameter_mm", diameter_mm),
@@ -570,7 +571,8 @@ def elastica_deflection(
 
     Returns {alpha, tip_slope_deg, tip_disp_mm (transverse), tip_x_mm (axial
     projection), axial_drawin_mm, linear_tip_mm, nonlinear_over_linear, youngs_mpa,
-    I_mm4, fidelity, band_pct, valid_range_ok, warnings, escalate_to}."""
+    I_mm4, fidelity, band_pct, valid_range_ok (null: could not tell,
+    see warnings), warnings, escalate_to}."""
     params = {"load_n": load_n, "length_mm": length_mm}
     for k, v in (("youngs_gpa", youngs_gpa), ("width_mm", width_mm),
                  ("height_mm", height_mm), ("i_mm4", i_mm4), ("material", material)):
@@ -601,7 +603,8 @@ def hertz_contact(
 
     Returns {e_star_mpa, effective_radius_mm, contact_radius_mm (line: half-width),
     peak_pressure_mpa, mean_pressure_mpa, approach_mm (null for line), a_over_R, fidelity,
-    band_pct, valid_range_ok, warnings, escalate_to}."""
+    band_pct, valid_range_ok (null: could not tell,
+    see warnings), warnings, escalate_to}."""
     params = {"load_n": load_n, "radius_mm": radius_mm}
     for k, v in (("youngs1_gpa", youngs1_gpa), ("poisson1", poisson1),
                  ("material1", material1), ("radius2_mm", radius2_mm),
@@ -641,7 +644,8 @@ def laminate_properties(
     k_through_w_mk, k_inplane_w_mk, delta_T, thermal_curvature_per_mm,
     radius_of_curvature_mm, timoshenko_curvature_per_mm, applied_force_n,
     applied_moment_nmm, kappa_applied_per_mm, axial_strain, layer_stresses,
-    first_ply, fidelity, band_pct, valid_range_ok, warnings, escalate_to}."""
+    first_ply, fidelity, band_pct, valid_range_ok (null: could not tell,
+    see warnings), warnings, escalate_to}."""
     params = {"layers": layers, "width_mm": width_mm}
     for k, v in (("delta_T", delta_T), ("force_n", force_n),
                  ("moment_nmm", moment_nmm)):
@@ -1046,7 +1050,8 @@ def grid_convergence(
 
     Returns {observed_order, order_used, order_clamped, extrapolated_value, gci_pct, band_pct,
     gci_coarse_pct, relative_error_pct, diverging, monotonic, asymptotic_ratio, safety_factor,
-    refinement_ratios, valid_range_ok (false: the levels diverge or wander, the band is void), warnings}."""
+    refinement_ratios, valid_range_ok (false: the levels diverge or wander by over 5 %, the band
+    is void; null: they diverge by 0.5 to 5 %), warnings}."""
     params = {"values": values, "assumed_order": assumed_order,
               "dimensions": dimensions}
     for k, v in (("cell_sizes", cell_sizes), ("cell_counts", cell_counts)):

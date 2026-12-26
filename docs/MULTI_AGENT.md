@@ -770,6 +770,10 @@ pure predicate `ankusdrive.gates.modal.classify` (`pass` / `fail` / `incomplete`
 `measured_first_mode_hz` and tripping over the hole — which is exactly how #248
 surfaced: a `KeyError` in the test that blocked an unrelated PR.
 
+The solve's own trust verdict decides with the floor. A frequency it disowns (a density of
+7.9 kg/m3 for steel) fails the merge as an `error`, whatever its size, with the reason in the
+violation. One above the floor that it could not check is `incomplete`, cause `unsettled`.
+
 Two-sided gate-validated in `tests/test_requirements_gates.py` (tier-1: mass/CG) and
 `tests/test_merge_modal_gate.py` (physics tier: a two-box "tuning-fork" whose clamped
 prongs the `beam_modal` closed-form cantilever brackets to ~3% — a stiff fork clears a
@@ -926,7 +930,7 @@ up. A requirement has five outcomes, of which only two are verdicts about the pa
 |---|---|---|
 | `pass` | recorded verdict met the limit, record current | passes |
 | `fail` | recorded verdict missed the limit | **violation** — fails the merge |
-| `indeterminate` | measured; band straddles the limit or a trust demand was unmet | `skipped` |
+| `indeterminate` | measured; band straddles the limit or a trust demand was unmet, or the solve failed, or the tool that measured it disowns its number or could not check it, whether or not the requirement asks for trust | `skipped` |
 | `unverified` | never verified, or a solve still in flight | `skipped` |
 | `stale` | verified, then the part was edited | `skipped` |
 

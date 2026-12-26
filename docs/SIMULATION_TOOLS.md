@@ -384,8 +384,9 @@ Each family lists: the agent question it answers · backend · new-dependency we
   and escalates only what the screen cannot decide or what declares
   `fidelity_floor: 'solver'`), and the trust block above is enforced — a requirement
   asking for `converged: true` or a `band_max_pct` cap can never be satisfied by a solve
-  that did not converge. Gates in `tests/test_performance.py`, including the epic's
-  headline workflow live: declare "Cd ≤ N" on a sphere, verify at solver tier, get a
+  that did not converge. With no such demand it is `indeterminate` too when the solve failed,
+  or when the tool that measured it disowns its number or could not check it. Gates in
+  `tests/test_performance.py`, including the epic's headline workflow live: declare "Cd ≤ N" on a sphere, verify at solver tier, get a
   verdict whose measurement came from a real solve with its trust block attached.
 
   **The contract is consulted at the gates** (issue #261,

@@ -47,6 +47,7 @@ import json
 import os
 import tempfile
 
+from . import modal as _modal
 from . import performance as _perf
 
 # The gates whose violations decide merge_assembly's `ok` (worker.py
@@ -127,14 +128,15 @@ def classify(substitutable):
     not ⇒ an interface break ⇒ a new part number.
 
     ``None`` is the third answer (#261): every geometric gate is green but the
-    variant's declared PERFORMANCE contract has no verdict, so there is no basis for
+    variant's declared PERFORMANCE contract, or the merge's modal floor, has no verdict, so there is no basis for
     either decision yet. Reporting that as "compatible" would hand an unproven part an
     existing part number on the strength of a measurement nobody took."""
     if substitutable is None:
         return {"compatibility": "undecided",
                 "semver": None,
-                "decision": "no part-number decision yet — verify_performance on the "
-                            "variant first (an unverified spec is not a passed spec)"}
+                "decision": "no part-number decision yet — settle what is undecided on the "
+                            "variant first, with verify_performance for its own contract "
+                            "(an unverified spec is not a passed spec)"}
     if substitutable:
         return {"compatibility": "compatible",
                 "semver": "MINOR/PATCH",
@@ -153,6 +155,14 @@ def performance_outcome(report):
     if not isinstance(perf, dict):
         return None, []
     return perf.get("outcome"), list(perf.get("skipped") or [])
+
+
+def undecided_requirements(report, slot):
+    """What else a green merge left without a verdict: a first mode whose solve gave no answer it stands
+    behind, and whatever the subassembly in ``slot`` skipped in its own merge."""
+    out = [_modal.REQUIREMENT] if _modal.classify(report)["outcome"] == _modal.INCOMPLETE else []
+    child = ((report or {}).get("children") or {}).get(slot) or {}
+    return out + [f"{slot}:{name}" for name in child.get("skipped") or []]
 
 
 # --- the gate ----------------------------------------------------------------
@@ -184,6 +194,7 @@ def substitutability_report(base_manifest_path, slot, variant, call,
        classification: {compatibility, semver, decision},
        baseline_failing: {...},   # only when the premise is violated
        performance: {...},        # only when a component declares a contract (#261)
+       undecided: [requirement],  # what has no verdict, when substitutable is None
        reports: {baseline_ok, swap_ok}}
     """
     with open(base_manifest_path, encoding="utf-8") as f:
@@ -255,7 +266,8 @@ def substitutability_report(base_manifest_path, slot, variant, call,
                 "baseline": (base_rep or {}).get("performance"),
                 "outcome": perf_outcome, "undecided": undecided}
     verdict = "substitutable" if substitutable else "not_substitutable"
-    if substitutable and perf_outcome == _perf.UNPROVEN:
+    undecided = undecided + undecided_requirements(swap_rep, slot)
+    if substitutable and (undecided or perf_outcome == _perf.UNPROVEN):
         substitutable = None
         verdict = "performance_unproven"
 
@@ -271,4 +283,6 @@ def substitutability_report(base_manifest_path, slot, variant, call,
     }
     if perf is not None:
         out["performance"] = perf
+    if substitutable is None:
+        out["undecided"] = undecided
     return out
