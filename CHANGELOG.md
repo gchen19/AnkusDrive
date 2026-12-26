@@ -159,8 +159,8 @@ refusals changed; read the "Changed" list before upgrading.
 - `harmonic_response_submit` returns `valid_range_ok`: false when the tip swings past a tenth of the length
   at resonance or the root past any strength. It refuses a modulus, density or Poisson's ratio no solid has.
 - A prepared `case_dir` of an Elmer or moulding tool is run as it stands and returns `valid_range_ok: null`,
-  so a performance requirement on it is `indeterminate`. A case AnkusDrive built keeps the verdict of its
-  build for as long as its deck is unchanged.
+  so a performance requirement on it is `indeterminate`. An Elmer case that AnkusDrive built keeps the verdict
+  of its build for as long as its deck and mesh are unchanged.
 - `thermal_lumped` checks the Biot number, which its one temperature rests on. Without `k_w_mk` and
   `density_kg_m3`, or a `material`, it may not be able to tell: `valid_range_ok` is then null, and a
   performance requirement `indeterminate`.
@@ -242,15 +242,15 @@ refusals changed; read the "Changed" list before upgrading.
   the fluid.
 - **Tolerances.** `suggest_loosening` reported success, with an infinite Cpk, for a chain that
   missed its limits by its nominal sizes alone. `tolerance_stackup`, `tolerance_cost_check` and `fit_check`
-  took limits of size (50.1 and 49.9 on 50) as deviations and trusted the sum; they no longer do, and
-  `suggest_loosening` refuses them.
+  took limits of size (50.1 and 49.9 on 50) as deviations without a word. They now mark the answer not
+  trusted, and `suggest_loosening` refuses them.
 - **GD&T bonus.** `gdt_check` added `mmc_bonus` to controls that have none, and passed a runout of 0.08 in a
   zone of 0.05. It and `add_gdt_callout` now refuse a bonus on circularity, cylindricity, concentricity,
-  runout and profile (ASME Y14.5), and `fai_report` does not evaluate one already on a drawing. A flatness
-  or straightness that passes only by its bonus gets `pass: null`: a feature of size has the bonus, a
-  surface has none.
+  runout and profile (ASME Y14.5), and `fai_report` does not count one already on a drawing. From
+  `gdt_check`, a flatness or straightness that passes only by its bonus gets `pass: null`: a feature of size
+  has the bonus, a surface has none. `fai_report` passes it as the drawing states it, with a note.
 - **RFQ prices of tiny parts.** The quantity breaks of `release_package` were rounded to four decimals, so a
-  1 mm3 part had free material and a unit price that did not multiply to its total.
+  1 mm3 part had free material and a unit price of three digits.
 - **Units of material cards.** A property given in GPa, µm/m/K or kJ/kg/K was read as if it were in
   MPa, m/m/K or J/kg/K by the tools that take a material's name, a factor of 1000 to a million.
   FreeCAD's own Graphite card has its modulus a thousand times too low, and is corrected.
@@ -258,8 +258,8 @@ refusals changed; read the "Changed" list before upgrading.
   where the dome faces the wind and has 0.38. `hemisphere_open_front` is new and has the 1.42.
 - **Fine threads.** `bolted_joint_check` and `recommended_preload` gave a fine thread the stress area of
   the coarse one, 7 % low for M8x1. The pitch is now read from the name. One coarser than the size's
-  standard pitch, or finer than 1/44 of its diameter (1/100 from 1 mm up), is refused or not trusted; any
-  between them is taken as given.
+  standard pitch, or finer than 1/44 of its diameter (1/100 for a pitch of 1 mm or more), is refused or not
+  trusted; any between them is taken as given.
 - **Roller chains.** `chain_drive` rated drives that the rollers limit, at high speed, 1.7 times too
   high, and No. 41 chain up to 5 times. The constants are now those of the American Chain
   Association's rating.

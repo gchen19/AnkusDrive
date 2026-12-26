@@ -435,9 +435,9 @@ def evaluate(chars, results=None):
 
     Returns a row per characteristic with ``measured``, ``status``
     (``pass`` | ``fail`` | ``not_evaluated``), ``margin``, and ``reason``.
-    A flatness or straightness that only the bonus saves passes as the frame declares it, and
-    ``reason`` says what the frame must stand on.
-    A row with no supplied measurement, a bonus on a control that has none, a measurement that is not a number or an offset with other
+    A bonus on a control that has none is not counted. A flatness or straightness that only the
+    bonus saves passes as the frame declares it. ``reason`` says so in both cases.
+    A row with no supplied measurement, one that is not a number or an offset with other
     keys than x and y, or no limits to judge against, is ``not_evaluated`` — never a silent pass."""
     lookup = {}
     for k, v in (results or {}).items():
@@ -465,24 +465,25 @@ def evaluate(chars, results=None):
                      else float(measured))
             if not math.isfinite(value):
                 raise ValueError(f"the measurement {value} is not a number")
-            if geometric:
-                g = c.get("gdt", {})
-                control, zone = str(g.get("control", "")), float(g.get("zone", 0.0))
-                bonus = max(0.0, float(g.get("mmc_bonus", 0.0) or 0.0))
-                tolerance.check_bonus(control, bonus)
         except (TypeError, ValueError) as exc:
             row["reason"] = str(exc)
             rows.append(row)
             continue
 
         if geometric:
-            dev = abs(value)
+            g = c.get("gdt", {})
+            control, zone, dev = str(g.get("control", "")), float(g.get("zone", 0.0)), abs(value)
+            bonus = max(0.0, float(g.get("mmc_bonus", 0.0) or 0.0))
+            try:
+                tolerance.check_bonus(control, bonus)
+                note = tolerance.bonus_doubt(control, zone, dev, bonus)
+            except ValueError as exc:           # the part may still be out: judged by the zone alone
+                note, bonus = str(exc), 0.0
             effective = zone + bonus
-            doubt = tolerance.bonus_doubt(control, zone, dev, bonus)
             margin = effective - dev
             row.update({"measured": round(dev, 6), "margin": round(margin, 6),
                         "status": "pass" if margin >= 0 else "fail",
-                        "reason": f"deviation {dev:g} vs zone {effective:g}" + (f"; {doubt}" if doubt else "")})
+                        "reason": f"deviation {dev:g} vs zone {effective:g}" + (f"; {note}" if note else "")})
             rows.append(row)
             continue
 
