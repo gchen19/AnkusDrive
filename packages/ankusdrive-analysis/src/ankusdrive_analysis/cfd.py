@@ -587,8 +587,8 @@ _BLUFF_CD = {
     "hemisphere_closed": (0.42, 1e4, 1e6),          # solid, dome facing the flow
     "cone_60deg": (0.50, 1e4, math.inf),            # 60 deg apex cone, point upstream
     # 4:1 streamlined body whose layer turns turbulent: Hoerner's Cf (3 l/d + 4.5 (d/l)^0.5 + 21 (d/l)^2), with the friction of
-    # a plate that has its transition at 5e5, stays within 25 % of 0.04 over this range. A laminar one separates: 0.25
-    "streamlined_body": (0.04, 1e5, 1e7),
+    # a plate that has its transition at 5e5, stays within 21 % of 0.04 over this range. A laminar one separates: 0.25
+    "streamlined_body": (0.04, 2e5, 1e7),
     # section at zero incidence: cd 0.006 on the chord at a chord Re of 3e6 to 9e6 (Abbott & von Doenhoff), over 12 % thickness
     "airfoil_symmetric": (0.045, 1e6, 2e7),
     # a contemporary passenger car. 40 CFR 1037.530 wants Re over 1e6 on a vehicle's width in the tunnel: 8e5 on 2.2 m2
