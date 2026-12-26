@@ -229,6 +229,39 @@ def test_gdt_takes_only_what_was_measured():
         assert r["pass"] is True and r["valid_range_ok"] is True, r
 
 
+def test_no_bonus_where_y14_5_gives_none():
+    for control in ("runout", "total_runout", "circularity", "cylindricity", "concentricity", "profile_line", "profile_surface"):
+        _refused("no mmc_bonus", tol.gdt_check, control, 0.05, actual=0.08, mmc_bonus=0.05)
+        assert tol.gdt_check(control, 0.05, actual=0.04)["pass"] is True
+        assert tol.gdt_check(control, 0.05, actual=0.08)["pass"] is False
+    for control in ("position", "perpendicularity", "parallelism", "angularity"):
+        r = tol.gdt_check(control, 0.05, actual=0.08, mmc_bonus=0.05)
+        assert r["pass"] is True and r["valid_range_ok"] is True and r["warnings"] == [], r
+    # a surface has no bonus and a feature of size has one: open only where the bonus decides
+    for control in ("flatness", "straightness"):
+        for actual, passed, stands in ((0.05, True, True), (0.06, None, None), (0.1, None, None), (0.11, False, True)):
+            r = tol.gdt_check(control, 0.05, actual=actual, mmc_bonus=0.05)
+            assert r["pass"] is passed and r["valid_range_ok"] is stands and len(r["warnings"]) == (passed is None), r
+    um = tol.gdt_check("flatness", 0.05, actual=0.06, mmc_bonus=50)
+    assert um["pass"] is None and um["valid_range_ok"] is False, um
+
+
+def test_deviations_are_not_limits_of_size():
+    def link(nominal, plus, minus):
+        return {"name": "a", "nominal": nominal, "plus": plus, "minus": minus}
+    # limits of size, from a shim to a frame; g6 and f7 in um; a negative nominal
+    for bad in ((50, 50.1, 49.9), (0.1, 0.11, 0.09), (3000, 3001, 2999), (20, 19.993, 19.98), (20, -7, -20), (20, -20, -41), (50, -9, -25),
+                (-20, -19.9, -20.1)):
+        r = tol.stackup([link(*bad), {"nominal": 10, "tol": 0.1}])
+        assert r["valid_range_ok"] is False and "limits of size" in r["warnings"][0] and len(r["warnings"]) == 1, (bad, r)
+        assert tol.fit_check(link(*bad), link(bad[0], 0, -0.01))["valid_range_ok"] is False, bad
+    # a11 on 1.5 mm, a forging and a casting left over size, a shrink fit, a gap with no nominal, an exact size
+    for good in ((1.5, -0.27, -0.33), (30, 11, 5), (100, 6, 3), (500, 0.6, 0.55), (0, 0.3, 0.1), (20, 0, 0), (20, 0.021, 0)):
+        r = tol.stackup([link(*good)])
+        assert r["valid_range_ok"] is True and r["warnings"] == [], (good, r)
+    assert tol.fit_check({"nominal": 1.5, "plus": 0.06, "minus": 0}, link(1.5, -0.27, -0.33))["valid_range_ok"] is True
+
+
 def test_fit_check_reads_millimetres():
     def fit(hole, shaft):
         return tol.fit_check(dict(zip(("nominal", "plus", "minus"), hole)), dict(zip(("nominal", "plus", "minus"), shaft)))

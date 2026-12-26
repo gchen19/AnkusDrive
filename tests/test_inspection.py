@@ -313,6 +313,23 @@ def test_mmc_bonus_widens_the_zone():
            insp.evaluate(chars, {b: 0.16})[0]["status"], "fail")
 
 
+def test_a_bonus_where_there_is_none_does_not_count():
+    print("test_a_bonus_where_there_is_none_does_not_count")
+    gdt = [{"name": n, "control": c, "zone": 0.05, "datums": [], "mmc_bonus": b}
+           for n, c, b in (("R", "runout", 0.05), ("S", "runout", 0.05), ("T", "profile_surface", 0.05), ("F", "flatness", 0.05), ("Q", "runout", 0.0))]
+    chars = insp.inspection_plan([], gdt)["characteristics"]
+    rows = insp.evaluate(chars, {"R": 0.08, "S": 0.03, "T": 0.3, "F": 0.06, "Q": 0.03})
+    by = {r["id"]: r for r in rows}
+    _check("runout past its zone fails", (by["R"]["status"], by["R"]["margin"]), ("fail", -0.03))
+    _ok("and says why", "no mmc_bonus" in by["R"]["reason"], by["R"]["reason"])
+    _check("runout within its zone passes without it", (by["S"]["status"], by["S"]["margin"]), ("pass", 0.02))
+    _check("a profile past both fails", by["T"]["status"], "fail")
+    _ok("and the report is not ok", insp.fai_rows(chars, {"T": 0.3})["ok"] is False)
+    _check("runout without one", (by["Q"]["status"], by["Q"]["reason"]), ("pass", "deviation 0.03 vs zone 0.05"))
+    _check("flatness passes as its frame declares it", by["F"]["status"], "pass")
+    _ok("and says what that rests on", "median plane" in by["F"]["reason"], by["F"]["reason"])
+
+
 def test_missing_measurement_is_not_a_silent_pass():
     print("test_missing_measurement_is_not_a_silent_pass")
     chars = _plan()["characteristics"]
@@ -461,6 +478,7 @@ def main():
         test_position_accepts_an_xy_offset_like_gdt_check,
         test_a_measurement_that_is_none_is_not_evaluated,
         test_mmc_bonus_widens_the_zone,
+        test_a_bonus_where_there_is_none_does_not_count,
         test_missing_measurement_is_not_a_silent_pass,
         test_untoleranced_characteristic_cannot_pass,
         test_reference_location_falls_back_from_view_to_sheet,

@@ -679,6 +679,7 @@ def quantity_break_table(volume_mm3, material, breaks, *, process="cnc", **kw):
     The rollup inherits ``cost_estimate``'s label verbatim: ``correlation``,
     ``band_pct=100``. Trust the RATIO between quantities, not the dollars."""
     from ankusdrive.analysis import cost as _cost
+    from ankusdrive.analysis._digits import sig
     qs = sorted({int(q) for q in (breaks or [1]) if int(q) >= 1})
     if not qs:
         qs = [1]
@@ -687,13 +688,13 @@ def quantity_break_table(volume_mm3, material, breaks, *, process="cnc", **kw):
         for q in qs:
             r = _cost.cost_estimate(volume_mm3=float(volume_mm3), material=material,
                                     process=process, quantity=q, **kw)
-            rows.append({
+            rows.append({                   # cost_estimate has rounded them: four decimals again would make a tiny part free
                 "quantity": q,
-                "unit_cost_usd": round(float(r["unit_cost"]), 4),
-                "extended_cost_usd": round(float(r["unit_cost"]) * q, 4),
-                "material_cost_usd": round(float(r["material_cost"]), 4),
-                "process_cost_usd": round(float(r["process_cost"]), 4),
-                "tooling_amortized_usd": round(float(r["tooling_amortized"]), 4),
+                "unit_cost_usd": r["unit_cost"],
+                "extended_cost_usd": sig(r["unit_cost"] * q, 4),
+                "material_cost_usd": r["material_cost"],
+                "process_cost_usd": r["process_cost"],
+                "tooling_amortized_usd": r["tooling_amortized"],
             })
     except (ValueError, KeyError) as exc:
         return {"ok": False, "rows": [], "quantities": qs,

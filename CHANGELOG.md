@@ -157,7 +157,13 @@ refusals changed; read the "Changed" list before upgrading.
 - `render_fem_results` and `ankusdrive fem cantilever` give the run's `trust` with its result, and
   `topology_to_solid` the job's `valid_range_ok`.
 - `harmonic_response_submit` returns `valid_range_ok`: false when the tip swings past a tenth of the length
-  at resonance or the root past any strength. It refuses a Poisson's ratio no solid has.
+  at resonance or the root past any strength. It refuses a modulus, density or Poisson's ratio no solid has.
+- A prepared `case_dir` of an Elmer or moulding tool is run as it stands and returns `valid_range_ok: null`,
+  so a performance requirement on it is `indeterminate`. An Elmer case that AnkusDrive built keeps the verdict
+  of its build for as long as its deck and mesh are unchanged.
+- `thermal_lumped` checks the Biot number, which its one temperature rests on. Without `k_w_mk` and
+  `density_kg_m3`, or a `material`, it may not be able to tell: `valid_range_ok` is then null, and a
+  performance requirement `indeterminate`.
 - A solver that exits cleanly and writes nothing is `ok: false`, and a failed solve no longer comes
   back marked trusted. `molding_fill_submit` with `stages='fill_pack'` fails when its packing run does.
 - `sheet_*` tools refuse a K-factor outside 0 to 1. `gdt_check` refuses an `offset` with keys other
@@ -172,8 +178,9 @@ refusals changed; read the "Changed" list before upgrading.
   flow, and a viscosity far from the named fluid's are not trusted. `cfd_pipe_flow` refuses a
   velocity and a flow rate that contradict each other; it used to ignore one.
 - Machine elements: `gear_rating` above 10 m/s needs `dynamic_factor`, `belt_drive` above 30 m/s
-  needs `belt_mass_kg_m`, and `bearing_life` past half the static rating is not a rating. A
-  material name that is not in the list no longer borrows steel's strength unsaid.
+  needs `belt_mass_kg_m`, and `bearing_life` past half the dynamic rating, or past the static rating
+  of a named bearing, is not a rating. A material name that is not in the list no longer borrows
+  steel's strength unsaid.
 - `mechanism_flex_submit` is not gated once a link passes its yield, and `mechanism_simulate_submit`
   with `check_dt=false` judges its time step instead of skipping that gate.
 - `monopole_sphere` and `acoustic_radiation_submit` doubt a skin that swings further than the body's
@@ -186,13 +193,37 @@ refusals changed; read the "Changed" list before upgrading.
 - `laminate_properties` trusts an unsymmetric stack, which it solves exactly. A `force_n` on one is
   doubted when the bending it causes matters and `moment_nmm` does not say what holds it.
 - `h_estimate` trusts a laminar plate in oil and a long laminar duct without its length, when the note
-  says from what length that holds. A hot plate facing down uses a newer correlation, 0.52 Ra^(1/5).
-- `gear_rating` reads the Lewis form factor from the table, so a bending stress is 4 to 8 % higher.
-  `seal_check` allows 25 % squeeze on a moving ring under 2 mm thick, and its warnings name a missed limit.
-- A value given beside a named material, and nine times above or below that material's own, is not trusted:
-  790 kg/m3 for steel is a lost digit.
+  says from what length that holds. A hot plate facing down uses a newer correlation, 0.52 Ra^(1/5),
+  named `radziemska_lewandowski_hot_side_down` (was `lloyd_moran_hot_side_down`) and good for Ra 1e4 to 1e9
+  (was 1e5 to 1e10). At 80 C in air at 20 C its h is 10 % lower for a characteristic length of 100 mm and
+  19 % lower for 200.
+- `gear_rating` reads the Lewis form factor from the table, so a bending stress is up to 8 % higher: 4 to
+  8 % from 17 to 50 teeth, under 3 % outside 16 to 75. `seal_check` allows 25 % squeeze on a moving ring
+  under 2 mm thick, and its warnings name a missed limit.
+- A density, Young's modulus, yield strength, conductivity or heat capacity given beside a named material, and
+  more than nine times above or below that material's own, is not trusted:
+  790 kg/m3 for steel is a lost digit. Nothing compared the two before.
 - The closed-form tools give at least six significant digits. Fixed decimals turned a watch part's
   torque, a pin's mass or a bond wire's section into 0 or a single digit.
+- Other pairs of facts in one call that cannot both be true are not trusted: a solid as stiff as steel
+  and lighter than water, a shear modulus twice off the named metal's (its Young's modulus, say), a
+  hardness under the named metal's strength (HB or HRC read as MPa), a Prandtl number that is not the
+  named liquid's, a `mu_r` over 1.1 for copper, an area and a second moment no section has together.
+- `creep_flag` weighs the stress of a metal near its creep range: 304 at 750 C and 100 MPa passed.
+- `plastic_collapse` does not trust the collapse load of a brittle material, which breaks at
+  `yield_load_n`. `press_fit_stress` fails a hub without a yield on file, such as cast iron, once it is
+  past the strength it breaks at.
+- `molding_screen` gives `cooling_time_s: null`, not 0, where its formula has no answer, and does not trust
+  a melt or ejection temperature far off the named resin's.
+- `wear_estimate` does not trust a wear deeper than ten times the width of the face, nor `beam_buckling` an
+  explicit section with a slenderness over 500 that no `load_n` shows to be meant.
+- `gear_rating` on a face wider than 40 modules or two pitch diameters, and `cfd_pipe_flow` for a liquid
+  past 50 m/s, give `valid_range_ok: null`.
+- Trusted where they were not: `plate_check` with a `poisson` other than 0.3, which it now applies;
+  `fsi_plate_deflection` of a cantilever up to a deflection of 0.2 of its length; `bar_impact` past yield
+  with a `tangent_mpa`; `molding_screen` for a thick wall or a short shot, which stay as warnings.
+- `cost_estimate` and `slice_gcode_submit` return `valid_range_ok`. The `material` of the slicing tools
+  defaults to none, taken as PLA.
 
 ### Fixed
 
@@ -229,15 +260,25 @@ refusals changed; read the "Changed" list before upgrading.
 - **Cooling in a channel.** `cht_graetz_submit` gave no Nusselt number when the wall was colder than
   the fluid.
 - **Tolerances.** `suggest_loosening` reported success, with an infinite Cpk, for a chain that
-  missed its limits by its nominal sizes alone.
+  missed its limits by its nominal sizes alone. `tolerance_stackup`, `tolerance_cost_check` and `fit_check`
+  took limits of size (50.1 and 49.9 on 50) as deviations without a word. They now mark the answer not
+  trusted, and `suggest_loosening` refuses them.
+- **GD&T bonus.** `gdt_check` added `mmc_bonus` to controls that have none, and passed a runout of 0.08 in a
+  zone of 0.05. It and `add_gdt_callout` now refuse a bonus on circularity, cylindricity, concentricity,
+  runout and profile (ASME Y14.5), and `fai_report` does not count one already on a drawing. From
+  `gdt_check`, a flatness or straightness that passes only by its bonus gets `pass: null`: a feature of size
+  has the bonus, a surface has none. `fai_report` passes it as the drawing states it, with a note.
+- **RFQ prices of tiny parts.** The quantity breaks of `release_package` were rounded to four decimals, so a
+  1 mm3 part had free material and a unit price of three digits.
 - **Units of material cards.** A property given in GPa, µm/m/K or kJ/kg/K was read as if it were in
   MPa, m/m/K or J/kg/K by the tools that take a material's name, a factor of 1000 to a million.
   FreeCAD's own Graphite card has its modulus a thousand times too low, and is corrected.
 - **Drag of a half sphere.** `cfd_body_drag` gave `hemisphere_open_back` the drag of a parachute, 1.42,
   where the dome faces the wind and has 0.38. `hemisphere_open_front` is new and has the 1.42.
 - **Fine threads.** `bolted_joint_check` and `recommended_preload` gave a fine thread the stress area of
-  the coarse one, 7 % low for M8x1. The pitch is now read from the name, and one no thread has is refused
-  or not trusted.
+  the coarse one, 7 % low for M8x1. The pitch is now read from the name. One coarser than the size's
+  standard pitch, or finer than 1/44 of its diameter (1/100 for a pitch of 1 mm or more), is refused or not
+  trusted; any between them is taken as given.
 - **Roller chains.** `chain_drive` rated drives that the rollers limit, at high speed, 1.7 times too
   high, and No. 41 chain up to 5 times. The constants are now those of the American Chain
   Association's rating.

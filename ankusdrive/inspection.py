@@ -435,6 +435,8 @@ def evaluate(chars, results=None):
 
     Returns a row per characteristic with ``measured``, ``status``
     (``pass`` | ``fail`` | ``not_evaluated``), ``margin``, and ``reason``.
+    A bonus on a control that has none is not counted. A flatness or straightness that only the
+    bonus saves passes as the frame declares it. ``reason`` says so in both cases.
     A row with no supplied measurement, one that is not a number or an offset with other
     keys than x and y, or no limits to judge against, is ``not_evaluated`` — never a silent pass."""
     lookup = {}
@@ -470,13 +472,18 @@ def evaluate(chars, results=None):
 
         if geometric:
             g = c.get("gdt", {})
-            dev = abs(value)
-            effective = float(g.get("zone", 0.0)) + max(0.0, float(
-                g.get("mmc_bonus", 0.0) or 0.0))
+            control, zone, dev = str(g.get("control", "")), float(g.get("zone", 0.0)), abs(value)
+            bonus = max(0.0, float(g.get("mmc_bonus", 0.0) or 0.0))
+            try:
+                tolerance.check_bonus(control, bonus)
+                note = tolerance.bonus_doubt(control, zone, dev, bonus)
+            except ValueError as exc:           # the part may still be out: judged by the zone alone
+                note, bonus = str(exc), 0.0
+            effective = zone + bonus
             margin = effective - dev
             row.update({"measured": round(dev, 6), "margin": round(margin, 6),
                         "status": "pass" if margin >= 0 else "fail",
-                        "reason": f"deviation {dev:g} vs zone {effective:g}"})
+                        "reason": f"deviation {dev:g} vs zone {effective:g}" + (f"; {note}" if note else "")})
             rows.append(row)
             continue
 

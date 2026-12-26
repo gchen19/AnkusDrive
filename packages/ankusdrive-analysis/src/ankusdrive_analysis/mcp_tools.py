@@ -1371,7 +1371,7 @@ def gdt_check(
     parallelism | angularity | concentricity | runout | total_runout |
     profile_line | profile_surface. actual is the measured deviation; for position
     pass offset={x,y} to use the diametral 2*hypot(x,y). mmc_bonus adds bonus
-    tolerance. All in mm. Returns {control, zone, effective_zone, actual, margin, pass,
+    tolerance (not to circularity, cylindricity, concentricity, runout, profile). All in mm. Returns {control, zone, effective_zone, actual, margin, pass,
     datum_refs, warnings, valid_range_ok}."""
     params = {"control": control, "zone": zone, "mmc_bonus": mmc_bonus}
     if actual is not None:

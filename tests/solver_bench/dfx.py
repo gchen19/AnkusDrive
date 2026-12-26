@@ -809,6 +809,13 @@ def _trust(tool, field, **args):
     return run
 
 
+def _trust_stack(*chain):
+    def run(m):
+        r = m.call("tolerance_stackup", chain=list(chain))
+        return r if "__error__" in r else {"max": r["worstcase"]["max"], "stands": int(r["valid_range_ok"] is True)}
+    return run
+
+
 H7G6 = {"hole": {"nominal": 20, "plus": 0.021, "minus": 0}, "shaft": {"nominal": 20, "plus": -0.007, "minus": -0.020}}
 
 CASES += [
@@ -1062,4 +1069,35 @@ CASES += [
     _case("slice-steel-filament", "Mass of a print of 7.8 g/cm3 with no material named, from 2.85 mm stock",
           _trust("slice_estimate", "mass_g", **PRINT, density_g_cc=7.8, filament_dia_mm=2.85), {"mass_g": [78, 1e-9], "stands": [1, 0]},
           "The PLA it falls back on was not named", fast=True),
+    _wrong("stackup-limits-of-size", "implausible-magnitude", "A 50 mm part less a 20 mm one, by limits 49.9 to 50.1 and 19.9 to 20.1",
+           "tolerance_stackup", {"chain": [{"name": "h", "nominal": 50, "plus": 50.1, "minus": 49.9},
+                                           {"name": "a", "nominal": 20, "plus": 20.1, "minus": 19.9, "direction": -1}],
+                                 "spec_min": 29.7, "spec_max": 30.3}, r"h: .*limits of size",
+           "The gap is 29.8 to 30.2, not 59.8 to 60.2"),
+    _wrong("stackup-shaft-deviations-in-um", "wrong-unit", "A 20 mm g6 shaft in a stack, by -7 and -20 (um)", "tolerance_stackup",
+           {"chain": [{"name": "shaft", "nominal": 20, "plus": -7, "minus": -20}]}, r"shaft: .*um", "19.98 to 19.993, not 0 to 13"),
+    _wrong("fit-by-limits-of-size", "implausible-magnitude", "A 1.5 mm hole by its limits 1.51 and 1.5, for a pin by its deviations", "fit_check",
+           {"hole": {"nominal": 1.5, "plus": 1.51, "minus": 1.5}, "shaft": {"nominal": 1.5, "plus": -0.002, "minus": -0.008}},
+           r"hole.*limit of size", "2 to 18 um of clearance, not 1.5 mm"),
+    _wrong("gdt-runout-at-mmc", "implausible-magnitude", "A runout of 0.08 in a zone of 0.05 with a bonus of 0.05", "gdt_check",
+           {"control": "runout", "zone": 0.05, "actual": 0.08, "mmc_bonus": 0.05}, r"runout.*no mmc_bonus",
+           "ASME Y14.5: runout holds whatever the size of the feature, so the part is out by 0.03"),
+    _wrong("gdt-profile-at-mmc", "implausible-magnitude", "A profile 0.08 out in a zone of 0.05 with a bonus of 0.05", "gdt_check",
+           {"control": "profile_surface", "zone": 0.05, "actual": 0.08, "mmc_bonus": 0.05}, r"profile_surface.*no mmc_bonus",
+           "ASME Y14.5: MMC on its datum may shift the zone, not widen it"),
+    _case("gdt-flatness-by-its-bonus", "A flatness of 0.06 in a zone of 0.05 with a bonus of 0.05: does it pass?", lambda m: (lambda r: {
+              "vouched": int(r["valid_range_ok"] is True or r["pass"] is True), "says_why": int("median plane" in str(r["warnings"]))})(
+                  m.call("gdt_check", control="flatness", zone=0.05, actual=0.06, mmc_bonus=0.05)),
+          {"vouched": [0, 0], "says_why": [1, 0]}, "ASME Y14.5: a surface has no bonus and fails; the median plane of a slab has one", fast=True),
+    _case("stackup-of-a-running-pin", "A 1.5 mm pin of the loosest ISO fit, a11, in a 1.9 mm slot", _trust_stack(
+              {"nominal": 1.9, "tol": 0.02}, {"nominal": 1.5, "plus": -0.27, "minus": -0.33, "direction": -1}),
+          {"max": [0.75, 1e-6], "stands": [1, 0]}, "1.92 - 1.17: a band far off its nominal, as ISO 286 has it", fast=True),
+    _case("stackup-of-a-forging", "A 30 mm forging left 5 to 11 mm over size", _trust_stack({"nominal": 30, "plus": 11, "minus": 5}),
+          {"max": [41, 1e-6], "stands": [1, 0]}, "Open-die forgings carry such allowances", fast=True),
+    _stands("gdt-squareness-at-mmc", "A pin 0.08 out of square in a zone of 0.05 at MMC, 0.05 under it", "gdt_check",
+            {"control": "perpendicularity", "zone": 0.05, "actual": 0.08, "mmc_bonus": 0.05}, {"margin": [0.02, 1e-6]},
+            "ASME Y14.5: orientation of an axis takes the modifier"),
+    _stands("gdt-straightness-within-its-zone", "A pin's axis 0.03 off straight in a zone of 0.05 at MMC", "gdt_check",
+            {"control": "straightness", "zone": 0.05, "actual": 0.03, "mmc_bonus": 0.05}, {"margin": [0.07, 1e-6]},
+            "It passes with the bonus or without"),
 ]
