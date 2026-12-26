@@ -120,6 +120,15 @@ def far_from(name: str, value, reference, source: str, unit: str = "", factor: f
     return (f"{name} = {float(value):.3g}{unit} is {ratio:.2g} times the {float(reference):.3g}{unit} of {source}: {fix}")
 
 
+def lost_digit(quantity: str, reference) -> float:
+    """The ``factor`` for ``far_from`` that catches a figure one digit short of ``reference``. Two grades of a
+    dense solid never differ by 5 in density, nor two of a stiff one by 8 in modulus, so 790 kg/m3 for steel is
+    a slip. Foams, woods and rubbers do differ by that much, and strengths and conductivities of metals too: 10."""
+    least, factor = {"density_kg_m3": (1500.0, 5.0), "density_g_cc": (1.5, 5.0), "youngs_mpa": (1000.0, 8.0),
+                     "youngs_gpa": (1.0, 8.0)}.get(quantity, (math.inf, 10.0))
+    return factor if reference and float(reference) > least else 10.0
+
+
 def fluid(mu_pa_s, rho_kg_m3, mu_name: str = "mu_pa_s", rho_name: str = "rho_kg_m3",
           mixture: bool = False) -> list:
     """Why this viscosity and density cannot belong to one fluid: each out of its band, or a

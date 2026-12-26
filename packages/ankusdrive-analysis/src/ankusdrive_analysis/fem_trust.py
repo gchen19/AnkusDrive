@@ -77,11 +77,13 @@ def _named_doubts(props, name, used, stand_in):
         if source and all(v and not 0.5 <= v / k <= 2 for v, k in zip((e, rho), two)):
             return []
     stiff = known.get("youngs_mpa")
-    out = [plausibility.far_from("YoungsModulus", e, stiff, source, "MPa") and
+    out = [plausibility.far_from("YoungsModulus", e, stiff, source, "MPa", plausibility.lost_digit("youngs_mpa", stiff)) and
            f"YoungsModulus = {e:.3g} MPa is not physical for {source}, which has {stiff:.3g} MPa: check the unit, or name the "
            "material it belongs to",
            plausibility.far_from("yield strength", props.get("yield_mpa"), known.get("yield_mpa"), source, "MPa")]
-    return out + [plausibility.far_from("Density", rho, known.get("density_kg_m3"), source, "kg/m3")] * ("inertia" in used) + [
+    dense = known.get("density_kg_m3")
+    return out + [plausibility.far_from("Density", rho, dense, source, "kg/m3", plausibility.lost_digit("density_kg_m3", dense))] * (
+        "inertia" in used) + [
         plausibility.far_from("ThermalExpansionCoefficient", props.get("cte_per_k"), known.get("cte_per_k"), source, "1/K")] * (
         "heat" in used)
 
@@ -230,9 +232,10 @@ def given_doubts(material=None, names=None, **given):
         band, scale, unit = _GIVEN[key]
         name = (names or {}).get(key, key)
         what = name if scale == 1.0 else f"{name} = {value:g}, that is E"
-        known = card and materials.numeric(card, "youngs_mpa" if band == "youngs_mpa" else key)
+        kind = "youngs_mpa" if band == "youngs_mpa" else key
+        known = card and materials.numeric(card, kind)
         out.append(plausibility.outside(band, value * scale, what)
-                   or plausibility.far_from(what, value * scale, known, str(material), unit))
+                   or plausibility.far_from(what, value * scale, known, str(material), unit, plausibility.lost_digit(kind, known)))
         si[band] = value * scale
     return [w for w in out if w] or _pair_doubts(si.get("youngs_mpa"), si.get("density_kg_m3"), si.get("strength_mpa"))
 

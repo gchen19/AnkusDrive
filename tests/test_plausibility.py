@@ -108,6 +108,11 @@ def test_mach_and_contradictions():
     assert P.compressible(100, 1.2) is None and P.compressible(200, 998) is None
     assert P.compressible(200, 115) and P.compressible(200, 300) is None              # nitrogen at 100 bar
     assert P.far_from("k", 3.98, 398, "Copper") and P.far_from("k", 350, 398, "Copper") is None
+    for quantity, ref, slip, real in (("density_kg_m3", 7850, 790, 6400), ("density_g_cc", 2.7, 27, 2.8), ("youngs_mpa", 205000, 21000, 100000),
+                                      ("youngs_gpa", 68.9, 7, 45)):                       # a digit lost; a porous sintered steel, grey iron
+        factor = P.lost_digit(quantity, ref)
+        assert P.far_from(quantity, slip, ref, "it", factor=factor) and P.far_from(quantity, real, ref, "it", factor=factor) is None, quantity
+    assert {P.lost_digit(*q) for q in (("density_kg_m3", 200), ("youngs_mpa", 5), ("yield_mpa", 300), ("k", 398), ("density_kg_m3", None))} == {10.0}
     assert P.far_from("k", None, 398, "Copper") is None and P.far_from("k", 5, None, "Copper") is None
 
 

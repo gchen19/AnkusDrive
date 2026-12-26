@@ -26,6 +26,7 @@ import math
 import os
 
 from . import plausibility
+from ._digits import sig
 
 # speed of sound in dry air: c = sqrt(gamma*R*T)
 _GAMMA_AIR = 1.400
@@ -187,8 +188,8 @@ def acoustic_screen(
         out["fidelity"] = "correlation"
         out["band_pct"] = 10.0
         out["f_resonance_hz"] = round(f, 3)
-        out["neck_radius_mm"] = round(r_m * 1e3, 4)
-        out["l_eff_mm"] = round(l_eff * 1e3, 4)
+        out["neck_radius_mm"] = sig(r_m * 1e3, 4)
+        out["l_eff_mm"] = sig(l_eff * 1e3, 4)
         # lumped model needs the resonator small vs wavelength
         wavelength_m = c / f
         if v_m3 ** (1.0 / 3.0) > wavelength_m / 4.0:

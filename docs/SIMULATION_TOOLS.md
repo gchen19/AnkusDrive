@@ -595,7 +595,8 @@ returns life / safety-factor, turning "I drew a gear" into "this gear survives."
     -> {preload_n, bolt_stress_mpa, preload_pct_proof, separation_margin, pass}
   bearing_life(dynamic_load_c_n, equivalent_load_p_n, speed_rpm, kind)   # ISO 281 L10
     -> {l10_million_rev, l10_hours, load_ratio, pass}
-  spring_check(wire_dia_mm, coil_mean_dia_mm, active_coils, force_n, material)  # Wahl
+  spring_check(wire_dia_mm, coil_mean_dia_mm, active_coils, force_n, material,
+               end_condition?)                                            # Wahl
     -> {rate_n_mm, shear_stress_mpa, wahl_factor, deflection_mm, buckling_flag}
   gear_rating(module_mm, teeth, face_width_mm, tangential_force_n|power_w,
               pinion_speed_rpm, material, dynamic_factor?)               # Lewis bending

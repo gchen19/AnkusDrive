@@ -953,6 +953,8 @@ CASES = [
          fork_merges(90, None), {"merges": [0, 0]}, "There is no frequency without a mass"),
     case("STR-18-fork-density-in-g-cm3", "Does a steel fork of 90 mm prongs merge under a 600 Hz floor? Density typed as 7.9 kg/m^3",
          fork_merges(90, "7.9 kg/m^3"), {"merges": [0, 0]}, "Its prongs cantilever at 0.1615 h/L^2 sqrt(E/rho) = 308 Hz; the slip reads 31.6 times that"),
+    case("STR-18-fork-density-lost-a-digit", "Does a steel fork of 90 mm prongs merge under a 600 Hz floor? Density typed as 790 kg/m^3",
+         fork_merges(90, "790 kg/m^3"), {"merges": [0, 0]}, "0.1615 h/L^2 sqrt(E/rho) = 308 Hz; the slip reads 3.16 times that"),
     case("STR-18-CTL-fork-of-short-prongs", "The same fork with 40 mm prongs, in kg/m^3", fork_merges(40, "7900 kg/m^3"),
          {"merges": [1, 0]}, "0.1615 h/L^2 sqrt(E/rho) = 1560 Hz"),
     case("STR-22-thin-plate", "Centre deflection of a clamped 200x200x2 steel plate under 2 kPa, mesh left to the tool",

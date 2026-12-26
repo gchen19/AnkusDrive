@@ -10,7 +10,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "packages" / "ankusdrive-analysis" / "src"))
 from ankusdrive_analysis import (  # noqa: E402
-    buckling, cfd, cht, durability, em, fsi, impact, laminate, machine_elements as me, nonlinear, plates, thermal, vibration)
+    buckling, cfd, cht, cost, dfx, durability, em, fsi, impact, laminate,
+    machine_elements as me, nonlinear, plates, thermal, vibration)
 from ankusdrive_analysis._digits import sig  # noqa: E402
 
 
@@ -68,6 +69,15 @@ def test_structures_in_small():
     film = laminate.laminate_properties([{"E": 200e3, "nu": 0.3, "thickness": 1e-4}])
     assert film["layers"][0]["thickness_mm"] == 1e-4 and abs(film["EI_eff_nmm2"] / (200e3 * 1e-12 / 12) - 1) < 1e-3, film
     assert film["B_matrix"] == [[0.0] * 3] * 3, film
+
+
+def test_cost_and_weight_in_small():
+    pin = cost.cost_estimate(1.0, "Steel-1045", process="cnc", quantity=1000)                  # a pin of 1 mm3
+    _near(pin, mass_kg=pin["breakdown"]["density_kg_m3"] * 1e-9, material_cost=pin["breakdown"]["density_kg_m3"] * 1e-9 * pin["breakdown"]["price_usd_kg"])
+    slip = cost.cost_estimate(1.0, "Steel-1045", density_kg_m3=790)
+    assert "0.1 times the" in slip["warnings"][0], slip["warnings"]
+    box = dfx.pack_check([1, 1, 1], [5, 5, 5], mass_g=0.00785, dim_factor=5000)
+    _near(box, actual_mass_kg=7.85e-6, dim_weight_kg=0.125 / 5000, billable_weight_kg=2.5e-5)
 
 
 def test_wear_and_a_drop_in_small():

@@ -32,6 +32,7 @@ from __future__ import annotations
 import math
 
 from . import materials, plausibility, tolerance_cost
+from ._digits import sig
 
 
 # --- shared helper ------------------------------------------------------------
@@ -214,7 +215,9 @@ def cost_estimate(
     mass_kg = volume_mm3 * 1e-9 * density
     bought = stock_volume_mm3 if stock_volume_mm3 is not None else volume_mm3
     material_cost = bought * 1e-9 * density * price * (1.0 + scrap_fraction)
-    warnings = []
+    known = _mat_value(material, "density_kg_m3")
+    doubt = plausibility.far_from("density_kg_m3", density, known, material, "kg/m3", plausibility.lost_digit("density_kg_m3", known))
+    warnings = [doubt] if doubt else []
     if proc == "cnc" and stock_volume_mm3 is None:
         warnings.append("material_cost prices the net part, not the billet it is cut "
                         "from; pass stock_volume_mm3 (cnc_time_estimate returns it)")
@@ -262,11 +265,11 @@ def cost_estimate(
     unit_cost = material_cost + process_cost + tooling_amortized
 
     return {
-        "material_cost": round(material_cost, 4),
-        "process_cost": round(process_cost, 4),
-        "tooling_amortized": round(tooling_amortized, 4),
-        "unit_cost": round(unit_cost, 4),
-        "mass_kg": round(mass_kg, 6),
+        "material_cost": sig(material_cost, 4),
+        "process_cost": sig(process_cost, 4),
+        "tooling_amortized": sig(tooling_amortized, 4),
+        "unit_cost": sig(unit_cost, 4),
+        "mass_kg": sig(mass_kg, 6),
         # SIMULATION_NEXT.md fidelity contract: with the default table the
         # process-time model is an order-of-magnitude screen, so the rollup is a
         # focusing estimate, not a gate. material_cost alone is exact given its
@@ -275,17 +278,17 @@ def cost_estimate(
         "band_pct": band_pct,
         "warnings": warnings,
         "breakdown": {
-            "volume_mm3": round(volume_mm3, 3),
-            "stock_volume_mm3": (round(stock_volume_mm3, 3)
+            "volume_mm3": sig(volume_mm3, 3),
+            "stock_volume_mm3": (sig(stock_volume_mm3, 3)
                                  if stock_volume_mm3 is not None else None),
-            "mass_kg": round(mass_kg, 6),
+            "mass_kg": sig(mass_kg, 6),
             "density_kg_m3": round(density, 2),
-            "price_usd_kg": round(price, 4),
+            "price_usd_kg": sig(price, 4),
             "scrap_fraction": scrap_fraction,
             "process": proc,
-            "machine_time_hr": round(machine_time_hr, 6),
+            "machine_time_hr": sig(machine_time_hr, 6),
             "machine_time_basis": time_basis,
-            "base_machine_time_hr": round(base_time_hr, 6),
+            "base_machine_time_hr": sig(base_time_hr, 6),
             "tolerance_class": tolerance_class,
             "tolerance_factor": tol["factor"],
             "tolerance_applied": tolerance_applied,
@@ -293,8 +296,8 @@ def cost_estimate(
             "machine_rate_usd_hr": machine_rate_usd_hr,
             "setup_min": setup_min,
             "quantity": quantity,
-            "setup_amortized": round(setup_amortized, 4),
-            "machining_cost": round(machining_cost, 4),
+            "setup_amortized": sig(setup_amortized, 4),
+            "machining_cost": sig(machining_cost, 4),
             "tooling_usd": tooling_usd,
             "density_basis": density_basis,
             "price_basis": price_basis,

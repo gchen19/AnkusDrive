@@ -97,8 +97,9 @@ refusals changed; read the "Changed" list before upgrading.
   preload is held to the same limits before a modal or buckling answer is trusted. Bonded parts are
   each judged by their own stress, brittle ones in compression too.
 - New arguments: `gear_rating` takes `dynamic_factor`, `belt_drive` takes `belt_mass_kg_m`,
-  `thermal_lumped` takes `k_w_mk` and `density_kg_m3`, and `topology_optimize_submit` on a body
-  takes `yield_mpa` or `material` and returns the peak stress and a safety factor.
+  `thermal_lumped` takes `k_w_mk` and `density_kg_m3`, `spring_check` takes `end_condition`, and
+  `topology_optimize_submit` on a body takes `yield_mpa` or `material` and returns the peak stress and
+  a safety factor.
 
 ### Changed
 
@@ -177,6 +178,21 @@ refusals changed; read the "Changed" list before upgrading.
   with `check_dt=false` judges its time step instead of skipping that gate.
 - `monopole_sphere` and `acoustic_radiation_submit` doubt a skin that swings further than the body's
   radius. The default `u_amp` of 1 m/s does that to small or slow bodies: give the real one.
+- `cfd_body_drag` judges each shape by the Reynolds numbers its drag was measured at, so a car on a
+  motorway is trusted and one at walking pace is not. It refuses an argument the shape does not use,
+  such as `cd` for a sphere; it used to drop it.
+- `spring_check` takes a spring's ends as flat and parallel unless told otherwise, so it flags buckling
+  from 5.26 coil diameters of free length (was 2.6, the limit for hinged ends).
+- `laminate_properties` trusts an unsymmetric stack, which it solves exactly. A `force_n` on one is
+  doubted when the bending it causes matters and `moment_nmm` does not say what holds it.
+- `h_estimate` trusts a laminar plate in oil and a long laminar duct without its length, when the note
+  says from what length that holds. A hot plate facing down uses a newer correlation, 0.52 Ra^(1/5).
+- `gear_rating` reads the Lewis form factor from the table, so a bending stress is 4 to 8 % higher.
+  `seal_check` allows 25 % squeeze on a moving ring under 2 mm thick, and its warnings name a missed limit.
+- A density a fifth, or a modulus an eighth, of the named metal's is a lost digit and not trusted. The
+  limit was a tenth, which 790 kg/m3 for steel stayed inside.
+- The closed-form tools give at least six significant digits. Fixed decimals turned a watch part's
+  torque, a pin's mass or a bond wire's section into 0 or a single digit.
 
 ### Fixed
 
@@ -217,6 +233,11 @@ refusals changed; read the "Changed" list before upgrading.
 - **Units of material cards.** A property given in GPa, µm/m/K or kJ/kg/K was read as if it were in
   MPa, m/m/K or J/kg/K by the tools that take a material's name, a factor of 1000 to a million.
   FreeCAD's own Graphite card has its modulus a thousand times too low, and is corrected.
+- **Drag of a half sphere.** `cfd_body_drag` gave `hemisphere_open_back` the drag of a parachute, 1.42,
+  where the dome faces the wind and has 0.38. `hemisphere_open_front` is new and has the 1.42.
+- **Fine threads.** `bolted_joint_check` and `recommended_preload` gave a fine thread the stress area of
+  the coarse one, 7 % low for M8x1. The pitch is now read from the name, and one no thread has is refused
+  or not trusted.
 - **Roller chains.** `chain_drive` rated drives that the rollers limit, at high speed, 1.7 times too
   high, and No. 41 chain up to 5 times. The constants are now those of the American Chain
   Association's rating.

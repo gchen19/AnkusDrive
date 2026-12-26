@@ -292,7 +292,8 @@ def plate_deflection(
         why.append(f"i_mm4 = {inertia:.3g} is under a thousandth of the {full:.4g} mm4 of a {width_mm:g} x {thickness_mm:g} mm section: "
                    "check the unit, 1 cm4 is 1e4 mm4")
     if youngs_gpa is not None:
-        why.append(plausibility.far_from("youngs_gpa", youngs_gpa, on_card("youngs_gpa"), material, "GPa"))
+        why.append(plausibility.far_from("youngs_gpa", youngs_gpa, known := on_card("youngs_gpa"), material, "GPa",
+                                         plausibility.lost_digit("youngs_gpa", known)))
     if limit and max_stress > limit:
         why.append(f"the bending stress, {max_stress:.3g} MPa, is past {material}'s {at}, {limit:.3g} MPa: "
                    + ("the strip stays bent, and further than this elastic formula says. plastic_collapse gives the load it carries"

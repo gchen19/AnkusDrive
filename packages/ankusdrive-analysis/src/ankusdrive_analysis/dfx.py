@@ -24,6 +24,7 @@ import math
 
 from . import materials
 from . import plausibility as P
+from ._digits import sig
 
 
 # --- shared helper ------------------------------------------------------------
@@ -133,7 +134,7 @@ def dfm_check(
     def flag(kept, f, code, value, limit, at="at_mm"):
         kept.append(f.get("name"))
         findings.append({"code": code, "severity": "fail", "feature": f.get("name"),
-                         "value": round(value, 4), "limit": limit,
+                         "value": sig(value, 4), "limit": limit,
                          **({"at_mm": f[at]} if f.get(at) else {})})
 
     for f in faces:
@@ -152,7 +153,7 @@ def dfm_check(
     result = {
         "process": process,
         "pull_axis": pull_axis,
-        "min_wall_mm": round(min_wall_mm, 3),
+        "min_wall_mm": sig(min_wall_mm, 3),
         "draft_violations": draft_violations,
         "undercut_faces": undercut_faces,
         "min_wall_violations": min_wall_violations,
@@ -328,9 +329,9 @@ def pack_check(
     return P.disown({
         "fits": fits,
         "void_fraction": (round(void_fraction, 4) if void_fraction is not None else None),
-        "dim_weight_kg": round(dim_weight_kg, 4),
-        "actual_mass_kg": round(actual_mass_kg, 4),
-        "billable_weight_kg": round(billable_weight_kg, 4),
+        "dim_weight_kg": sig(dim_weight_kg, 4),
+        "actual_mass_kg": sig(actual_mass_kg, 4),
+        "billable_weight_kg": sig(billable_weight_kg, 4),
         "pass": fits,
         "warnings": soft,
     }, why)
