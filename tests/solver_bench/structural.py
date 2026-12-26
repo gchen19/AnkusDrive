@@ -4,6 +4,7 @@ Every reference is a hand calculation, or the independent model named in `refere
 Box faces: Face1/2 are x min/max, Face3/4 y, Face5/6 z."""
 import json
 import math
+import tempfile
 
 STEEL = {"Name": "Steel", "YoungsModulus": "210000 MPa", "PoissonRatio": "0.30", "Density": "7850 kg/m^3"}
 ALU = {"Name": "Alu", "YoungsModulus": "70000 MPa", "PoissonRatio": "0.33", "Density": "2700 kg/m^3"}
@@ -288,7 +289,35 @@ def thin_strip_frf(m):
     r = ok(m.job("harmonic_response_submit", timeout=60, length_m=0.3, height_m=0.003, youngs_pa=70e9,
                  density_kg_m3=2700, poisson=0.33, traction_pa=1000))
     r = ok(r.get("result", r))
-    return {"static_tip_m": r.get("static_solved_m"), "resonance_hz": r.get("f1_solved_hz")}
+    return {"static_tip_m": r.get("static_solved_m"), "resonance_hz": r.get("f1_solved_hz"), **believed(r)}
+
+
+def swung_strip(m):
+    r = ok(m.job("harmonic_response_submit", timeout=60, length_m=0.3, height_m=0.003, youngs_pa=70e9,
+                 density_kg_m3=2700, poisson=0.33, traction_pa=1e6, nx=20, ny=2))
+    return believed(ok(r.get("result", r)))
+
+
+def fork_merges(prong, density):
+    """merge_assembly's answer on a tuning fork that has to stay above 600 Hz, clamped by its base."""
+    def run(m):
+        with tempfile.TemporaryDirectory(prefix="bench_fork_") as d:
+            for name, (w, dp, h) in (("base", (40, 10, 5)), ("prong", (3, 10, prong))):
+                ok(m.call("new_document", name=name))
+                ok(m.call("add_primitive", kind="box", w=w, d=dp, h=h, name=name))
+                ok(m.call("save_document", path=f"{d}/{name}.FCStd"))
+            man = {"name": "fork", "root": "fork.FCStd",
+                   "components": {n: {"file": f"{n}.FCStd"} for n in ("base", "prong")},
+                   "instances": [{"component": "base", "name": "base", "placement": [0, 0, 0]},
+                                 {"component": "prong", "name": "p1", "placement": [3, 0, 5]},
+                                 {"component": "prong", "name": "p2", "placement": [34, 0, 5]}],
+                   "requirements": {"min_first_mode_hz": {
+                       "value": 600, "fixture": {"clamp": {"axis": "z", "side": "min"}}, "bonding": "fused", "mesh_size_mm": 3.5,
+                       "material": {"YoungsModulus": "210000 MPa", "PoissonRatio": "0.30", **({"Density": density} if density else {})}}}}
+            with open(f"{d}/m.json", "w", encoding="utf-8") as f:
+                json.dump(man, f)
+            return {"merges": float(ok(m.call("merge_assembly", manifest=f"{d}/m.json"))["ok"])}
+    return run
 
 
 def weld(force, point, leg=6):
@@ -909,8 +938,16 @@ CASES = [
          "0.02 g2/Hz from 20 to 2000 Hz, Q = 10", shaken_strip, {"tip_rms_g": [23.1, "5%"]},
          "Closed-form cantilever modes with participation factors, integrated; a beam-FE sweep gives the same"),
     case("STR-17-harmonic-thin-beam", "Static tip deflection and resonance of a 300x3 mm aluminium strip",
-         thin_strip_frf, {"static_tip_m": [1.714e-4, "3%"], "resonance_hz": [27.4, "2%"]},
+         thin_strip_frf, {"static_tip_m": [1.714e-4, "3%"], "resonance_hz": [27.4, "2%"], "trusted": [1, 0]},
          "F L^3 / (3 E I) and the Euler-Bernoulli cantilever", needs=("elmer",)),
+    case("STR-17-harmonic-swing", "The same strip driven by 1 MPa instead of 1 kPa", swung_strip, {"trusted": [0, 0]},
+         "4 T L^3 / (E h^2) = 171 mm at rest and 25 times that at resonance, of a strip 300 mm long", needs=("elmer",)),
+    case("STR-18-fork-without-density", "Does a steel fork of 90 mm prongs merge under a 600 Hz floor? No density given",
+         fork_merges(90, None), {"merges": [0, 0]}, "There is no frequency without a mass"),
+    case("STR-18-fork-density-in-g-cm3", "Does a steel fork of 90 mm prongs merge under a 600 Hz floor? Density typed as 7.9 kg/m^3",
+         fork_merges(90, "7.9 kg/m^3"), {"merges": [0, 0]}, "Its prongs cantilever at 0.1615 h/L^2 sqrt(E/rho) = 308 Hz; the slip reads 31.6 times that"),
+    case("STR-18-CTL-fork-of-short-prongs", "The same fork with 40 mm prongs, in kg/m^3", fork_merges(40, "7900 kg/m^3"),
+         {"merges": [1, 0]}, "0.1615 h/L^2 sqrt(E/rho) = 1560 Hz"),
     case("STR-22-thin-plate", "Centre deflection of a clamped 200x200x2 steel plate under 2 kPa, mesh left to the tool",
          thin_plate, {"centre_mm": [0.02621, "3%"]}, "Timoshenko: 0.00126 q a^4 / D"),
     case("STR-23-modulus-without-unit", "A material card says YoungsModulus 210000 and no unit",

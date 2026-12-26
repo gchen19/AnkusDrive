@@ -155,6 +155,28 @@ def test_a_study_that_goes_nowhere_is_disowned():
     assert ver.grid_convergence([1.0, 1.2], cell_sizes=[1.0, 1.5])["valid_range_ok"] is True      # an honest, wide band
 
 
+def test_a_small_wander_gets_a_band_that_means_something():
+    sizes = [1.0, 2.0, 4.0]
+    # growing apart by 0.5 to 5 %: too little to call void, and no band holds the next level
+    for vals in ([1.0, 1.04, 1.049], [1.0, 1.04, 1.039], [1.0, 1.02, 1.03], [1.03, 1.0, 1.0], [1.0, 1.0052, 1.006]):
+        r = ver.grid_convergence(vals, cell_sizes=sizes)
+        assert r["valid_range_ok"] is None and any(w in str(r["warnings"]) for w in ("DIVERGING", "Refine once more")), (vals, r)
+    # creeping on, at an order that leaves more to come than the clamped band holds
+    for vals in ([1.0, 1.02, 1.043], [1.0, 1.02, 1.0401], [1.0, 0.985, 0.967]):
+        r = ver.grid_convergence(vals, cell_sizes=sizes)
+        left = (vals[1] - vals[0]) / (2 ** r["observed_order"] - 1) / vals[0]
+        assert r["valid_range_ok"] is None and 100 * abs(left) > r["gci_pct"] and "more may be to come" in r["warnings"][0], (vals, r)
+    assert ver.grid_convergence([1.0, 1.02, 1.05], cell_sizes=sizes)["valid_range_ok"] is True      # order 0.58
+    r = ver.grid_convergence([1.0 + 0.1 * h ** 0.5 for h in sizes], cell_sizes=sizes)       # 0.5 itself, as at a crack tip
+    assert r["valid_range_ok"] is True and abs(r["values"][0] / 1.1 - 1) < 1e-12 and r["gci_pct"] > 100 * 0.1 / 1.1, r
+    # an oscillation that dies out, and levels within the scatter of the solves: the band holds every level
+    for vals in ([0.301, 0.303, 0.297], [1.052, 1.0523, 1.0519], [1.052, 1.0524, 1.0523], [1.0, 1.004, 1.0045], [1.0, 1.002, 1.0045], [7.001, 7.0, 7.0]):
+        r = ver.grid_convergence(vals, cell_sizes=sizes)
+        assert r["valid_range_ok"] is True and r["gci_pct"] == r["band_pct"], (vals, r)
+        assert all(abs(v / vals[0] - 1) * 100 <= r["gci_pct"] + 1e-9 for v in vals), (vals, r)
+        assert not any(w in str(r["warnings"]) for w in ("not an error bound", "not meaningful", "lower bound")), (vals, r)
+
+
 def test_a_divergence_is_fitted_on_unequal_refinement():
     """5 h^-0.45 on ratios 1.3 and 2: the fixed point ran away and raised OverflowError."""
     sizes = [1.0, 1.3, 2.6]

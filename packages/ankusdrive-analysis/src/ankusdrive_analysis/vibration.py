@@ -413,9 +413,10 @@ def harmonic_response(
     return out
 
 
-def check_harmonic_beam(youngs_pa: float = 200e9, density_kg_m3: float = 7850.0) -> None:
-    """Raise before the sweep on a modulus or density no solid has: Elmer and beam theory would
-    agree on the wrong resonance, and every gate pass."""
+def check_harmonic_beam(youngs_pa: float = 200e9, density_kg_m3: float = 7850.0, poisson: float = 0.3) -> None:
+    """Raise before the sweep on a modulus, density or Poisson ratio no solid has: Elmer and beam theory
+    would agree on the wrong resonance, and every gate pass."""
+    fem_trust.check_poisson(poisson)
     if doubts := fem_trust.given_doubts(youngs_pa=youngs_pa, density_kg_m3=density_kg_m3):
         raise ValueError("; ".join(doubts))
 
@@ -469,8 +470,8 @@ def write_harmonic_beam_case(
     ±span_pct% of the Euler-Bernoulli f₁. ResultOutput writes one ASCII .vtu
     per step into the mesh directory. Returns {case_dir, sif, mesh_db, output,
     freqs, f1_eb_hz, static_exact_m, q_factor, damping_ratio, tip_node,
-    n_steps, slenderness, span_pct}."""
-    check_harmonic_beam(youngs_pa, density_kg_m3)
+    n_steps, slenderness, span_pct, length_m, height_m, youngs_pa}."""
+    check_harmonic_beam(youngs_pa, density_kg_m3, poisson)
     if min(length_m, height_m) <= 0 or nx < 16 or ny < 2:
         raise ValueError("need positive dimensions and nx >= 16, ny >= 2")
     if not 0.0 < damping_ratio < 0.2:
@@ -576,6 +577,9 @@ End
         "n_steps": len(freqs),
         "slenderness": length_m / height_m,
         "span_pct": span_pct,
+        "length_m": length_m,
+        "height_m": height_m,
+        "youngs_pa": youngs_pa,
     }
 
 
@@ -617,6 +621,19 @@ def judge_harmonic_beam(out: dict, slenderness: float, span_pct: float) -> list:
             if r is None or abs(r - 1.0) > band:
                 bad.append(f"{key} is {r}, outside 1 +/- {band:g}")
     return bad
+
+
+def harmonic_beam_doubts(length_m, height_m, youngs_pa, static_m, q_factor) -> list:
+    """Why a sweep whose own checks pass is of no real beam. Elmer and beam theory are both linear, so
+    they agree on a tip that swings past the beam's own length."""
+    swing = q_factor * abs(static_m)
+    root = 1.758 * youngs_pa * height_m * swing / length_m ** 2 / 1e6      # E h/2 times mode 1's curvature, 3.516 / L^2
+    return [w for w in (
+        *fem_trust.size_doubts(length=1e3 * length_m, height=1e3 * height_m),
+        swing > 0.1 * length_m and (
+            f"at resonance the tip swings by {swing:.3g} m, {swing / length_m:.3g} times the length: past a tenth of it a beam is not "
+            "linear. Lower traction_pa (it is in Pa); the resonance and q_ratio do not depend on it"),
+        fem_trust.stress_doubt(root, youngs_pa / 1e6)) if w]
 
 
 def locate_frf_resonance(freqs, tip_re) -> float | None:

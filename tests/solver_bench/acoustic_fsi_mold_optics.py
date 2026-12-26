@@ -323,7 +323,7 @@ ADVERSARIAL = [
     adverse("channel_fast_air", REGIME, "What pressure drives air at 150 m/s through a 0.1 mm gap?",
             ask("fsi_channel_pressure", velocity_m_s=150.0, length_mm=10.0, gap_mm=0.1, mu_pa_s=1.8e-5, rho_kg_m3=1.2),
             r"compressible", "laminar at Re 1000, but Mach 0.44, and the drop is a third of an atmosphere", fast=True),
-    adverse("channel_viscosity_as_cP", UNIT, "What pressure drives water (mu 1.0) at 0.1 m/s through a 5 mm gap?",
+    adverse("fsi_channel_viscosity_as_cP", UNIT, "What pressure drives water (mu 1.0) at 0.1 m/s through a 5 mm gap?",
             ask("fsi_channel_pressure", velocity_m_s=0.1, length_mm=100.0, gap_mm=5.0, mu_pa_s=1.0), r"mu_pa_s",
             "water is 1 cP, 1e-3 Pa.s", fast=True, known_gap="1 Pa.s is glycerin or a heavy oil; the caller gave no density, and the tool takes no "
             "fluid name as cfd_pipe_flow does"),

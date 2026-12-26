@@ -8780,7 +8780,7 @@ def _parallel_axis_distance(shape_a, dir_a, shape_b):
     return (dv - dir_a.multiply(dv.dot(dir_a))).Length
 
 
-def _resolve_fit_band(chk):
+def _resolve_fit_band(chk, pin):
     """Resolve a bore_fit / sliding check's clearance band. A check may carry an
     explicit ``min_clearance_mm`` (+ optional ``max_clearance_mm``), OR a named ISO
     fit class (``fit_class`` e.g. ``"H7/g6"`` + ``basic_size_mm``) which is resolved
@@ -8788,7 +8788,8 @@ def _resolve_fit_band(chk):
     (hole Ø − shaft Ø); the geometric gate measures the RADIAL gap (surface-to-
     surface), so they are halved here. Returns ``(lo, hi, source)`` where ``hi`` may
     be None. Raises ValueError if a named fit class is not a clearance fit (a
-    transition/interference class belongs on ``press_fit``, not ``bore_fit``)."""
+    transition/interference class belongs on ``press_fit``, not ``bore_fit``), or if
+    ``pin``, the shape inside, cannot have a feature of that size."""
     if "fit_class" in chk:
         from ankusdrive.analysis import tolerance as _tol
         if "basic_size_mm" not in chk:
@@ -8798,6 +8799,12 @@ def _resolve_fit_band(chk):
             raise ValueError(
                 f"fit class {chk['fit_class']!r} is a {fc['fit_class']} fit, not a "
                 f"clearance fit — use a `press_fit` check for an interference class")
+        if not fc["valid_range_ok"]:            # a size in metres reads the smallest band of the table
+            raise ValueError("; ".join(fc["warnings"]))
+        # a round part is no narrower than its diameter in two of its three extents
+        size, across = float(chk["basic_size_mm"]), sorted((pin.BoundBox.XLength, pin.BoundBox.YLength, pin.BoundBox.ZLength))[1]
+        if not across / 500.0 <= size <= 2.0 * across:
+            raise ValueError(f"basic_size_mm = {size:g} is no size on a part {across:.4g} mm across: check that it is in mm")
         return fc["min_clearance"] / 2.0, fc["max_clearance"] / 2.0, chk["fit_class"]
     return float(chk["min_clearance_mm"]), chk.get("max_clearance_mm"), "explicit"
 
@@ -8819,7 +8826,7 @@ def _gate_bore_fit(by_name, links_by_inst, chk):
     if sp is None or sb is None:
         return [{**chk, "error": "pin/bore has no shape"}]
     try:
-        lo, hi, _src = _resolve_fit_band(chk)
+        lo, hi, _src = _resolve_fit_band(chk, sp)
     except (ValueError, NotImplementedError) as e:
         return [{**chk, "error": str(e)}]
     try:
@@ -9093,7 +9100,7 @@ def _gate_sliding(by_name, links_by_inst, chk):
     if ss is None or sb is None:
         return [{**chk, "error": "shaft/bore has no shape"}]
     try:
-        lo, _hi, _src = _resolve_fit_band(chk)
+        lo, _hi, _src = _resolve_fit_band(chk, ss)
     except (ValueError, NotImplementedError) as e:
         return [{**chk, "error": str(e)}]
     try:
@@ -9668,7 +9675,10 @@ def _first_mode_requirement(assembly_handle, spec, shapes, links_by_inst):
     part, so it is neither a pass nor a violation. It comes back `skipped` with a
     `skipped_reason` naming the cause and a machine-readable `solve: incomplete`
     marker, built by ankusdrive.gates.modal so every consumer classifies it the
-    same way. See that module for the three-outcome contract."""
+    same way. See that module for the three-outcome contract. A frequency its own
+    solve disowns is a violation, whatever its size; one it could not check, and
+    that clears the floor, is a skip."""
+    from ankusdrive.analysis import performance as _pf
     from ankusdrive.gates import modal as _modal
     if not isinstance(spec, dict):
         return {"skipped": True, "report": {
@@ -9693,10 +9703,12 @@ def _first_mode_requirement(assembly_handle, spec, shapes, links_by_inst):
             "tied is reserved"}}
 
     material = spec.get("material")
-    if not material:
+    lacks = {"YoungsModulus", "PoissonRatio", "Density"} - {
+        k for k, v in (material.items() if isinstance(material, dict) else ()) if v not in (None, "")}
+    if lacks:                            # CalculiX would not start, and a run that failed fails no merge
         return {"violation": {"requirement": "min_first_mode_hz",
-                              "error": "needs a `material` "
-                              "{YoungsModulus, PoissonRatio, Density} for the modal solve"},
+                              "error": "needs a `material` {YoungsModulus, PoissonRatio, Density} for the "
+                              f"modal solve: no {', '.join(sorted(lacks))}"},
                 "report": {"min_hz": value, "bonding": bonding,
                            "solve": _modal.ERROR}}
 
@@ -9730,17 +9742,25 @@ def _first_mode_requirement(assembly_handle, spec, shapes, links_by_inst):
                     "report": {"min_hz": value, "bonding": bonding,
                                "fixture": fixture, "solve": _modal.ERROR}}
 
-        f1, freqs, mesh_info = _solve_fused_first_mode(
+        f1, solved, mesh_info = _solve_fused_first_mode(
             fused, fix_faces, material, spec, assembly_handle)
 
-        passed = f1 >= float(value)
+        passed, freqs = f1 >= float(value), solved["frequencies_hz"]
+        # an open doubt takes a pass away, not a fail, as in verify_performance
+        if passed and (why := _pf.unsettled(solved)):
+            raise _ModalSolveIncomplete(_modal.UNSETTLED, f"it gives {f1:.1f} Hz, but {'; '.join(why)}")
         rep = {"measured_first_mode_hz": round(f1, 2),
                "min_hz": value, "pass": passed, "bonding": bonding,
                "fixture": fixture, "fixed_faces": fix_faces,
                "frequencies_hz": [round(x, 2) for x in freqs],
                "material": material, "mesh": mesh_info}
         viol = None
-        if not passed:
+        if why := _pf.disowned(solved):
+            rep.update({"solve": _modal.ERROR, "pass": None, "valid_range_ok": False, "warnings": why})
+            viol = {"requirement": "min_first_mode_hz",
+                    "measured_hz": round(f1, 2), "min_hz": value,
+                    "error": f"the solve does not stand behind its first mode of {f1:.1f} Hz: {'; '.join(why)}"}
+        elif not passed:
             viol = {"requirement": "min_first_mode_hz",
                     "measured_hz": round(f1, 2), "min_hz": value,
                     "reason": f"first mode {f1:.1f} Hz < floor {value} Hz "
@@ -9763,7 +9783,7 @@ def _first_mode_requirement(assembly_handle, spec, shapes, links_by_inst):
 
 def _solve_fused_first_mode(fused, fix_faces, material, spec, assembly_handle):
     """Mesh the fused solid with 2nd-order tets, clamp `fix_faces`, run a CalculiX
-    frequency extraction, and return (first_mode_hz, all_freqs, mesh_info). Runs in
+    frequency extraction, and return (first_mode_hz, the fem_modal_results reply, mesh_info). Runs in
     a scratch document so nothing lands in the merged assembly's saved .FCStd; the
     active document is restored on the way out.
 
@@ -9809,18 +9829,17 @@ def _solve_fused_first_mode(fused, fix_faces, material, spec, assembly_handle):
         # didn't answer — which is a non-verdict, not a floppy part (#248).
         try:
             HANDLERS["fem_run"]({"analysis": analysis, "workdir": workdir})
-            freqs = HANDLERS["fem_modal_results"](
-                {"analysis": analysis})["frequencies_hz"]
+            solved = HANDLERS["fem_modal_results"]({"analysis": analysis})
         except Exception as e:
             raise _ModalSolveIncomplete(_ccx_absent_or_failed(), str(e)) from e
-        if not freqs:
+        if not solved["frequencies_hz"]:
             raise _ModalSolveIncomplete(
                 _ccx_absent_or_failed(),
                 "CalculiX wrote no eigenfrequencies (no .frd/.dat results)")
-        return freqs[0], freqs, {"nodes": mesh_info["nodes"],
-                                 "tets": mesh_info["tets"],
-                                 "char_length_mm": mesh_size,
-                                 "element_order": "2nd"}
+        return solved["frequencies_hz"][0], solved, {"nodes": mesh_info["nodes"],
+                                                     "tets": mesh_info["tets"],
+                                                     "char_length_mm": mesh_size,
+                                                     "element_order": "2nd"}
     finally:
         try:
             App.closeDocument(doc.Name)
@@ -9901,6 +9920,12 @@ def _mobility_gate(man):
     return _mech.analyze(mech)
 
 
+def _merge_undecided(rep):
+    """The requirements a merge report, or one of its subassemblies, has no verdict on."""
+    return sorted({*(rep.get("requirements") or {}).get("skipped", ()), *(rep.get("performance") or {}).get("skipped", ()),
+                   *(f"{cid}:{name}" for cid, c in (rep.get("children") or {}).items() for name in c.get("skipped", ()))})
+
+
 @handler("merge_assembly")
 def _h_merge_assembly(p):
     """Construct-up an assembly from a manifest (the coordinator's one call).
@@ -9967,6 +9992,8 @@ def _h_merge_assembly(p):
             child_rep = _h_merge_assembly({"manifest": cm})
             children[cid] = {"ok": child_rep["ok"], "root": child_rep["root"],
                              "manifest": cm, "gates": child_rep["gates"]}
+            if undecided := _merge_undecided(child_rep):
+                children[cid]["skipped"] = undecided
             eff_file[cid] = child_rep["root"]
         elif "library" in spec:
             # §11.5 standard part: generate it from its spec into the cache and
@@ -17030,7 +17057,8 @@ def _h_fem_field_surface(p):
     field: 'vonmises' (default) | 'displacement' | 'temperature'. Returns
     {vertices, triangles, values, displacements|None, field, min, max, units,
     node_count, triangle_count}. `displacements` (per-vertex [dx,dy,dz]) is
-    included whenever displacement data exists, for a deformed-shape overlay."""
+    included whenever displacement data exists, for a deformed-shape overlay. The run's
+    trust and valid_range_ok come with it."""
     from collections import defaultdict
 
     analysis = _resolve_analysis(p["analysis"])
@@ -17085,7 +17113,7 @@ def _h_fem_field_surface(p):
             list(vec_map.get(n, [0.0, 0.0, 0.0])) for n in used
         ]
 
-    return {
+    return _with_run_trust({
         "vertices": vertices,
         "triangles": triangles,
         "values": values,
@@ -17096,7 +17124,7 @@ def _h_fem_field_surface(p):
         "max": max(values) if values else 0.0,
         "node_count": len(vertices),
         "triangle_count": len(triangles),
-    }
+    }, _fem_record(analysis).get("run") or {})
 
 
 @handler("fem_mesh_refinement")
@@ -17332,7 +17360,7 @@ def _h_fem_cantilever(p):
 
     h_analysis = _register("analysis", analysis)
     workdir = p.get("workdir") or _default_fem_workdir()
-    trust = _h_fem_run({"analysis": h_analysis, "workdir": workdir}).get("trust")
+    _h_fem_run({"analysis": h_analysis, "workdir": workdir})
 
     result = None
     for m in analysis.Group:
@@ -17344,7 +17372,7 @@ def _h_fem_cantilever(p):
 
     disp = list(result.DisplacementLengths)
     stress = list(result.vonMises)
-    return {
+    return _with_run_trust({
         # Register the analysis so callers can feed it to result-reading tools
         # (fem_results, fem_field_surface, …) after this one-shot solve.
         "analysis": h_analysis,
@@ -17353,8 +17381,7 @@ def _h_fem_cantilever(p):
         "max_displacement_mm": max(disp),
         "max_vonmises_mpa": max(stress),
         "workdir": workdir,
-        "trust": trust,
-    }
+    }, _fem_record(analysis)["run"])
 
 
 @handler("material_get")
@@ -21178,6 +21205,7 @@ def _h_topology_to_solid(p):
         "nelx": field.shape[2], "nely": field.shape[1], "nelz": field.shape[0] if is_3d else None,
         "bbox_mm": [round(bb.XLength, 4), round(bb.YLength, 4), round(bb.ZLength, 4)],
         "warnings": warnings,
+        **{k: run[k] for k in ("valid_range_ok",) if k in run},
     }
 
 
@@ -23052,7 +23080,7 @@ def _h_harmonic_response_submit(p):
     for k in ("nx", "ny", "n_sweep"):
         if p.get(k) is not None:
             params[k] = int(p[k])
-    _vib.check_harmonic_beam(**{k: params[k] for k in ("youngs_pa", "density_kg_m3") if k in params})
+    _vib.check_harmonic_beam(**{k: params[k] for k in ("youngs_pa", "density_kg_m3", "poisson") if k in params})
     key = _solve_key(p, "harmonic_response", {"beam": params})
 
     def _work():
@@ -23085,11 +23113,14 @@ def _h_harmonic_response_submit(p):
             out["peak_over_static"] = round(peak / static, 4)
             out["q_ratio"] = round((peak / static) / (built["q_factor"] / 2.0), 5)
             out["frf"] = [[round(f, 3), t] for f, t in zip(built["freqs"], tips)]
+        else:
+            _no_results(out, "ElmerSolver")
         bad = _vib.judge_harmonic_beam(out, built["slenderness"], built["span_pct"])
         if out["ok"] and bad:
             out.update({"ok": False, "reason": "; ".join(bad) + ". Widen span_pct (under 100) if the "
                         "resonance lies outside it, or refine nx and ny"})
-        return out
+        return _elmer.seal(cdir, built["sif"], _solve_disown(out, _vib.harmonic_beam_doubts(
+            built["length_m"], built["height_m"], built["youngs_pa"], built["static_exact_m"], built["q_factor"])))
 
     return jobs.submit("harmonic_response", _work, key=key,
                        meta={"mode": "beam"})
@@ -25252,7 +25283,7 @@ def _h_grid_convergence(p):
     Returns {n_levels, values, cell_sizes, refinement_ratios, observed_order,
     order_used, order_clamped, extrapolated_value, gci_pct, gci_coarse_pct, band_pct,
     relative_error_pct, monotonic, asymptotic_ratio, safety_factor, converged_fit,
-    fidelity, warnings}."""
+    fidelity, valid_range_ok, warnings}."""
     from ankusdrive.analysis import verification
     return verification.grid_convergence(**p)
 
@@ -25409,11 +25440,12 @@ def _h_cfd_mesh_independence_submit(p):
 
     def _work():
         from ankusdrive.analysis import openfoam as _of
+        from ankusdrive.analysis import plausibility as _pl
         from ankusdrive.analysis import verification as _ver
         out = {"ok": True, "family": family, "metric": metric, "levels": [],
                "turbulence": "kOmegaSST" if rans else "laminar",
                "warnings": []}
-        why = list(doubts)
+        why, unsettled = list(doubts), None
         for case in cases:
             rc, tail, problem = _foam_mesh_then_solve(
                 case["case_dir"], case["cmds"], env_bashrc,
@@ -25469,7 +25501,10 @@ def _h_cfd_mesh_independence_submit(p):
                 out["grid_convergence"] = gci
                 out["band_pct"] = gci["gci_pct"]
                 out["extrapolated_value"] = gci["extrapolated_value"]
-                (out["warnings"] if gci["valid_range_ok"] else why).extend(gci["warnings"])
+                if gci["valid_range_ok"] is None:
+                    unsettled = "; ".join(gci["warnings"])
+                else:
+                    (out["warnings"] if gci["valid_range_ok"] else why).extend(gci["warnings"])
             except ValueError as e:
                 out["ok"] = False
                 why.append(f"grid convergence could not be computed: {e}")
@@ -25477,7 +25512,7 @@ def _h_cfd_mesh_independence_submit(p):
             why += _cfd.pipe_doubts(diameter_mm, velocity, mu, rho, fluid, vals[0], length_mm=length_mm)
             out["hagen_poiseuille_pa"] = hp["hagen_poiseuille_pa"]
             out["correlation_pa"] = hp["pressure_drop_pa"]
-        return _solve_disown(out, why)
+        return _pl.undecided(_solve_disown(out, why), unsettled)
 
     return jobs.submit("cfd_mesh_independence", _work, key=key,
                        meta={"family": family, "metric": metric,
