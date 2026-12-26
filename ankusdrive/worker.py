@@ -23740,7 +23740,7 @@ def _h_em_magnetostatic_submit(p):
     tol = _ngs_number(p.get("tolerance_pct", 1.0), "tolerance_pct", above=0) / 100
     mesh_mm = None if p.get("mesh_mm") is None else _ngs_number(p["mesh_mm"], "mesh_mm", above=0)
     warnings, sources = [], {}
-    doubts = [_pl.outside("flux_density_t", math.hypot(*applied or (0.0,)), "applied_field_t")]
+    doubts = [_pl.outside("steady_flux_density_t", math.hypot(*applied or (0.0,)), "applied_field_t")]
     objs, whole, groups, separate = _ngs_bodies(handles)
     bodies = []
     for i, it in enumerate(items):

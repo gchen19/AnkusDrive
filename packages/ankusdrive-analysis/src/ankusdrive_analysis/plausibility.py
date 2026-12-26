@@ -55,6 +55,8 @@ BANDS = {
                               "copper carries about 5 A/mm2 for long and melts within 4 ms at 5000"),
     "flux_density_t": (0.0, 101.0, "T", "none to the strongest pulsed magnet that survives, 100 T",
                        "a strong permanent magnet has 0.5 T at its face, iron saturates near 2 T"),
+    "steady_flux_density_t": (0.0, 50.0, "T", "none to the strongest steady magnet, 45 T",
+                              "an MRI scanner makes 1.5 to 7 T, and 100 mT is 0.1"),
     "electric_field_v_m": (0.0, 2e9, "V/m", "none to the breakdown of diamond", "air breaks down at 3e6 V/m, plastics near 2e7"),
     "relative_permeability": (0.99, 1e6, "", "a diamagnet to annealed metallic glass",
                               "it is relative to vacuum: copper is 1, steel 100 to 5000"),
