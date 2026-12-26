@@ -554,6 +554,9 @@ def test_the_open_side_of_a_hollow_hemisphere():
     assert abs(dome["drag_force_n"] - 0.114) < 0.001 and abs(cup["drag_force_n"] - 0.427) < 0.002, (cup, dome)
     table = cfd.bluff_body_drag("list")["shapes"]
     assert table["hemisphere_open_back"] <= table["hemisphere_closed"] < table["disk_normal"] < table["hemisphere_open_front"]
+    # the name used to give the other one's number: say so, without doubting the answer
+    assert dome["valid_range_ok"] is True and "hemisphere_open_front" in " ".join(dome["warnings"]), dome
+    assert not cup["warnings"] and not cfd.bluff_body_drag("hemisphere_open_back", 5000, 10, cd=0.4)["warnings"], cup
 
 
 def test_each_shape_has_its_own_reynolds_range():

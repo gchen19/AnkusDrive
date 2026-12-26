@@ -687,9 +687,11 @@ def bluff_body_drag(
         "reynolds": sig(Re, 3),
         "fidelity": "correlation",
         "band_pct": 20.0,
-        "warnings": [] if area >= 1e-8 else [
+        "warnings": ([] if area >= 1e-8 else [
             f"frontal_area_mm2 = {frontal_area_mm2:.3g} is a body {1e6 * math.sqrt(area):.3g} um across: if m2 were meant, "
-            f"pass {1e6 * frontal_area_mm2:.3g}"],
+            f"pass {1e6 * frontal_area_mm2:.3g}"]) + ([
+                "hemisphere_open_back has its dome to the flow, Cd 0.38. Up to 0.8.0 this name gave 1.42, which is the open "
+                "side to the flow (a parachute): that is hemisphere_open_front"] if shape == "hemisphere_open_back" and source != "override" else []),
         "escalate_to": "cfd_external_flow_submit",
     }, why)
 

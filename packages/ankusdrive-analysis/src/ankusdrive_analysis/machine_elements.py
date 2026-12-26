@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import math
 
-from . import fem_trust, materials
+from . import material_trust, materials
 from . import plausibility as P
 from ._digits import given, sig
 
@@ -819,10 +819,10 @@ def press_fit_stress(
             "performed — `pass` is null (NOT a pass); pass a material the corpus "
             "carries yield_mpa for, or check the hub stress against your own limit"
         )
-        limit = fem_trust.strength({"youngs_mpa": e}, material)
+        limit = material_trust.strength({"youngs_mpa": e}, material)
         if hoop > limit["limit_mpa"]:
             ok = False
-            why.append(f"the hub bursts: {hoop:.4g} MPa of hoop stress at its bore, and {fem_trust._says(limit)}. There is no torque or axial force "
+            why.append(f"the hub bursts: {hoop:.4g} MPa of hoop stress at its bore, and {material_trust._says(limit)}. There is no torque or axial force "
                        "to count on. Take less interference or a tougher hub")
     else:
         ok = hub_sf >= 1.0

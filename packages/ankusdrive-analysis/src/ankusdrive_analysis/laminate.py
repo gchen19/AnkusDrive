@@ -41,7 +41,7 @@ from __future__ import annotations
 
 import math
 
-from . import fem_trust, materials, plausibility
+from . import material_trust, materials, plausibility
 from ._digits import sig
 
 
@@ -108,7 +108,7 @@ def _resolve_layer(layer: dict, index: int) -> dict:
         nu = _from_card(card, "poisson")
     nu_assumed = nu is None
     nu = 0.3 if nu_assumed else float(nu)
-    fem_trust.check_poisson(nu, f"layer {index} nu")
+    material_trust.check_poisson(nu, f"layer {index} nu")
 
     yld = _pick(layer, "yield_mpa", "yield")
     if yld is None:
@@ -212,12 +212,12 @@ def laminate_properties(
     b = float(width_mm)
     res = [_resolve_layer(layer, i) for i, layer in enumerate(layers)]
     warnings: list[str] = [f"layer {lyr['index']}: {why}" for lyr in res for why in (
-        *fem_trust.given_doubts(lyr["material"], {"youngs_mpa": "E", "density_kg_m3": "density"}, youngs_mpa=lyr["E_mpa"],
+        *material_trust.given_doubts(lyr["material"], {"youngs_mpa": "E", "density_kg_m3": "density"}, youngs_mpa=lyr["E_mpa"],
                                 yield_mpa=lyr["yield_mpa"], density_kg_m3=lyr["density_kg_m3"]),
         plausibility.outside("cte_per_k", lyr["cte_per_k"], "cte"),
         plausibility.outside("conductivity_w_mk", lyr["thermal_conductivity_w_mk"], "thermal conductivity")) if why]
 
-    warnings += fem_trust.size_doubts(width_mm=width_mm, thickness=max(lyr["thickness_mm"] for lyr in res))
+    warnings += material_trust.size_doubts(width_mm=width_mm, thickness=max(lyr["thickness_mm"] for lyr in res))
     if delta_T is not None and abs(delta_T) > 4000.0:
         warnings.append(f"delta_T = {delta_T:.4g} K is not physical: the last solid melts at 4000 C. It is a change of "
                         "temperature in K, 60 from 20 to 80 C")
@@ -357,10 +357,10 @@ def laminate_properties(
                 for s, t in zip(load, heat):
                     if s:
                         lf = min(lf, max((lyr["yield_mpa"] - (t if s > 0 else -t)) / abs(s), 0.0))
-            elif why := next(filter(None, (fem_trust.stress_doubt(s, lyr["E_mpa"], lyr["material"]) for s in (sig_lo, sig_hi))), None):
+            elif why := next(filter(None, (material_trust.stress_doubt(s, lyr["E_mpa"], lyr["material"]) for s in (sig_lo, sig_hi))), None):
                 warnings.append(f"layer {lyr['index']} has {why}")
             else:
-                unheld = unheld or fem_trust.stress_unheld(abs(sig_ext), lyr["E_mpa"], lyr["material"])
+                unheld = unheld or material_trust.stress_unheld(abs(sig_ext), lyr["E_mpa"], lyr["material"])
             if lyr["yield_mpa"] is not None and abs(sig_ext) > 0:
                 margin = lyr["yield_mpa"] / abs(sig_ext)
                 entry["margin"] = sig(margin, 6)
@@ -369,7 +369,7 @@ def laminate_properties(
             layer_stresses.append(entry)
 
         if governing is None:                          # brittle layers were held against what they break at
-            if not all(fem_trust.strength({"youngs_mpa": lyr["E_mpa"]}, lyr["material"])["kind"] in ("ultimate", "rupture") for lyr in res):
+            if not all(material_trust.strength({"youngs_mpa": lyr["E_mpa"]}, lyr["material"])["kind"] in ("ultimate", "rupture") for lyr in res):
                 unheld = unheld or "no layer carries a yield strength — first-ply margin skipped"
         else:
             margin = governing["margin_raw"]

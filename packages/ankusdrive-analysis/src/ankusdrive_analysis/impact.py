@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import math
 
-from . import fem_trust, materials, plausibility
+from . import material_trust, materials, plausibility
 from ._digits import sig
 
 _G = 9.80665  # m/s^2
@@ -263,7 +263,7 @@ def bar_impact(
         (notes if et else warnings).append(
             f"strike speed exceeds the yield velocity {v_y:.2f} m/s — the face "
             "yields; stress is the bilinear plastic-wave value, not ρ·c₀·v₀")
-        if snaps := fem_trust.brittle(material):
+        if snaps := material_trust.brittle(material):
             warnings.append(f"{snaps} breaks at {yield_mpa:.4g} MPa and does not yield: past {v_y:.3g} m/s the bar shatters")
         elif et and (velocity_m_s - v_y) / cp > 0.1:
             warnings.append(

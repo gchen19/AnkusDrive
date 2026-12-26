@@ -32,7 +32,7 @@ import math
 import os
 import re
 
-from . import fem_trust, plausibility
+from . import material_trust, plausibility
 from ._digits import sig
 
 _HALF_PI = math.pi / 2.0
@@ -155,8 +155,8 @@ def beam_natural_frequencies(
     I = b * h ** 3 / 12.0                                # m⁴ (bending in height)
     coeff = math.sqrt(E * I / (rho * A * L ** 4)) / (2.0 * math.pi)
     freqs = [sig((bl * bl) * coeff, 4) for bl in betas[:n_modes]]
-    doubts = fem_trust.given_doubts(material, youngs_gpa=youngs_gpa, density_kg_m3=density_kg_m3)
-    doubts += fem_trust.size_doubts(length_mm=length_mm, width_mm=width_mm, height_mm=height_mm)
+    doubts = material_trust.given_doubts(material, youngs_gpa=youngs_gpa, density_kg_m3=density_kg_m3)
+    doubts += material_trust.size_doubts(length_mm=length_mm, width_mm=width_mm, height_mm=height_mm)
     lost = lost[:n_modes]
     if width_mm < height_mm:
         notes.append(f"these modes bend across height_mm; the lowest mode bends across width_mm, at {freqs[0] * width_mm / height_mm:.4g} Hz")
@@ -417,8 +417,8 @@ def harmonic_response(
 def check_harmonic_beam(youngs_pa: float = 200e9, density_kg_m3: float = 7850.0, poisson: float = 0.3) -> None:
     """Raise before the sweep on a modulus, density or Poisson ratio no solid has: Elmer and beam theory
     would agree on the wrong resonance, and every gate pass."""
-    fem_trust.check_poisson(poisson)
-    if doubts := fem_trust.given_doubts(youngs_pa=youngs_pa, density_kg_m3=density_kg_m3):
+    material_trust.check_poisson(poisson)
+    if doubts := material_trust.given_doubts(youngs_pa=youngs_pa, density_kg_m3=density_kg_m3):
         raise ValueError("; ".join(doubts))
 
 
@@ -630,11 +630,11 @@ def harmonic_beam_doubts(length_m, height_m, youngs_pa, static_m, q_factor) -> l
     swing = q_factor * abs(static_m)
     root = 1.758 * youngs_pa * height_m * swing / length_m ** 2 / 1e6      # E h/2 times mode 1's curvature, 3.516 / L^2
     return [w for w in (
-        *fem_trust.size_doubts(length=1e3 * length_m, height=1e3 * height_m),
+        *material_trust.size_doubts(length=1e3 * length_m, height=1e3 * height_m),
         swing > 0.1 * length_m and (
             f"at resonance the tip swings by {swing:.3g} m, {swing / length_m:.3g} times the length: past a tenth of it a beam is not "
             "linear. Lower traction_pa (it is in Pa); the resonance and q_ratio do not depend on it"),
-        fem_trust.stress_doubt(root, youngs_pa / 1e6)) if w]
+        material_trust.stress_doubt(root, youngs_pa / 1e6)) if w]
 
 
 def locate_frf_resonance(freqs, tip_re) -> float | None:

@@ -158,7 +158,8 @@ say why ([the audit](docs/SOLVER_AUDIT.md)). Some defaults, numbers and verdicts
   on the bore's axis, exactly on an edge between cells, where the mesher stopped on ARM Linux. The
   point now keeps off the cell faces.
 - **Drag of a half sphere.** `cfd_body_drag` gave `hemisphere_open_back` the drag of a parachute, 1.42,
-  where the dome faces the wind and has 0.38. `hemisphere_open_front` is new and has the 1.42.
+  where the dome faces the wind and has 0.38. `hemisphere_open_front` is new and has the 1.42. The old name says so in
+  its `warnings`, for scripts that meant the parachute.
 - **Fine threads.** `bolted_joint_check` and `recommended_preload` gave a fine thread the stress area of
   the coarse one, 7 % low for M8x1. The pitch is now read from the name. One coarser than the size's
   standard pitch, or finer than 1/44 of its diameter (1/100 for a pitch of 1 mm or more), is refused or not
