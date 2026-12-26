@@ -450,8 +450,8 @@ def _stands(r, **near):
         assert abs(r[k] / v - 1) < 0.01, (k, r[k], v)
 
 
-def _disowned(r, words):
-    assert r["valid_range_ok"] is False and r["pass"] is False, r
+def _disowned(r, words, passed=False):
+    assert r["valid_range_ok"] is False and r["pass"] is passed, r
     assert any(words in w for w in r["warnings"]), (words, r["warnings"])
 
 
@@ -597,7 +597,7 @@ def test_press_fit_outside_elastic_theory():
     _stands(rate(0.001))
     _disowned(rate(5e-5), "rough")
     _disowned(rate(0.0), "rough")
-    _disowned(rate(50, material="Fused-Silica", youngs_modulus_mpa=73000), "strain")
+    _disowned(rate(50, material="Fused-Silica", youngs_modulus_mpa=73000), "strain", passed=None)     # no yield strength, no verdict to flip
     _refused("clearance", rate, -0.02)
     _disowned(rate(0.05, youngs_modulus_mpa=200), "youngs_modulus_mpa")
     _refused("youngs_modulus_mpa", rate, 0.05, youngs_modulus_mpa=2e11)
@@ -628,7 +628,7 @@ def test_weld_and_bolt_and_seal_units():
     assert ok["warnings"] == []
     small = [((0, 0), (0, 0.1)), ((0.06, 0), (0.06, 0.1))]
     _disowned(me.weld_group(small, [0, -20], [0.03, 0.05], leg_mm=6), "4 times its leg")
-    _disowned(me.weld_group(small, [0, -20000], [0.03, 0.05]), "4 times its leg")
+    _disowned(me.weld_group(small, [0, -20000], [0.03, 0.05]), "4 times its leg", passed=None)     # no leg given
     assert me.weld_group(seg, [0, -20000], [30, 50])["pass"] is None
     _refused("allowable_shear_mpa", me.weld_group, seg, [0, -20000], [30, 50], allowable_shear_mpa=96e6)
     assert "kN" in me.weld_group(seg, [0, -20], [30, 50], leg_mm=6)["warnings"][0]
