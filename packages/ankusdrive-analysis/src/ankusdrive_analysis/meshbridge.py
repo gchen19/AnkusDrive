@@ -648,6 +648,16 @@ def cylinder_stl_regions(diameter_m: float, length_m: float,
     return {"walls": walls, "inlet": inlet, "outlet": outlet}
 
 
+def _off_cell_faces(value: float, origin: float, cell: float) -> float:
+    """``value``, moved off the planes of a grid of ``cell`` from ``origin``: at least a tenth of a
+    cell from each. A point farther off than that stays where it is."""
+    at = (value - origin) / cell
+    plane = round(at)
+    if abs(at - plane) >= 0.1:
+        return value
+    return origin + (plane + (0.1 if at >= plane else -0.1)) * cell
+
+
 def snappy_internal_case_files(
     *,
     bbox_min_m,
@@ -711,10 +721,14 @@ def snappy_internal_case_files(
     # the exact centre on a cell VERTEX, and snappyHexMesh v2512 rejects that outright
     # ("Point (…) is not inside the mesh or on a face or edge") — a fatal error for
     # every symmetric body, which is most of them. The nudge is min_dim/58, far inside
-    # any solid this bridge can mesh. A caller-supplied point is used verbatim.
+    # any solid this bridge can mesh.
     loc = (tuple(float(v) for v in location_in_mesh_m) if location_in_mesh_m
            else tuple((low + h) / 2.0 + cell * f
                       for low, h, f in zip(lo, hi, (0.137, 0.113, 0.101))))
+    # A point behind an inlet, or one a caller picks on a bore's axis, lands on cell faces
+    # just as easily, and whether snappyHexMesh then finds it turns on the last bit.
+    loc = tuple(_off_cell_faces(v, low, (high - low) / n / 2 ** max(1, int(wall_refine)))
+                for v, low, high, n in zip(loc, blo, bhi, ncells))
 
     v = [(blo[0], blo[1], blo[2]), (bhi[0], blo[1], blo[2]),
          (bhi[0], bhi[1], blo[2]), (blo[0], bhi[1], blo[2]),

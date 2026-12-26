@@ -264,7 +264,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     return str(path)
 
 
-def run_family(cases):
+def run_family(cases, elsewhere=()):
     m = MCP()
     try:
         can = m.call("solve_capabilities")
@@ -274,7 +274,7 @@ def run_family(cases):
         for c in cases:
             missing = [n for n in c.get("needs", []) if n not in ready]
             r = ({"id": c["id"], "family": c["family"], "verdict": "skipped", "got": f"no {', '.join(missing)}", "want": c["want"], "wall_s": 0,
-                  "excluded": set(missing) <= excluded()}
+                  "excluded": set(missing) <= excluded() | set(elsewhere)}
                  if missing else run_case(m, c))
             print(f"{r['verdict']:9s} {r['wall_s']:6.1f}s {r['family']}/{r['id']}" + ("" if r["verdict"] == "right" else f"  got {r['got']}  want {r['want']}"), flush=True)
             out.append(r)
@@ -308,6 +308,9 @@ def main():
     ap.add_argument("--json")
     ap.add_argument("--jobs", type=int, default=1, help="families at a time")
     ap.add_argument("--no-skips", action="store_true", help="a missing solver fails the run: for a machine meant to have them all")
+    ap.add_argument("--needs", metavar="SOLVER", help="only the cases that need this solver")
+    ap.add_argument("--elsewhere", action="append", default=[], metavar="SOLVER",
+                    help="with --no-skips: another machine runs this solver's cases, so missing it here is no failure")
     ap.add_argument("--compare", nargs=2, metavar=("BEFORE", "AFTER"))
     o = ap.parse_args()
     if o.compare:
@@ -321,12 +324,14 @@ def main():
     if unknown := set(o.families) - set(cases):
         ap.error(f"no such family: {sorted(unknown)}; there are {sorted(cases)}")
     todo = {f: [c for c in cs if (not o.case or c["id"] == o.case) and (not o.adversarial or "kind" in c)
-                and (not o.fast or c.get("fast"))]
+                and (not o.fast or c.get("fast")) and (not o.needs or o.needs in c.get("needs", []))]
             for f, cs in cases.items() if not o.families or f in o.families}
+    if o.needs and not any(todo.values()):
+        ap.error(f"no case needs {o.needs}")
     with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(o.jobs) as pool:
         if o.fast:
             os.environ["ANKUSDRIVE_FREECADCMD"] = no_cad(tmp)
-        rows = [r for rs in pool.map(run_family, [cs for cs in todo.values() if cs]) for r in rs]
+        rows = [r for rs in pool.map(lambda cs: run_family(cs, o.elsewhere), [cs for cs in todo.values() if cs]) for r in rs]
     if o.json:
         Path(o.json).write_text(json.dumps(rows, indent=1), encoding="utf-8")
     print(tally(rows))

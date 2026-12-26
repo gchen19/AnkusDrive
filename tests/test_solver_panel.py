@@ -270,6 +270,32 @@ def test_bench_marks_distrust():
         assert verdict({"gated": False, "warnings": why}, known_gap="a reason") == "right" and "drop its known_gap" in out.getvalue()
 
 
+def test_bench_names_who_runs_a_missing_solver():
+    """--no-skips fails on a solver that is not there, unless --elsewhere names it. CI's two lanes
+    between them run every case that needs SU2."""
+    run = _bench()
+
+    class NoSolvers:
+        def __init__(self):
+            self.p = self
+
+        def call(self, *a, **k):
+            return {}
+
+        def poll(self):
+            return None
+
+        close = poll
+
+    run.MCP = NoSolvers
+    case = {"id": "x", "family": "cfd", "want": {}, "needs": ["su2"]}
+    assert [r["excluded"] for r in run.run_family([case])] == [False]
+    assert [r["excluded"] for r in run.run_family([case], ["su2"])] == [True]
+    assert [r["excluded"] for r in run.run_family([dict(case, needs=["su2", "cfd"])], ["su2"])] == [False]
+    lanes = (HERE.parent / ".github" / "workflows" / "heavy-solves.yml").read_text(encoding="utf-8")
+    assert "--no-skips --elsewhere su2" in lanes and "--needs su2 --no-skips" in lanes
+
+
 if __name__ == "__main__":
     failed = 0
     for name, fn in list(globals().items()):

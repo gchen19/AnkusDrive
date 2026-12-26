@@ -172,10 +172,11 @@ jobs:
         run: bash scripts/ci-heavy-docker.sh bash tests/run_all.sh
 
       # The suite asks each solver the textbook case its deck was written for. This asks
-      # what an engineer would, through MCP, against independent references.
+      # what an engineer would, through MCP, against independent references. The image has no
+      # SU2, by design: the macOS host lane below runs the cases that need it.
       - name: Solver answers (tests/solver_bench)
         if: ${{ !cancelled() }}
-        run: bash scripts/ci-heavy-docker.sh python3 tests/solver_bench/run.py --jobs 2 --no-skips
+        run: bash scripts/ci-heavy-docker.sh python3 tests/solver_bench/run.py --jobs 2 --no-skips --elsewhere su2
 
   heavy-solves-container:
     name: Container-substrate regressions (hosted Linux, solvers in a sidecar)
@@ -389,6 +390,11 @@ jobs:
           bash tests/run_macos_heavy.sh
           tests/test_wsl_routing.py tests/test_su2_native.py tests/test_su2_case.py
           tests/test_macos_relay_shim.py tests/test_impact_case.py tests/test_impact_elastic.py
+
+      # The Linux lanes run every other case, but their image has no SU2.
+      - name: Solver answers that need SU2 (tests/solver_bench)
+        if: ${{ !cancelled() }}
+        run: python tests/solver_bench/run.py --needs su2 --no-skips
 
   heavy-vmdisk:
     name: arm64 solver image -> VM disk (for lane D)

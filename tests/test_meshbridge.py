@@ -238,6 +238,27 @@ def test_snappy_case_box_contains_solid_and_names_regions():
                                      ["simpleFoam"]]
 
 
+def test_a_seed_on_a_bore_axis_leaves_the_cell_faces():
+    """The solver_bench air bore: 15 mm across in six cells, so the axis is a line of cell edges.
+    snappyHexMesh found that seed on amd64 and stopped on arm64."""
+    def seed_of(point):
+        files = mb.snappy_internal_case_files(
+            bbox_min_m=(-0.005, -0.005, 0.0), bbox_max_m=(0.005, 0.005, 0.04), base_cell_m=0.0025,
+            inlet_velocity_m_s=(0, 0, 80.0), nu_m2_s=1.5e-5, location_in_mesh_m=point)
+        text = files["system/snappyHexMeshDict"].split("locationInMesh (")[1].split(")")[0]
+        return [float(v) for v in text.split()]
+
+    fine = 0.0025 / 4                                   # the walls are refined twice
+    for point in ((0.0, 0.0, 0.001525), (1e-12, -1e-12, 0.02), (0.00125, 0.000625, 0.0)):
+        got = seed_of(point)
+        for value, was, low in zip(got, point, (-0.0075, -0.0075, -0.01)):
+            at = (value - low) / fine
+            assert abs(at - round(at)) > 0.099, (point, got)
+            assert abs(value - was) <= 0.11 * fine, (point, got)
+    clear = (0.0002, -0.0003, 0.00153)                  # off every plane: used as given
+    assert seed_of(clear) == list(clear)
+
+
 def test_snappy_case_validation():
     ok = dict(bbox_min_m=(0, 0, 0), bbox_max_m=(1, 1, 1),
               inlet_velocity_m_s=(1, 0, 0), nu_m2_s=1e-6)

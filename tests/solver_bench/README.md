@@ -23,7 +23,7 @@ with green tests, got 76 of 145 wrong ([the audit](../../docs/SOLVER_AUDIT.md)).
 | `WRONG` | A value out of tolerance, an answer where refusing is right, or one the tool stands behind on impossible input. The worst outcome: an agent reports it |
 | `no answer` | A refusal or crash on a question the tool should answer, or a refusal that does not name what is wrong |
 | `known gap` | A `WRONG` that the case explains (`known_gap`) and that stays for now. Does not fail the run. A crash is still `no answer` |
-| `skipped` | A solver the case needs is not installed. CI's heavy lane has them all |
+| `skipped` | A solver the case needs is not installed. CI's heavy lanes have them all between them |
 
 ## Questions no tool should answer
 
@@ -45,7 +45,8 @@ AnkusDrive ships. The rest come from the correlations and standards each tool us
 input is a fault too, so each has a unit test just inside its limit.
 
 `--fast` runs the hand calculations through the real server and worker with only FreeCAD's modules left
-out, so every pull request checks them. The rest need the solvers and run on the heavy lane.
+out, so every pull request checks them. The rest need the solvers and run on the heavy lanes: on
+Linux, and on macOS for the few that need SU2, which the Linux image does not have (`--needs su2`).
 
 ## Add a case
 

@@ -154,6 +154,9 @@ say why ([the audit](docs/SOLVER_AUDIT.md)). Some defaults, numbers and verdicts
 - **Units of material cards.** A property given in GPa, µm/m/K or kJ/kg/K was read as if it were in
   MPa, m/m/K or J/kg/K by the tools that take a material's name, a factor of 1000 to a million.
   FreeCAD's own Graphite card has its modulus a thousand times too low, and is corrected.
+- **Flow through a round bore.** `cfd_internal_flow_submit` with a `body` could start its mesh from a point
+  on the bore's axis, exactly on an edge between cells, where the mesher stopped on ARM Linux. The
+  point now keeps off the cell faces.
 - **Drag of a half sphere.** `cfd_body_drag` gave `hemisphere_open_back` the drag of a parachute, 1.42,
   where the dome faces the wind and has 0.38. `hemisphere_open_front` is new and has the 1.42.
 - **Fine threads.** `bolted_joint_check` and `recommended_preload` gave a fine thread the stress area of
