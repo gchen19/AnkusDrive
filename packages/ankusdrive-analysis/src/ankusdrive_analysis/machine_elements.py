@@ -910,7 +910,8 @@ def chain_drive(
     Returns {rated_power_w, type1_power_w, type2_power_w, governing, strands,
     strand_factor, teeth_small, speed_rpm, chain_pitch_mm, required_power_w?,
     power_sf?, pass, warnings, valid_range_ok}. `pass` is True when power_w is None, else
-    rated >= power_w. valid_range_ok and `pass` are false 1.5 times above the speed where the pins
+    rated >= power_w. A 12.7 mm pitch without chain_number is rated as No. 40, with a warning; both
+    are None for a load that a No. 40 carries and the light No. 41 of that pitch does not. valid_range_ok and `pass` are false 1.5 times above the speed where the pins
     gall, under 9 teeth, for a pitch no chain has, a k_r that is not the chain_number's, or a
     chain 500 times too strong (a warning only for No. 25, the smallest) or too weak.
     Raises ValueError on bad geometry / an unknown chain_number."""
@@ -941,6 +942,8 @@ def chain_drive(
                        "chain_pitch_mm in place of chain_number for a chain outside the ANSI table")
     if chain_pitch_mm is None or chain_pitch_mm <= 0:
         raise ValueError("provide chain_pitch_mm (or a chain_number) > 0")
+    # No. 41 has the pitch of No. 40, a narrower roller and thinner plates
+    maybe_41 = key is None and k_r is None and abs(chain_pitch_mm / 12.7 - 1.0) < 0.01
     if k_r is None:                                  # by the pitch alone: No. 25 and 35 are under 10 mm
         k_r = 29.0 if chain_pitch_mm < 10.0 else 17.0
     elif not 2.0 <= k_r <= 50.0:
@@ -992,8 +995,17 @@ def chain_drive(
                 _misread(rated / power_w, "the chain", "power_w is W, not kW"))
     else:
         out["pass"] = True
+    unsettled = None
+    if maybe_41:
+        light = min(0.55 * p1, 0.2 * p2)             # its constants: 0.0022 for 0.004, 3.4 for 17
+        said = (f"rated as a No. 40 chain. The light No. 41 has the same pitch and carries {light:.3g} W here: "
+                "give chain_number")
+        if power_w is not None and light < power_w <= rated:
+            unsettled, out["pass"] = said, None
+        else:
+            soft.append(said)
     out["warnings"] = [w for w in soft if w]
-    return P.disown(out, why)
+    return P.undecided(P.disown(out, why), unsettled)
 
 
 # --- fillet weld group rating (Blodgett treat-weld-as-a-line) -----------------

@@ -166,7 +166,8 @@ say why ([the audit](docs/SOLVER_AUDIT.md)). Some defaults, numbers and verdicts
   trusted; any between them is taken as given.
 - **Roller chains.** `chain_drive` rated drives that the rollers limit, at high speed, 1.7 times too
   high, and No. 41 chain up to 5 times. The constants are now those of the American Chain
-  Association's rating.
+  Association's rating. A 12.7 mm pitch without `chain_number` is rated as No. 40 with a warning, and is
+  `valid_range_ok: null` for a load the light No. 41 of that pitch would not carry.
 - **Warpage by resin.** `molding_warpage_submit` with a `material` used the same modulus, Poisson's
   ratio and expansion for every resin. It now uses the card's.
 - **A negative force** in `fem_add_constraint` lost its sign. It now pushes the other way, so a saved

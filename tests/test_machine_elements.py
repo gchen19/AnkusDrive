@@ -349,13 +349,26 @@ def test_chain_constants():
     1000 x 17 x 17^1.5 x 0.5^0.8 / 3000^1.5 = 4.16 hp."""
     hp = 745.699872
     assert abs(me.chain_drive(17, 3000, chain_number="40")["rated_power_w"] / hp - 4.16) < 0.02
-    assert me.chain_drive(17, 3000, chain_pitch_mm=12.7) == me.chain_drive(17, 3000, chain_number="40")
+    by_pitch, named = me.chain_drive(17, 3000, chain_pitch_mm=12.7), me.chain_drive(17, 3000, chain_number="40")
+    assert "No. 41" in by_pitch.pop("warnings")[0] and not named.pop("warnings") and by_pitch == named
     for number, k_r in (("25", 29.0), ("35", 29.0), ("41", 3.4), ("60", 17.0), ("240", 17.0)):
         r = me.chain_drive(20, 200, chain_number=number)
         want = 1000 * k_r * 20 ** 1.5 * (r["chain_pitch_mm"] / 25.4) ** 0.8 / 200 ** 1.5 * hp
         assert abs(r["type2_power_w"] / want - 1) < 1e-4, (number, r["type2_power_w"], want)
     light, full = (me.chain_drive(17, 100, chain_number=n)["type1_power_w"] for n in ("41", "40"))
     assert abs(light / full - 0.55) < 1e-3
+
+
+def test_a_half_inch_chain_without_a_number():
+    """17 teeth at 3000 rpm: 3106 W on No. 40, a fifth of that on No. 41, which has the same pitch."""
+    light = me.chain_drive(17, 3000, chain_number="41")["rated_power_w"]
+    assert abs(light - 621.2) < 0.1, light
+    for power, ok, passes in ((600, True, True), (1500, None, None), (3500, True, False)):
+        r = me.chain_drive(17, 3000, chain_pitch_mm=12.7, power_w=power)
+        assert r["valid_range_ok"] is ok and r["pass"] is passes and "621 W" in " ".join(r["warnings"]), r
+    for other in ({"chain_number": "40"}, {"chain_pitch_mm": 12.7, "k_r": 17.0}, {"chain_pitch_mm": 15.875}):
+        assert not me.chain_drive(17, 3000, **other)["warnings"], other
+    assert me.chain_drive(8, 3000, chain_pitch_mm=12.7, power_w=300)["valid_range_ok"] is False
 
 
 def test_bolt_loose_or_twisted_fails():
