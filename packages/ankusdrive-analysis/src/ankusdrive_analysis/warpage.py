@@ -72,8 +72,7 @@ def check_inputs(*, youngs_mpa: float, poisson: float, cte_per_k: float, dT_thro
     if not 0.0 <= poisson < 0.5:
         raise ValueError(f"poisson = {poisson:g} must be from 0 to below 0.5")
     card = materials.get(material) if material else {}
-    why = [plausibility.far_from(name, v, known := materials.numeric(card, name) if card else None, material, unit,
-                                 plausibility.lost_digit(name, known))
+    why = [plausibility.far_from(name, v, materials.numeric(card, name) if card else None, material, unit)
            for name, v, unit in (("youngs_mpa", youngs_mpa, "MPa"), ("cte_per_k", cte_per_k, "1/K"))]
     # the bow freezes in once both skins are solid, the colder no colder than the coolant: 20 C, or some 40 K
     # under the mould of a resin that needs a hot one. Nylon 6/6 has the widest gap on file, 170 to 40 C

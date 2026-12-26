@@ -74,8 +74,7 @@ def contradictions(card: dict, material, **given) -> list:
     """Why values given explicitly are not those of the ``material`` named beside them, whose card is ``card``."""
     unit = {"youngs_mpa": "MPa", "youngs_gpa": "GPa", "density_kg_m3": "kg/m3", "yield_mpa": "MPa"}
     return [w for k, v in given.items() if card
-            and (w := plausibility.far_from(k, v, known := materials.numeric(card, k), material, unit[k],
-                                             plausibility.lost_digit(k, known)))]
+            and (w := plausibility.far_from(k, v, materials.numeric(card, k), material, unit[k]))]
 
 
 def drop_impact(

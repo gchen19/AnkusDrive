@@ -216,7 +216,7 @@ def cost_estimate(
     bought = stock_volume_mm3 if stock_volume_mm3 is not None else volume_mm3
     material_cost = bought * 1e-9 * density * price * (1.0 + scrap_fraction)
     known = _mat_value(material, "density_kg_m3")
-    doubt = plausibility.far_from("density_kg_m3", density, known, material, "kg/m3", plausibility.lost_digit("density_kg_m3", known))
+    doubt = plausibility.far_from("density_kg_m3", density, known, material, "kg/m3")
     warnings = [doubt] if doubt else []
     if proc == "cnc" and stock_volume_mm3 is None:
         warnings.append("material_cost prices the net part, not the billet it is cut "

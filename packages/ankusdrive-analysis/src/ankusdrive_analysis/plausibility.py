@@ -107,10 +107,11 @@ def limit(name: str, value, smallest: float = 0.0) -> None:
         raise ValueError(f"{name} = {value:g} holds nothing back, for nothing that fine is made: it is in mm (0.8, not 0.0008)")
 
 
-def far_from(name: str, value, reference, source: str, unit: str = "", factor: float = 10.0,
+def far_from(name: str, value, reference, source: str, unit: str = "", factor: float = 9.0,
              fix: str = "check the unit, or name the material it belongs to") -> str | None:
     """Why ``value`` contradicts ``reference``, the figure of what the caller named (``source``,
-    such as "Copper"): more than ``factor`` times above or below it. None when they agree."""
+    such as "Copper"): more than ``factor`` times above or below it. None when they agree.
+    9 catches a lost digit (790 kg/m3 for steel's 7850) and lets nylon half full of glass, 8.4 times as stiff, pass."""
     if value is None or not reference:
         return None
     ratio = float(value) / float(reference)
@@ -118,15 +119,6 @@ def far_from(name: str, value, reference, source: str, unit: str = "", factor: f
         return None
     unit = unit and f" {unit}"
     return (f"{name} = {float(value):.3g}{unit} is {ratio:.2g} times the {float(reference):.3g}{unit} of {source}: {fix}")
-
-
-def lost_digit(quantity: str, reference) -> float:
-    """The ``factor`` for ``far_from`` that catches a figure one digit short of ``reference``. Two grades of a
-    dense solid never differ by 5 in density, nor two of a stiff one by 8 in modulus, so 790 kg/m3 for steel is
-    a slip. Foams, woods and rubbers do differ by that much, and strengths and conductivities of metals too: 10."""
-    least, factor = {"density_kg_m3": (1500.0, 5.0), "density_g_cc": (1.5, 5.0), "youngs_mpa": (1000.0, 8.0),
-                     "youngs_gpa": (1.0, 8.0)}.get(quantity, (math.inf, 10.0))
-    return factor if reference and float(reference) > least else 10.0
 
 
 def fluid(mu_pa_s, rho_kg_m3, mu_name: str = "mu_pa_s", rho_name: str = "rho_kg_m3",

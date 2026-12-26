@@ -20575,8 +20575,7 @@ def _mbd_density(item, vol_mm3, what, doubts):
             low, high, _, ends, _ = plausibility.BANDS["density_kg_m3"]
             raise ValueError(f"{what}: density_g_cm3 = {rho:.3g} g/cm3 is not physical: real values run from {low / 1000:g} to {high / 1000:g} "
                              f"g/cm3 ({ends}). Check the unit: steel is 7.85 g/cm3, which is 7850 kg/m3")
-        doubts.append(plausibility.far_from(f"{what}: density_g_cm3", rho, card, item.get("material"), "g/cm3",
-                                            plausibility.lost_digit("density_g_cc", card)))
+        doubts.append(plausibility.far_from(f"{what}: density_g_cm3", rho, card, item.get("material"), "g/cm3"))
         return rho / 1000.0
     if card:
         return card / 1000.0
@@ -20625,8 +20624,7 @@ def _mbd_beam(lk, what, doubts):
     mass = _mbd_density(lk, vol, what, doubts) * vol / 1000
     for k in ("youngs_mpa", "yield_mpa"):
         if card and given.get(k) is not None:
-            known = materials.numeric(card, k)
-            doubts.append(plausibility.far_from(f"{what}: {k}", given[k], known, lk["material"], "MPa", plausibility.lost_digit(k, known)))
+            doubts.append(plausibility.far_from(f"{what}: {k}", given[k], materials.numeric(card, k), lk["material"], "MPa"))
     flex["rho_a"] = mass / flex["length"]
     notes, rho = [], card and materials.numeric(card, "density_g_cc")
     if lk.get("mass_g") is not None and rho and not 0.7 < mass * 1e6 / vol / rho < 1.4:

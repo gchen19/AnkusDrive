@@ -189,8 +189,8 @@ refusals changed; read the "Changed" list before upgrading.
   says from what length that holds. A hot plate facing down uses a newer correlation, 0.52 Ra^(1/5).
 - `gear_rating` reads the Lewis form factor from the table, so a bending stress is 4 to 8 % higher.
   `seal_check` allows 25 % squeeze on a moving ring under 2 mm thick, and its warnings name a missed limit.
-- A density a fifth, or a modulus an eighth, of the named metal's is a lost digit and not trusted. The
-  limit was a tenth, which 790 kg/m3 for steel stayed inside.
+- A value given beside a named material, and nine times above or below that material's own, is not trusted:
+  790 kg/m3 for steel is a lost digit.
 - The closed-form tools give at least six significant digits. Fixed decimals turned a watch part's
   torque, a pin's mass or a bond wire's section into 0 or a single digit.
 

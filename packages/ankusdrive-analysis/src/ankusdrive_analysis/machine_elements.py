@@ -770,8 +770,7 @@ def press_fit_stress(
     axial = friction_coef * p * 2.0 * math.pi * rc * engagement_length_mm
 
     warnings = []
-    known = _mat_value(material, "youngs_mpa")
-    why = [P.far_from("youngs_modulus_mpa", youngs_modulus_mpa, known, material, "MPa", P.lost_digit("youngs_mpa", known))]
+    why = [P.far_from("youngs_modulus_mpa", youngs_modulus_mpa, _mat_value(material, "youngs_mpa"), material, "MPa")]
     # Ground surfaces are 0.5 to 3 um rough; metal hubs yield near 0.3 % of the diameter, plastic ones near 3 %
     if interference_mm < 0.000999:
         why.append(f"interference_mm = {interference_mm:.3g} is under 1 um, less than the roughness it is pressed through: there "

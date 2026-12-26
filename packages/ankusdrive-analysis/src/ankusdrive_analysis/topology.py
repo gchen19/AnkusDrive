@@ -655,7 +655,7 @@ def part_material(material=None, youngs_mpa=None, yield_mpa=None):
                                     ("yield_mpa", yield_mpa, "strength_mpa", ("yield_mpa", "uts_mpa"))):
         ref = next((v for k in keys if card and (v := materials.numeric(card, k))), None)
         doubts += [plausibility.outside(band, given, name)
-                   or plausibility.far_from(name, given, ref, material, "MPa", plausibility.lost_digit(name, ref))]
+                   or plausibility.far_from(name, given, ref, material, "MPa")]
         out.append(ref if given is None else float(given))
     e, sy = out
     # damp nylon and LDPE yield at 6 % of their modulus; under 200 MPa it may be a rubber

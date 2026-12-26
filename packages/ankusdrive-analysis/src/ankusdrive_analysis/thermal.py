@@ -51,8 +51,7 @@ def property_doubts(material: str | dict | None = None, names: dict | None = Non
         name = (names or {}).get(key, key)
         why.append(_pl.outside(band, value, name))
         if card and not why[-1]:
-            known = materials.numeric(card, accessor)
-            why.append(_pl.far_from(name, value, known, card["name"], unit, _pl.lost_digit(accessor, known)))
+            why.append(_pl.far_from(name, value, materials.numeric(card, accessor), card["name"], unit))
     if given.get("rho") and given.get("cp") and not any(why):
         names = names or {}
         why.append(storage_doubt(given.get("k"), float(given["rho"]) * float(given["cp"]),
