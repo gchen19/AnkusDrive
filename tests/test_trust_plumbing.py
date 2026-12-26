@@ -23,7 +23,7 @@ for _name in ("FreeCAD", "Part", "ObjectsFem", "Sketcher"):
 sys.modules["FreeCAD"].Version.return_value = ["1", "1", "0", "no CAD"]
 
 from ankusdrive import jobs, solvers  # noqa: E402
-from ankusdrive.analysis import acoustics, cht, fsi_case, molding_fill, performance  # noqa: E402
+from ankusdrive.analysis import acoustics, cht, fsi_case, molding_fill, performance, su2_case  # noqa: E402
 
 _stdin, sys.stdin = sys.stdin, io.StringIO()          # the worker serves its stdin at import, to the end
 from ankusdrive import worker as W  # noqa: E402
@@ -178,6 +178,20 @@ def test_a_coupling_that_does_not_converge_is_not_in_range():
     assert r["ok"] is False and "wrote no results" in r["reason"] and r["valid_range_ok"] is False, r
     r = fsi(ok=False, reason="2 time windows did not converge")
     assert r["valid_range_ok"] is False and "converge" in r["warnings"][0], r
+
+
+def test_a_channel_solve_that_fails_is_not_gated():
+    exact = {}
+
+    def built(*a, **k):
+        exact.update(write(*a, **k))
+        return exact
+    write = su2_case.write_channel_case
+    for code, stands_ in ((0, ["gated"]), (1, [])):
+        with patched((su2_case, "write_channel_case", built), (solvers, "run_argvs", lambda *a, **k: (code, "")),
+                     (su2_case, "read_history", lambda d: {"ok": True, "pressure_drop_pa": exact["analytic_dp_pa"], "iterations": 700, "rms_p": -8})):
+            r = reply("cfd_internal_flow_submit", channel_height_mm=10)
+        assert r["ok"] is (code == 0) and stands(r) == stands_ and r["poiseuille_ratio"] == 1.0, r
 
 
 def test_rays_that_all_miss_are_no_answer():
