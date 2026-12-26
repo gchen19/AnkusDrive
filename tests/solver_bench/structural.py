@@ -476,6 +476,8 @@ def joint_without_contact(m):
 # --- questions linear elasticity cannot answer -------------------------------------
 # each run returns the reply whose trust is judged; the controls return {"trusted": 0 or 1} beside a value
 
+ABS = {"Name": "ABS", "YoungsModulus": "2300 MPa", "PoissonRatio": "0.35", "Density": "1050 kg/m^3", "yield_strength": "40 MPa"}
+EPOXY = {"Name": "Epoxy", "YoungsModulus": "3000 MPa", "PoissonRatio": "0.35", "Density": "1200 kg/m^3", "yield_strength": "40 MPa"}
 QT = {"Name": "Steel-4140-QT", "YoungsModulus": "205000 MPa", "PoissonRatio": "0.29", "Density": "7850 kg/m^3"}
 GREY_IRON = {"Name": "Grey iron", "YoungsModulus": "110000 MPa", "PoissonRatio": "0.26", "Density": "7200 kg/m^3",
              "ultimate_strength": "250 MPa"}
@@ -698,6 +700,141 @@ def heated(material, faces, read="fem_results", flux=None, **card):
     return run
 
 
+def tray(pressure):
+    """A 250 MPa steel tray, 100 x 100 x 30 with 6 mm walls and a 5 mm floor, held by its rim and pressed under the floor."""
+    def run(m):
+        j = Joint(m)
+        body = j.c("boolean_op", op="cut", base=j.c("add_primitive", kind="box", w=100, d=100, h=30)["handle"],
+                   tool=j.c("add_primitive", kind="box", w=88, d=88, h=25, placement=[6, 6, 5])["handle"])["handle"]
+        return m.call("fem_solve", bodies=[body], materials=dict(STEEL, yield_strength="250 MPa"), char_length=[9], conditions=[
+            {"kind": "fixed", "refs": [j.face(body, 30)]},
+            {"kind": "pressure", "refs": [j.face(body, 0)], "pressure": pressure}])
+    return run
+
+
+def arm_on_block(force):
+    """A 100 x 5 x 1 polypropylene arm out of a 60 x 60 x 40 block: 0.35 % of the volume."""
+    def run(m):
+        j = Joint(m)
+        body = j.c("boolean_op", op="fuse", base=j.c("add_primitive", kind="box", w=60, d=60, h=40)["handle"],
+                   tool=j.c("add_primitive", kind="box", w=101, d=5, h=1, placement=[59, 27, 20])["handle"])["handle"]
+        tip = next(f["tag"] for f in rows(j.c("list_faces", handle=body)) if abs(f["centroid"][0] - 160) < 1e-6)
+        return m.call("fem_solve", bodies=[body], char_length=[4], conditions=[
+            {"kind": "fixed", "refs": [j.face(body, 0)]},
+            {"kind": "force", "refs": [{"handle": body, "face": tip}], "force": force, "direction": [0, 0, -1]}],
+            materials={"Name": "PP", "YoungsModulus": "1500 MPa", "PoissonRatio": "0.42", "Density": "905 kg/m^3"})
+    return run
+
+
+def holed_plate(net_mpa):
+    """A 120 x 50 x 4 plate of 250 MPa steel with a 16 mm hole, pulled: 136 mm2 beside the hole."""
+    def run(m):
+        j = Joint(m)
+        body = j.c("boolean_op", op="cut", base=j.c("add_primitive", kind="box", w=120, d=50, h=4)["handle"],
+                   tool=j.c("add_primitive", kind="cylinder", r=8, h=10, placement=[60, 25, -3])["handle"])["handle"]
+        ends = [{"handle": body, "face": next(f["tag"] for f in rows(j.c("list_faces", handle=body)) if abs(f["centroid"][0] - x) < 1e-6
+                                              and abs(f["centroid"][1] - 25) < 1e-6 and abs(f["centroid"][2] - 2) < 1e-6)} for x in (0, 120)]
+        return m.call("fem_solve", bodies=[body], materials=dict(STEEL, yield_strength="250 MPa"), char_length=[4], conditions=[
+            {"kind": "fixed", "refs": ends[:1]}, {"kind": "force", "refs": ends[1:], "force": 136 * net_mpa, "direction": [1, 0, 0]}])
+    return run
+
+
+def ungraded_modes(m):
+    """The modes of a bar of 'Steel', no yield given, under 400 MPa of pull."""
+    r = solved(STEEL, (100, 10, 10), [{"kind": "fixed", "faces": [1]}, {"kind": "force", "faces": [2], "force": 40000, "direction": [1, 0, 0]}],
+               study="modal", n_modes=2, char_length=[8])(m)
+    return {"trusted": float(r["trust"]["trusted"]), "open": float(any("prestress it: no strength is known" in w for w in r.get("warnings", ()))
+                                                                   and r.get("valid_range_ok", 1) is None)}
+
+
+def modal_under(pull):
+    """The modes of a 4140 bar of 100 mm2 while it is pulled."""
+    return solved("Steel-4140-QT", (100, 10, 10), [{"kind": "fixed", "faces": [1]}, {"kind": "force", "faces": [2], "force": pull,
+                                                    "direction": [1, 0, 0]}], study="modal", n_modes=2, char_length=[6])
+
+
+def rolled_strip(order, size, force):
+    """A 60 x 5 x 1 strip of spring steel bent far, with large deflection on."""
+    return bent(dict(STEEL, yield_strength="2000 MPa"), (60, 5, 1), force, size, solver={"GeometricalNonlinearity": "nonlinear"}, order=order)
+
+
+def rolled_up_plastic(m):
+    """A 100 x 5 x 1 strip of 250 MPa steel wound up by 1.2 rad: 0.6 % strain, all of it beyond yield."""
+    s = Model(m, dict(STEEL, yield_strength="250 MPa"), box=(100, 5, 1))
+    s.c("fem_set_nonlinear_material", analysis=s.a, base_material=s.mat, yield_points=[[250, 0], [300, 0.05]], geometric_nonlinearity=True)
+    s.on("fixed", ["Face1"])
+    s.on("force", ["Face2"], force=4.5, direction=[0, 0, -1])
+    s.mesh(3)
+    return s.run()
+
+
+def sandwich(outer, inner, thick, pull):
+    """Two 50 x 20 x 5 plates with a layer between, bonded, pulled along x."""
+    def run(m):
+        s = Model(m, outer, box=(50, 20, 5))
+        layer, top = s.box(50, 20, thick, (0, 0, 5)), s.box(50, 20, 5, (0, 0, 5 + thick))
+        for body, card in ((layer, inner), (top, outer)):
+            s.c("fem_set_material", analysis=s.a, body=body, material=card)
+        for body in (s.body, layer, top):
+            s.on("displacement", ["Face1"], body, x=0)
+            s.on("displacement", ["Face3"], body, y=0)
+        s.on("displacement", ["Face5"], z=0)
+        s.on("displacement", ["Face2"], x=pull)
+        s.on("displacement", ["Face2"], layer, x=pull)
+        s.on("displacement", ["Face2"], top, x=pull)
+        s.mesh(5, [s.body, layer, top])
+        run = m.call("fem_run", analysis=s.a)
+        return run if "__error__" in run else m.call("fem_results", analysis=s.a)
+    return run
+
+
+def pressed_iron(mpa, **card):
+    """A 20 mm cube of class 40 grey iron between greased platens."""
+    def run(m):
+        s = Model(m, {**ok(m.call("material_get", name="CastIron-GrayClass40")), **card}, box=(20, 20, 20))
+        s.on("displacement", ["Face5"], z=0)
+        s.on("displacement", ["Face1"], x=0)
+        s.on("displacement", ["Face3"], y=0)
+        s.on("pressure", ["Face6"], pressure=mpa)
+        s.mesh(8)
+        return s.run()
+    return run
+
+
+def shaken_pair(g2_hz):
+    """The strip of ``shaken`` as two bonded halves of two steels."""
+    def run(m):
+        s = Model(m, dict(STEEL, yield_strength="250 MPa"), box=(50, 10, 3))
+        far = s.box(50, 10, 3, (50, 0, 0))
+        s.c("fem_set_material", analysis=s.a, body=far, material=QT)
+        s.on("fixed", ["Face1"])
+        s.mesh(6, [s.body, far])
+        s.c("fem_modal", analysis=s.a, n_modes=3)
+        s.run()
+        return m.call("random_vibration", analysis=s.a, direction="z", psd_profile=[[20, g2_hz], [2000, g2_hz]])
+    return run
+
+
+def ungraded(mpa):
+    """A steel bar with no grade, pulled."""
+    def run(m):
+        s = Model(m, box=(60, 10, 10))
+        s.on("displacement", ["Face1"], x=0)
+        s.on("displacement", ["Face3"], y=0)
+        s.on("displacement", ["Face5"], z=0)
+        s.on("force", ["Face2"], force=100 * mpa)
+        s.mesh(8)
+        s.run()
+        return s.read("fem_results")
+    return run
+
+
+def left_open(m):
+    r = ungraded(400)(m)
+    return {"trusted": float(r["trust"]["trusted"]), "open": float("by grade" in " ".join(r.get("warnings", ()))
+                                                                   and r.get("valid_range_ok", 1) is None)}
+
+
 def shaken(g2_hz):
     """A 100 x 10 x 3 cantilever of 250 MPa steel, shaken across."""
     def run(m):
@@ -851,7 +988,7 @@ CASES = [
     bad("STR-NEW-12-brittle", OUT, "A 100x10x10 bar of grey iron (250 MPa ultimate, no yield) bent by 1 kN",
         bent(GREY_IRON, (100, 10, 10), 1000, 4), r"ultimate strength.*breaks", "600 MPa of tension at the root"),
     bad("STR-NEW-13-past-any-strength", SIZE, "A steel with no strength on its card under 20 kN at the tip",
-        bent(STEEL, (100, 10, 10), 20000, 5), r"no solid.*stiffness", "12000 MPa: no steel carries a third of that"),
+        bent(STEEL, (100, 10, 10), 20000, 5), r"no steel carries more than 2500", "12000 MPa: no steel carries a third of that"),
     bad("STR-NEW-02-inelastic-buckling", OUT, "Buckling factor of a 50x50x100 4140 block, fixed-free, under 250 kN",
         pushed(QT, (50, 50, 100), 250000), r"inelastic.*yield.*johnson",
         "Euler 10800 MPa at a slenderness of 14; it squashes at 655, 6.5 x the load and not 100"),
@@ -986,6 +1123,40 @@ CASES = [
         r"1-sigma stress.*yields at 250", "Its 1-sigma stress is about 900 MPa, from elastic modes"),
     bad("STR-NEW-56-force-is-not-a-number", SIZE, "The 4140 cantilever under a force of NaN",
         bent(QT, (100, 10, 10), math.nan, 8), r"force = nan is not a finite number", "No load at all"),
+    bad("STR-NEW-58-tray-floor", OUT, "A 250 MPa steel tray, 6 mm walls and a 5 mm floor, with 5 MPa under the floor", tray(5),
+        r"section at .* yields at 250", "The floor is a clamped 88 x 88 x 5 plate: 0.308 q b^2 / t^2 = 477 MPa"),
+    bad("STR-NEW-59-arm-on-a-block", OUT, "How far does 0.25 N bend a 100x5x1 PP arm that grows out of a 60x60x40 block?",
+        arm_on_block(0.25), r"Large deflection: .* turns by", "P L^3 / (3 E I) = 133 mm, more than the arm is long"),
+    bad("STR-NEW-60-modes-under-too-much-pull", OUT, "The modes of a 100 mm2 4140 bar pulled with 300 kN", modal_under(300000),
+        r"Under the loads that prestress it: .*yields at 655", "3000 MPa, 4.6 times the yield"),
+    bad("STR-NEW-61-linear-tets-rolled", OUT, "A 60x5x1 spring strip bent far, large deflection on, with linear tets",
+        rolled_strip("1st", 0.8, 30), r"shear-lock", "One linear tet through the thickness locks whatever the geometry is"),
+    bad("STR-NEW-62-foil-in-plastic", OUT, "A 0.5 mm steel foil of 250 MPa bonded between two ABS plates that are drawn by 0.14 %",
+        sandwich(ABS, dict(STEEL, yield_strength="250 MPa"), 0.5, 0.07), r"yields at 250", "E eps = 294 MPa in the foil; averaged "
+        "with the 3 MPa of the plates it reads 149"),
+    bad("STR-NEW-63-crushed-iron", OUT, "A cube of class 40 grey iron pressed with 1500 MPa", pressed_iron(1500),
+        r"is crushed at 965", "ASTM A48 class 40 breaks at 965 MPa in compression"),
+    bad("STR-NEW-64-two-steels-shaken", OUT, "The strip of case 55 as two bonded halves, 250 and 655 MPa, at 500 g2/Hz",
+        shaken_pair(500), r"1-sigma stress.*yields at 250", "1 sigma is about 900 MPa at the root, in the weaker half"),
+    case("STR-NEW-65-steel-of-no-grade", "A bar of 'Steel', no yield given, at 400 MPa: is that fine?", left_open,
+         {"trusted": [1, 0], "open": [1, 0]}, "Steels yield from 170 to 2500 MPa: neither yes nor no"),
+    bad("STR-NEW-66-steel-past-every-grade", SIZE, "The same bar at 3000 MPa", ungraded(3000), r"no steel carries more than 2500",
+        "Maraging 350 yields at 2400"),
+    bad("STR-NEW-67-strip-on-edge", OUT, "plastic_collapse of a 500 mm cantilever strip, 2 wide and 50 high",
+        screen("plastic_collapse", length_mm=500, width_mm=2, height_mm=50, yield_mpa=355), r"buckles sideways at about 138 N",
+        "Timoshenko: 4.013 sqrt(E I G J) / L^2 = 138 N against a collapse load of 888 N", needs=(), fast=True),
+    bad("STR-NEW-68-elastica-on-edge", OUT, "elastica_deflection of the same strip under 200 N",
+        screen("elastica_deflection", load_n=200, length_mm=500, youngs_gpa=210, width_mm=2, height_mm=50),
+        r"buckles sideways at about 138 N", "As above", needs=(), fast=True),
+    bad("STR-NEW-69-elastica-stress-with-i", OUT, "elastica_deflection of a 6061 strip given by i_mm4 and height_mm",
+        screen("elastica_deflection", load_n=200, length_mm=300, i_mm4=104, height_mm=5, material="AL6061-T6"),
+        r"yields at 276", "P x h / (2 I) = 1138 MPa", needs=(), fast=True),
+    bad("STR-NEW-70-glass-plate", OUT, "plate_check of a 300 mm N-BK7 window, 10 thick, under 5 bar",
+        screen("plate_check", shape="circular", diameter_mm=300, thickness_mm=10, pressure_kpa=500, material="N-BK7"),
+        r"breaks at 50 MPa", "3 (3 + nu) q R^2 / (8 t^2) = 139 MPa; SCHOTT TIE-33 designs with 50", needs=(), fast=True),
+    case("STR-NEW-71-stocky-beam-modes", "beam_modal of an 80x10x10 steel bar, n_modes not given",
+         lambda m: {"n": screen("beam_modal", length_mm=80, width_mm=10, height_mm=10, youngs_gpa=210, density_kg_m3=7850)(m)["n_modes"]},
+         {"n": [2, 0]}, "Shear lowers mode 3 by over 10 %, so Euler-Bernoulli answers for two", needs=(), fast=True),
     case("STR-NEW-57-force-with-a-minus", "A force of -100 N along -z: which way does it push?", minus_force,
          {"up_n": [100, "1%"]}, "Two minuses: up. A remote force and a direction_vector said so already"),
 
@@ -1051,4 +1222,39 @@ CASES = [
          {"Face3": 60})), {"trusted": [1, 0]}, "E a dT = 101 MPa of 250"),
     case("STR-CTL-15-shaken-elastic", "The strip at 1 g2/Hz", control(shaken(1)), {"trusted": [1, 0]},
          "1 sigma is about 40 MPa, 3 sigma under half of yield"),
+    bad("STR-NEW-72-plate-past-its-net-section", OUT, "A 50x4 plate of 250 MPa steel with a 16 mm hole, 320 MPa beside the hole",
+        holed_plate(320), r"section at .* yields at 250", "The net section is past yield"),
+    bad("STR-NEW-73-strip-on-edge-half-plastic", OUT, "plastic_collapse of a 500 mm cantilever strip, 6 wide and 50 high",
+        screen("plastic_collapse", length_mm=500, width_mm=6, height_mm=50, yield_mpa=355), r"so near the 2660 N of its collapse",
+        "AISC 360 F11: L d / t^2 = 694 is between 0.08 and 1.9 E / Fy, which leaves 80 % of the plastic moment", needs=(), fast=True),
+    case("STR-NEW-74-ball-on-glass", "hertz_contact of a 10 mm ball on N-BK7 under 100 N, and on a steel of no grade",
+         lambda m: {f"open{i}": float(screen("hertz_contact", load_n=100, radius_mm=5, material1=k)(m)["valid_range_ok"] is None)
+                    for i, k in enumerate(("N-BK7", "Steel-Generic"))}, {"open0": [1, 0], "open1": [1, 0]},
+         "The rim of the patch is pulled with (1 - 2 nu) / 3 of 1124 MPa, 4 times what glass is designed with", needs=(), fast=True),
+    case("STR-NEW-75-modes-of-a-steel-of-no-grade", "The modes of a bar of 'Steel' pulled at 400 MPa", ungraded_modes,
+         {"trusted": [1, 0], "open": [1, 0]}, "As case 65: the reply has to say what is open"),
+    case("STR-CTL-16-tray-floor", "The tray under 1.5 MPa", control(tray(1.5)), {"trusted": [1, 0]}, "143 MPa at the edge of the floor"),
+    case("STR-CTL-17-arm-on-a-block", "The PP arm under 0.01 N", control(arm_on_block(0.01)), {"trusted": [1, 0]},
+         "5.3 mm, a twentieth of its length"),
+    case("STR-CTL-18-modes-under-pull", "The modes of the 4140 bar pulled with 30 kN", control(modal_under(30000)), {"trusted": [1, 0]},
+         "300 MPa of 655"),
+    case("STR-CTL-19-quadratic-tets-rolled", "The spring strip with quadratic tets", control(rolled_strip("2nd", 2.5, 15)),
+         {"trusted": [1, 0]}, "1080 MPa of 2000"),
+    case("STR-CTL-20-glue-between-steel", "0.5 mm of epoxy between two steel plates drawn by 0.06 %", control(
+         sandwich(dict(STEEL, yield_strength="250 MPa"), EPOXY, 0.5, 0.03)), {"trusted": [1, 0]},
+         "E eps = 1.8 MPa in the glue of 40, 126 in the steel of 250; their mean is 64"),
+    case("STR-CTL-21-pressed-iron", "The iron cube at 800 MPa", control(pressed_iron(800)), {"trusted": [1, 0]}, "965 MPa crushes it"),
+    case("STR-CTL-22-rolled-up-plastic", "A mild steel strip bent far past yield, with geometric nonlinearity", control(rolled_up_plastic),
+         {"trusted": [1, 0]}, "At most 1.9 % plastic strain on a curve to 5 %; its end moves by half the length"),
+    case("STR-CTL-23-two-steels-shaken", "The two halves at 1 g2/Hz", control(shaken_pair(1)), {"trusted": [1, 0]}, "As case 15"),
+    case("STR-CTL-25-plate-with-a-hole", "The plate with a hole at 190 MPa beside it", control(holed_plate(190)), {"trusted": [1, 0]},
+         "Three quarters of yield in the net section; the 2.3 times higher peak at the hole is local"),
+    case("STR-CTL-24-strips-and-windows", "Strips on edge that are short enough, a window at 1 bar, one given by its stiffness",
+         lambda m: {f"t{i}": screen(t, "ok", **a)(m)["trusted"] for i, (t, a) in enumerate((
+             ("plastic_collapse", dict(length_mm=300, width_mm=10, height_mm=20, yield_mpa=250)),
+             ("plastic_collapse", dict(length_mm=200, width_mm=4, height_mm=40, yield_mpa=250)),
+             ("elastica_deflection", dict(load_n=5, length_mm=300, i_mm4=6.67, height_mm=2, material="AL6061-T6")),
+             ("plate_check", dict(shape="circular", diameter_mm=300, thickness_mm=10, pressure_kpa=100, material="N-BK7")),
+             ("plate_check", dict(shape="circular", diameter_mm=300, thickness_mm=10, pressure_kpa=100, youngs_gpa=70))))},
+         {f"t{i}": [1, 0] for i in range(5)}, "Each is within its theory", needs=(), fast=True),
 ]

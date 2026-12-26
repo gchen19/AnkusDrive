@@ -655,7 +655,7 @@ def beam_modal(
     width_mm: float,
     height_mm: float,
     boundary: str = "cantilever",
-    n_modes: int = 3,
+    n_modes: int | None = None,
     youngs_gpa: float | None = None,
     density_kg_m3: float | None = None,
     material: str | None = None,
@@ -665,15 +665,16 @@ def beam_modal(
     eigen-solve is gated against. f_n = (βL)_n²/(2π)·sqrt(E·I/(ρ·A·L⁴)); the beam bends
     in `height_mm` (I = width·height³/12, so a slender beam's lowest mode is the
     thinnest-direction bend). `boundary`: 'cantilever' | 'simply_supported' |
-    'clamped_clamped' | 'free_free' | 'clamped_pinned' (up to 5 modes each). Material
+    'clamped_clamped' | 'free_free' | 'clamped_pinned' (up to 5 modes each;
+    default up to 3, those shear lowers by under 10 %). Material
     via `youngs_gpa`+`density_kg_m3`, or a Materials-DB `material` name. Slender-beam
     theory — accurate while length ≫ height (thick beams need a Timoshenko correction).
 
     Returns {boundary, n_modes, frequencies_hz, beta_l, first_mode_hz, youngs_gpa,
     density_kg_m3, area_mm2, I_mm4, slenderness, warnings, valid_range_ok}."""
     params = {"length_mm": length_mm, "width_mm": width_mm, "height_mm": height_mm,
-              "boundary": boundary, "n_modes": n_modes}
-    for k, v in (("youngs_gpa", youngs_gpa), ("density_kg_m3", density_kg_m3),
+              "boundary": boundary}
+    for k, v in (("n_modes", n_modes), ("youngs_gpa", youngs_gpa), ("density_kg_m3", density_kg_m3),
                  ("material", material)):
         if v is not None:
             params[k] = v

@@ -113,7 +113,7 @@ def beam_natural_frequencies(
     width_mm: float,
     height_mm: float,
     boundary: str = "cantilever",
-    n_modes: int = 3,
+    n_modes: int | None = None,
     youngs_gpa: float | None = None,
     density_kg_m3: float | None = None,
     material: str | None = None,
@@ -125,8 +125,8 @@ def beam_natural_frequencies(
     (βL)_n are the boundary-condition eigenvalues (``cantilever``, ``simply_supported``,
     ``clamped_clamped``, ``free_free``, ``clamped_pinned``). The beam bends in the
     ``height`` direction, so I = width·height³/12 and A = width·height. Slender-beam
-    theory: accurate while L ≫ height (thick beams need a Timoshenko shear correction;
-    higher modes drift first).
+    theory: accurate while L ≫ height; ``n_modes`` (default: up to 3, those that shear lowers by
+    under 10 %) asks for more.
 
     E from ``youngs_gpa`` or a Materials-DB ``material``; ρ from ``density_kg_m3`` or the
     material. Lengths mm. Returns {boundary, n_modes, frequencies_hz, beta_l,
@@ -137,6 +137,12 @@ def beam_natural_frequencies(
     plausibility.positive(length_mm=length_mm, width_mm=width_mm, height_mm=height_mm, youngs_gpa=youngs_gpa,
                           density_kg_m3=density_kg_m3)
     betas = _BEAM_BETA_L[boundary]
+    # shear and rotary inertia lower mode n by the factor sqrt(1 + (beta_n h / L)^2 (1 + E / (k G)) / 12)
+    lost, notes = [1.0 - 1.0 / math.sqrt(1.0 + 0.34 * (bl * height_mm / length_mm) ** 2) for bl in betas], []
+    if n_modes is None:
+        n_modes = max(1, sum(x <= 0.10 for x in lost[:3]))
+        if n_modes < 3:
+            notes.append(f"the modes from {n_modes + 1} on are left out: shear, which this theory lacks, lowers them by over 10 %. Use fem_modal")
     if not 1 <= n_modes <= len(betas):
         raise ValueError(f"n_modes must be in 1..{len(betas)} for {boundary!r}")
 
@@ -150,8 +156,9 @@ def beam_natural_frequencies(
     freqs = [round((bl * bl) * coeff, 4) for bl in betas[:n_modes]]
     doubts = fem_trust.given_doubts(material, youngs_gpa=youngs_gpa, density_kg_m3=density_kg_m3)
     doubts += fem_trust.size_doubts(length_mm=length_mm, width_mm=width_mm, height_mm=height_mm)
-    # shear and rotary inertia lower mode n by the factor sqrt(1 + (beta_n h / L)^2 (1 + E / (k G)) / 12)
-    lost = [1.0 - 1.0 / math.sqrt(1.0 + 0.34 * (bl * height_mm / length_mm) ** 2) for bl in betas[:n_modes]]
+    lost = lost[:n_modes]
+    if width_mm < height_mm:
+        notes.append(f"these modes bend across height_mm; the lowest mode bends across width_mm, at {freqs[0] * width_mm / height_mm:.4g} Hz")
     if lost[0] > 0.05 or lost[-1] > 0.10:
         doubts.append(f"length / height = {length_mm / height_mm:.3g}: a beam this stocky also shears, which lowers mode 1 by about "
                       f"{lost[0]:.0%}" + (f" and mode {n_modes} by {lost[-1]:.0%}" if n_modes > 1 else "") + ". "
@@ -172,6 +179,7 @@ def beam_natural_frequencies(
         "area_mm2": round(A * 1e6, 4),
         "I_mm4": round(I * 1e12, 4),
         "slenderness": round(length_mm / height_mm, 3),
+        "warnings": notes,
     }, doubts)
 
 

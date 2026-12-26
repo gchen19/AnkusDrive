@@ -16,6 +16,7 @@ The very first response line is `{"ready": true, "freecad": [...], "python": [..
 emitted before entering the dispatch loop so the host can confirm the worker booted.
 """
 import contextlib
+import functools
 import hashlib
 import itertools
 import json
@@ -14324,7 +14325,8 @@ _CARD_NUMBERS = {
     "ThermalExpansionCoefficient": ("cte_per_k", "1/K"), "PoissonRatio": ("poisson", None),
     "yield_strength": ("yield_mpa", "MPa"), "YieldStrength": ("yield_mpa", "MPa"), "yield_mpa": ("yield_mpa", "MPa"),
     "ultimate_strength": ("uts_mpa", "MPa"), "UltimateTensileStrength": ("uts_mpa", "MPa"),
-    "UltimateStrength": ("uts_mpa", "MPa"), "uts_mpa": ("uts_mpa", "MPa")}
+    "UltimateStrength": ("uts_mpa", "MPa"), "uts_mpa": ("uts_mpa", "MPa"),
+    "compressive_strength": ("ucs_mpa", "MPa"), "CompressiveStrength": ("ucs_mpa", "MPa")}
 
 
 def _fem_card_numbers(card):
@@ -14392,7 +14394,7 @@ def _h_fem_set_material(p):
     doc.recompute()
     h = _register("material", mat_obj)
     out = {"handle": h, "name": mat_obj.Name}
-    unread = [k for k, (name, _unit) in _CARD_NUMBERS.items() if name in ("yield_mpa", "uts_mpa") and mat.get(k) and name not in numbers]
+    unread = [k for k, (name, _unit) in _CARD_NUMBERS.items() if name in ("yield_mpa", "uts_mpa", "ucs_mpa") and mat.get(k) and name not in numbers]
     if unread:
         out["warnings"] = [f"{k} = {mat[k]!r} is not a stress, so results are not held against it: write it like '250 MPa'"
                            for k in unread]
@@ -15526,14 +15528,20 @@ def _fem_ccx_solve(state):
 def _fem_judge(state, run):
     """(the trust block of a finished run, plain warnings), from its deck and .frd alone, so that a
     background solve can take the time. See ankusdrive.analysis.fem_trust."""
-    from ankusdrive.analysis import fem_trust
+    from ankusdrive.analysis import fem_trust, plausibility
+
+    def judge(kind, fields, **more):
+        return fem_trust.judge(
+            kind, deck, fields, state["cards"], state["supports"], linear=state["linear"],
+            held=not (state["loose"] or (state["joints"] or {}).get("loose")), inertia=state["inertia"],
+            heat=kind == "thermomech", **more)
     try:
-        inp, fields = state["inp"], []
+        inp, fields, applied = state["inp"], [], []
         with open(inp, encoding="utf-8") as f:
             deck = _ccx_deck.read(f.read())
         if deck["solid"]:
             fields = _ccx_deck.read_frd(inp)
-            if state["analysis_type"] == "buckling":
+            if state["analysis_type"] == "buckling" or state["prestressed"]:
                 still = os.path.splitext(inp)[0] + "_applied.inp"
                 with open(still, "w", encoding="utf-8") as f:
                     f.write(_ccx_deck.static_twin(state["deck"]))
@@ -15541,12 +15549,20 @@ def _fem_judge(state, run):
                 static = _ccx_deck.run(state["ccx"], still, state["omp_threads"])
                 if static["returncode"] != 0:
                     raise RuntimeError("the stress under the loads as applied did not solve")
-                fields = _ccx_deck.read_frd(still) + [{"DISP": f["DISP"]} for f in fields if "DISP" in f]
-        return fem_trust.judge(
-            state["analysis_type"], deck, fields, state["cards"], state["supports"], linear=state["linear"],
-            held=not (state["loose"] or (state["joints"] or {}).get("loose")), inertia=state["inertia"],
-            heat=state["analysis_type"] == "thermomech",
-            doubts=state["load_doubts"], factors=run.get("factors", ()), modes=run.get("modes", ()))
+                applied = _ccx_deck.read_frd(still)
+        if state["analysis_type"] == "buckling":
+            fields = applied + [{"DISP": f["DISP"]} for f in fields if "DISP" in f]
+        trust, said = judge(state["analysis_type"], fields, doubts=state["load_doubts"], factors=run.get("factors", ()),
+                            modes=run.get("modes", ()))
+        if applied and state["prestressed"]:
+            (under, more), when = judge("static", applied), "Under the loads that prestress it: "
+            plausibility.disown({"trust": trust}, [when + w for w in under["reasons"] if w not in trust["reasons"]])
+            said += [when + w for w in more]
+            if "not_checked" in under:
+                trust["not_checked"] = under["not_checked"]
+            if trust["trusted"] and "unsettled" in under:
+                trust["unsettled"] = when + under["unsettled"]
+        return trust, said
     except Exception as e:  # noqa: BLE001 - the solve stands on its own; say that nobody checked it
         return {"trusted": False, "reasons": [f"the checks on this result did not run ({type(e).__name__}: {e}), so nothing "
                                               "says that it is within linear theory"]}, []
@@ -15713,11 +15729,14 @@ def _fem_finish(state, run):
     said += run.get("doubts", ())
     if said:
         out["warnings"] = said
+    unsettled = None
     if "trust" in run:
-        out["trust"] = run["trust"]
+        out["trust"] = dict(run["trust"])
+        if unsettled := out["trust"].pop("unsettled", None):
+            out["valid_range_ok"] = None
     record = dict(out, supports=sorted([*state["supports"], *state["springs"]]),
                   **{k: run[k] for k in ("modes", "factors", "mass_t") if k in run},
-                  free_motions=state["loose"], shanks=shanks)
+                  free_motions=state["loose"], shanks=shanks, inp=state["inp"], unsettled=unsettled)
     _fem_record(analysis, run=record)
     n_results = sum(1 for o in analysis.Group if o.isDerivedFrom("Fem::FemResultObject"))
     return {
@@ -16005,8 +16024,37 @@ def _h_fem_results(p):
 
 
 def _with_run_trust(out, run):
-    """The verdict of the run that these results are of, on the reader's reply."""
-    return {**out, "trust": run["trust"]} if "trust" in run else out
+    """The verdict of the run that these results are of, on the reader's reply, and what leaves it open."""
+    why = run.get("unsettled")
+    if why and why not in out.get("warnings", ()):
+        out["warnings"] = [*out.get("warnings", ()), why]
+    return {**out, **{k: run[k] for k in ("trust", "valid_range_ok") if k in run}}
+
+
+@functools.lru_cache(maxsize=1)
+def _fem_deck_parts(inp, _written):
+    """{material object's name: the node ids of each of its elements} of a deck. Kept: every probe of a study asks."""
+    from ankusdrive.analysis import fem_trust
+    with open(inp, encoding="utf-8") as f:
+        deck = _ccx_deck.read(f.read())
+    return {name: [deck["elems"][i] for i in own if i in deck["elems"]] for name, own in fem_trust.by_material(deck).items()}
+
+
+def _fem_run_parts(analysis, run):
+    """``_fem_deck_parts`` of the run these results are of, or {} if it has one material or its deck is gone."""
+    inp = run.get("inp") or ""
+    if sum(o.isDerivedFrom("App::MaterialObject") for o in analysis.Group) < 2 or not os.path.isfile(inp):
+        return {}
+    return _fem_deck_parts(inp, os.stat(inp).st_mtime_ns)
+
+
+def _fem_shared_nodes(analysis, run):
+    """The nodes where two materials are bonded: the stress there is an average over both."""
+    parts = [{n for e in own for n in e} for own in _fem_run_parts(analysis, run).values()]
+    return set().union(*(a & b for i, a in enumerate(parts) for b in parts[:i]))
+
+
+_FEM_SHARED = "This is where two materials are bonded: the stress is an average over both, and either's own can be far off it"
 
 
 def _fem_in_shanks(femmesh, nodes, shanks):
@@ -16087,6 +16135,8 @@ def _h_fem_modal_results(p):
               if m["mode"] in shapes else None} for m in found]
     freqs = [m["frequency_hz"] for m in modes]
     out = {"frequencies_hz": freqs, "modes": modes, "prestressed": run.get("prestressed", False)}
+    if run.get("warnings"):
+        out["warnings"] = run["warnings"]
     out = _with_run_trust(out, run)
     if "supports" in run and not run["supports"]:
         # round-off puts a free part's rigid motions near 0 Hz, not at it, and they come first
@@ -16097,8 +16147,9 @@ def _h_fem_modal_results(p):
     if free:
         still = len(freqs) if len(freqs) <= free else min(free, sum(1 for f in freqs if f < 1e-3 * max(freqs)))
         out["rigid_body_modes"] = still
-        out["warnings"] = [f"The supports leave {free} of the part's 6 rigid motions free: the first {still} modes "
-                           "are those, at about 0 Hz, and not vibrations."]
+        out["warnings"] = out.get("warnings", []) + [
+            f"The supports leave {free} of the part's 6 rigid motions free: the first {still} modes "
+            "are those, at about 0 Hz, and not vibrations."]
     if 0.0 in freqs[free:]:
         out["warnings"] = out.get("warnings", []) + [
             "A mode at 0 Hz on a supported part has a negative eigenvalue: the load is past buckling."]
@@ -16146,8 +16197,8 @@ def _h_random_vibration(p):
     gamma = np.array([m["participation"][axis] for m in modes])
     sums = vibration.base_shake(freqs, p["psd_profile"], q)
 
-    move = np.array([[v[axis] for v in shapes[m["mode"]].DisplacementVectors] for m in modes])
-    w = gamma[:, None] * move
+    move = np.array([[tuple(v) for v in shapes[m["mode"]].DisplacementVectors] for m in modes])
+    w = gamma[:, None] * move[:, :, axis]
     g = np.sqrt(np.maximum(sums["input"] + 2.0 * sums["lin"] @ w
                            + np.einsum("in,ij,jn->n", w, sums["acc"], w), 0.0))
     s = gamma[:, None, None] * np.array([
@@ -16156,7 +16207,10 @@ def _h_random_vibration(p):
     # von Mises squared is a quadratic form, so its mean square needs no assumption on phase
     form = np.diag([1.5] * 3 + [3.0] * 3)
     form[:3, :3] -= 0.5
-    vm = np.sqrt(np.maximum(np.einsum("ian,ab,jbn,ij->n", s, form, s, sums["disp"], optimize=True), 0.0))
+
+    def rms_vm(s):
+        return np.sqrt(np.maximum(np.einsum("ian,ab,jbn,ij->n", s, form, s, sums["disp"], optimize=True), 0.0))
+    vm = rms_vm(s)
 
     femmesh = _result_femmesh(analysis, shapes[modes[0]["mode"]])
     ids = list(shapes[modes[0]["mode"]].NodeNumbers)
@@ -16171,12 +16225,30 @@ def _h_random_vibration(p):
         warnings.append(f"these modes carry {share:.0%} of the mass along {p['direction']}: ask "
                         "fem_modal for more modes if the PSD reaches past the last one")
     from ankusdrive.analysis import fem_trust, plausibility
-    past = None
-    cards = [(_fem_card_numbers(o.Material), o.Material.get("Name") or o.Label) for o in analysis.Group
-             if o.isDerivedFrom("App::MaterialObject")]
-    if len(cards) == 1:
-        past, high = fem_trust.past_strength_shaken(rms, fem_trust.strength(*cards[0]))
-        warnings += [high] if high else []
+    cards = {o.Name.upper(): _fem_card_numbers(o.Material) for o in analysis.Group if o.isDerivedFrom("App::MaterialObject")}
+    limits = {o.Name.upper(): fem_trust.strength(cards[o.Name.upper()], o.Material.get("Name") or o.Label)
+              for o in analysis.Group if o.Name.upper() in cards}
+    parts, lost = _fem_run_parts(analysis, run), None
+    if not {n for own in parts.values() for e in own for n in e} <= set(ids):          # another run's, in the same workdir
+        parts = {}
+    if len(limits) < 2:
+        judged = [(rms, limit) for limit in limits.values()]
+    elif parts:                                          # each from its own elements: at a bond the nodes hold an average
+        table, place, judged = femmesh.Nodes, {n: i for i, n in enumerate(ids)}, []
+        xyz = np.array([tuple(table[n]) for n in ids])
+        for name in (n for n in limits if parts.get(n)):
+            tets = np.array([[place[n] for n in e] for e in parts[name]])
+            own = gamma[:, None, None] * np.array([fem_trust.own_stress(
+                xyz, tets, u, cards[name]["youngs_mpa"], cards[name]["poisson"]).T for u in move])
+            judged.append((float(rms_vm(own).max()), limits[name]))
+    else:                                                # the peak is in any of them: past the strongest it is past its own
+        judged = [(rms, max(limits.values(), key=lambda x: x["limit_mpa"]))]
+        lost = 3.0 * rms > min(x["limit_mpa"] for x in limits.values()) and (
+            "which material carries the peak is not known, because the run's deck is gone: run fem_run again")
+    past, high = zip(*(fem_trust.past_strength_shaken(*j) for j in judged)) if judged else ((), ())
+    warnings += [w for w in high if w]
+    unsettled = [w for w in (lost, *(fem_trust.unheld(3.0 * s, limit) for s, limit in judged)) if w]
+    unsettled += [run["unsettled"]] * bool(run.get("unsettled"))
     out.update({
         "direction": p["direction"],
         "rms_g": round(float(g[top]), 4),
@@ -16190,9 +16262,10 @@ def _h_random_vibration(p):
         "pass": None if allowable is None else bool(3.0 * rms <= float(allowable)),
         "warnings": warnings, "valid_range_ok": True,
     })
-    return plausibility.disown(out, [
-        past, *((run.get("trust") or {}).get("reasons") or []), *vibration.shake_doubts(
-            [(b["hz"], b["g2_hz"]) if isinstance(b, dict) else b for b in p["psd_profile"]], q, 3.0 * rms, allowable)])
+    return plausibility.undecided(plausibility.disown(out, [
+        *past, *((run.get("trust") or {}).get("reasons") or []), *vibration.shake_doubts(
+            [(b["hz"], b["g2_hz"]) if isinstance(b, dict) else b for b in p["psd_profile"]], q, 3.0 * rms, allowable)]),
+        ". ".join(unsettled) or None)
 
 
 @handler("beam_modal")
@@ -16581,9 +16654,10 @@ def _h_fem_solve(p):
             probed = [_h_fem_result_probe({"analysis": a, **q}) for q in probes]
             for i, r in enumerate(probed, 1):
                 r.pop("trust", None)
+                r.pop("valid_range_ok", None)
                 values.update(_fem_probe_values(i, r, probes[i - 1]["field"] == "auto"))
-            said = result.pop("warnings", []) + [
-                f"probe {i}: {w}" for i, r in enumerate(probed, 1) for w in r.pop("warnings", [])]
+            said = result.pop("warnings", [])
+            said = said + [f"probe {i}: {w}" for i, r in enumerate(probed, 1) for w in r.pop("warnings", []) if w not in said]
         else:
             setup, count, read = _FEM_STUDIES[study]
             HANDLERS[setup]({"analysis": a, count: n_modes})
@@ -16595,8 +16669,8 @@ def _h_fem_solve(p):
             said = result.pop("warnings", [])
         tracked.append(values)
 
-    trust = result.pop("trust", None)
-    out = {"analysis": a, "study": study, "meshes": meshes, "result": result, **({"trust": trust} if trust else {})}
+    out = {"analysis": a, "study": study, "meshes": meshes, "result": result,
+           **{k: result.pop(k) for k in ("trust", "valid_range_ok") if k in result}}
     if probed:
         out["probes"] = probed
     if len(tracked) < 2:
@@ -16849,8 +16923,9 @@ def _h_fem_result_probe(p):
         vm = maps.get(_FIELD_KEYS["vonmises"]) or {}
         on_face = [n for n in node_ids if n in vm]
         warning = on_face and _peak_stress_warning(femmesh, vm, max(on_face, key=vm.get))
-        if warning:
-            out["warnings"] = [warning]
+        bonded = on_face and max(on_face, key=vm.get) in _fem_shared_nodes(analysis, run)
+        if warning or bonded:
+            out["warnings"] = [warning] * bool(warning) + [_FEM_SHARED] * bool(bonded)
         return _with_run_trust(out, run)
 
     # --- POINT mode: interpolate within the containing tet --------------------
@@ -16876,6 +16951,7 @@ def _h_fem_result_probe(p):
             break
 
     out = {"mode": "point", "query_point": [P.x, P.y, P.z]}
+    shared = _fem_shared_nodes(analysis, run)
     if hit is not None:
         elem, nw = hit
         out["method"] = "interpolated"
@@ -16884,6 +16960,8 @@ def _h_fem_result_probe(p):
         for key, nmap in maps.items():
             if all(n in nmap for n, _ in nw):
                 out[key] = sum(nmap[n] * wi for n, wi in nw)
+        if _FIELD_KEYS["vonmises"] in out and any(n in shared and w > 0.01 for n, w in nw):
+            out["warnings"] = [_FEM_SHARED]
         if vec_map and all(n in vec_map for n, _ in nw):
             out["displacement_vector"] = [
                 sum(vec_map[n][k] * wi for n, wi in nw) for k in range(3)
@@ -16897,6 +16975,8 @@ def _h_fem_result_probe(p):
         for key, nmap in maps.items():
             if nid in nmap:
                 out[key] = nmap[nid]
+        if _FIELD_KEYS["vonmises"] in out and nid in shared:
+            out["warnings"] = [_FEM_SHARED]
         if vec_map and nid in vec_map:
             out["displacement_vector"] = vec_map[nid]
         box = femmesh.BoundBox
@@ -16904,7 +16984,7 @@ def _h_fem_result_probe(p):
             inside = any(o.Shape.Shape.isInside(P, 1e-3 * box.DiagonalLength, True) for o in analysis.Group
                          if o.isDerivedFrom("Fem::FemMeshObject") and getattr(o, "Shape", None))
             if not inside:
-                out["warnings"] = [f"This point is outside the part: the value is from a node "
+                out["warnings"] = [*out.get("warnings", []), "This point is outside the part: the value is from a node "
                                    f"{out['distance_mm']:.3g} mm away"]
     return _with_run_trust(out, run)
 

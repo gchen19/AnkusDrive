@@ -314,7 +314,7 @@ def laminate_properties(
     applied_f = float(force_n) if force_n is not None else None
     applied_m = float(moment_nmm) if moment_nmm is not None else None
     layer_stresses = None
-    first_ply = None
+    first_ply = unheld = None
     kappa_applied = eps0 = None
     if applied_f is not None or applied_m is not None or eps_base is not None:
         f = applied_f or 0.0
@@ -348,8 +348,10 @@ def laminate_properties(
                 for s, t in zip(load, heat):
                     if s:
                         lf = min(lf, max((lyr["yield_mpa"] - (t if s > 0 else -t)) / abs(s), 0.0))
-            elif why := fem_trust.stress_doubt(abs(sig_ext), lyr["E_mpa"], lyr["material"]):
+            elif why := next(filter(None, (fem_trust.stress_doubt(s, lyr["E_mpa"], lyr["material"]) for s in (sig_lo, sig_hi))), None):
                 warnings.append(f"layer {lyr['index']} has {why}")
+            else:
+                unheld = unheld or fem_trust.stress_unheld(abs(sig_ext), lyr["E_mpa"], lyr["material"])
             if lyr["yield_mpa"] is not None and abs(sig_ext) > 0:
                 margin = lyr["yield_mpa"] / abs(sig_ext)
                 entry["margin"] = round(margin, 6)
@@ -357,8 +359,9 @@ def laminate_properties(
                     governing = {"layer": lyr, "sigma": sig_ext, "margin_raw": margin}
             layer_stresses.append(entry)
 
-        if governing is None:
-            warnings.append("no layer carries a yield strength — first-ply margin skipped")
+        if governing is None:                          # brittle layers were held against what they break at
+            if not all(fem_trust.strength({"youngs_mpa": lyr["E_mpa"]}, lyr["material"])["kind"] in ("ultimate", "rupture") for lyr in res):
+                unheld = unheld or "no layer carries a yield strength — first-ply margin skipped"
         else:
             margin = governing["margin_raw"]
             first_ply = {
@@ -387,7 +390,7 @@ def laminate_properties(
     def _mat(m):
         return [[round(v, 6) for v in row] for row in m]
 
-    return {
+    return plausibility.undecided({
         "n_layers": len(res),
         "width_mm": round(b, 6),
         "total_thickness_mm": round(h, 6),
@@ -431,4 +434,4 @@ def laminate_properties(
         "valid_range_ok": not warnings,
         "warnings": warnings,
         "escalate_to": "fem_run",
-    }
+    }, unheld)
