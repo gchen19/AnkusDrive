@@ -177,6 +177,29 @@ def test_what_holds_or_turns_a_tied_face_holds_the_other_one_too():
     assert set(top.on(2, 5.0)) < ccx_deck.read(out)["nsets"]["REMOTE"] and "*EQUATION" not in out
 
 
+def test_a_plate_stays_put_under_a_small_held_pad():
+    """The pad's edge runs through elements of the plate: held by whole mesh nodes only, those moved under it."""
+    for at in ((9, 9, 8), (5, 9, 8), (6.5, 11, 8)):
+        plate, pad = Bar((3, 3, 1), size=8.0), Bar((2, 2, 1), size=4.0, at=at, first=1000, element=1000)
+        text = _deck(plate, pad, sets={"Fixed": pad.on(2, 8.0)})
+        tie = {"kind": "tie", "name": "Tie", "slave": pad.faces(2, 8.0), "master": plate.faces(2, 8.0), "reach": 0.1}
+        out, info = ccx_joint.edit(text, ccx_deck.read(text), [tie], {"Fixed": [0, 1, 2]}, True)
+        held = ccx_deck.read(out)["nsets"]["FIXED"]
+
+        def moved_by(on, d, held=held, ties=info["ties"]):
+            """{free node: weight} of a point of the plate, given as [(node, weight)]."""
+            by = {}
+            for n, w in on:
+                if n not in held:
+                    for m, v in (moved_by(ties[n, d], d) if (n, d) in ties else {n: 1.0}).items():
+                        by[m] = by.get(m, 0.0) + w * v
+            return by
+        under, face = ccx_joint.tie_nodes(ccx_deck.read(text), tie["slave"], tie["master"], 0.1)
+        assert len(under) == len(face) == 25
+        loose = max(sum(map(abs, moved_by(on, d).values())) for on in under.values() for d in (1, 2, 3))
+        assert loose < 0.15, f"pad at {at}: the plate under it moves by {loose:.2f} of its free nodes' motion"
+
+
 def test_parts_that_pass_through_each_other_are_found():
     a, b = Bar((1, 1, 1)), Bar((1, 1, 1), at=(6, 0.7, 0.7), first=1000, element=1000)
     text = _deck(a, b, sets={"Fixed": a.on(2, 0.0)})
@@ -495,15 +518,22 @@ def test_a_support_or_a_remote_load_shares_a_face_with_a_tie():
                              K("force", F(b, 6), force=100, direction=[0, 0, -1])], 8)
         _near(r["result"]["reactions_n"]["Fixed"][2], 100, 1e-3)
         assert "0.5 mm apart" in str(r["warnings"]), r["warnings"]
-        # a small held face on a coarse plate: glued on by whole mesh nodes only, the plate sank 3 times as far
+        # a small held face on a coarse plate, then on the finer elements that the warning asks for
         s = Study(w)
         plate, pad = s.box(80, 80, 20), s.box(8, 8, 8, (36, 36, 20))
-        load = [K("fixed", F(pad, 5)), K("force", F(plate, 5), force=1000, direction=[0, 0, -1])]
-        tied = s.solve([plate, pad], [*load, K("tie", F(plate, 6), F(pad, 5))], 8)
+        tied = s.solve([plate, pad], [K("fixed", F(pad, 5)), K("tie", F(plate, 6), F(pad, 5)),
+                                      K("force", F(plate, 5), force=1000, direction=[0, 0, -1])], 8)
         assert "too stiff there" in str(tied["warnings"]), tied["warnings"]
-        tied = tied["result"]
-        _near(tied["reaction_force_n"][2], 1000, 1e-3)
-        _near(tied["max_displacement_mm"], 0.00094, 0.15)       # joined in one mesh, 3 mm elements
+        _near(tied["result"]["reaction_force_n"][2], 1000, 1e-3)
+        a = tied["analysis"]
+        mesh = s.c("fem_mesh", analysis=a, body=[plate, pad], char_length=8)["handle"]
+        s.c("fem_mesh_refinement", mesh=mesh, refs=[F(plate, 6)], char_length=2.5)
+        assert "too stiff there" not in str(s.c("fem_run", analysis=a).get("warnings"))
+        # The mean of the corners, not the largest displacement: the plate balances on the pad, so a mesh that is
+        # not symmetric there tips it: the largest was 17% low to 32% high with the mesh size and the Gmsh build.
+        sunk = [s.c("fem_result_probe", analysis=a, point=[x, y, 0], field="displacement")["displacement_vector"][2]
+                for x in (0, 80) for y in (0, 80)]
+        _near(sum(sunk) / 4, -0.000944, 0.10)     # a quarter model, down to 0.12 mm elements at the pad's edge
         s = Study(w)
         sleeve, core = s.cut(s.rod(20, 30), s.rod(10, 30)), s.rod(10, 30)
         load = [K("fixed", s.face(sleeve, r=20)), K("remote", s.face(core, 30), moment=[0, 0, 50000], point=[0, 0, 30])]
