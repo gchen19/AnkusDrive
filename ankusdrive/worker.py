@@ -21495,6 +21495,7 @@ def _body_field_submit(p, info, *, kind, physics, bodies, materials, conditions,
     from ankusdrive import jobs
     from ankusdrive.analysis import elmer as _elmer
     from ankusdrive.analysis import meshbridge as _mb
+    from ankusdrive.analysis import plausibility as _pl
 
     elmer_bin = info["path"]
     elmergrid = _sibling_bin(elmer_bin, "ElmerGrid", "elmer")
