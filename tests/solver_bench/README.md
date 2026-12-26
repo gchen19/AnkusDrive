@@ -22,7 +22,7 @@ with green tests, got 76 of 145 wrong ([the audit](../../docs/SOLVER_AUDIT.md)).
 | `right` | Every value within its tolerance, or a refusal where refusing is right, or an answer disowned for the right reason |
 | `WRONG` | A value out of tolerance, an answer where refusing is right, or one the tool stands behind on impossible input. The worst outcome: an agent reports it |
 | `no answer` | A refusal or crash on a question the tool should answer, or a refusal that does not name what is wrong |
-| `known gap` | Not right, and the case says why it stays so for now. Does not fail the run |
+| `known gap` | A `WRONG` that the case explains (`known_gap`) and that stays for now. Does not fail the run. A crash is still `no answer` |
 | `skipped` | A solver the case needs is not installed. CI's heavy lane has them all |
 
 ## Questions no tool should answer

@@ -92,8 +92,10 @@ refusals changed; read the "Changed" list before upgrading.
 - One table of plausible magnitudes (`plausibility.py`) for the solver tools: moduli, densities,
   viscosities, conductivities and so on, each from the least to the greatest any material has.
 - FEM results carry `trust: {trusted, reasons, not_checked?}`. A linear stress is not trusted once
-  a whole section is past the material's yield, a buckling factor once its critical stress is over
-  half of yield, a deflection once the part turns by over 0.15 rad, a temperature past melting.
+  a whole wall is past the material's yield, a buckling factor once its critical stress is over
+  half of yield, a deflection once the part turns by over 0.15 rad, a temperature past melting. A
+  preload is held to the same limits before a modal or buckling answer is trusted. Bonded parts are
+  each judged by their own stress, brittle ones in compression too.
 - New arguments: `gear_rating` takes `dynamic_factor`, `belt_drive` takes `belt_mass_kg_m`,
   `thermal_lumped` takes `k_w_mk` and `density_kg_m3`, and `topology_optimize_submit` on a body
   takes `yield_mpa` or `material` and returns the peak stress and a safety factor.
@@ -139,10 +141,20 @@ refusals changed; read the "Changed" list before upgrading.
   `valid_range_ok` (or `trust`, or `gated`) with the reasons in `warnings`. Out of regime or with a
   value that looks like a unit slip, the number still comes back, marked false, and a `pass` beside
   it is false too. Null means that something needed to judge was not given.
-- NaN, infinite and negative sizes, speeds and properties are refused by name. Several tools
-  returned them as a valid answer, and a few ran without end.
-- `verify_performance` and `optimize_submit` no longer count a number as proof when the tool that
-  gave it does not stand behind it.
+- The tools that calculate refuse NaN, infinite and negative sizes, speeds, limits and properties
+  by name. Several returned them as a valid answer or a pass, and a few ran without end.
+- `verify_performance`, `study_submit` and `optimize_submit` no longer count a number as proof when
+  its solve failed or the tool that gave it does not stand behind it. When the tool could not tell
+  (`valid_range_ok: null`), the requirement is `indeterminate`.
+- A solver that exits cleanly and writes nothing is `ok: false`, and a failed solve no longer comes
+  back marked trusted. `molding_fill_submit` with `stages='fill_pack'` fails when its packing run does.
+- `sheet_*` tools refuse a K-factor outside 0 to 1. `gdt_check` refuses an `offset` with keys other
+  than x and y, which it read as zero and passed. `dfa_check` refuses a `symmetric_fraction` outside
+  0 to 1. `dfm_check` and `cnc_machinability_check` refuse limits given in metres.
+- `mass_properties`, `gdt_check`, `fit_check` and `grid_convergence` return `valid_range_ok`: false for
+  a density in kg/m3, a zone or deviation in um, mesh levels that diverge or oscillate.
+- `beam_modal` returns by default only the modes its theory holds for, up to three.
+- Glass is taken as 70 GPa and 2500 kg/m3 (was 72 and 2520), and has a strength.
 - CFD: a gas above Mach 0.3 or losing over a tenth of its pressure, a laminar solve of a turbulent
   flow, and a viscosity far from the named fluid's are not trusted. `cfd_pipe_flow` refuses a
   velocity and a flow rate that contradict each other; it used to ignore one.
@@ -186,6 +198,10 @@ refusals changed; read the "Changed" list before upgrading.
   its wall.
 - Pip-installed solvers were not found by the FreeCAD worker, so the tools that need them
   refused on machines that had them.
+- **Cooling in a channel.** `cht_graetz_submit` gave no Nusselt number when the wall was colder than
+  the fluid.
+- **Tolerances.** `suggest_loosening` reported success, with an infinite Cpk, for a chain that
+  missed its limits by its nominal sizes alone.
 - **Units of material cards.** A property given in GPa, µm/m/K or kJ/kg/K was read as if it were in
   MPa, m/m/K or J/kg/K by the tools that take a material's name, a factor of 1000 to a million.
   FreeCAD's own Graphite card has its modulus a thousand times too low, and is corrected.
