@@ -336,6 +336,13 @@ def heated_laminate(m):
             "steel_free_mpa": steel["sigma_bottom_mpa"]}
 
 
+def thermostat_strip(m):
+    r = ok(m.call("laminate_properties", delta_T=20, layers=[
+        {"thickness": 0.5, "E": 141000, "nu": 0.29, "cte": 1.3e-6, "yield_mpa": 280},
+        {"thickness": 0.5, "E": 97000, "nu": 0.33, "cte": 20.5e-6, "yield_mpa": 250}]))
+    return {"curvature_per_mm": abs(r["thermal_curvature_per_mm"]), "trusted": int(r["valid_range_ok"] is True)}
+
+
 def cross_ply(m):
     ply = {"thickness": 0.25, "E": 140000, "E2": 10000, "nu": 0.3, "G12": 5000}
     return m.call("laminate_properties", layers=[dict(ply, angle_deg=a) for a in (0, 90, 90, 0)])
@@ -962,6 +969,9 @@ CASES = [
          heated_laminate, {"curvature_per_mm": [7.615e-4, "1%"], "steel_joint_mpa": [97.7, "1%"],
                            "steel_free_mpa": [-62.2, "1%"]},
          "Force and moment balance of the two layers, solved by hand", needs=()),
+    case("STR-21-thermostat-strip", "Curvature of a 0.5 + 0.5 mm thermostat strip warmed by 20 K",
+         thermostat_strip, {"curvature_per_mm": [5.7095e-4, "0.1%"], "trusted": [1, 0]},
+         "Timoshenko 1925, equal layers: 24 x 19.2e-6 x 20 / (14 + n + 1/n), n = 141/97", needs=(), fast=True),
     case("STR-28-cross-ply", "In-plane modulus of a 0/90/90/0 carbon laminate", cross_ply, "refuse",
          "The tool has isotropic layers only; 140 GPa would be wrong (rule of mixtures: 75 GPa)", needs=()),
     case("STR-24-loose-bolt", "Is an M10 8.8 bolt tightened to 3.4 Nm good?", loose_bolt,
@@ -1086,6 +1096,10 @@ CASES = [
     bad("STR-NEW-32-beam-modal-modulus", UNIT, "beam_modal with youngs_gpa=210000 (MPa)",
         screen("beam_modal", length_mm=300, width_mm=20, height_mm=5, youngs_gpa=210000, density_kg_m3=7850),
         r"youngs_gpa.*not physical", "Every frequency 32 x too high", needs=(), fast=True),
+    bad("STR-21-laminate-pulled-off-axis", OUT, "First yield of 1 mm of aluminium on 2 mm of ABS pulled by 100 N",
+        screen("laminate_properties", width_mm=10, force_n=100, layers=[{"material": "AL6061-T6", "thickness": 1}, {"material": "ABS", "thickness": 2}]),
+        r"force_n is taken along the neutral axis.*mid-thickness.*moment_nmm", "Pulled at mid-thickness it bends about an axis 0.9 mm away",
+        needs=(), fast=True),
     bad("STR-NEW-33-laminate-modulus", UNIT, "laminate_properties with E in Pa",
         screen("laminate_properties", layers=[{"thickness": 1, "E": 210e9, "nu": 0.3}, {"thickness": 1, "E": 70e9, "nu": 0.3}]),
         r"E = .*not physical", "2.1e11 MPa", needs=(), fast=True),

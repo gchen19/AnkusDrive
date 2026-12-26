@@ -40,6 +40,7 @@ import os
 from . import materials
 from . import plausibility as _pl
 from . import thermal as _thermal
+from ._digits import sig
 
 # SaveScalars column order fixed by cht_channel_sif's mask order.
 _COL_OUTLET = 0
@@ -150,10 +151,10 @@ def composite_wall(
                 doubts += _thermal.temperature_doubts({f"layer {n}: its hot face": max(faces)}, [materials.get(layer["material"])])
 
     return _pl.disown({
-        "u_w_m2k": round(u, 6),
+        "u_w_m2k": sig(u, 6),
         "r_total_m2k_w": float(f"{r_total:.6g}"),
-        "q_w_m2": round(q, 6),
-        "q_w": round(q * area_m2, 6),
+        "q_w_m2": sig(q, 6),
+        "q_w": sig(q * area_m2, 6),
         "layer_resistances_m2k_w": [float(f"{r:.6g}") for r in r_layers],
         "interface_temps_c": [round(v, 4) for v in temps],
         "t_in_c": t_in_c,
@@ -257,10 +258,10 @@ def cht_channel_oracle(
     dt_out = q_total / (m_dot * cp)
     return {
         "t_out_c": round(t_in_c + dt_out, 6),
-        "dt_out_k": round(dt_out, 6),
-        "dt_solid_k": round(flux_w_m2 * solid_thickness_m / k_solid, 6),
-        "m_dot_kg_s_m": round(m_dot, 9),
-        "q_total_w_m": round(q_total, 6),
+        "dt_out_k": sig(dt_out, 6),
+        "dt_solid_k": sig(flux_w_m2 * solid_thickness_m / k_solid, 6),
+        "m_dot_kg_s_m": sig(m_dot, 9),
+        "q_total_w_m": sig(q_total, 6),
     }
 
 

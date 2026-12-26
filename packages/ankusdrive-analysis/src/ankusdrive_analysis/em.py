@@ -34,6 +34,7 @@ import re
 
 from . import bh_curves as _bh
 from . import plausibility as _pl
+from ._digits import sig
 
 MU_0 = 4.0e-7 * math.pi  # vacuum permeability, H/m
 _EPS_0 = 8.8541878128e-12
@@ -246,7 +247,7 @@ def skin_depth(frequency_hz: float, conductivity_s_m: float | None = None,
     free = 6.6e-16 * sigma                           # m: copper's mean free path times its resistivity, in ohm m2
     return _pl.undecided(_judged({
         "skin_depth_m": delta,
-        "skin_depth_mm": round(delta * 1000.0, 6),
+        "skin_depth_mm": sig(delta * 1000.0, 6),
         "surface_resistance_ohm": 1.0 / (sigma * delta),
         "angular_frequency_rad_s": omega,
         "conductivity_s_m": sigma,
@@ -311,7 +312,7 @@ def wire_field(current_a: float, distance_mm: float) -> dict:
     inside = distance_mm < wire and (
         f"distance_mm = {distance_mm:.3g} is inside the wire: {abs(current_a):.4g} A needs a radius of at least {wire:.2g} mm even "
         "for a millisecond. It is measured from the wire's axis, in mm")
-    return _pl.disown({"b_t": b, "b_mt": round(b * 1000.0, 9), "current_a": current_a, "distance_m": r},
+    return _pl.disown({"b_t": b, "b_mt": sig(b * 1000.0, 9), "current_a": current_a, "distance_m": r},
                       [inside or None, _pl.outside("flux_density_t", abs(b), "b_t")])
 
 
@@ -353,7 +354,7 @@ def solenoid_field(turns_per_m: float, current_a: float, mu_r: float = 1.0,
     if mu_r > 1.0 and abs(b) > 1.6:
         raise ValueError(f"a linear core would carry {abs(b):.3g} T, but iron saturates near 1.6 to 2 T, "
                          "so this formula has no answer here; lower the ampere-turns or use a B-H curve")
-    out = {"b_t": b, "b_mt": round(b * 1000.0, 9),
+    out = {"b_t": b, "b_mt": sig(b * 1000.0, 9),
            "turns_per_m": turns_per_m, "current_a": current_a, "mu_r": mu_r}
     if length_mm is None:
         out["warnings"] = ["infinitely long coil assumed; pass length_mm and radius_mm for a real one"]

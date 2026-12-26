@@ -61,8 +61,8 @@ def bolted_joint_check(
     property_class: str | None = None,
 ) -> dict:
     """Rate a bolted joint (VDI 2230-lite). Geometry from bolt_dia_mm (+pitch_mm) OR
-    a standard thread named via bolt_size ("M8"/"M8x1.0") that pulls dia/pitch and
-    the standards-table tensile stress area; proof strength from the ISO 898-1
+    a standard thread named via bolt_size ("M8"/"M8x1.0") that pulls dia, pitch and
+    tensile stress area; proof strength from the ISO 898-1
     property_class ("8.8") when given. Preload from torque via T=K*F*d (pass
     torque_nm OR preload_n). Returns {preload_n, tensile_stress_area_mm2,
     bolt_stress_mpa, preload_pct_proof, bolt_stress_with_load_mpa,
@@ -117,20 +117,24 @@ def spring_check(
     free_length_mm: float | None = None,
     shear_modulus_mpa: float | None = None,
     allowable_shear_mpa: float | None = None,
+    end_condition: str = "fixed_fixed",
 ) -> dict:
     """Rate a helical compression spring (Wahl). rate k=G d^4/(8 D^3 Na); corrected
     shear tau=Kw 8FD/(pi d^3). Pass force_n OR deflection_mm. Returns
     {spring_index, wahl_factor, rate_n_mm, force_n, deflection_mm, shear_stress_mpa,
     slenderness, buckling_flag, allowable_shear_mpa, shear_sf, pass, warnings,
     valid_range_ok}; the last and pass are false for an index outside 3-20 or a spring
-    pushed solid. Leave free_length_mm out for an extension spring.
+    pushed solid. Leave free_length_mm out for an extension spring. buckling_flag is
+    free_length/D over 5.26 for `end_condition` 'fixed_fixed' (flat parallel seats), 3.72
+    'fixed_pinned', 2.63 'pinned_pinned' or 1.32 'fixed_free'.
 
     G and the allowable come from `material` unless overridden. `shear_modulus_mpa`
     sets G directly; `allowable_shear_mpa` replaces the 0.45·UTS estimate, which
     falls back to 700 MPa (spring steel) for a material carrying no UTS — pass it
     explicitly for anything else, since shear_sf and `pass` scale with it."""
     params = {"wire_dia_mm": wire_dia_mm, "coil_mean_dia_mm": coil_mean_dia_mm,
-              "active_coils": active_coils, "material": material}
+              "active_coils": active_coils, "material": material,
+              "end_condition": end_condition}
     for k, v in (("force_n", force_n), ("deflection_mm", deflection_mm),
                  ("free_length_mm", free_length_mm),
                  ("shear_modulus_mpa", shear_modulus_mpa),
@@ -242,7 +246,7 @@ def seal_check(
 ) -> dict:
     """Rate an O-ring gland (pairs with oring_groove): squeeze=W-depth, fill=
     (pi/4 W^2)/(width*depth). Squeeze must sit in the application band (static_radial,
-    static_axial 15-30%; dynamic, i.e. reciprocating, 10-20%; others are refused), fill
+    static_axial 15-30%; dynamic, i.e. reciprocating, 10-20%, to 25% under 2 mm; others are refused), fill
     below max_gland_fill_pct. Returns {squeeze_mm, squeeze_pct, gland_fill_pct,
     squeeze_range_pct, within_squeeze, within_fill, pass, warnings, valid_range_ok}."""
     return _run("seal_check", cross_section_dia_mm=cross_section_dia_mm,
@@ -630,8 +634,8 @@ def laminate_properties(
     `youngs_gpa` (+ optional `nu`/`poisson`, `yield_mpa`, `cte`/`cte_per_k`,
     `density_kg_m3`, `thermal_conductivity_w_mk`); explicit values override the
     card. Ply keys (E2, G12, angle) are refused. `width_mm` scales EI / first-ply.
-    `delta_T` (K) gives the thermal curvature; with it, `force_n` (in-plane, total
-    across width) or `moment_nmm` (about the neutral axis) come the layer stresses,
+    `delta_T` (K) gives the thermal curvature; with it, `force_n` (along the neutral
+    axis, total across width) or `moment_nmm` (about it) come the layer stresses,
     thermal ones included, and the first-ply margin. load_factor_to_yield multiplies
     force and moment at that delta_T.
 

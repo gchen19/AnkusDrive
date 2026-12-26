@@ -32,7 +32,7 @@ transcribed block — see :func:`as568_sizes`.
 Public API:
 
     thread(designation)                  -> thread card
-    tensile_stress_area(designation)     -> At, mm^2 (tabulated)
+    tensile_stress_area(designation)     -> At, mm^2 (tabulated; a fine pitch by formula)
     thread_property_class(cls)           -> {proof/yield/tensile} MPa
     recommended_preload(designation, property_class, fraction=0.75) -> N
     recommended_torque(designation, property_class, ...) -> {torque_nm, preload_n}
@@ -64,7 +64,10 @@ ASME standard *documents* are not reproduced. See each JSON ``_meta.source``.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
+
+from .._digits import sig
 
 _THREADS_PATH = Path(__file__).with_name("threads.json")
 _BEARINGS_PATH = Path(__file__).with_name("bearings.json")
@@ -136,23 +139,37 @@ def list_threads(preferred_only: bool = False) -> list[str]:
 
 
 def tensile_stress_area(designation: str) -> float:
-    """Tabulated tensile stress area At (mm^2) for an ISO metric thread.
-    Raises StandardNotFound for an unknown size."""
-    return float(thread(designation)["tensile_stress_area_mm2"])
+    """Tensile stress area At (mm^2) for an ISO metric thread: tabulated for the coarse
+    pitch, pi/4 (d - 0.9382 p)^2 for a finer one named in the designation ('M8x1.0').
+    Raises StandardNotFound for an unknown size or a pitch no thread of that size has."""
+    card, pitch = thread(designation), thread_pitch(designation)
+    if abs(pitch - card["coarse_pitch_mm"]) < 1e-6:
+        return float(card["tensile_stress_area_mm2"])
+    from ..machine_elements import tensile_stress_area_mm2, too_fine_a_pitch
+    if pitch > card["coarse_pitch_mm"] or too_fine_a_pitch(card["nominal_dia_mm"], pitch):
+        raise StandardNotFound(f"{designation!r}: {pitch:g} mm is no pitch of an {card['designation']}, which has "
+                               f"{card['coarse_pitch_mm']:g} mm or a finer one of {card['fine_pitches_mm']}. What follows the x is the "
+                               "pitch, not the length")
+    return tensile_stress_area_mm2(card["nominal_dia_mm"], pitch)
+
+
+def named_pitch(designation: str) -> float | None:
+    """The pitch (mm) a designation carries: 1.0 for 'M8x1', 'M8x1.0-6g' or 'M8x1x30', None for 'M8'.
+    Raises StandardNotFound where no number follows the x."""
+    _, sep, rest = str(designation).upper().replace(" ", "").replace("*", "X").partition("X")
+    if not sep:
+        return None
+    found = re.match(r"(\d+(?:[.,]\d+)?|[.,]\d+)(?![\d.,])", rest)
+    if not found or not float(found[1].replace(",", ".")):
+        raise StandardNotFound(f"{designation!r}: no pitch follows the x. An M8 with a pitch of 1 mm is 'M8x1'")
+    return float(found[1].replace(",", "."))
 
 
 def thread_pitch(designation: str) -> float:
     """Coarse pitch (mm) for an ISO metric thread (the pitch named in the
     designation if given, e.g. 'M8x1.0', else the coarse pitch)."""
-    s = str(designation).strip().upper().replace(" ", "")
     card = thread(designation)
-    for sep in ("X", "*"):
-        if sep in s:
-            try:
-                return float(s.split(sep, 1)[1])
-            except ValueError:
-                break
-    return float(card["coarse_pitch_mm"])
+    return named_pitch(designation) or float(card["coarse_pitch_mm"])
 
 
 def thread_property_class(cls: str) -> dict:
@@ -189,8 +206,8 @@ def recommended_preload(designation: str, property_class: str = "8.8",
     sp = proof_strength_mpa(designation, property_class)
     proof_load = sp * at
     return {
-        "preload_n": round(fraction * proof_load, 1),
-        "proof_load_n": round(proof_load, 1),
+        "preload_n": sig(fraction * proof_load, 1),
+        "proof_load_n": sig(proof_load, 1),
         "fraction": fraction,
         "tensile_stress_area_mm2": at,
         "proof_strength_mpa": sp,
@@ -218,7 +235,7 @@ def recommended_torque(designation: str, property_class: str = "8.8",
         k_factor = kf[condition]
     torque_nm = k_factor * fi * (d_mm / 1000.0)
     return {
-        "torque_nm": round(torque_nm, 2),
+        "torque_nm": sig(torque_nm, 2),
         "preload_n": fi,
         "k_factor": k_factor,
         "condition": condition,

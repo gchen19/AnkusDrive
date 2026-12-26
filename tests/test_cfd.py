@@ -543,6 +543,54 @@ def test_solve_gate_is_per_turbulence_model_and_case_family():
     assert cfd.solve_gate("laminar", "external_body_but_typoed")["gated"] is False
 
 
+def test_the_open_side_of_a_hollow_hemisphere():
+    """White Table 7.3, Hoerner: 1.42 with the open side facing the flow, 0.38 with the dome facing it. A cup anemometer turns by the
+    difference, and a cup holds the air no better than a disk's 1.17 turned round."""
+    cup, dome = (cfd.bluff_body_drag(f"hemisphere_open_{way}", 5000, 10) for way in ("front", "back"))
+    assert abs(dome["drag_force_n"] - 0.114) < 0.001 and abs(cup["drag_force_n"] - 0.427) < 0.002, (cup, dome)
+    table = cfd.bluff_body_drag("list")["shapes"]
+    assert table["hemisphere_open_back"] <= table["hemisphere_closed"] < table["disk_normal"] < table["hemisphere_open_front"]
+
+
+def test_each_shape_has_its_own_reynolds_range():
+    for shape, area, v in (("car_modern", 2.2e6, 27.8), ("car_modern", 2.2e6, 13.9), ("hemisphere_open_front", 38.5e6, 5),
+                           ("flat_plate_normal", 1e6, 25), ("flat_plate_normal", 12e6, 30), ("cube_face_on", 5.76e6, 20),
+                           ("cone_60deg", 1e6, 30), ("streamlined_body", 1e5, 30)):
+        _stands(cfd.bluff_body_drag(shape, area, v))
+    assert abs(cfd.bluff_body_drag("car_modern", 2.2e6, 27.8)["drag_force_n"] / 307 - 1) < 0.005
+    # a model car in the garage, a dome past a sphere's drag crisis, a slender body in creeping water, a small wing
+    for shape, area, v in (("car_modern", 2200, 5), ("hemisphere_closed", 4e6, 30), ("streamlined_body", 100, 1),
+                           ("airfoil_symmetric", 1e4, 10), ("cube_face_on", 100, 1)):
+        _stands(cfd.bluff_body_drag(shape, area, v), "was measured in", shape)
+
+
+def test_an_argument_the_shape_has_no_use_for_is_refused():
+    ball, tube, cube = ({"shape": "sphere", "diameter_mm": 20}, {"shape": "cylinder", "diameter_mm": 20, "length_mm": 500},
+                        {"shape": "cube_face_on", "frontal_area_mm2": 2500})
+    assert cfd.body_drag(**ball, velocity_m_s=5.0, model=None, flow_direction=None) == cfd.sphere_drag(20, 5.0)
+    assert cfd.body_drag(**tube, velocity_m_s=5.0) == cfd.cylinder_crossflow_drag(20, 5.0, 500)
+    assert cfd.body_drag(**cube, velocity_m_s=5.0, cd=0.9, model=None) == cfd.bluff_body_drag("cube_face_on", 2500, 5.0, cd=0.9)
+    assert cfd.body_drag("list", diameter_mm=20) == cfd.bluff_body_drag("list")
+    for name, words in (({"shape": "sphre", "diameter_mm": 20}, "unknown shape 'sphre'"), ({"shape": "sphere"}, "needs diameter_mm"),
+                        ({"shape": "cube_face_on"}, "needs frontal_area_mm2")):
+        try:
+            cfd.body_drag(**name, velocity_m_s=5.0)
+        except ValueError as e:
+            assert words in str(e), e
+        else:
+            raise AssertionError(name)
+    assert cfd.body_drag("my part", velocity_m_s=5.0, cd=0.7, frontal_area_mm2=500)["cd_source"] == "override"
+    for body, stray in ((ball, {"cd": 0.1}), (ball, {"cd": float("nan")}), (ball, {"frontal_area_mm2": 314}), (ball, {"model": "b1"}),
+                        (ball, {"length_mm": 5}), (tube, {"cd": 1.2}), (tube, {"flow_direction": [1, 0, 0]}), (cube, {"diameter_mm": 20}),
+                        (cube, {"model": "b1"})):
+        try:
+            cfd.body_drag(**body, velocity_m_s=5.0, **stray)
+        except ValueError as e:
+            assert str(e).startswith(f"{next(iter(stray))}: not used for shape"), e
+        else:
+            raise AssertionError((body, stray))
+
+
 # --- runner -------------------------------------------------------------------
 
 def _discover():

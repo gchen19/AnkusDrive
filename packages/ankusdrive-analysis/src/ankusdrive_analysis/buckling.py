@@ -20,6 +20,7 @@ from __future__ import annotations
 import math
 
 from . import fem_trust, materials, plausibility
+from ._digits import sig
 
 # theoretical effective-length factors
 _K_FACTORS = {
@@ -138,15 +139,15 @@ def beam_buckling(
     return {
         "end_condition": end_condition,
         "k_factor": k,
-        "slenderness": round(lam, 3),
-        "transition_slenderness": round(lam_t, 3),
+        "slenderness": sig(lam, 3),
+        "transition_slenderness": sig(lam_t, 3),
         "governing": governing,
-        "sigma_cr_mpa": round(sigma_cr, 4),
-        "p_cr_n": round(p_cr, 2),
-        "area_mm2": round(area, 4),
-        "i_min_mm4": round(i_min, 4),
-        "radius_gyration_mm": round(r_gyr, 4),
-        "safety_factor": (round(sf, 3) if sf is not None else None),
+        "sigma_cr_mpa": sig(sigma_cr, 4),
+        "p_cr_n": sig(p_cr, 2),
+        "area_mm2": sig(area, 4),
+        "i_min_mm4": sig(i_min, 4),
+        "radius_gyration_mm": sig(r_gyr, 4),
+        "safety_factor": sig(sf, 3),
         "fidelity": "exact",
         "band_pct": None,
         "valid_range_ok": not warnings,

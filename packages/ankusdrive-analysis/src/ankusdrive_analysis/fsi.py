@@ -49,6 +49,7 @@ from __future__ import annotations
 import math
 
 from . import materials, plausibility
+from ._digits import sig
 
 
 def _resolve(explicit, material, accessor, what):
@@ -119,7 +120,7 @@ def flap_limits(*, inlet_velocity_m_s: float, nu_m2_s: float, rho_kg_m3: float, 
     if time_window_s > period / 10.0:                # the trapezoidal rule stretches a period 3 % at ten steps
         why.append(f"time_window_s = {time_window_s:g} is too long for the flap's first period, {period:.2g} s: its swing is not "
                    f"resolved. Take {period / 10.0:.1g} s or less")
-    return {"reynolds": round(re, 3), "period_s": period, "why": [w for w in why if w]}
+    return {"reynolds": sig(re, 3), "period_s": period, "why": [w for w in why if w]}
 
 
 def flap_bent_too_far(tip_peak_m, youngs_pa: float = 0.0) -> str | None:
@@ -188,12 +189,12 @@ def channel_pressure_load(
             why.append(f"gap_mm = {gap_mm:g} is under 100 mean free paths of the gas, {1e9 * free:.3g} nm each: it slips along the "
                        "walls and this formula is over 6 % high")
     return plausibility.disown({
-        "pressure_pa": round(dp, 6),
-        "pressure_drop_pa": round(dp, 6),
-        "reynolds": round(re, 3),
+        "pressure_pa": sig(dp, 6),
+        "pressure_drop_pa": sig(dp, 6),
+        "reynolds": sig(re, 3),
         "regime": "laminar" if laminar else "transitional/turbulent",
         "velocity_m_s": float(velocity_m_s),
-        "wall_shear_pa": round(tau, 6),
+        "wall_shear_pa": sig(tau, 6),
         "fidelity": "exact" if laminar else "approximate",
         "valid_range_ok": laminar,
         "warnings": warnings,
@@ -303,14 +304,14 @@ def plate_deflection(
     return plausibility.disown({
         "support": support,
         "pressure_pa": float(pressure_pa),
-        "line_load_n_per_mm": round(q, 8),
-        "total_load_n": round(total_load, 6),
-        "I_mm4": round(inertia, 6),
-        "tip_disp_mm": round(tip, 8),
-        "root_moment_nmm": round(root_moment, 6),
-        "reaction_n": round(reaction, 6),
-        "max_stress_mpa": round(max_stress, 6),
-        "youngs_mpa": round(e_mpa, 3),
+        "line_load_n_per_mm": sig(q, 8),
+        "total_load_n": sig(total_load, 6),
+        "I_mm4": sig(inertia, 6),
+        "tip_disp_mm": sig(tip, 8),
+        "root_moment_nmm": sig(root_moment, 6),
+        "reaction_n": sig(reaction, 6),
+        "max_stress_mpa": sig(max_stress, 6),
+        "youngs_mpa": sig(e_mpa, 3),
         "slenderness": round(slenderness, 3),
         "fidelity": "exact",
         "band_pct": None,
@@ -359,10 +360,10 @@ def interface_balance(
                                  fix="check the units, pressure in Pa and sizes in mm")
            for name, v in (("fluid_force_n", fluid_force_n), ("solid_reaction_n", solid_reaction_n)) if v is not None]
     return plausibility.disown({
-        "area_mm2": round(area_mm2, 6),
-        "reference_load_n": round(f_ref, 6),
-        "fluid_force_n": round(f_fluid, 6),
-        "solid_reaction_n": round(r_solid, 6),
+        "area_mm2": sig(area_mm2, 6),
+        "reference_load_n": sig(f_ref, 6),
+        "fluid_force_n": sig(f_fluid, 6),
+        "solid_reaction_n": sig(r_solid, 6),
         "residual_n": round(residual, 8),
         "relative_residual": round(rel, 8),
         "balanced": rel < 0.01,

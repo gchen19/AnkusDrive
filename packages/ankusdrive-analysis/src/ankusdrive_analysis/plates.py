@@ -24,6 +24,7 @@ trips or the margin is thin. Lengths mm, pressure kPa, stresses MPa.
 from __future__ import annotations
 
 from . import fem_trust, materials, plausibility
+from ._digits import sig
 
 # (a/b, beta, alpha) for a uniformly loaded rectangular plate, nu = 0.3,
 # b = short side: sigma_max = beta*q*b^2/t^2, delta_max = alpha*q*b^4/(E*t^3).
@@ -170,12 +171,12 @@ def plate_check(
     return plausibility.undecided({
         "shape": shape,
         "support": support,
-        "aspect_ratio": round(ratio, 4),
-        "beta": (round(beta, 4) if beta is not None else None),
-        "alpha": (round(alpha, 4) if alpha is not None else None),
-        "sigma_max_mpa": round(sigma, 4),
-        "deflection_max_mm": round(delta, 5),
-        "yield_safety_factor": (round(sf, 3) if sf is not None else None),
+        "aspect_ratio": sig(ratio, 4),
+        "beta": sig(beta, 4),
+        "alpha": sig(alpha, 4),
+        "sigma_max_mpa": sig(sigma, 4),
+        "deflection_max_mm": sig(delta, 5),
+        "yield_safety_factor": sig(sf, 3),
         "thin_plate_ok": thin_ok,
         "small_deflection_ok": small_ok,
         "fidelity": "exact",

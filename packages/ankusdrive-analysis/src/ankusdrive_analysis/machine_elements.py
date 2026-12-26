@@ -27,6 +27,7 @@ import math
 
 from . import materials
 from . import plausibility as P
+from ._digits import given, sig
 
 # ISO metric coarse-thread pitch (mm) for common nominal diameters.
 _COARSE_PITCH = {
@@ -90,6 +91,12 @@ def tensile_stress_area_mm2(dia_mm: float, pitch_mm: float | None = None) -> flo
 
 # --- ratings ------------------------------------------------------------------
 
+def too_fine_a_pitch(dia_mm: float, pitch_mm: float) -> bool:
+    """Whether a pitch is finer than any ISO metric thread of that diameter has: ISO 261 Table 1 lets 0.5 mm go to 22 mm, 0.75 to 33,
+    1 to 80, 1.5 to 150, 2 to 200 and 3 to 300."""
+    return dia_mm > (100.0 if pitch_mm >= 1.0 else 44.0) * pitch_mm
+
+
 def bolted_joint_check(
     bolt_dia_mm: float | None = None,
     pitch_mm: float | None = None,
@@ -107,9 +114,9 @@ def bolted_joint_check(
     """Rate a bolted joint (VDI 2230-lite).
 
     Geometry: give bolt_dia_mm (+ optional pitch_mm), OR name a standard thread
-    via bolt_size (e.g. "M8"/"M8x1.0") to pull nominal diameter, pitch and the
-    standards-table tensile stress area. preload from torque via T = K*F*d (give
-    torque_nm OR preload_n directly). The external tensile load splits by
+    via bolt_size (e.g. "M8"/"M8x1.0") to pull nominal diameter, pitch and tensile
+    stress area (tabulated for the coarse pitch, pi/4 (d - 0.9382 p)^2 for another).
+    preload from torque via T = K*F*d (give torque_nm OR preload_n directly). The external tensile load splits by
     joint_stiffness_ratio C: the bolt sees C*P, and the joint separates at
     P_sep = F_preload/(1-C). It fails above 92% of proof, below 0.7 x preload_target_pct of
     proof (under-tightened, wider than torque scatter), or when tension plus the torsion
@@ -126,6 +133,7 @@ def bolted_joint_check(
     if not math.isfinite(external_load_n) or not math.isfinite(preload_n or 0.0):
         raise ValueError("external_load_n and preload_n must be finite")
     P.require("strength_mpa", proof_strength_mpa, "proof_strength_mpa")
+    asked = given(preload_n=preload_n)
     why, soft = [], []
     if not 0.0 <= joint_stiffness_ratio < 1.0:
         raise ValueError("joint_stiffness_ratio is the bolt's share of the load: 0 <= C < 1")
@@ -141,7 +149,16 @@ def bolted_joint_check(
             why.append(f"bolt_dia_mm = {bolt_dia_mm:g} is not the diameter of {bolt_size}: give one or the other")
         if pitch_mm is None:
             pitch_mm = standards.thread_pitch(bolt_size)
-        at = standards.tensile_stress_area(bolt_size)  # tabulated At
+        elif (own := standards.named_pitch(bolt_size)) and abs(pitch_mm / own - 1.0) > 0.01:
+            why.append(f"pitch_mm = {pitch_mm:g} is not the pitch of {bolt_size}: give one or the other")
+        if pitch_mm > 1.001 * card["coarse_pitch_mm"]:
+            why.append(f"no {card['designation']} has a pitch of {pitch_mm:g} mm: the coarse one is {card['coarse_pitch_mm']:g} mm, "
+                       f"finer ones {card['fine_pitches_mm']}. What follows the x in bolt_size is the pitch, not the length")
+        if abs(pitch_mm - card["coarse_pitch_mm"]) < 1e-6:
+            at = card["tensile_stress_area_mm2"]      # tabulated for the coarse thread; a fine one is cut less deep
+        elif too_fine_a_pitch(bolt_dia_mm, pitch_mm):         # a micrometer's 12 x 0.25 has no ISO name: it is given by diameter
+            why.append(f"a pitch of {pitch_mm:g} mm is finer than any {card['designation']} has (ISO 261), and the stress area "
+                       "too large for it: it is mm, 1.25 for an M8")
         if property_class is not None and proof_strength_mpa is None:
             proof_strength_mpa = standards.proof_strength_mpa(bolt_size, property_class)
     if bolt_dia_mm is None:
@@ -226,19 +243,20 @@ def bolted_joint_check(
         soft.append(f"the joint holds {sep_margin:.3g} times this external load: if that is a surprise, external_load_n is N, not kN")
     ok = not reasons
     return P.disown({
-        "preload_n": round(preload_n, 1),
-        "tensile_stress_area_mm2": round(at, 2),
-        "bolt_stress_mpa": round(bolt_stress, 1),
-        "proof_load_n": round(proof_load, 1),
-        "preload_pct_proof": round(pct_proof, 3),
-        "tightening_stress_mpa": None if tightening is None else round(tightening, 1),
-        "bolt_stress_with_load_mpa": round(bolt_stress_with_load, 1),
-        "separation_load_n": round(sep_load, 1),
-        "separation_margin": (round(sep_margin, 2) if math.isfinite(sep_margin) else None),
+        "preload_n": sig(preload_n, 1),
+        "tensile_stress_area_mm2": sig(at, 2),
+        "bolt_stress_mpa": sig(bolt_stress, 1),
+        "proof_load_n": sig(proof_load, 1),
+        "preload_pct_proof": sig(pct_proof, 3),
+        "tightening_stress_mpa": sig(tightening, 1),
+        "bolt_stress_with_load_mpa": sig(bolt_stress_with_load, 1),
+        "separation_load_n": sig(sep_load, 1),
+        "separation_margin": (sig(sep_margin, 2) if math.isfinite(sep_margin) else None),
         "pass": ok,
         "governing": reasons[0] if reasons else f"preload {pct_proof:.0%} of proof",
         "target_preload_pct": preload_target_pct,
         "warnings": soft,
+        **asked,
     }, why)
 
 
@@ -294,10 +312,10 @@ def bearing_life(
     l10_hours = l10_mrev * 1e6 / (60.0 * speed_rpm)
     ok = True if target_hours is None else l10_hours >= target_hours
     out = {
-        "l10_million_rev": round(l10_mrev, 2),
-        "l10_hours": round(l10_hours, 1),
-        "load_ratio": round(ratio, 3),
-        "dynamic_load_c_n": round(dynamic_load_c_n, 1),
+        "l10_million_rev": sig(l10_mrev, 2),
+        "l10_hours": sig(l10_hours, 1),
+        "load_ratio": sig(ratio, 3),
+        "dynamic_load_c_n": dynamic_load_c_n,
         "exponent": p,
         "pass": ok,
     }
@@ -306,8 +324,8 @@ def bearing_life(
             "designation": card["designation"],
             "bore_mm": card["bore_mm"], "od_mm": card["od_mm"],
             "width_mm": card["width_mm"],
-            "static_load_c0_n": round(card["static_c0_n"], 1),
-            "static_safety_factor": round(card["static_c0_n"] / equivalent_load_p_n, 2),
+            "static_load_c0_n": card["static_c0_n"],
+            "static_safety_factor": sig(card["static_c0_n"] / equivalent_load_p_n, 2),
         })
         s0 = card["static_c0_n"] / equivalent_load_p_n
         if s0 < 1.0:
@@ -332,6 +350,16 @@ def bearing_life(
     return P.disown(out, why)
 
 
+# Shigley Table 10-2: alpha of the free length that never buckles, 2.63 D / alpha for steel (the 2.63 moves by 1 %
+# between a Poisson ratio of 0.29 and 0.34, so it serves the other spring metals too)
+_SPRING_ENDS = {
+    "fixed_fixed": (0.5, "both ends flat between parallel seats"),
+    "fixed_pinned": (0.707, "one end on a flat seat and one free to tilt"),
+    "pinned_pinned": (1.0, "both ends free to tilt"),
+    "fixed_free": (2.0, "one end clamped and one free"),
+}
+
+
 def spring_check(
     wire_dia_mm: float,
     coil_mean_dia_mm: float,
@@ -342,14 +370,17 @@ def spring_check(
     shear_modulus_mpa: float | None = None,
     free_length_mm: float | None = None,
     allowable_shear_mpa: float | None = None,
+    end_condition: str = "fixed_fixed",
 ) -> dict:
     """Rate a helical compression spring (Wahl correction).
 
     Index C = D/d; Wahl Kw = (4C-1)/(4C-4) + 0.615/C; rate k = G d^4/(8 D^3 Na);
     corrected shear stress tau = Kw * 8 F D / (pi d^3). Provide force_n OR
     deflection_mm. G defaults from the Materials DB (E, nu -> G = E/2(1+nu)),
-    else 79300 MPa. Buckling flagged when free_length/D exceeds ~2.6. Leave free_length_mm
-    out for an extension spring, which has no solid length and does not buckle.
+    else 79300 MPa. Buckling is flagged when free_length/D exceeds 2.63/alpha (Shigley eq. 10-10): by
+    end_condition 5.26 for 'fixed_fixed' (ends squared, between flat parallel seats), 3.72 'fixed_pinned',
+    2.63 'pinned_pinned', 1.32 'fixed_free'. Leave free_length_mm out for an extension spring, which has
+    no solid length and does not buckle.
 
     Returns {spring_index, wahl_factor, rate_n_mm, force_n, deflection_mm,
     shear_stress_mpa, slenderness, buckling_flag, allowable_shear_mpa,
@@ -359,6 +390,9 @@ def spring_check(
                deflection_mm=deflection_mm, free_length_mm=free_length_mm)
     P.require("shear_modulus_mpa", shear_modulus_mpa, "shear_modulus_mpa")
     P.require("strength_mpa", allowable_shear_mpa, "allowable_shear_mpa")
+    if end_condition not in _SPRING_ENDS:
+        raise ValueError(f"end_condition is one of {sorted(_SPRING_ENDS)}, not {end_condition!r}")
+    asked = given(force_n=force_n, deflection_mm=deflection_mm, allowable_shear_mpa=allowable_shear_mpa)
     why, soft = [], []
     c = coil_mean_dia_mm / wire_dia_mm
     if c <= 1.0:
@@ -404,7 +438,12 @@ def spring_check(
     tau = kw * 8 * force_n * coil_mean_dia_mm / (math.pi * wire_dia_mm ** 3)
 
     slenderness = (free_length_mm / coil_mean_dia_mm) if free_length_mm else None
-    buckling = (slenderness > 2.6) if slenderness is not None else None
+    alpha, seats = _SPRING_ENDS[end_condition]
+    buckling = (slenderness > 2.63 / alpha) if slenderness is not None else None
+    if buckling:
+        soft.append(f"free_length_mm is {slenderness:.3g} coil diameters, and with {seats} (end_condition {end_condition!r}) a spring "
+                    f"can buckle sideways past {2.63 / alpha:.3g} (Shigley eq. 10-10): shorten it, widen the coil, or guide it on a rod "
+                    "or in a bore")
 
     if allowable_shear_mpa is None:
         uts = _mat_value(material, "uts_mpa")
@@ -428,24 +467,36 @@ def spring_check(
     (soft if shear_sf > 1.0 else why).append(slip)  # a unit load is a fair way to ask for the rate
     ok = shear_sf >= 1.0 and not (buckling is True)
     return P.disown({
-        "spring_index": round(c, 3),
-        "wahl_factor": round(kw, 4),
-        "rate_n_mm": round(rate, 4),
-        "force_n": round(force_n, 2),
-        "deflection_mm": round(deflection_mm, 3),
-        "shear_stress_mpa": round(tau, 1),
-        "slenderness": (round(slenderness, 2) if slenderness is not None else None),
+        "spring_index": sig(c, 3),
+        "wahl_factor": sig(kw, 4),
+        "rate_n_mm": sig(rate, 4),
+        "force_n": sig(force_n, 2),
+        "deflection_mm": sig(deflection_mm, 3),
+        "shear_stress_mpa": sig(tau, 1),
+        "slenderness": sig(slenderness, 2),
         "buckling_flag": buckling,
-        "allowable_shear_mpa": round(allowable_shear_mpa, 1),
-        "shear_sf": round(shear_sf, 2),
+        "allowable_shear_mpa": sig(allowable_shear_mpa, 1),
+        "shear_sf": sig(shear_sf, 2),
         "pass": ok,
         "warnings": [w for w in soft if w],
+        **asked,
     }, why)
 
 
-def _lewis_form_factor(teeth: int) -> float:
-    """Approximate Lewis form factor Y for a 20-deg full-depth spur tooth."""
-    return 0.484 - 2.87 / teeth
+# Lewis form factor Y of 20-degree full-depth teeth by tooth count (Shigley Table 14-2); a rack has 0.485
+_LEWIS_Y = ((12, 0.245), (13, 0.261), (14, 0.277), (15, 0.290), (16, 0.296), (17, 0.303), (18, 0.309), (19, 0.314), (20, 0.322),
+            (21, 0.328), (22, 0.331), (24, 0.337), (26, 0.346), (28, 0.353), (30, 0.359), (34, 0.371), (38, 0.384), (43, 0.397),
+            (50, 0.409), (60, 0.422), (75, 0.435), (100, 0.447), (150, 0.460), (300, 0.472), (400, 0.480))
+
+
+def _lewis_form_factor(teeth: float) -> float:
+    """Lewis form factor Y of a 20-deg full-depth spur tooth: the table, linear in the tooth count between its rows."""
+    if teeth < 12:                                  # undercut, off the table: a guess that meets it at 12
+        return 0.484 - 2.87 / teeth
+    for (z0, y0), (z1, y1) in zip(_LEWIS_Y, _LEWIS_Y[1:]):
+        if teeth <= z1:
+            return y0 + (y1 - y0) * (teeth - z0) / (z1 - z0)
+    return 0.485 - 0.005 * 400 / teeth
 
 
 def gear_rating(
@@ -464,7 +515,7 @@ def gear_rating(
 
     Give tangential_force_n directly, or power_w + pinion_speed_rpm (Ft is then
     derived from pitch-line velocity V = pi * d * n, with pitch dia d = m*z). Y is
-    a 20-deg full-depth Lewis estimate from tooth count unless overridden.
+    interpolated from Shigley Table 14-2 (20-deg full-depth teeth) unless overridden.
     Allowable bending defaults to the material's fatigue endurance (else 0.3*UTS).
     dynamic_factor is Kv >= 1; left out, the stress is the static one (Kv = 1), and
     dynamic_factor_estimate says what Barth's formula gives hobbed teeth at that speed.
@@ -483,6 +534,7 @@ def gear_rating(
     if dynamic_factor is not None and not 1.0 <= dynamic_factor < math.inf:
         raise ValueError(f"dynamic_factor = {dynamic_factor} multiplies the stress, so it is >= 1 (older AGMA texts "
                          "print its inverse)")
+    asked = given(tangential_force_n=tangential_force_n, lewis_form_factor=lewis_form_factor, allowable_bending_mpa=allowable_bending_mpa)
     why, soft = [], []
     pitch_dia_mm = module_mm * teeth
     v = None
@@ -550,17 +602,18 @@ def gear_rating(
         soft.append(f"this is the static stress: with a dynamic factor of {kv:.2g}, usual for hobbed teeth at {v:.3g} m/s, "
                     f"the safety factor is {sf / kv:.2g}. Pass dynamic_factor")
     return P.disown({
-        "tangential_force_n": round(tangential_force_n, 1),
-        "pitch_dia_mm": round(pitch_dia_mm, 2),
-        "pitch_line_velocity_m_s": (round(v, 3) if v is not None else None),
-        "lewis_form_factor": round(y, 4),
+        "tangential_force_n": sig(tangential_force_n, 1),
+        "pitch_dia_mm": sig(pitch_dia_mm, 2),
+        "pitch_line_velocity_m_s": sig(v, 3),
+        "lewis_form_factor": sig(y, 4),
         "dynamic_factor": dynamic_factor or 1.0,
-        "dynamic_factor_estimate": (round(kv, 2) if kv is not None else None),
-        "bending_stress_mpa": round(bending_stress, 1),
-        "allowable_bending_mpa": round(allowable_bending_mpa, 1),
-        "bending_sf": round(sf, 2),
+        "dynamic_factor_estimate": sig(kv, 2),
+        "bending_stress_mpa": sig(bending_stress, 1),
+        "allowable_bending_mpa": sig(allowable_bending_mpa, 1),
+        "bending_sf": sig(sf, 2),
         "pass": sf >= 1.0,
         "warnings": [w for w in soft if w],
+        **asked,
     }, why)
 
 
@@ -641,14 +694,14 @@ def belt_drive(
         transmissible = power_w
         ok = True
     return P.disown({
-        "wrap_angle_deg": round(math.degrees(theta), 1),
-        "belt_speed_m_s": round(v, 3),
-        "effective_force_n": round(fe, 1),
-        "tension_ratio": round(r, 4),
-        "centrifugal_tension_n": (round(fc, 1) if fc is not None else None),
-        "tight_side_n": round(t1, 1),
-        "slack_side_n": round(t2, 1),
-        "transmissible_power_w": round(transmissible, 1),
+        "wrap_angle_deg": sig(math.degrees(theta), 1),
+        "belt_speed_m_s": sig(v, 3),
+        "effective_force_n": sig(fe, 1),
+        "tension_ratio": sig(r, 4),
+        "centrifugal_tension_n": sig(fc, 1),
+        "tight_side_n": sig(t1, 1),
+        "slack_side_n": sig(t2, 1),
+        "transmissible_power_w": sig(transmissible, 1),
         "pass": ok,
     }, why)
 
@@ -749,12 +802,12 @@ def press_fit_stress(
             why.append(f"the hub yields ({hoop:.3g} MPa of hoop stress against {y:.3g}): the pressure, torque and axial force "
                        "are the elastic ones, and too high")
     return P.disown({
-        "contact_pressure_mpa": round(p, 2),
-        "hub_hoop_stress_mpa": round(hoop, 1),
-        "torque_capacity_nm": round(torque_nmm / 1000.0, 1),
-        "axial_force_n": round(axial, 1),
-        "hub_yield_sf": (round(hub_sf, 2) if hub_sf is not None else None),
-        "youngs_modulus_mpa": round(e, 1),
+        "contact_pressure_mpa": sig(p, 2),
+        "hub_hoop_stress_mpa": sig(hoop, 1),
+        "torque_capacity_nm": sig(torque_nmm / 1000.0, 1),
+        "axial_force_n": sig(axial, 1),
+        "hub_yield_sf": sig(hub_sf, 2),
+        "youngs_modulus_mpa": e,
         "youngs_basis": youngs_basis,
         "hub_yield_basis": ("material" if y else "unavailable"),
         "pass": ok,
@@ -892,19 +945,19 @@ def chain_drive(
     governing = "link_plate_fatigue" if p1 <= p2 else "roller_impact"
 
     out = {
-        "rated_power_w": round(rated, 2),
-        "type1_power_w": round(p1, 2),
-        "type2_power_w": round(p2, 2),
+        "rated_power_w": sig(rated, 2),
+        "type1_power_w": sig(p1, 2),
+        "type2_power_w": sig(p2, 2),
         "governing": governing,
         "strands": strands,
         "strand_factor": factor,
         "teeth_small": teeth_small,
         "speed_rpm": speed_rpm,
-        "chain_pitch_mm": round(chain_pitch_mm, 4),
+        "chain_pitch_mm": sig(chain_pitch_mm, 4),
     }
     if power_w is not None:
-        out["required_power_w"] = round(power_w, 2)
-        out["power_sf"] = round(rated / power_w, 3) if power_w > 0 else None
+        out["required_power_w"] = power_w
+        out["power_sf"] = sig(rated / power_w, 3) if power_w > 0 else None
         out["pass"] = rated >= power_w
         if power_w > 0:
             (soft if rated > power_w and chain_pitch_mm < 6.4 else why).append(     # nothing smaller to choose than a No. 25
@@ -1039,15 +1092,15 @@ def weld_group(
 
     required_leg = worst / (0.707 * allowable_shear_mpa)
     out = {
-        "weld_length_mm": round(length, 4),
+        "weld_length_mm": sig(length, 4),
         "centroid_mm": [round(cx, 4), round(cy, 4)],
-        "Ix_mm3": round(ix, 4),
-        "Iy_mm3": round(iy, 4),
-        "J_mm3": round(j, 4),
-        "direct_shear_n_per_mm": round(direct, 4),
-        "max_shear_n_per_mm": round(worst, 4),
+        "Ix_mm3": sig(ix, 4) if ix > 1e-9 * j else 0.0,         # one straight weld has none about itself
+        "Iy_mm3": sig(iy, 4) if iy > 1e-9 * j else 0.0,
+        "J_mm3": sig(j, 4),
+        "direct_shear_n_per_mm": sig(direct, 4),
+        "max_shear_n_per_mm": sig(worst, 4),
         "worst_point_mm": [round(worst_pt[0], 4), round(worst_pt[1], 4)],
-        "required_leg_mm": round(required_leg, 4),
+        "required_leg_mm": sig(required_leg, 4),
         "weld_type": weld_type,
     }
     leg = leg_mm if leg_mm is not None else required_leg
@@ -1060,8 +1113,8 @@ def weld_group(
         throat_stress = worst / (0.707 * leg_mm)
         sf = allowable_shear_mpa / throat_stress if throat_stress > 0 else None
         out["leg_mm"] = leg_mm
-        out["throat_stress_mpa"] = round(throat_stress, 3)
-        out["shear_sf"] = round(sf, 3) if sf is not None else None
+        out["throat_stress_mpa"] = sig(throat_stress, 3)
+        out["shear_sf"] = sig(sf, 3) if sf is not None else None
         out["pass"] = throat_stress <= allowable_shear_mpa
         why.append(_past_solids(throat_stress, "the throat stress from force_n (N)"))
         slip = _misread(sf, "the weld", "force_n is N, not kN, and the segments are mm")
@@ -1079,6 +1132,9 @@ _SQUEEZE_RANGE = {
     "static_axial": (0.15, 0.30),
     "dynamic": (0.10, 0.20),        # reciprocating
 }
+# Parker ORD 5700's reciprocating glands squeeze the 0.070 in ring 15 to 25 %, the wider ones 17 % at most: a thin
+# ring's own tolerance and the runout take more of its section
+_THIN_RING_MM, _THIN_RING_SQUEEZE = 2.0, 0.25
 
 
 def seal_check(
@@ -1092,7 +1148,8 @@ def seal_check(
 
     squeeze = W - depth; squeeze_pct = squeeze/W. gland_fill = O-ring CS area
     (pi/4 W^2) / groove area (width*depth). Squeeze must fall in the application
-    band (static_radial and static_axial 15-30%, dynamic i.e. reciprocating 10-20%);
+    band (static_radial and static_axial 15-30%, dynamic i.e. reciprocating 10-20%, or to 25%
+    for a section under 2 mm); the one that fails is named in warnings;
     fill must stay below max_gland_fill_pct (room for thermal expansion). Any other
     application raises: a rotary seal runs at a few percent and shrinks onto the shaft
     as it warms, which this rating does not model.
@@ -1121,14 +1178,25 @@ def seal_check(
     fill_pct = ring_area / groove_area * 100.0
 
     lo, hi = _SQUEEZE_RANGE[application]
+    if application == "dynamic" and w < _THIN_RING_MM:
+        hi = _THIN_RING_SQUEEZE
     within_sq = (lo * 100.0) <= squeeze_pct <= (hi * 100.0)
     within_fill = fill_pct <= max_gland_fill_pct
+    soft = []
+    if not within_sq:
+        soft.append(f"a squeeze of {squeeze_pct:.3g} % is outside the {lo:.0%} to {hi:.0%} of a {application} seal of this section: "
+                    + ("it leaks. Make the groove shallower" if squeeze_pct < 100.0 * lo else "it is hard to fit and takes a set"
+                       + (", and wears" if application == "dynamic" else "") + ". Make the groove deeper"))
+    if not within_fill:
+        soft.append(f"the ring fills {fill_pct:.3g} % of the groove, over the {max_gland_fill_pct:g} % allowed: it needs room to swell "
+                    "and to grow with heat. Make the groove wider")
     return P.disown({
-        "squeeze_mm": round(squeeze, 3),
-        "squeeze_pct": round(squeeze_pct, 1),
-        "gland_fill_pct": round(fill_pct, 1),
+        "squeeze_mm": sig(squeeze, 3),
+        "squeeze_pct": sig(squeeze_pct, 1),
+        "gland_fill_pct": sig(fill_pct, 1),
         "squeeze_range_pct": [lo * 100.0, hi * 100.0],
         "within_squeeze": within_sq,
         "within_fill": within_fill,
         "pass": within_sq and within_fill,
+        "warnings": soft,
     }, why)

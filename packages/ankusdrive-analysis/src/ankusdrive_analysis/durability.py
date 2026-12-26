@@ -24,6 +24,7 @@ import math
 
 from . import materials
 from . import plausibility as P
+from ._digits import sig
 
 # The card a call falls back on when the caller names no material.
 _DEFAULT_MATERIAL = "Steel-1045"
@@ -171,12 +172,12 @@ def fatigue_check(
 
 def _fatigue_result(sa, sm, se, uts, s_ar, sf, life, cycles, ok, mode, basis, soft):
     return {
-        "stress_amplitude_mpa": round(sa, 2),
-        "mean_stress_mpa": round(sm, 2),
-        "endurance_mpa": round(se, 1),
-        "uts_mpa": round(uts, 1),
-        "equiv_reversed_mpa": (round(s_ar, 2) if s_ar not in (None,) and math.isfinite(s_ar) else None),
-        "safety_factor": (round(sf, 3) if math.isfinite(sf) else None),
+        "stress_amplitude_mpa": sig(sa, 2),
+        "mean_stress_mpa": sm,
+        "endurance_mpa": sig(se, 4),
+        "uts_mpa": sig(uts, 4),
+        "equiv_reversed_mpa": (sig(s_ar, 2) if s_ar is not None and math.isfinite(s_ar) else None),
+        "safety_factor": (sig(sf, 3) if math.isfinite(sf) else None),
         "life_cycles": (round(life) if life is not None else None),
         "required_cycles": round(cycles),
         "pass": ok,
@@ -246,12 +247,12 @@ def fracture_check(
     _misread(sf, "stress_mpa", why, soft)
     a_c_m = (kic / (geometry_factor * stress_mpa)) ** 2 / math.pi if stress_mpa > 0 else float("inf")
     return P.disown({
-        "k_applied_mpa_sqrt_m": round(k, 3),
-        "k_ic_mpa_sqrt_m": round(kic, 2),
+        "k_applied_mpa_sqrt_m": sig(k, 3),
+        "k_ic_mpa_sqrt_m": sig(kic, 4),
         "geometry_factor": geometry_factor,
-        "safety_factor": (round(sf, 3) if math.isfinite(sf) else None),
+        "safety_factor": (sig(sf, 3) if math.isfinite(sf) else None),
         "margin": (round(sf - 1.0, 3) if math.isfinite(sf) else None),
-        "critical_crack_mm": (round(a_c_m * 1000.0, 3) if math.isfinite(a_c_m) else None),
+        "critical_crack_mm": (sig(a_c_m * 1000.0, 3) if math.isfinite(a_c_m) else None),
         "pass": k < kic,
         "warnings": soft,
     }, why)
@@ -360,9 +361,9 @@ def wear_estimate(
     ok = True if (max_depth_mm is None or depth_mm is None) else depth_mm <= max_depth_mm
     return P.disown({
         "wear_coef": k,
-        "hardness_mpa": round(h, 1),
-        "volume_loss_mm3": round(vol_mm3, 4),
-        "depth_loss_mm": (round(depth_mm, 5) if depth_mm is not None else None),
+        "hardness_mpa": sig(h, 4),
+        "volume_loss_mm3": sig(vol_mm3, 4),
+        "depth_loss_mm": sig(depth_mm, 5),
         "coef_basis": coef_basis,
         "hardness_basis": h_basis,
         "pass": ok,
@@ -419,10 +420,10 @@ def creep_flag(
     margin = t_svc - temp_c
     risk = temp_c >= t_svc
     return P.disown({
-        "operating_temp_c": round(temp_c, 1),
-        "service_temp_c": round(t_svc, 1),
+        "operating_temp_c": temp_c,
+        "service_temp_c": t_svc,
         "margin_c": round(margin, 1),
-        "stress_mpa": round(stress_mpa, 2),
+        "stress_mpa": stress_mpa,
         "creep_risk": risk,
         "pass": not risk,
         "reason": ("operating temp at/above service limit — run a creep analysis"

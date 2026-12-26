@@ -4,7 +4,7 @@ Pure-Python, FreeCAD-free. The first Tier-A screening estimator from
 ``docs/SIMULATION_NEXT.md``: it answers "what h do I feed ``thermal_lumped`` /
 ``thermal_transient_1d`` / a convection BC?" with a literature correlation
 instead of a guess. Natural convection uses Churchill–Chu (vertical plate,
-horizontal cylinder), Lloyd–Moran (horizontal plate) and Bar-Cohen–Rohsenow
+horizontal cylinder), Lloyd–Moran and Radziemska–Lewandowski (horizontal plate) and Bar-Cohen–Rohsenow
 (vertical fin channel); forced convection uses the averaged flat-plate Nusselt
 laws, the Hilpert cylinder-in-crossflow table, and Hausen/Gnielinski inside a
 duct. Fluid properties come from ``fluids.fluid_props`` at the film temperature
@@ -23,6 +23,7 @@ import math
 import re
 
 from . import plausibility as _pl
+from ._digits import sig
 from .thermal import _STEFAN_BOLTZMANN
 from .thermal import fluid_doubts as _fluid_doubts
 
@@ -45,7 +46,7 @@ _BAND_PCT = {
     "flat_plate_mixed": 20.0,
     "hilpert_crossflow": 20.0,
     "lloyd_moran_hot_side_up": 20.0,
-    "lloyd_moran_hot_side_down": 25.0,
+    "radziemska_lewandowski_hot_side_down": 25.0,
     "bar_cohen_rohsenow_channel": 20.0,
     "duct_laminar_hausen": 20.0,
     "duct_gnielinski": 10.0,
@@ -199,7 +200,7 @@ def h_estimate(
       — Churchill–Chu, Nu = (lead + 0.387·Ra^(1/6)/f(Pr))², Ra = g·β·|ΔT|·L³·Pr/ν²;
       'horizontal_plate_up' | 'horizontal_plate_down' (the side the surface faces; length =
       area/perimeter) — 0.54·Ra^(1/4), 0.15·Ra^(1/3) past 1e7 where the plume leaves freely,
-      0.27·Ra^(1/4) where the plate blocks it; 'fin_channel' (length = gap between vertical
+      0.52·Ra^(1/5) where the plate blocks it; 'fin_channel' (length = gap between vertical
       fins, ``length_mm`` = their height) — Bar-Cohen–Rohsenow, isothermal
     - forced (``velocity_m_s > 0``): 'flat_plate' — averaged Nu = 0.664·Re^(1/2)·Pr^(1/3)
       laminar, (0.037·Re^(4/5) − 871)·Pr^(1/3) mixed past Re_c = 5·10⁵;
@@ -301,6 +302,7 @@ def h_estimate(
     if state and (why := _wall_doubt(fluid, state, t_surface_c)):
         warnings.append(why)
     reynolds = rayleigh = None
+    notes: list[str] = []                            # said beside an h that holds
     if natural:
         dt, beta = abs(t_surface_c - t_ambient_c), props["beta_per_k"]
         if beta < 0:
@@ -326,10 +328,14 @@ def h_estimate(
                 nusselt = (0.54 * rayleigh ** 0.25 if rayleigh <= 1e7
                            else 0.15 * rayleigh ** (1.0 / 3.0))
             else:
-                correlation, low, high = "lloyd_moran_hot_side_down", 1e5, 1e10
-                nusselt = 0.27 * rayleigh ** 0.25
+                # Incropera 7th ed., eq. 9.32, with the 1/5 power laminar theory has; 0.27 Ra^(1/4) was the 6th's. The authors'
+                # 0.68 Ra^(1/5), read as on a disk's radius, is 0.68 x 8^(1/5) / 2 = 0.515 on its area / perimeter
+                correlation, low, high = "radziemska_lewandowski_hot_side_down", 1e4, 1e9
+                nusselt = 0.52 * rayleigh ** 0.2
             if not low <= rayleigh <= high:
                 warnings.append(f"Ra = {rayleigh:.3g} outside the {low:g}-{high:g} range")
+            if pr_f < 0.6 and not (high > 1e10 and rayleigh > 1e7):      # the 1/3 power holds for any Pr
+                warnings.append(f"Pr = {pr_f:.3g} is below the horizontal plate's 0.6: a liquid metal sheds less")
         else:
             correlation = "churchill_chu_horizontal_cylinder"
             nusselt = _churchill_chu(rayleigh, pr_f, 0.60, 0.559)
@@ -362,8 +368,12 @@ def h_estimate(
                     gz = reynolds * pr_f * characteristic_mm / length_mm
                     nusselt += 0.0668 * gz / (1.0 + 0.04 * gz ** (2.0 / 3.0))
                 else:
-                    warnings.append("developed laminar flow assumed: pass length_mm for the "
-                                    "entry length's higher h")
+                    # Hausen's entry term is within the band past 0.075 Re Pr diameters; few ducts are over 1000 long
+                    settled = 0.075 * reynolds * pr_f
+                    (notes if 1.0 <= settled <= 1000.0 else warnings).append(
+                        f"developed laminar flow assumed, the least h a duct has. It is right within {_BAND_PCT[correlation]:.0f} % past {settled:.3g} "
+                        "diameters of length, and a shorter duct has more: pass length_mm"
+                        + (". The fluid takes the wall's temperature at once: characteristic_mm, the hydraulic diameter, is in mm" if settled < 1.0 else ""))
             else:
                 correlation = "duct_gnielinski"
                 f = (0.790 * math.log(reynolds) - 1.64) ** -2
@@ -387,8 +397,10 @@ def h_estimate(
                 nusselt = (0.037 * reynolds ** 0.8 - 871.0) * pr_f ** (1.0 / 3.0)
                 if reynolds > 1e8:
                     warnings.append(f"Re = {reynolds:.3g} above the 1e8 correlation limit")
-            if not 0.6 <= pr_f <= 60.0:
-                warnings.append(f"Pr = {pr_f:.3g} outside the flat-plate 0.6–60 range")
+            # Incropera eq. 7.30: the laminar layer holds for any Pr from 0.6 up; 60 ends the turbulent relation
+            if pr_f < 0.6 or (pr_f > 60.0 and reynolds > 5e5):
+                warnings.append(f"Pr = {pr_f:.3g} outside the flat plate's range, "
+                                + ("0.6 to 60 for a turbulent layer" if reynolds > 5e5 else "0.6 and up for a laminar layer"))
         else:
             correlation = "hilpert_crossflow"
             row = next((r for r in _HILPERT_ROWS if r[0] <= reynolds <= r[1]), None)
@@ -413,17 +425,17 @@ def h_estimate(
         "geometry": geometry,
         "mode": "natural" if natural else "forced",
         "correlation": correlation,
-        "h_conv_w_m2k": round(h_conv, 4),
-        "h_rad_w_m2k": round(h_rad, 4),
-        "h_total_w_m2k": round(h_conv + h_rad, 4),
-        "nusselt": round(nusselt, 4),
-        "reynolds": (round(reynolds, 2) if reynolds is not None else None),
-        "rayleigh": (round(rayleigh, 2) if rayleigh is not None else None),
-        "prandtl": round(pr_f, 4),
+        "h_conv_w_m2k": sig(h_conv, 4),
+        "h_rad_w_m2k": sig(h_rad, 4),
+        "h_total_w_m2k": sig(h_conv + h_rad, 4),
+        "nusselt": sig(nusselt, 4),
+        "reynolds": sig(reynolds, 2),
+        "rayleigh": sig(rayleigh, 2),
+        "prandtl": sig(pr_f, 4),
         "film_temp_c": round(t_film_k - 273.15, 2),
         "fidelity": "correlation",
         "band_pct": _BAND_PCT[correlation],
         "valid_range_ok": not warnings,
-        "warnings": warnings,
+        "warnings": warnings + notes,
         "escalate_to": "cht_channel_submit",
     }

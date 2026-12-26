@@ -29,6 +29,7 @@ from __future__ import annotations
 import math
 
 from . import materials, plausibility
+from ._digits import sig
 
 _G = 9.80665  # m/s^2
 
@@ -150,17 +151,17 @@ def drop_impact(
 
     return {
         "drop_height_mm": h,
-        "impact_velocity_m_s": round(v, 4),
+        "impact_velocity_m_s": sig(v, 4),
         "pulse": pulse,
-        "pulse_factor": round(factor, 4),
+        "pulse_factor": sig(factor, 4),
         "crush_distance_mm": crush_distance_mm,
-        "g_avg": round(g_avg, 3),
-        "g_peak": round(g_peak, 3),
-        "pulse_duration_ms": (round(duration_ms, 3) if duration_ms is not None else None),
+        "g_avg": sig(g_avg, 3),
+        "g_peak": sig(g_peak, 3),
+        "pulse_duration_ms": sig(duration_ms, 3),
         "deceleration_limit_g": deceleration_limit_g,
-        "required_crush_mm": (round(required_crush, 3) if required_crush is not None else None),
-        "energy_j": (round(energy, 4) if energy is not None else None),
-        "peak_force_n": (round(peak_force, 2) if peak_force is not None else None),
+        "required_crush_mm": sig(required_crush, 3),
+        "energy_j": sig(energy, 4),
+        "peak_force_n": sig(peak_force, 2),
         "fidelity": "exact",
         "band_pct": None,
         "valid_range_ok": not warnings,
@@ -266,16 +267,16 @@ def bar_impact(
     if too_hard := past_small_strain(velocity_m_s, e_mpa, rho, yield_mpa):
         warnings.append(too_hard)
     return {
-        "wave_speed_m_s": round(c0, 3),
-        "stress_mpa": round(stress, 4),
-        "elastic_stress_mpa": round(elastic, 4),
-        "force_n": round(stress * area_mm2, 4) if area_mm2 is not None else None,
+        "wave_speed_m_s": sig(c0, 3),
+        "stress_mpa": sig(stress, 4),
+        "elastic_stress_mpa": sig(elastic, 4),
+        "force_n": sig(stress * area_mm2, 4) if area_mm2 is not None else None,
         "contact_duration_ms": (None if plastic
-                                else round(2.0 * length_mm / 1e3 / c0 * 1e3, 6)),
+                                else sig(2.0 * length_mm / 1e3 / c0 * 1e3, 6)),
         "rebound_velocity_m_s": None if plastic else velocity_m_s,
-        "yield_velocity_m_s": round(v_y, 4) if v_y is not None else None,
+        "yield_velocity_m_s": sig(v_y, 4),
         "plastic": plastic,
-        "plastic_wave_speed_m_s": round(cp, 3) if cp is not None else None,
+        "plastic_wave_speed_m_s": sig(cp, 3),
         "fidelity": "exact",
         "band_pct": None,
         "valid_range_ok": not warnings,
