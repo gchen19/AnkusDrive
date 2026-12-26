@@ -75,7 +75,7 @@ Each family lists: the agent question it answers · backend · new-dependency we
                     method='worstcase'|'rss'|'montecarlo', samples=10000)
   fit_check(hole={nominal,plus,minus}, shaft={nominal,plus,minus})
   fit_class(basic_size, fit='H7/g6')          # ISO 286 lookup
-  gdt_check(feature, control='position'|'flatness'|..., zone, datum_refs)
+  gdt_check(control='position'|'flatness'|..., zone, actual | offset={x,y}, mmc_bonus, datum_refs)
   ```
 - **Result:** `{nominal, worstcase:{min,max}, rss:{sigma,min_3s,max_3s},
   montecarlo:{mean,std,cpk,pct_in_spec}}`; `fit_check` →
@@ -810,7 +810,7 @@ fit_check(hole={nominal,plus,minus}, shaft={nominal,plus,minus})
       min_clearance, max_clearance, prob_interference}
 
 fit_class(basic_size, fit='H7/g6')   -> {hole:{plus,minus}, shaft:{plus,minus}}
-gdt_check(feature, control, zone, datum_refs) -> {pass, actual, margin}
+gdt_check(control, zone, actual | offset={x,y}, mmc_bonus, datum_refs) -> {pass, actual, margin}
 ```
 
 **Dependencies:** none beyond numpy (already in `pyproject.toml`). v1 takes

@@ -38,12 +38,14 @@ bad one and check that no number comes back with the tool's word behind it:
 The contract for all of them: the tool **refuses**, or it **disowns** the answer. Disowned means a trust
 field (`gated`, `trust.trusted`, `valid_range_ok` or `in_band`) is false, none that reads as a yes (the
 first three, or `pass`) is true, and the words beside it name what is wrong. A warning beside `gated:
-true` is a failure: an agent reads the flag. The limits come from one table,
-`ankusdrive_analysis.plausibility`, which `tests/test_plausibility.py` holds to every material AnkusDrive
-ships. A guard that fires on good input is a fault too, so each has a unit test just inside its limit.
+true` is a failure: an agent reads the flag. The limits on plausible magnitudes come from one
+table, `ankusdrive_analysis.plausibility`, which `tests/test_plausibility.py` holds to every material
+AnkusDrive ships. The rest come from the correlations and standards each tool uses
+([the audit](../../docs/SOLVER_AUDIT.md#questions-no-tool-should-answer)). A guard that fires on good
+input is a fault too, so each has a unit test just inside its limit.
 
 `--fast` runs the hand calculations through the real server and worker with only FreeCAD's modules left
-out, so every push checks them. The rest need the solvers and run on the heavy lane.
+out, so every pull request checks them. The rest need the solvers and run on the heavy lane.
 
 ## Add a case
 
