@@ -258,11 +258,14 @@ def test_a_metal_creeps_under_load_below_its_service_temperature():
         _disowned(r, "metals creep from")
         assert r["creep_risk"] is True and "creep analysis" in r["reason"], r
     # what ASME II-D allows 304, a light load near its limit, and steel and aluminium where neither creeps
-    for load, temp, card in ((100, 450, "SS304"), (60, 600, "SS304"), (5, 750, "SS304"), (150, 200, "Steel-A36"), (240, 350, "Steel-A36"),
+    for load, temp, card in ((100, 450, "SS304"), (60, 600, "SS304"), (5, 750, "SS304"), (10, 790, "SS304"), (150, 200, "Steel-A36"), (240, 350, "Steel-A36"),
                              (150, 80, "AL6061-T6"), (270, 95, "AL6061-T6"), (50, 150, "AL6061-T6"), (150, 395, "Steel-A36")):
         r = dur.creep_flag(load, temp, card)
         _stands(r)
         assert r["creep_risk"] is False and not r["warnings"], r
+    # the EN card of the same steel is austenite too, though it carries a ferrite's expansion
+    _stands(dur.creep_flag(95, 500, "X5CrNi18-10", max_service_temp_c=800))
+    _disowned(dur.creep_flag(100, 750, "X5CrNi18-10", max_service_temp_c=800), "metals creep from")
     # past its limit the screen has its answer, and it stands
     hot = dur.creep_flag(100, 820, "SS304")
     assert hot["valid_range_ok"] is True and hot["pass"] is False and hot["creep_risk"] is True, hot
@@ -274,16 +277,17 @@ def test_wear_hardness_in_another_scale():
         _disowned(dur.wear_estimate(**pair, hardness_mpa=h), "9.81")
     for h in (570, 1667, 7000):                                 # just over what the card breaks at, its 170 HB, 60 HRC
         _stands(dur.wear_estimate(**pair, hardness_mpa=h))
-    # plastics are dented at one to three times their yield, a fibre composite far under its strength along them
-    for a, b, h in (("PTFE", "Steel-1045", 27), ("Nylon-6/6", "Steel-1045", 95), ("CFRP-Carbon-Epoxy-UD", "CFRP-Carbon-Epoxy-UD", 600)):
+    _disowned(dur.wear_estimate(100, 1000, ["Nylon-6/6", "Steel-1045"], 1e-5, 14), "9.81")     # HB
+    # plastics are dented at one to three times their yield, less once damp, a fibre composite far under its strength along them
+    for a, b, h in (("PTFE", "Steel-1045", 27), ("Nylon-6/6", "Steel-1045", 95), ("Polyamide 6", "Steel-1045", 65), ("CFRP-Carbon-Epoxy-UD", "CFRP-Carbon-Epoxy-UD", 600)):
         _stands(dur.wear_estimate(100, 1000, [a, b], 1e-5, h))
 
 
 def test_wear_deeper_than_the_part():
     face = {"load_n": 100, "wear_coef": 1e-4, "hardness_mpa": 930, "apparent_area_mm2": 100}
     _disowned(dur.wear_estimate(sliding_dist_m=1e6, **face), "in metres")
-    _disowned(dur.wear_estimate(sliding_dist_m=4.7e5, **face), "in metres")     # 50.5 mm on 10 x 10
-    _stands(dur.wear_estimate(sliding_dist_m=4.6e5, **face))                    # 49.5, a stick of chalk
+    _disowned(dur.wear_estimate(sliding_dist_m=9.4e5, **face), "in metres")     # 101 mm on 10 x 10
+    _stands(dur.wear_estimate(sliding_dist_m=9.2e5, **face))                    # 98.9, a stick of chalk
     _stands(dur.wear_estimate(sliding_dist_m=1000, **face))
 
 

@@ -88,6 +88,8 @@ def test_no_plastic_hinge_in_a_brittle_beam():
         assert r["valid_range_ok"] is False and "no plastic hinge" in r["warnings"][0], (card, r)
     r = nl.plastic_collapse(300, 20, 20, material="CastIron-GrayClass40", yield_mpa=290)
     assert r["valid_range_ok"] is False and "no plastic hinge" in r["warnings"][0], r
+    r = nl.plastic_collapse(300, 20, 20, material="Concrete", yield_mpa=3)
+    assert r["valid_range_ok"] is False and "no plastic hinge" in r["warnings"][0], r
     # ductile, though some of these cards give one number for yield and strength
     for card in ("Steel-A36", "AL7075-T6", "CastIron-Ductile-65-45-12", "EN-GJS-400-15", "ABS", "PC", "Nylon-6/6", "PP"):
         r = nl.plastic_collapse(100, 20, 20, material=card)

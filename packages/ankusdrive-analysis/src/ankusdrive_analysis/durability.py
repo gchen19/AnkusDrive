@@ -21,6 +21,7 @@ Stresses are MPa, lengths mm, forces N, temperatures °C — matching the rest o
 from __future__ import annotations
 
 import math
+import re
 
 from . import materials
 from . import plausibility as P
@@ -65,16 +66,16 @@ _CREEPS = {"steel": (1540.0, 0.35), "austenitic": (1425.0, 0.40), "cast_iron": (
 def _creep_onset(material, temp_c):
     """(share of the melting point, share where creep starts, share of its strength that this metal holds for years) at this
     temperature, or None below the start or for no metal. The last falls from the usual two thirds of yield by 3.1 for each
-    unit of the first, which gives 304 what ASME II-D allows it at 600 to 700 C (65 to 27 MPa), and stays over 0.03."""
+    unit of the first, which gives 304 what ASME II-D allows it at 600 to 700 C (65 to 27 MPa), and stops at 0.05, its 11 MPa at 800."""
     kind = _category(material)
-    # austenite expands by half as much again as other steels
-    if kind == "steel" and (_mat_value(material, "cte_per_k") or 0.0) > 1.5e-5:
+    # austenite expands by half as much again as other steels; the EN cards (X5CrNi18-10) all give 1.1e-5
+    if kind == "steel" and ((_mat_value(material, "cte_per_k") or 0.0) > 1.5e-5 or re.match(r"X\d+CrNi", str(material))):
         kind = "austenitic"
     if kind not in _CREEPS:
         return None
     melts, onset = _CREEPS[kind]
     share = (temp_c + 273.15) / (melts + 273.15)
-    return (share, onset, max(2.0 / 3.0 - 3.1 * (share - onset), 0.03)) if share > onset else None
+    return (share, onset, max(2.0 / 3.0 - 3.1 * (share - onset), 0.05)) if share > onset else None
 
 
 def _misread(sf: float, name: str, why: list, soft: list) -> None:
@@ -314,7 +315,7 @@ def wear_estimate(
     coef_basis, hardness_basis, pass, warnings, valid_range_ok}. valid_range_ok and
     `pass` are false when the contact pressure passes H/3, where wear stops being
     proportional to load, when max_depth_mm has no area to be checked with, when
-    hardness_mpa is under the pair's own strength, or when the depth is over five times the face. Raises
+    hardness_mpa is under the pair's own strength, or when the depth is over ten times the width of the face. Raises
     ValueError on non-positive H."""
     P.positive(wear_coef=wear_coef, hardness_mpa=hardness_mpa, apparent_area_mm2=apparent_area_mm2,
                max_depth_mm=max_depth_mm)
@@ -351,12 +352,14 @@ def wear_estimate(
         # case hardening makes a mild steel ten times harder than its yield says; a coat has its own hardness, from
         # hard anodising at 3000 MPa to diamond-like carbon at 40000, and Archard's is that of the face that rubs
         yields = [y for y in (_mat_value(m, "yield_mpa") for m in material_pair or []) if y]
-        # no metal is dented by less than it breaks at, no plastic by less than it yields at; a fibre composite is, across its fibres
+        # no metal is dented by less than it breaks at; a plastic is by less than its dry yield once it is damp (nylon 6: 70 MPa for
+        # both), and a fibre composite across its fibres
         holds = min(((v, m) for m in material_pair or [] if _category(m) != "composite" and (
-            v := _mat_value(m, "yield_mpa" if _category(m) == "polymer" else "uts_mpa"))), default=None)
+            v := 0.5 * (_mat_value(m, "yield_mpa") or 0.0) if _category(m) == "polymer" else _mat_value(m, "uts_mpa"))), default=None)
         if holds and hardness_mpa < holds[0]:
             why.append(f"hardness_mpa = {hardness_mpa:g} is under the {holds[0]:.4g} MPa that {holds[1]} holds, and a dent takes about three times "
-                       "that. Check the unit: HB and HV are kgf/mm2, times 9.81 in MPa, 60 HRC is 7000 MPa and 1 GPa 1000")
+                       "that. Check the unit: HB and HV are kgf/mm2, times 9.81 in MPa, 60 HRC is 7000 MPa and 1 GPa 1000. If it is a soft "
+                       "coat's, name the coat's material")
         elif yields:
             base = 3.0 * min(yields)
             coat = hardness_mpa > 20.0 * base and 2000.0 <= hardness_mpa <= 40000.0
@@ -386,8 +389,8 @@ def wear_estimate(
     vol_m3 = k * load_n * sliding_dist_m / h_pa
     vol_mm3 = vol_m3 * 1e9
     depth_mm = (vol_mm3 / apparent_area_mm2) if apparent_area_mm2 else None
-    # a carbon brush or a stick of chalk is worn to three or four times its width
-    if depth_mm and depth_mm > 5.0 * math.sqrt(apparent_area_mm2):
+    # a long carbon brush is worn to six times its width, a stick of chalk to nine
+    if depth_mm and depth_mm > 10.0 * math.sqrt(apparent_area_mm2):
         why.append(f"a wear depth of {depth_mm:.4g} mm on a face of {apparent_area_mm2:.4g} mm2 is more than the part has. Check that "
                    f"sliding_dist_m = {sliding_dist_m:.4g} is in metres (1 km is 1000), then wear_coef and hardness_mpa")
     ok = True if (max_depth_mm is None or depth_mm is None) else depth_mm <= max_depth_mm

@@ -82,10 +82,15 @@ def test_a_section_from_a_table_in_cm():
     for length, a, i, word in ((3000, 20.1, 1.42e6, "radius of gyration"), (100, 2010, 142, "radius of gyration"), (3000, 20.1, 142, "slenderness")):
         r = bk.beam_buckling(length, area_mm2=a, i_min_mm4=i, **steel)
         assert r["valid_range_ok"] is False and any(word in w and "cm4" in w for w in r["warnings"]), r
-    # the section itself, a mast of four angles, a 1 m tube of 1 mm wall, a rod of slenderness 480
-    for length, a, i in ((3000, 2010, 1.42e6), (30000, 7680, 4.9e9), (8000, 3142, 3.927e8), (1200, 78.5, 491)):
-        r = bk.beam_buckling(length, area_mm2=a, i_min_mm4=i, **steel)
+    # the section itself, a mast of four angles, a 1 m tube of 1 mm wall, a rod of slenderness 480, a metre's width of 1 mm sheet,
+    # and an 8.5 mm tent pole (1070), which its load tells from a table in cm
+    for length, a, i, load in ((3000, 2010, 1.42e6, None), (30000, 7680, 4.9e9, None), (8000, 3142, 3.927e8, None), (1200, 78.5, 491, None),
+                               (100, 1000, 83.3, None), (3000, 14.9, 117, 5)):
+        r = bk.beam_buckling(length, area_mm2=a, i_min_mm4=i, load_n=load, **steel)
         assert r["valid_range_ok"] is True and not r["warnings"], r
+    for load in (None, 1e5):
+        r = bk.beam_buckling(3000, area_mm2=20.1, i_min_mm4=142, load_n=load, **steel)
+        assert r["valid_range_ok"] is False and "load_n" in r["warnings"][0], r
 
 
 def test_weak_axis_drives_rectangles():

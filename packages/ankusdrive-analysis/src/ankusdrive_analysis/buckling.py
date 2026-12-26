@@ -52,17 +52,19 @@ def _section(width_mm, height_mm, diameter_mm, area_mm2, i_min_mm4):
         "give a section: width_mm+height_mm, diameter_mm, or area_mm2+i_min_mm4")
 
 
-def _section_doubts(area, i_min, slenderness) -> list:
+def _section_doubts(area, i_min, slenderness, p_cr, load_n) -> list:
     """Why a section given as numbers is of no column, for a table in cm2 and cm4 looks the same."""
     shape = math.sqrt(i_min / area) / math.sqrt(area)
     # over the root of the area, the radius of gyration is 0.28 for a round bar, 6 for a 1 m tube of 1 mm wall and 9 for a lattice
-    # mast; it is 0.01 for a strip 800 times as wide as thick
-    if not 0.01 <= shape <= 15.0:
+    # mast; it is 0.0091 for a metre's width of 1 mm sheet
+    if not 0.0075 <= shape <= 15.0:
         return [f"a radius of gyration of {math.sqrt(i_min / area):.4g} mm with an area of {area:.4g} mm2 is of no section. Check the units: "
-                "1 cm2 is 100 mm2 and 1 cm4 is 10000 mm4"]
-    if slenderness > 500.0:                            # a table read in cm makes it ten times what it is
-        return [f"a slenderness of {slenderness:.4g} is of no column, for those stay under 200. Check the units of the section: 1 cm2 is "
-                "100 mm2 and 1 cm4 is 10000 mm4. A thin rod or strip goes in by its diameter_mm, or width_mm and height_mm"]
+                "1 cm2 is 100 mm2 and 1 cm4 is 10000 mm4. A thin sheet goes in by its width_mm and height_mm"]
+    # a table read in cm makes the slenderness ten times what it is, and a tent pole has 1000: the load tells them apart, for the
+    # table's column then holds 1e-4 of what it should
+    if slenderness > 500.0 and (load_n is None or p_cr < 0.01 * load_n):
+        return [f"a slenderness of {slenderness:.4g} is a thin rod's or tube's, for columns stay under 200. Check the units of the section: "
+                "1 cm2 is 100 mm2 and 1 cm4 is 10000 mm4. If they are right, give load_n, or a solid rod's diameter_mm"]
     return []
 
 
@@ -129,8 +131,6 @@ def beam_buckling(
 
     warnings: list[str] = fem_trust.given_doubts(material, youngs_gpa=youngs_gpa, yield_mpa=yield_mpa)
     warnings += fem_trust.size_doubts(length_mm=length_mm, width_mm=width_mm, height_mm=height_mm, diameter_mm=diameter_mm)
-    if area_mm2 is not None:
-        warnings += _section_doubts(area, i_min, lam)
     if lam >= lam_t:
         governing = "euler"
         sigma_cr = math.pi ** 2 * e_mpa / lam ** 2
@@ -142,6 +142,8 @@ def beam_buckling(
                 f"slenderness {lam:.1f} < 10 — this is plain compression, not a "
                 "column; sigma_cr ~ yield")
     p_cr = sigma_cr * area
+    if area_mm2 is not None:
+        warnings += _section_doubts(area, i_min, lam, p_cr, load_n)
     # not a limit on slenderness: Euler is exact for a 1 mm strip 1 m long (3460)
     if p_cr < 1e-6 * 9.81 * area * length_mm:          # 1000 kg/m3, less than any structural solid
         warnings.append(

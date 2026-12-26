@@ -247,16 +247,17 @@ def yield_strain(material, yield_mpa):
 
 
 def brittle(material):
-    """The name of the ``material``'s card if it breaks without yielding: composites, glass, grey iron, the plastics
+    """The name of the ``material``'s card if it breaks without yielding: composites, glass, grey iron, concrete, the plastics
     that craze. A card's equal yield and strength say nothing: ABS and nylon have them too, and bend plastically."""
     from . import materials
     card = named_card(material) if material else None
     if not card:
         return None
     stretch, stiff = materials.numeric(card, "elongation_pct"), materials.numeric(card, "youngs_mpa")
-    # a metal that stretches by under 5 % is brittle; of the steels in the library only flake-graphite irons are under 150 GPa
+    # a metal that stretches by under 5 % is brittle; in the library only flake-graphite irons and concrete are under 150 GPa in
+    # these two categories
     snaps = (stretch < 5.0 if stretch else card.get("category") in ("composite", "glass", "carbon")
-             or card.get("category") == "steel" and bool(stiff) and stiff < 150000.0)
+             or card.get("category") in ("steel", "aggregate") and bool(stiff) and stiff < 150000.0)
     return card["name"] if snaps or card["name"] in _CRAZES else None
 
 

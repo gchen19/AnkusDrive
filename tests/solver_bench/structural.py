@@ -1339,9 +1339,12 @@ CASES += [
              ("beam_buckling", MAST),
              ("beam_buckling", dict(length_mm=8000, area_mm2=3142, i_min_mm4=3.927e8, youngs_gpa=70, yield_mpa=100)),
              ("beam_buckling", dict(length_mm=3000, area_mm2=1030, i_min_mm4=1.59e5, youngs_gpa=210, yield_mpa=235)),
+             ("beam_buckling", dict(length_mm=3000, area_mm2=14.9, i_min_mm4=117, youngs_gpa=70, yield_mpa=240, load_n=5)),
+             ("beam_buckling", dict(length_mm=100, area_mm2=1000, i_min_mm4=83.3, youngs_gpa=205, yield_mpa=275)),
              ("plastic_collapse", dict(length_mm=300, width_mm=20, height_mm=20, material="CastIron-Ductile-65-45-12")),
              ("plastic_collapse", dict(length_mm=100, width_mm=10, height_mm=10, material="ABS")),
              ("plastic_collapse", dict(length_mm=100, width_mm=10, height_mm=10, material="AL7075-T6"))))},
-         {f"t{i}": [1, 0] for i in range(7)}, "A mast's radius of gyration is 9 times the root of its area, a 1 m tube of 1 mm wall 6 times; "
+         {f"t{i}": [1, 0] for i in range(9)}, "A mast's radius of gyration is 9 times the root of its area, a 1 m tube of 1 mm wall 6 times, "
+         "a metre's width of 1 mm sheet 0.009; an 8.5 mm tent pole has a slenderness of 1070; "
          "ductile iron stretches by 12 %, ABS yields before it breaks though its card gives one number", needs=(), fast=True),
 ]
