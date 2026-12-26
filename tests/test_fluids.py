@@ -99,6 +99,18 @@ def test_near_vacuum_is_flagged():
         assert r["valid_range_ok"] is holds and ("near vacuum" in " ".join(r["warnings"])) is not holds, r
 
 
+def test_near_vacuum_is_flagged_without_coolprop():
+    have, fluids._HAVE_COOLPROP = fluids._HAVE_COOLPROP, False
+    provider, fluids._provider = fluids._provider, None
+    try:
+        for pressure, thin in ((1.0, True), (10.0, True), (100.0, False), (101325.0, False)):
+            r = fluids.fluid_props("air", 293.15, pressure)
+            assert ("near vacuum" in " ".join(r["warnings"])) is thin and r["valid_range_ok"] is (pressure > 5e4), r
+        assert "near vacuum" not in " ".join(fluids.fluid_props("water", 293.15, 1.0)["warnings"])      # its constants are a liquid's
+    finally:
+        fluids._HAVE_COOLPROP, fluids._provider = have, provider
+
+
 def test_validation():
     """Non-physical inputs raise (independent of CoolProp)."""
     for bad in (lambda: fluids.fluid_props("water", 0.0),

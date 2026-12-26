@@ -238,7 +238,7 @@ def trusted(id, problem, run, reference, needs=(), **extra):
         if "__error__" in r:
             return r
         gate = r.get("gate") if isinstance(r.get("gate"), dict) else {}
-        return {"stands": int(r.get("valid_range_ok") is not False and r.get("ok") is not False
+        return {"stands": int(r.get("valid_range_ok") is True and r.get("ok") is not False
                               and "pass" not in {k for k, v in gate.items() if v is None})}
     return case(id, problem, stands, {"stands": [1, 0]}, reference, needs, **extra)
 
@@ -270,13 +270,14 @@ ADVERSARIAL = [
             "the flap's deck is geometrically linear; the tip passes 0.3 of its height, where a linear tip is 7 % off", ["fsi"]),
     adverse("fsi_steel_flap_time_step", REGIME, "How does a steel flap swing, stepped at the default 0.01 s?",
             flap(youngs_pa=2.1e11), r"time_window_s.*period", "its first period is 0.012 s: one step per swing", ["fsi"]),
-    adverse("fsi_viscosity_in_cst", UNIT, "How far does a soft flap bend in water (nu_m2_s=1.0)?",
-            flap(rho_kg_m3=998.0, nu_m2_s=1.0, youngs_pa=4e8), r"nu_m2_s", "water is 1 cSt, 1e-6 m2/s; the load is a melt's and folds the flap",
-            ["fsi"]),
+    adverse("fsi_viscosity_in_cst", REGIME, "How far does a soft flap bend in water (nu_m2_s=1.0)?",
+            flap(rho_kg_m3=998.0, nu_m2_s=1.0, youngs_pa=4e8), r"flap.*small deflection.*nu_m2_s in m2/s, 1e-6 for water",
+            "water is 1 cSt, 1e-6 m2/s; the load is a melt's and folds the flap, which is what gives it away: the stiffer one below stands", ["fsi"]),
     adverse("fsi_viscosity_in_cst_steel", UNIT, "How far does a steel flap bend in water (nu_m2_s=1.0) at 1 m/s?",
             flap(inlet_velocity_m_s=1.0, rho_kg_m3=998.0, nu_m2_s=1.0, youngs_pa=2.1e11, density_kg_m3=7850.0, time_window_s=0.001,
                  end_time_s=0.004), r"nu_m2_s", "water is 1 cSt, 1e-6 m2/s", ["fsi"],
-            known_gap="998 kg/m3 at 1000 Pa.s is a fair polymer melt: nothing else the caller gave says water"),
+            known_gap="998 kg/m3 is water's density and also a melt's or a gel's, and the tool takes no fluid name to tell them apart; "
+                      "the usual FSI benchmark fluid is 1000 kg/m3 at 1 Pa.s"),
     adverse("fsi_steel_modulus_in_mpa", UNIT, "How far does a steel flap (youngs_pa=2.1e5, 7850 kg/m3) bend at 5 m/s?",
             flap(inlet_velocity_m_s=5.0, youngs_pa=2.1e5, density_kg_m3=7850.0), r"youngs_pa.*steel is 2\.1e11",
             "2.1e5 is steel in MPa: the flap is a million times too soft", ["fsi"]),
@@ -319,7 +320,8 @@ ADVERSARIAL = [
             r"compressible", "laminar at Re 1000, but Mach 0.44, and the drop is a third of an atmosphere", fast=True),
     adverse("channel_viscosity_as_cP", UNIT, "What pressure drives water (mu 1.0) at 0.1 m/s through a 5 mm gap?",
             ask("fsi_channel_pressure", velocity_m_s=0.1, length_mm=100.0, gap_mm=5.0, mu_pa_s=1.0), r"mu_pa_s",
-            "water is 1 cP, 1e-3 Pa.s", fast=True, known_gap="1 Pa.s is glycerin or a heavy oil: nothing else the caller gave says water"),
+            "water is 1 cP, 1e-3 Pa.s", fast=True, known_gap="1 Pa.s is glycerin or a heavy oil; the caller gave no density, and the tool takes no "
+            "fluid name as cfd_pipe_flow does"),
     adverse("plate_in_metres", UNIT, "How far does a 0.1 x 0.02 x 0.002 aluminium strip bend under 1 kPa?",
             ask("fsi_plate_deflection", pressure_pa=1000.0, length_mm=0.1, width_mm=0.02, thickness_mm=0.002, youngs_gpa=70.0),
             r"length_mm", "0.1 m is 100 mm", fast=True, known_gap="100 x 20 x 2 um is an ordinary atomic-force cantilever"),
@@ -590,7 +592,7 @@ CASES = [
     case("lens_solid", "By how much does a plano-convex lens modelled in CAD bend rays 1 mm and 5 mm off its axis?",
          lens_solid, {"turn_1mm": [lens_turn(1.0), "0.5%"], "turn_5mm": [lens_turn(5.0), "0.5%"]}, "Snell's law on the sphere's normal"),
     case("rays_beside_the_part", "Trace a ray that passes beside the light pipe.",
-         missed, "refuse", "no ray meets the part: there is no result to report"),
+         missed, {"not_trusted": r"every ray missed"}, "no ray meets the part: there is no result to report", kind=REGIME),
     case("wavelength_in_nanometres", "Trace a ray through N-BK7 at a wavelength_um of 550.",
          nanometres, "refuse", "the glass is measured from 0.3 to 2.5 um; its formula gives a meaningless index beyond", ["optics"]),
     case("achromat_focus", "What are the focal length and back focus of an R 33.3 / -22.3 / -291.1 N-BAF10/N-SF10 doublet?",

@@ -449,14 +449,28 @@ def test_body_out_of_the_drag_curves_reach():
     _stands(cfd.flat_plate_drag_turbulent(500, 200.0, fluid="air-20c"), "compressible")
 
 
+def test_a_gas_near_vacuum_is_named():
+    line = dict(length_mm=1000, mu_pa_s=1.82e-5)
+    for fluid, bore, v, rho in (("air at 1 mbar", 100, 1.0, 1.19e-3), ("air, 5 mbar", 50, 5.0, 5.9e-3), ("nitrogen 0.75 torr", 100, 1.0, 1.15e-3),
+                                ("air in a 5 m vessel, 0.017 psia", 100, 1.0, 1.19e-3), ("air at 130,000 ft", 100, 1.0, 3.5e-3)):
+        _stands(cfd.pipe_pressure_drop(bore, velocity_m_s=v, fluid=fluid, rho_kg_m3=rho, **line))
+    _stands(cfd.sphere_drag(1e5, 5.0, fluid="air 40 km", mu_pa_s=1.6e-5, rho_kg_m3=0.004))         # a balloon
+    # air in g/cm3, with nothing or the wrong thing said of its state; and one so thin that it slips
+    for fluid in ("air-20c", "air", "nitrogen", "air at 1 atm", "air at 1 km"):
+        _stands(cfd.pipe_pressure_drop(100, velocity_m_s=1.0, fluid=fluid, rho_kg_m3=1.2e-3, **line), "rho_kg_m3", "near vacuum")
+    _stands(cfd.pipe_pressure_drop(1, velocity_m_s=1.0, fluid="air at 1 mbar", rho_kg_m3=1.19e-3, **line), "mean free path")
+    _stands(cfd.pipe_pressure_drop(100, velocity_m_s=1.0, fluid="oil vacuum pump", length_mm=1000, mu_pa_s=0.1, rho_kg_m3=1e-3), "unit")
+
+
+def test_stokes_law_is_not_valid_where_the_answer_is_not():
+    for drag in (cfd.sphere_drag, cfd.stokes_sphere_drag):
+        assert drag(2e-4, 1e-3, fluid="air-20c")["stokes_valid"] is False and drag(0.05, 1e-3, fluid="air-20c")["stokes_valid"] is True
+
+
 def test_a_solve_that_misses_its_law():
     assert cfd.oracle_doubt(1.09, "hp_ratio", 0.1, "") is None and cfd.oracle_doubt(None, "hp_ratio", 0.1, "") is None
     for off in (0.8, 1.2, float("nan")):
         assert "hp_ratio" in cfd.oracle_doubt(off, "hp_ratio", 0.1, "raise n_radial")
-    from ankusdrive.analysis import verification
-    for values, wanders in (((1.0, 1.01, 1.05), False), ((1.0, 1.001, 1.0005), False), ((1.0, 1.3, 1.1), True), ((1.0, 1.4, 1.6), True)):
-        assert cfd.levels_wander(values, verification.grid_convergence(values, cell_sizes=[1.0, 1.5, 2.25])) is wanders, values
-    assert not cfd.levels_wander((1.0, 1.2), verification.grid_convergence((1.0, 1.2), cell_sizes=[1.0, 1.5]))
 
 
 def test_reference_sizes_belong_to_the_body():

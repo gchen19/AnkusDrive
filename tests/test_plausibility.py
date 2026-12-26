@@ -98,9 +98,18 @@ def test_mach_and_contradictions():
     assert P.far_from("k", None, 398, "Copper") is None and P.far_from("k", 5, None, "Copper") is None
 
 
+def test_solids():
+    # beside magnesium and the metals: filled rubber and bronze-filled PTFE are as dense and soft, gold and tungsten carbide stiffer
+    for e, rho in ((210e3, 7850), (800, 3900), (1400, 3900), (10, 3700), (500, 2200), (5, 9000), (580e3, 15600)):
+        assert P.solid("it", e, rho) == [], (e, rho, P.solid("it", e, rho))
+    for e, rho in ((210, 7850), (380, 3900), (110, 4500), (70, 2700), (450, 3200), (460, 2520), (411, 19300), (700, 15600)):
+        assert "nothing as dense" in P.solid("it", e, rho)[0] and "filled" in P.solid("it", e, rho)[0], (e, rho)
+
+
 def test_undecided():
     assert P.undecided({"valid_range_ok": True, "warnings": []}, None) == {"valid_range_ok": True, "warnings": []}
     assert P.undecided({"valid_range_ok": True, "warnings": ["a"]}, "b") == {"valid_range_ok": None, "warnings": ["a", "b"]}
+    assert P.disown({"valid_range_ok": None}, [])["valid_range_ok"] is None and P.disown({"valid_range_ok": None}, ["c"])["valid_range_ok"] is False
     assert P.undecided({"valid_range_ok": False}, "b") == {"valid_range_ok": False, "warnings": ["b"]}
 
 

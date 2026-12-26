@@ -101,6 +101,24 @@ def _is_gas(mu: float, rho: float) -> bool:
     return 0.0 < rho < 50.0 or 50.0 <= rho < 300.0 and mu < 5e-5
 
 
+_PRESSURE_PA = {"pa": 1.0, "hpa": 100.0, "mbar": 100.0, "kpa": 1e3, "torr": 133.3, "mmhg": 133.3, "mtorr": 0.1333, "bar": 1e5, "atm": 101325.0, "psi": 6895.0}
+_HEIGHT_KM = {"km": 1.0, "m": 1e-3, "ft": 3.048e-4}
+_SAID_STATE = re.compile(r"(\d+(?:\.\d+)?(?:e[+-]?\d+)?) *(?:(" + "|".join(_PRESSURE_PA) + ")a?|(" + "|".join(_HEIGHT_KM) + r"))\b")
+
+
+def _is_thin_gas(spelled: str, mu: float, rho: float) -> bool:
+    """Does the caller's own ``fluid`` say near vacuum ("air at 1 mbar", "air 40 km", "nitrogen, vacuum"), and is this
+    such a gas? P / rho = R T / M runs from 1.7e4 J/kg (SF6 at 20 C) to 1e7 (hydrogen at 2400 K); air at 1 atm typed
+    in g/cm3 has 8e7. What the thinness does to the flow, :func:`_gas_doubts` judges."""
+    if not (1e-6 <= rho < 0.01 and mu < 1e-4):
+        return False
+    states = _SAID_STATE.findall(re.sub(r"(?<=\d),(?=\d{3}\b)", "", spelled))       # 130,000 ft
+    if not states:
+        return bool(re.search(r"vacuum|altitude|stratosph", spelled))
+    pressures = [float(n) * _PRESSURE_PA[p] if p else 101325.0 * math.exp(-float(n) * _HEIGHT_KM[h] / 7.0) for n, p, h in states]
+    return any(3e3 < p / rho < 1e7 for p in pressures)
+
+
 def fluid_doubts(fluid, mu_pa_s, rho_kg_m3) -> list:
     """Why this viscosity and density are not to be believed: no fluid has them, or they
     contradict the fluid the caller named. An unnamed one is judged against water when its density
@@ -111,7 +129,11 @@ def fluid_doubts(fluid, mu_pa_s, rho_kg_m3) -> list:
     spelled = str(fluid).strip().lower()
     name = "water-20c" if default else fluid if fluid in _FLUIDS else next(
         (known for known, spelling in _SPELLED if re.fullmatch(spelling, spelled)), None)
+    if name is None and _is_thin_gas(spelled, mu_pa_s, rho_kg_m3):
+        return []
     why = plausibility.fluid(mu_pa_s, rho_kg_m3, mixture=name is None)
+    if why and 1e-6 <= rho_kg_m3 < 0.01:
+        why[-1] += ". If it is a gas near vacuum, say so in `fluid`: \"air at 1 mbar\""
     if why or name is None:
         return why
     mu, rho = _FLUIDS[name]
@@ -215,13 +237,6 @@ def oracle_doubt(ratio, name: str, band: float, remedy: str) -> str | None:
     return f"{name} = {ratio:.3g}, and this case should give 1 within {100 * band:.0f} %: {remedy}"
 
 
-def levels_wander(values, study: dict) -> bool:
-    """Do a mesh study's levels go back and forth, or apart, by over 5 %? Then they converge on
-    nothing and its error band is void. ``study`` is ``verification.grid_convergence``'s answer."""
-    return (not study["monotonic"] or study["extrapolated_value"] is None) and (
-        max(values) - min(values) > 0.05 * abs(values[0]))
-
-
 def reference_doubts(frontal_m2: float, projected_m2: float, length_m: float, size_m) -> list:
     """Why a caller's reference area or length cannot belong to a body whose bounding box is
     ``size_m`` (three sides): they set Cd and the Reynolds number the gate reads. A planform or a
@@ -246,10 +261,13 @@ def _tiny(name: str, size_mm: float) -> list:
 
 
 def _judged(out: dict, why) -> dict:
-    """``out`` with its ``valid_range_ok``; a disowned answer is not 'exact'."""
+    """``out`` with its ``valid_range_ok``; a disowned answer is not 'exact', nor is Stokes' law valid for it."""
     plausibility.disown(out, why)
-    if not out["valid_range_ok"] and out.get("fidelity") == "exact":
-        out["fidelity"] = "correlation"
+    if not out["valid_range_ok"]:
+        if out.get("fidelity") == "exact":
+            out["fidelity"] = "correlation"
+        if "stokes_valid" in out:
+            out["stokes_valid"] = False
     return out
 
 
@@ -384,7 +402,7 @@ def stokes_sphere_drag(
 
     The Stokes drag force is F = 3·π·μ·U·D = 6·π·μ·U·R (exact as Re→0), giving the drag
     coefficient Cd = F/(½·ρ·U²·A) = **24/Re** on the frontal area A = π·R². The form is
-    only valid for creeping flow (``stokes_valid`` flags Re < 1; by Re ≈ 1 the true Cd
+    only valid for creeping flow (``stokes_valid`` flags Re < 1 in a fluid the answer holds for; by Re ≈ 1 the true Cd
     already runs ~10 % above 24/Re). Re = ρ·U·D/μ.
 
     Diameter mm, velocity m/s; fluid μ,ρ from a name or explicit ``mu_pa_s``+``rho_kg_m3``.

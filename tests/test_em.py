@@ -115,9 +115,15 @@ def test_short_and_cored_solenoids():
 
 def test_conductivity_doubt():
     doubt = em.conductivity_doubt
-    for sigma, name in ((5.8e7, None), (1.2e5, None), (5.8e7, "copper"), (4.5e7, "copper"), (5.8, "ABS"), (1e-14, "ABS"), (6e4, "Graphite")):
+    for sigma, name in ((5.8e7, None), (1.2e5, None), (5.8e7, "copper"), (4.5e7, "copper"), (5.8, "ABS"), (1e-14, "ABS"), (6e4, "Graphite"),
+                        (4, "sea water"), (0.35, "muscle"), (1, "MnZn ferrite"), (1, "NiZn ferrite"), (5, "copper sulphate"), (1e3, "CFRP"),
+                        (4, "N87 ferrite"), (4, "TiO2"), (1e-15, "mica"), (200, "PCB ink"), (0.01, None), (1e3, None), (5e3, None), (6e9, None), (6e9, "copper"), (3.7e10, "aluminum")):
         assert doubt(sigma, name) is None, (sigma, name, doubt(sigma, name))
-    for sigma, name, words in ((58, None, "MS/m.*Sea water"), (5.8, None, "S/m"), (1.72e-8, None, "resistivity"), (5.8e12, None, "S/m"),
+    for sigma, name, words in ((58, None, "MS/m.*sea water"), (5.8, None, "S/m"), (100, None, "IACS"), (1.72e-8, None, "resistivity"),
+                               (58, "Cu-ETP", "MS/m"), (58, "C11000", "MS/m"), (58, "6061", "MS/m"), (58, "busbar", "MS/m"), (1.72e-8, "sea water", "resistivity"),
+                               (58, "busbars", "MS/m"), (36, "EN AW-6060", "MS/m"), (25, "6061-T6", "MS/m"), (6.9, "niobium", "MS/m"),
+                               (1.04, "mercury", "MS/m"), (2.1, "Monel 400", "MS/m"), (4, "N87", "'N87' is no metal, say what it is.*ferrite"),
+                               (6e9, "steel-mild", "Steel"), (6e9, "AL6061-T6", "not physical"), (5e11, None, "not physical"), (5e11, "copper", "Copper"), (5.8e12, None, "S/m"),
                                (5.8e5, "copper", "Copper"), (5.8, "AL6061-T6", "S/m"), (5.8e12, "ABS", "S/m")):
         assert re.search(words, doubt(sigma, name) or ""), (sigma, name, doubt(sigma, name))
 
@@ -132,6 +138,50 @@ def test_impossible_fields_and_currents_are_disowned():
                      ("S/m", em.skin_depth(1e4, 58)), ("inside the wire", em.wire_field(-2000, 0.05)),
                      ("knee", em.solenoid_field(n, -2, mu_r=28)), ("not physical", em.solenoid_field(n, 1e5))):
         assert r["valid_range_ok"] is False and any(words in w for w in r["warnings"]), (words, r)
+
+
+def test_conductors_that_are_no_metal_at_room_temperature():
+    sea = em.skin_depth(1e4, 4.0, conductor="sea water")
+    assert sea["valid_range_ok"] is True and not sea["warnings"] and abs(sea["skin_depth_m"] - 2.5165) < 1e-3, sea
+    # nobody named the soil, so its answer says what it was taken for
+    soil = em.skin_depth(1e3, 0.01)
+    assert soil["valid_range_ok"] is True and "soil" in soil["warnings"][0], soil
+    # copper of residual resistance ratio 100 at 4 K: nothing says how cold it is
+    for cold in (em.dc_resistance(1e6, 1.0, 6e9), em.dc_resistance(1e6, 1.0, 6e9, "copper"), em.skin_depth(60, 2.9e9), em.skin_depth(50, 1.7e10)):
+        assert cold["valid_range_ok"] is None and "few kelvin" in cold["warnings"][-1], cold
+    assert em.skin_depth(1e9, 5.8e9)["valid_range_ok"] is False and "anomalous" in em.skin_depth(1e9, 5.8e9)["warnings"][0]
+    assert em.skin_depth(1e11, conductor="copper")["valid_range_ok"] is True      # 0.2 um, 5 free paths
+
+
+def test_skin_depth_beside_the_displacement_current():
+    def exact(f, sigma, eps_r):                       # of a lossy medium
+        w, eps = 2 * math.pi * f, eps_r * 8.854e-12
+        return 1 / (w * math.sqrt(em.MU_0 * eps / 2 * (math.hypot(1, sigma / (w * eps)) - 1)))
+    for name, f, sigma, eps_r, ok in (("sea water", 1e6, 4, 80, True), ("sea water", 1e9, 4, 75, False), ("muscle", 2.45e9, 1.74, 52.7, False),
+                                      ("muscle", 1e6, 0.5, 500, True), ("wet soil", 1e5, 0.01, 20, True), ("wet soil", 1e7, 0.01, 20, None),
+                                      ("wet soil", 1e8, 0.01, 20, False), ("silicon", 1e9, 5e3, 11.7, True), (None, 1e7, 0.01, 20, None)):
+        r = em.skin_depth(f, sigma, conductor=name)
+        assert r["valid_range_ok"] is ok and (ok or "displacement current" in " ".join(r["warnings"])), (name, f, r)
+        off = r["skin_depth_m"] / exact(f, sigma, eps_r) - 1
+        assert abs(off) < 0.06 if ok else off < -0.25, (name, f, off)
+
+
+def test_a_conductor_whose_name_does_not_say_what_it_is():
+    # 58 may be MS/m, so the tool vouches for it neither way; away from the metals' figures it holds
+    for name in ("Kupfer", "PCB trace", "BeCu", "rail"):
+        for r in (em.dc_resistance(100, 10, 58, name), em.skin_depth(50, 58, conductor=name)):
+            assert r["valid_range_ok"] is None and f"'{name}'" in r["warnings"][0] and "MS/m" in r["warnings"][0], r
+        assert em.dc_resistance(100, 10, 5.8e7, name)["valid_range_ok"] is True
+        assert em.dc_resistance(100, 10, 500, name)["valid_range_ok"] is True
+
+
+def test_wiring_on_a_chip():
+    # 0.02 um2 of copper at 1 MA/cm2, and 1 mA at 0.2 um from such a line
+    assert em.dc_resistance(0.1, 2e-8, conductor="copper", voltage_v=0.017)["valid_range_ok"] is True
+    assert em.wire_field(1e-3, 2e-4)["valid_range_ok"] is True
+    for r in (em.dc_resistance(0.1, 2e-8, conductor="copper", voltage_v=1.7), em.wire_field(1e-3, 2e-5), em.wire_field(2000, 0.3)):
+        assert r["valid_range_ok"] is False, r
+    assert em.current_doubt(0.2, 2e-5) and not em.current_doubt(0.05, 2e-5)       # a bond wire's worth is held to 5000
 
 
 def test_what_no_conductor_or_coil_is():

@@ -5650,8 +5650,8 @@ def optics_solid_trace(
     valid_fraction (exited/launched), mean_turn_deg, max_turn_deg, rays:[{status:
     'exited'|'missed'|'trapped', exit_point, exit_dir, turn_deg (input to exit bend),
     n_tir, transmission (1 minus the Fresnel losses)}]}; `want_paths` adds `paths`,
-    each ray's origin and surface hits. ok is false when every ray missed,
-    `valid_range_ok` (`warnings`) when the part is some wavelengths across."""
+    each ray's origin and surface hits. ok and `valid_range_ok` are false when every ray missed,
+    `valid_range_ok` (`warnings`) also when the part is some wavelengths across."""
     params: dict = {"rays": rays, "wavelength_um": wavelength_um}
     for k, v in (("model", model), ("stl_path", stl_path), ("glass", glass),
                  ("n_refractive", n_refractive)):

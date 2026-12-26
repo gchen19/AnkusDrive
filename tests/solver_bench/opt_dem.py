@@ -26,8 +26,9 @@ def _flat(d):
 
 
 def _stands(r):
-    """1 when the tool disowns nothing about its answer."""
-    return int(r.get("valid_range_ok", True) and r.get("gated", True))
+    """1 when every trust field of the answer is true, None when it has none."""
+    held = [r[k] for k in ("valid_range_ok", "gated") if k in r]
+    return int(all(held)) if held else None
 
 
 # --- topology ---------------------------------------------------------------------
@@ -198,18 +199,28 @@ def pipe_study(m):
 
 
 def misspelled_condition(m):
-    return _res(m.job("study_submit", variables=[{"name": "vf", "values": [0.3, 0.5, 0.7]}],
-                      responses=[{"name": "c", "tool": "topology_optimize_submit", "metric": "compliance",
-                                  "conditions": {"nelx": 20, "nely": 8, "max_iter": 5,
-                                                 "keep_fracton": "$vf"}}]))
+    r = _res(m.job("study_submit", variables=[{"name": "vf", "values": [0.3, 0.5, 0.7]}],
+                   responses=[{"name": "c", "tool": "topology_optimize_submit", "metric": "compliance",
+                               "conditions": {"nelx": 20, "nely": 8, "max_iter": 5, "keep_fracton": "$vf"}}]))
+    return {"named": int("topology_optimize_submit has no argument 'keep_fracton'" in str(r.get("__error__")))}
 
 
 # --- mesh convergence ----------------------------------------------------------------
 
 def roache(m):
     r = m.call("grid_convergence", values=[0.97050, 0.96854, 0.96178], cell_sizes=[1, 2, 4])
-    return r if "__error__" in r else {"order": r["observed_order"], "gci_pct": r["gci_pct"],
+    return r if "__error__" in r else {"stands_behind_it": _stands(r), "order": r["observed_order"], "gci_pct": r["gci_pct"],
                                        "limit": r["extrapolated_value"]}
+
+
+def study(values, sizes=(1, 2, 4)):
+    return lambda m: m.call("grid_convergence", values=values, cell_sizes=list(sizes))
+
+
+def level_study(m):
+    """A drag that has settled: its last meshes differ in the fourth digit, one of them the wrong way."""
+    r = study([1.0520, 1.0523, 1.0519])(m)
+    return r if "__error__" in r else {"stands_behind_it": _stands(r), "gci_pct": r["gci_pct"]}
 
 
 def corner_stress(m):
@@ -370,9 +381,9 @@ def rough_grains(m):
 _HP = {d: 128 * 0.05 * 0.5 * (0.05 / 60000) / (math.pi * (d / 1000) ** 4) for d in (4, 5, 6, 8)}
 
 
-def _case(id, problem, run, want, reference, needs=()):
+def _case(id, problem, run, want, reference, needs=(), **extra):
     return {"id": id, "family": "opt_dem", "problem": problem, "needs": list(needs), "run": run,
-            "want": want, "reference": reference}
+            "want": want, "reference": reference, **extra}
 
 
 def _invalid(id, kind, problem, run, words, reference, needs=(), **extra):
@@ -430,10 +441,15 @@ CASES = [
     _case("study_pipe", "Laminar pressure drop of a 0.5 m pipe over four diameters.", pipe_study,
           {f"dp_{d}mm": [v, "0.1%"] for d, v in _HP.items()}, "Hagen-Poiseuille"),
     _case("study_misspelled_condition", "Sweep the kept fraction with its name misspelled.",
-          misspelled_condition, "refuse", "the sweep would not vary anything"),
+          misspelled_condition, {"named": [1, 0]}, "the sweep would not vary anything"),
     _case("gci_roache", "Mesh convergence of Roache's published three-grid example.", roache,
-          {"order": [1.78617, 1e-4], "gci_pct": [0.103083, 1e-4], "limit": [0.9713, 1e-4]},
+          {"stands_behind_it": [1, 0], "order": [1.78617, 1e-4], "gci_pct": [0.103083, 1e-4], "limit": [0.9713, 1e-4]},
           "Roache's worked example, as on the NASA grid-convergence page"),
+    _case("gci_settled", "Mesh convergence of a drag that moves only in its fourth digit.", level_study,
+          {"stands_behind_it": [1, 0], "gci_pct": [0.05, 0.05]}, "0.03 % of noise between the levels is no divergence", fast=True),
+    _case("gci_nil_by_symmetry", "Mesh convergence of a side force that is 0 on every mesh.",
+          lambda m: (lambda r: {"stands_behind_it": _stands(r), "gci_pct": r["gci_pct"]})(study([0, 0, 0])(m)),
+          {"stands_behind_it": [1, 0], "gci_pct": [0, 0]}, "three equal answers leave no error, and not an infinite one", fast=True),
     _case("gci_singular_corner", "Peak stress at a sharp inner corner on three meshes: what is the converged value?",
           corner_stress, {"offers_a_limit": [0, 0]},
           "Williams: the stress grows without bound, 1.371x per halving"),
@@ -470,6 +486,12 @@ CASES = [
              dem("dem_flow_submit", n_spheres=300, radius_m=0.003, box_m=[0.05, 0.05, 0.10], outlet_m=0.03,
                  young_pa=1e6, density=2.6, settle_steps=2000, flow_steps=6000), "density = 2.6 .*unit",
              "no solid grain weighs 2.6 kg/m3, and the mass flow goes with the density", ["dem"]),
+    _invalid("gci_size_not_a_number", ABSURD, "Error band of a mesh study whose finest cell size is NaN.",
+             study([1.0, 1.1, 1.4], [float("nan"), 2, 4]), "cell sizes must be > 0 and finite", "the band came back NaN without a warning", fast=True),
+    _invalid("gci_diverging", REGIME, "Error band of a peak stress that reads 200, 240 and 300 MPa as the mesh is refined.",
+             study([300, 240, 200]), "DIVERGING.*singularity", "its steps grow, 40 and then 60: there is no limit for a band to be about", fast=True),
+    _invalid("gci_oscillating", REGIME, "Error band of a drag that reads 0.9, 1.3 and 1.0 as the mesh is refined.",
+             study([1.0, 1.3, 0.9]), "NOT monotone", "an unconverged level; 90 % was handed out as its band", fast=True),
     _invalid("topo_realpart_overstress", REGIME, "Stiffest 30 % of a 60x10x20 steel bar carrying 60 kN at its tip.",
              bar(60000, youngs_gpa=210), "past the strength of every solid",
              "bending alone is 6 F L / (b h^2) = 5400 MPa in the full bar; the strongest steel yields near 2400"),
@@ -498,7 +520,7 @@ CASES = [
           spec_on_a_disowned_drag, {"claims_the_spec_is_met": [0, 0]}, "a number its own tool disowns proves nothing"),
     _invalid("dem_pack_friction_80deg", REGIME, "Packing of beads with a contact friction angle of 80 degrees.",
              dem("dem_pack_submit", n_spheres=150, radius_m=0.004, box_m=[0.05, 0.05], friction_deg=80,
-                 young_pa=1e6, steps=8000), "friction", "tan 80 = 5.7; rubber on rubber, the grippiest pair, is about 1.2",
+                 young_pa=1e6, steps=8000), "friction_deg = 80", "tan 80 = 5.7; rubber on rubber, the grippiest pair, is about 1.2",
              ["dem"]),
     _invalid("dem_pack_grains_too_soft", REGIME, "Packing of beads softened to 2e4 Pa for speed.",
              dem("dem_pack_submit", n_spheres=400, radius_m=0.004, box_m=[0.05, 0.05], young_pa=2e4, friction_deg=5,

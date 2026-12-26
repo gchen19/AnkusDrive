@@ -34,7 +34,7 @@ BANDS = {
     "flow_pressure_pa": (0.0, 1e9, "Pa", "still fluid to past the strongest waterjet pump", "a water main runs at 5e5 Pa"),
     "conductivity_w_mk": (0.004, 2500.0, "W/m/K", "a vacuum panel to diamond", "steel is 50 W/m/K, copper 398"),
     "specific_heat_j_kgk": (100.0, 15000.0, "J/kg/K", "uranium to hydrogen", "steel is 480 J/kg/K, water 4180"),
-    "metal_conductivity_s_m": (1e4, 1e9, "S/m", "graphite to cold pure metal", "copper is 5.8e7 S/m"),
+    "metal_conductivity_s_m": (1e4, 1e9, "S/m", "graphite to pure metal in liquid nitrogen", "copper is 5.8e7 S/m"),
     "relative_permittivity": (1.0, 1e5, "", "vacuum to barium titanate", "it is relative to vacuum: FR4 is 4.4"),
     "refractive_index": (1.0, 4.2, "", "vacuum to germanium", "window glass is 1.52"),
     "cte_per_k": (-2e-5, 1e-3, "1/K", "shrinking ceramics to soft rubber", "steel is 1.2e-5 /K, nylon 8e-5"),
@@ -142,11 +142,13 @@ def solid(name: str, youngs_mpa, density_kg_m3, yield_mpa=None) -> list:
     """Why one solid cannot have this modulus with this density or this yield, or an empty list. Each may be
     in its band and the pair still a unit slip: 210 for steel's 210 GPa is a fair plastic, until it weighs 7850 kg/m3."""
     e, rho, why = float(youngs_mpa), float(density_kg_m3), []
-    # Ashby's chart: no metal or ceramic this dense is softer than 10 GPa, no plain polymer denser than PTFE's 2200. Rubber
-    # packed with ferrite or metal powder is both, but softer than 40 MPa; no structural metal's GPa is under 45, magnesium's
-    if 40 <= e < 1000 and rho > 2500:
-        why.append(f"{name} has a modulus of {e:.4g} MPa, which nothing as dense as {rho:.4g} kg/m3 has: check for GPa given as MPa "
-                   "(steel is 210000 MPa, 210 GPa) and the density (steel is 7850 kg/m3, 7.85 g/cm3)")
+    # Ashby's chart: no metal or ceramic this dense is softer than 10 GPa, no plain polymer denser than PTFE's 2200. In GPa they
+    # run from magnesium's 45 to boron carbide's 460, tungsten carbide's 700. Rubber packed with metal powder can be as soft and
+    # dense, but few are over 40 MPa; PTFE packed with bronze, 3900 kg/m3, has 600 to 1400
+    if 40 <= e < (720 if rho > 14000 else 480) and rho > 2500:
+        why.append(f"{name} has a modulus of {e:.4g} MPa, which nothing as dense as {rho:.4g} kg/m3 has but a rubber or plastic "
+                   "filled with metal: check for GPa given as MPa (steel is 210000 MPa, 210 GPa) and the density (steel is 7850 "
+                   "kg/m3, 7.85 g/cm3)")
     # drawn nylon fibre holds a fifth of its modulus; only rubber, under 100 MPa, holds more
     if yield_mpa is not None and yield_mpa > 100 and yield_mpa > 0.5 * e:
         why.append(f"{name} has a yield of {float(yield_mpa):.4g} MPa and a modulus of {e:.4g} MPa: no solid holds half its modulus. "
@@ -159,13 +161,14 @@ def disown(out: dict, why) -> dict:
     skipped), and return it. No field an agent could read as a yes stays true: ``gated``,
     ``valid_range_ok``, ``pass`` and ``trust.trusted`` go false wherever they are. The reasons join
     ``trust.reasons`` if there is a trust block, else ``warnings``. A result with none of the
-    three trust fields gets ``valid_range_ok``, true when there is no reason."""
+    three trust fields gets ``valid_range_ok``, true when there is no reason; one ``undecided`` stays None."""
     why = [w for w in why if w]
     trust = out.get("trust")
     if not isinstance(trust, dict):
         out["warnings"] = [*(out.get("warnings") or []), *why]
         if "gated" not in out:
-            out["valid_range_ok"] = bool(out.get("valid_range_ok", True))
+            ok = out.get("valid_range_ok", True)
+            out["valid_range_ok"] = None if ok is None else bool(ok)
     if why:
         out.update({k: False for k in ("gated", "valid_range_ok", "pass") if k in out})
         if isinstance(trust, dict):

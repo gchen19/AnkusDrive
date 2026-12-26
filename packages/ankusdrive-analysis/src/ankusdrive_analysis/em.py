@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 
 from . import bh_curves as _bh
 from . import plausibility as _pl
@@ -94,32 +95,109 @@ def _conductivity(conductivity_s_m, conductor: str | None) -> float:
 
 
 _METALS = {"steel", "aluminum", "cast_iron", "copper", "metal", "magnesium", "titanium"}
+_PURE = {"Copper Generic", "Aluminum Generic", "Silver", "Gold"}    # refined far enough to conduct 10 to 2000 times better at 4 K
+# What a name without a card says. A compound or a filled plastic is no metal though it names one ("copper sulphate", "TiO2"),
+# and a metal is one whatever else is said ("carbon steel"). A bare number is a grade: 6061, C11000, 1.4301
+_COMPOUND = re.compile(r"(?i)ferrite|oxide|chloride|sul(ph|f)ate|nitrate|solution|electrolyte|filled|epoxy|plastic|(?-i:[a-z\d]O\d*\b)")
+_METAL_NAME = re.compile(
+    r"(?i)copper|alumin|steel|iron|brass|bronze|silver|gold|nickel|zinc|metal|titan|magnes|tungsten|solder|alloy|inconel|nichrome|constantan|"
+    r"niobium|tantal|molybd|chrom|cobalt|platin|mercury|gallium|indium|beryll|monel|kovar|invar|manganin|kanthal|stainless|"
+    r"\b(tin|lead|aisi|sae|inox|ofhc|busbars?|conductors?|coils?|windings?|wires?|cables?|bars?|rods?)\b|"
+    r"(?-i:\b(C[uU]|A[lLgGuU]|F[eE]|N[iIb]|S[nN]|Z[nN]|T[iI])(?![a-z]))|\b(cu|al|en aw)\b|^\W*\w{0,2}\W*\d+\w*(-[th]\d+)?\W*$")
+_NO_METAL = re.compile(
+    r"(?i)water|brine|saline|blood|plasma|muscle|tissue|nerve|brain|bone|skin|soil|clay|sand|rock|concrete|cement|wood|carbon|graphit|c[fr]+p\b|"
+    r"silicon|germanium|semicond|acid|\bsalts?\b|glass|polymer|rubber|resin|foam|\bgel\b|\b(nacl|kcl|koh|naoh|ito|sic|gaas|abs|pla|peek|pedot)\b")
+
+
+_WET = re.compile(r"(?i)water|brine|saline|blood|plasma|muscle|tissue|nerve|brain|skin|\bgel\b|acid|electrolyte|solution")    # eps_r 40 to 80
+
+
+def _says_metal(material) -> bool | None:
+    """Is the conductor the caller named, which has no card, a metal? None if its name does not say, or there is none."""
+    said = str(material or "")
+    if _COMPOUND.search(said):
+        return False
+    return True if _METAL_NAME.search(said) else False if _NO_METAL.search(said) else None
+
+
+def _card(material) -> dict:
+    from . import materials
+    try:
+        return materials.get(material) if material else {}
+    except materials.MaterialNotFound:
+        return {}
+
+
+_SLIP_S_M = 0.3, 110.0      # the metals in MS/m or without their 1e6 or 1e7 are 0.3 to 65, in % IACS up to 110
 
 
 def conductivity_doubt(sigma, material: str | None = None, name: str = "conductivity_s_m") -> str | None:
-    """Why ``sigma`` (S/m) is not that of ``material``, or, with none named, not a metal's. A named
-    plastic, carbon or ceramic may have any."""
+    """Why ``sigma`` (S/m) is not that of ``material``, or, with none named, looks like a metal's in another
+    unit. A named plastic, carbon, ceramic or liquid may have any. :func:`conductivity_unsettled` has what can be either."""
     from . import materials
-    try:
-        card = materials.get(material) if material else {}
-    except materials.MaterialNotFound:
-        card = {}
+    sigma, card = float(sigma), _card(material)
+    if conductivity_unsettled(sigma, material):
+        return None
     if ref := materials.numeric(card, "electrical_conductivity_s_m"):
         return _pl.far_from(name, sigma, ref, card["name"], "S/m")
-    if card and card.get("category") not in _METALS and float(sigma) <= _pl.BANDS["metal_conductivity_s_m"][1]:
+    low, high = _pl.BANDS["metal_conductivity_s_m"][:2]
+    if sigma > high or not sigma < low:
+        return _pl.outside("metal_conductivity_s_m", sigma, name)
+    metal = card["category"] in _METALS if card.get("category") else _says_metal(material)
+    # every metal's resistivity is 1.6e-8 to 2e-6 ohm m
+    if material and not metal and (card or not 1e-8 < sigma < 1e-6):
         return None
-    why = _pl.outside("metal_conductivity_s_m", sigma, name)
-    if why is None or float(sigma) > _pl.BANDS["metal_conductivity_s_m"][0]:
-        return why
-    if float(sigma) < 1e-6:
-        return f"{why}. A value like 1.7e-8 is a resistivity in ohm m: sigma is one over it"
-    return (f"{why}, not 58 (MS/m). Sea water, battery acid and carbon-filled plastic do conduct 1 to 1000 S/m: if this is one, "
-            "the numbers hold; name the plastic it is made of to say so")
+    say = f"{name} = {sigma:.3g} S/m is no metal's: copper is 5.8e7 S/m"
+    if sigma < 1e-6:
+        return f"{say}. A value like 1.7e-8 is a resistivity in ohm m: sigma is one over it"
+    if metal or _SLIP_S_M[0] <= sigma <= _SLIP_S_M[1]:
+        return (f"{say}, which is 58 in MS/m and 100 in % IACS. If " + (f"{material!r} is no metal, say what it is" if material else
+                "it is no metal, name it") + f" in `{'material' if name == 'sigma' else 'conductor'}`: 'sea water', 'muscle', 'N87 ferrite'")
+    return None
+
+
+def conductivity_unsettled(sigma, material: str | None = None, name: str = "conductivity_s_m") -> str | None:
+    """Why nobody can say whether ``sigma`` is right: only a pure metal within some 20 K of absolute zero conducts so
+    well, up to 1e11 S/m, and nothing says how cold or how pure it is; or it would be a metal's in MS/m, and the name does
+    not say whether ``material`` is one."""
+    sigma, card = float(sigma), _card(material)
+    metal = None if card else _says_metal(material)
+    if material and not card and metal is None and _SLIP_S_M[0] <= sigma <= _SLIP_S_M[1]:
+        return (f"{name} = {sigma:.3g} S/m holds if {material!r} is a liquid, a soil or a filled plastic. If it is a metal the unit is "
+                "wrong: copper is 5.8e7 S/m, which is 58 in MS/m and 100 in % IACS")
+    low, high = _pl.BANDS["metal_conductivity_s_m"][1], 1e11
+    if card.get("name") in _PURE:
+        from . import materials
+        ref = materials.numeric(card, "electrical_conductivity_s_m")
+        low, high = 10.0 * ref, 2000.0 * ref
+    elif card or metal is False:
+        return None
+    if not low < sigma <= high:
+        return None
+    return (f"{name} = {sigma:.3g} S/m is what only a very pure metal has, at a few kelvin: the numbers hold for one. "
+            "Copper at 20 C is 5.8e7 S/m, times its residual resistance ratio at 4 K")
+
+
+def _judged(out: dict, sigma: float, conductor: str | None, doubts: list) -> dict:
+    """``out`` with its ``valid_range_ok``: false for any of ``doubts`` or a σ that is not the conductor's, None
+    for one that may be. A σ under the metals' that nobody named brings a note."""
+    doubts = [conductivity_doubt(sigma, conductor), *doubts]
+    if not conductor and not doubts[0] and sigma < _pl.BANDS["metal_conductivity_s_m"][0]:
+        out["warnings"] = [*out.get("warnings", ()), f"conductivity_s_m = {sigma:.3g} S/m is taken as a soil's, a liquid's or a filled "
+                           "plastic's: metals have 1e5 to 6e7"]
+    return _pl.undecided(_pl.disown(out, doubts), conductivity_unsettled(sigma, conductor))
+
+
+# a film on a chip loses its heat to the silicon: 1e4 A/mm2 (1 MA/cm2) is a design value there, and it melts past 1e5
+_FILM_MM2, _FILM_A_MM2 = 1e-5, 1e5
 
 
 def current_doubt(current_a: float, area_mm2: float) -> str | None:
     """Why no conductor of this cross-section carries this current, for long enough to measure it."""
-    why = _pl.outside("current_density_a_mm2", abs(current_a) / area_mm2, "current density")
+    density = abs(current_a) / area_mm2
+    if area_mm2 < _FILM_MM2 and density <= _FILM_A_MM2:
+        return None
+    why = _pl.outside("current_density_a_mm2", density, "current density")
     return why and f"{why}. current_a is in A, and voltage_v is the drop along the conductor, not the supply's"
 
 
@@ -151,13 +229,22 @@ def skin_depth(frequency_hz: float, conductivity_s_m: float | None = None,
     ~95 % of the induced Joule heat deposits within 1.5·δ (the induction-heating
     rule of thumb). Returns {skin_depth_m, skin_depth_mm, surface_resistance_ohm,
     angular_frequency_rad_s, conductivity_s_m, mu_r, valid_range_ok, warnings}: a warning when μ_r
-    came from a ferromagnetic card, and ``valid_range_ok`` false when σ is no metal's. Raises ValueError on non-positive frequency/σ/μ_r."""
+    came from a ferromagnetic card, and ``valid_range_ok`` false when σ looks like a metal's in another unit,
+    None when only a cold pure metal has it, the conductor's name does not say what it is, or its
+    eps_r would matter. Raises ValueError on non-positive frequency/σ/μ_r."""
     _pl.positive(frequency_hz=frequency_hz)
     mu_r, note = _permeability(mu_r, conductor)
     sigma = _conductivity(conductivity_s_m, conductor)
     omega = 2.0 * math.pi * frequency_hz
     delta = math.sqrt(2.0 / (omega * MU_0 * mu_r * sigma))
-    return _pl.disown({
+    # conduction carries ten times the displacement current, and the depth is good to 5 %, up to this eps_r
+    eps_r, wet = sigma / (10.0 * omega * _EPS_0), bool(_WET.search(str(conductor or ""))) and _says_metal(conductor) is False
+    least = 40.0 if wet else 1.0
+    unsaid = sigma < _pl.BANDS["metal_conductivity_s_m"][0] and least <= eps_r < 80.0 and (
+        f"at {frequency_hz:.3g} Hz this holds only where eps_r is under {eps_r:.2g}; above, the displacement current counts beside "
+        "sigma and the depth is larger. Soil has 5 to 30, water and tissue 40 to 80")
+    free = 6.6e-16 * sigma                           # m: copper's mean free path times its resistivity, in ohm m2
+    return _pl.undecided(_judged({
         "skin_depth_m": delta,
         "skin_depth_mm": round(delta * 1000.0, 6),
         "surface_resistance_ohm": 1.0 / (sigma * delta),
@@ -165,10 +252,14 @@ def skin_depth(frequency_hz: float, conductivity_s_m: float | None = None,
         "conductivity_s_m": sigma,
         "mu_r": mu_r,
         "warnings": [note] if note else [],
-    }, [conductivity_doubt(sigma, conductor), _pl.outside("relative_permeability", mu_r, "mu_r"),
+    }, sigma, conductor, [
+        _pl.outside("relative_permeability", mu_r, "mu_r"),
         _pl.outside("conductor_frequency_hz", frequency_hz, "frequency_hz"),
         f"at {frequency_hz:.3g} Hz a material of {sigma:.3g} S/m is no conductor: its displacement current, omega eps0 = "
-        f"{omega * _EPS_0:.3g} S/m, counts beside sigma, and this depth neglects it" if sigma < 10.0 * omega * _EPS_0 else None])
+        f"{omega * _EPS_0:.3g} S/m{' times its eps_r of 40 to 80' if wet else ''}, counts beside sigma, and this depth neglects it"
+        if eps_r < least else None,
+        f"electrons fly {free * 1e6:.2g} um between collisions at {sigma:.3g} S/m, further than the skin of {delta * 1e6:.2g} um is deep: "
+        "the skin effect is anomalous there and the real depth larger" if free > delta else None]), unsaid or None)
 
 
 def _short(mm: float, name: str) -> str | None:
@@ -185,7 +276,9 @@ def dc_resistance(length_mm: float, area_mm2: float,
 
     With ``voltage_v`` the Ohm/Joule pair is included: I = V/R, P = V·I. Returns
     {resistance_ohm, conductivity_s_m, length_m, area_m2, current_a?, joule_w?, valid_range_ok,
-    warnings}; ``valid_range_ok`` is false for a σ that is no metal's or a current that melts it. Raises ValueError on non-positive geometry/σ."""
+    warnings}; ``valid_range_ok`` is false for a σ that looks like a metal's in another unit or a current that
+    melts the conductor, None for a σ only a cold pure metal has or a name that does not
+    say what it is. Raises ValueError on non-positive geometry/σ."""
     _pl.positive(length_mm=length_mm, area_mm2=area_mm2)
     sigma = _conductivity(conductivity_s_m, conductor)
     L = length_mm / 1000.0
@@ -200,9 +293,9 @@ def dc_resistance(length_mm: float, area_mm2: float,
     if voltage_v is not None:
         out["current_a"] = voltage_v / R
         out["joule_w"] = voltage_v * voltage_v / R
-    return _pl.disown(out, [conductivity_doubt(sigma, conductor),
-                            current_doubt(out.get("current_a", 0.0), area_mm2), _short(length_mm, "length_mm"),
-                            _short(math.sqrt(area_mm2), "the side of a square of area_mm2")])
+    return _judged(out, sigma, conductor, [
+        current_doubt(out.get("current_a", 0.0), area_mm2), _short(length_mm, "length_mm"),
+        _short(math.sqrt(area_mm2), "the side of a square of area_mm2")])
 
 
 def wire_field(current_a: float, distance_mm: float) -> dict:
@@ -213,7 +306,8 @@ def wire_field(current_a: float, distance_mm: float) -> dict:
     _pl.positive(distance_mm=distance_mm)
     r = distance_mm / 1000.0
     b = MU_0 * current_a / (2.0 * math.pi * r)
-    wire = math.sqrt(abs(current_a) / (math.pi * _pl.BANDS["current_density_a_mm2"][1]))
+    area = abs(current_a) / _pl.BANDS["current_density_a_mm2"][1]
+    wire = math.sqrt((abs(current_a) / _FILM_A_MM2 if area < _FILM_MM2 else area) / math.pi)
     inside = distance_mm < wire and (
         f"distance_mm = {distance_mm:.3g} is inside the wire: {abs(current_a):.4g} A needs a radius of at least {wire:.2g} mm even "
         "for a millisecond. It is measured from the wire's axis, in mm")
