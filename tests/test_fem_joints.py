@@ -206,6 +206,13 @@ def test_forces_add_up_to_what_was_asked():
     assert out == text.replace("1,1,3\n2,1,3\n2,2,8", "1,1,6\n2,1,6\n2,2,16", 1).replace("3,3,-1", "3,3,-5")
     assert ccx_deck.whole_forces(text, [20.0]) == text, "a deck it does not recognise is left alone"
 
+    # a deck it recognises leaves the warn list empty; a mismatch leaves the deck alone AND says so
+    warn = []
+    assert ccx_deck.whole_forces(text, [20.0, 5.0], warn) == out and warn == [], "no warning when it rescales"
+    assert ccx_deck.whole_forces(text, [20.0], warn) == text, "a skip still returns the deck unchanged"
+    assert len(warn) == 1 and "not rescaled" in warn[0] and "2 force load cards" in warn[0] \
+        and "1 force was given" in warn[0], warn
+
 
 # --- through FreeCAD and ccx --------------------------------------------------
 
