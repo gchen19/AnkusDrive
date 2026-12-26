@@ -228,9 +228,9 @@ def plate_deflection(
     * ``support="clamped-clamped"`` (both edges clamped): the centre deflection
       δ = q·L⁴/(384·E·I), end reactions R = q·L/2 each.
 
-    Valid while δ ≲ thickness (small-deflection / linear-bending regime); past
-    that membrane stiffening sets in and an ``*NLGEOM`` follower-pressure solve is
-    needed (``warnings``). Returns {support, pressure_pa, line_load_n_per_mm,
+    Valid while a cantilever's δ ≤ 0.2·L (linear bending is within 3 % there) and a strip
+    held at both ends has δ ≲ thickness, past which it stretches and stiffens; then an
+    ``*NLGEOM`` follower-pressure solve is needed (``warnings``). Returns {support, pressure_pa, line_load_n_per_mm,
     total_load_n, I_mm4, tip_disp_mm, root_moment_nmm, reaction_n, max_stress_mpa,
     youngs_mpa, slenderness, fidelity, band_pct, valid_range_ok, warnings,
     escalate_to}."""
@@ -266,10 +266,15 @@ def plate_deflection(
     c = thickness_mm / 2.0
     max_stress = root_moment * c / inertia        # MPa
     slenderness = L / thickness_mm
-    small_defl = tip <= thickness_mm
-    if not small_defl:
+    # a free end lets the strip pull in, so nothing stretches; the exact elastica is 3 % under this at 0.2 L, 6 % at 0.3
+    small_defl = tip <= (0.2 * L if support == "cantilever" else thickness_mm)
+    if not small_defl and support == "cantilever":
         warnings.append(
-            f"tip δ={tip:.3g} mm > thickness {thickness_mm} mm — past the small-"
+            f"tip δ={tip:.3g} mm is {100 * tip / L:.3g} % of the length: past the small-deflection regime, which ends at 20 %, "
+            "the strip has turned so far that linear bending overstates δ; escalate to an NLGEOM follower-pressure ccx solve")
+    elif not small_defl:
+        warnings.append(
+            f"centre δ={tip:.3g} mm > thickness {thickness_mm} mm — past the small-"
             "deflection regime; membrane stiffening matters, escalate to an "
             "NLGEOM follower-pressure ccx solve")
     if slenderness < 8.0:

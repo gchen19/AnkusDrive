@@ -98,6 +98,9 @@ def test_monopole_sphere_oracle():
     assert hi["radiation_efficiency"] > 0.99
 
     # monotone in power with size at fixed frequency (smaller → lower ka → less power)
+    speck = ab.monopole_sphere(a_m=1e-6, freq_hz=1.0)       # a bubble at 1 Hz keeps its digits
+    assert abs(speck["ka"] / (2 * math.pi * 1e-6 / 343.0) - 1) < 1e-5 and speck["radiation_efficiency"] > 0, speck
+    assert abs(speck["farfield_pressure_x_r"] / (speck["surface_pressure_abs"] * 1e-6) - 1) < 1e-5, speck
     small = ab.monopole_sphere(a_m=a / 2.0, freq_hz=f, u_amp=1.0)
     assert small["radiated_power_w"] < r["radiated_power_w"]
 

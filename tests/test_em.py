@@ -203,6 +203,20 @@ def test_what_no_conductor_or_coil_is():
         raise AssertionError("accepted a number that is none")
 
 
+def test_a_permeability_or_an_area_the_conductor_has_not():
+    for metal, mu in (("copper", 100), ("aluminum", 1000), ("AL6061-T6", 2), ("Silver", 2), ("stainless-304", 100)):
+        r = em.skin_depth(1e4, conductor=metal, mu_r=mu) if metal != "AL6061-T6" else em.skin_depth(1e4, 2.5e7, mu, metal)
+        assert r["valid_range_ok"] is False and "not magnetic" in r["warnings"][0], r
+    for metal, mu in (("copper", 1), ("copper", 1.05), ("stainless-304", 5), ("steel-mild", 1), ("steel-mild", 2000)):       # drawn 304, steel past saturation
+        assert em.skin_depth(1e4, conductor=metal, mu_r=mu)["valid_range_ok"] is True, (metal, mu)
+    assert em.skin_depth(1e4, 1e7, 100)["valid_range_ok"] is True           # nobody named it
+    for area in (2.5e-6, 1e-5):                             # 2.5 and 10 mm2 in m2
+        r = em.dc_resistance(1000, area, conductor="copper")
+        assert r["valid_range_ok"] is False and "area_mm2" in r["warnings"][0] and "m2 would be" in r["warnings"][0], r
+    for length, area in ((1000, 1.96e-5), (47, 5e-6), (470, 5e-6)):         # a 5 um filament, Pt1000 and Pt10000 films
+        assert em.dc_resistance(length, area, 9.4e6)["valid_range_ok"] is True, (length, area)
+
+
 def test_heating_doubts():
     steel, copper = (materials.get(n) for n in ("steel-mild", "copper"))
     doubts = em.heating_doubts

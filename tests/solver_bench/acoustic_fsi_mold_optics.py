@@ -630,4 +630,13 @@ CASES = [
          white_spot, {"rms_um": [51.26, "3%"]}, "exact meridional ray trace over an even pupil at the three wavelengths", ["optics"]),
     case("lens_pair_spacing", "What spacing gives two R 100 biconvex lenses a focal length of 60 mm?",
          lens_gap, {"efl_mm": [60.0, "0.2%"]}, "paraxial trace by hand of the returned surfaces", ["optics"]),
+    trusted("soft_flap_past_its_thickness", "How far does a 60 x 30 x 1 mm PP flap bend under 500 Pa?",
+            ask("fsi_plate_deflection", pressure_pa=500.0, length_mm=60.0, width_mm=30.0, thickness_mm=1.0, material="PP"),
+            "6.9 mm, 0.12 of its length: a free end pulls in, so linear theory is 1 % off", fast=True),
+    adverse("flap_bent_by_a_third_of_its_length", REGIME, "The flap 100 mm long under 300 Pa",
+            ask("fsi_plate_deflection", pressure_pa=300.0, length_mm=100.0, width_mm=30.0, thickness_mm=1.0, material="PP"),
+            r"tip .*32\.1 % of the length", "32 mm: the free end has turned by 24 degrees", fast=True),
+    adverse("held_strip_past_its_thickness", REGIME, "A 200 x 30 x 1 mm PP strip held at both ends under 500 Pa",
+            ask("fsi_plate_deflection", pressure_pa=500.0, length_mm=200.0, width_mm=30.0, thickness_mm=1.0, material="PP", support="clamped-clamped"),
+            r"membrane", "it cannot pull in, so it stretches, and is stiffer than this", fast=True),
 ] + ADVERSARIAL

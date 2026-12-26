@@ -202,6 +202,14 @@ def current_doubt(current_a: float, area_mm2: float) -> str | None:
     return why and f"{why}. current_a is in A, and voltage_v is the drop along the conductor, not the supply's"
 
 
+_NOT_MAGNETIC = {"aluminum", "copper", "magnesium", "titanium"}
+
+
+def _card_mu(card: dict) -> float | None:
+    from . import materials
+    return materials.numeric(card, "relative_permeability")
+
+
 def _permeability(mu_r, conductor: str | None) -> tuple[float, str | None]:
     """(μ_r, warning): the explicit value, else the named conductor's card, else 1. Leaving
     a steel at 1 makes its skin depth ten times too deep."""
@@ -221,6 +229,16 @@ def _permeability(mu_r, conductor: str | None) -> tuple[float, str | None]:
                   "saturates (strong induction heating), which deepens the skin. Pass mu_r if known")
 
 
+def _magnetic_doubt(mu_r: float, conductor: str | None) -> str | None:
+    """Why the metal named is not this magnetic. 304 is, once cold drawn: its martensite makes it 2 to 10."""
+    card = _card(conductor)
+    most = 10.0 if card.get("category") == "steel" else 1.1
+    if not mu_r > most or not (card.get("category") in _NOT_MAGNETIC or card and _card_mu(card) == 1.0):
+        return None
+    return (f"mu_r = {mu_r:g}: {card['name']} is not magnetic, its mu_r is 1. Leave mu_r out, or name the iron or steel it belongs to. The skin "
+            "depth goes as one over its root")
+
+
 def skin_depth(frequency_hz: float, conductivity_s_m: float | None = None,
                mu_r: float | None = None, conductor: str | None = None) -> dict:
     """Exact AC skin depth δ = √(2/(ω·μ₀·μ_r·σ)) and the derived surface measures.
@@ -230,7 +248,7 @@ def skin_depth(frequency_hz: float, conductivity_s_m: float | None = None,
     ~95 % of the induced Joule heat deposits within 1.5·δ (the induction-heating
     rule of thumb). Returns {skin_depth_m, skin_depth_mm, surface_resistance_ohm,
     angular_frequency_rad_s, conductivity_s_m, mu_r, valid_range_ok, warnings}: a warning when μ_r
-    came from a ferromagnetic card, and ``valid_range_ok`` false when σ looks like a metal's in another unit,
+    came from a ferromagnetic card, and ``valid_range_ok`` false when μ_r is not the conductor's, σ looks like a metal's in another unit,
     None when only a cold pure metal has it, the conductor's name does not say what it is, or its
     eps_r would matter. Raises ValueError on non-positive frequency/σ/μ_r."""
     _pl.positive(frequency_hz=frequency_hz)
@@ -254,7 +272,7 @@ def skin_depth(frequency_hz: float, conductivity_s_m: float | None = None,
         "mu_r": mu_r,
         "warnings": [note] if note else [],
     }, sigma, conductor, [
-        _pl.outside("relative_permeability", mu_r, "mu_r"),
+        _pl.outside("relative_permeability", mu_r, "mu_r") or _magnetic_doubt(mu_r, conductor),
         _pl.outside("conductor_frequency_hz", frequency_hz, "frequency_hz"),
         f"at {frequency_hz:.3g} Hz a material of {sigma:.3g} S/m is no conductor: its displacement current, omega eps0 = "
         f"{omega * _EPS_0:.3g} S/m{' times its eps_r of 40 to 80' if wet else ''}, counts beside sigma, and this depth neglects it"
@@ -268,6 +286,15 @@ def _short(mm: float, name: str) -> str | None:
     return _pl.outside("size_mm", mm, name) if mm < 1.0 else None
 
 
+def _thread_doubt(length_mm: float, area_mm2: float) -> str | None:
+    """Why no conductor is as long and as thin as this. The finest wire drawn by the metre is 5 um across, 2e-5 mm2; a film can
+    be thinner, and winds up to 470 mm on a chip (a Pt10000 sensor)."""
+    if area_mm2 > 1e-5 or length_mm < 500.0:
+        return None
+    return (f"area_mm2 = {area_mm2:.3g} mm2 over {length_mm:.4g} mm of length is finer than any wire, 2e-5 mm2 at 5 um across. Check the unit: "
+            f"{area_mm2:.3g} m2 would be {1e6 * area_mm2:.3g} mm2")
+
+
 def dc_resistance(length_mm: float, area_mm2: float,
                   conductivity_s_m: float | None = None,
                   conductor: str | None = None,
@@ -278,7 +305,7 @@ def dc_resistance(length_mm: float, area_mm2: float,
     With ``voltage_v`` the Ohm/Joule pair is included: I = V/R, P = V·I. Returns
     {resistance_ohm, conductivity_s_m, length_m, area_m2, current_a?, joule_w?, valid_range_ok,
     warnings}; ``valid_range_ok`` is false for a σ that looks like a metal's in another unit or a current that
-    melts the conductor, None for a σ only a cold pure metal has or a name that does not
+    melts the conductor or a section finer than any wire, None for a σ only a cold pure metal has or a name that does not
     say what it is. Raises ValueError on non-positive geometry/σ."""
     _pl.positive(length_mm=length_mm, area_mm2=area_mm2)
     sigma = _conductivity(conductivity_s_m, conductor)
@@ -296,7 +323,7 @@ def dc_resistance(length_mm: float, area_mm2: float,
         out["joule_w"] = voltage_v * voltage_v / R
     return _judged(out, sigma, conductor, [
         current_doubt(out.get("current_a", 0.0), area_mm2), _short(length_mm, "length_mm"),
-        _short(math.sqrt(area_mm2), "the side of a square of area_mm2")])
+        _short(math.sqrt(area_mm2), "the side of a square of area_mm2") or _thread_doubt(length_mm, area_mm2)])
 
 
 def wire_field(current_a: float, distance_mm: float) -> dict:

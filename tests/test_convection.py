@@ -158,6 +158,15 @@ def test_outside_the_data_is_disowned():
         assert r["valid_range_ok"] is False and any(words in w for w in r["warnings"]), (words, r["warnings"])
 
 
+def test_the_prandtl_number_of_another_fluid():
+    def duct(**a):
+        return cv.h_estimate("duct", 20, 60, 40, velocity_m_s=2, length_mm=2000, **{"fluid": "water", "k_w_mk": 0.63, "nu_m2_s": 0.66e-6, "pr": 4.3, **a})
+    assert duct()["valid_range_ok"] is True and duct(pr=7.0)["valid_range_ok"] is True      # 20 C's, for 40
+    air = duct(pr=0.71)
+    assert air["valid_range_ok"] is False and "a gas has" in air["warnings"][0], air
+    assert duct(pr=0.71, fluid="my refrigerant")["valid_range_ok"] is True                  # some have 1, and nobody knows this one
+
+
 def test_an_untouched_default_is_no_name():
     def h(ok, words="", **a):
         r = cv.h_estimate(**a)

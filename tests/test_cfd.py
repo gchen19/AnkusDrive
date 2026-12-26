@@ -355,7 +355,7 @@ def test_gas_speed_and_pressure_drop():
     _stands(pipe(20, fluid="nitrogen", mu_pa_s=2.0e-5, rho_kg_m3=115.0))
     _stands(pipe(150, fluid="nitrogen", mu_pa_s=2.0e-5, rho_kg_m3=115.0), "Mach 0.43")
     assert abs(cfd.sound_speed("air-20c", 1.81e-5) - 343) < 3 and abs(cfd.sound_speed("", 1.46e-5) - 300) < 5
-    _stands(cfd.pipe_pressure_drop(10, 1000, velocity_m_s=200))                                     # a liquid
+    assert not any("Mach" in w for w in cfd.pipe_pressure_drop(10, 1000, velocity_m_s=200)["warnings"])    # a liquid
 
 
 def test_no_pipe_has_that_bore_or_pressure():
@@ -363,6 +363,10 @@ def test_no_pipe_has_that_bore_or_pressure():
     _stands(cfd.pipe_pressure_drop(0.025, 1.2, velocity_m_s=2.0))                                  # odd, not wrong
     assert "25 um" in cfd.pipe_pressure_drop(0.025, 1.2, velocity_m_s=2.0)["warnings"][0]
     _stands(cfd.pipe_pressure_drop(1.0, 1000, velocity_m_s=300))                                   # 6 kbar
+    _stands(cfd.pipe_pressure_drop(50, 300, velocity_m_s=49))                                      # past a fire monitor's 45 m/s
+    for how in (dict(velocity_m_s=200), dict(flow_rate_lpm=5890), dict(velocity_m_s=51)):          # cm/s, or m3/h as L/s
+        fast = cfd.pipe_pressure_drop(25, 1000, **how)
+        assert fast["valid_range_ok"] is None and "cm/s" in fast["warnings"][-1], fast
     _stands(cfd.pipe_pressure_drop(0.025, 1200, flow_rate_lpm=59), "diameter_mm", "unit")
     _stands(cfd.pipe_pressure_drop(25000, 1e6, velocity_m_s=1.0), "diameter_mm", "unit")
     _stands(cfd.pipe_pressure_drop(0.02, 10, velocity_m_s=0.1, fluid="air-20c"))                   # 3 % of slip

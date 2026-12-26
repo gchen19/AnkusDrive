@@ -1310,6 +1310,25 @@ CASES = [
              ("plate_check", dict(shape="circular", diameter_mm=300, thickness_mm=10, pressure_kpa=100, material="N-BK7")),
              ("plate_check", dict(shape="circular", diameter_mm=300, thickness_mm=10, pressure_kpa=100, youngs_gpa=70))))},
          {f"t{i}": [1, 0] for i in range(5)}, "Each is within its theory", needs=(), fast=True),
+    # one solid's stiffness against its weight, and Poisson's ratio in a rectangular plate
+    bad("STR-NEW-76-steel-lighter-than-water", UNIT, "beam_modal of a steel strip with density_kg_m3=785",
+        screen("beam_modal", length_mm=300, width_mm=20, height_mm=5, youngs_gpa=205, density_kg_m3=785), r"modulus of 205000 MPa.*785 kg/m3",
+        "145 Hz for 45.9: nothing under 950 kg/m3 is as stiff as a metal", needs=(), fast=True),
+    bad("STR-NEW-77-steel-in-lb-per-cubic-foot", UNIT, "The same strip with density_kg_m3=490 (lb/ft3)",
+        screen("beam_modal", length_mm=300, width_mm=20, height_mm=5, youngs_gpa=205, density_kg_m3=490), r"modulus of 205000 MPa.*490 kg/m3",
+        "184 Hz for 45.9; sound at 20 km/s, past diamond's 18", needs=(), fast=True),
+    bad("STR-NEW-78-aluminium-lost-a-digit", UNIT, "The strip in aluminium with density_kg_m3=270",
+        screen("beam_modal", length_mm=300, width_mm=20, height_mm=5, youngs_gpa=69, density_kg_m3=270), r"modulus of 69000 MPa.*270 kg/m3",
+        "2700 kg/m3", needs=(), fast=True),
+    case("STR-CTL-26-stiffest-light-solids", "Strips of polyethylene fibre, ultra-high-modulus carbon, pitch fibre, beryllium, diamond and balsa, and a carbon-fibre tube as a solid",
+         lambda m: {f"t{i}": screen("beam_modal", "ok", length_mm=300, width_mm=20, height_mm=5, youngs_gpa=e, density_kg_m3=rho)(m)["trusted"]
+                    for i, (e, rho) in enumerate(((170, 970), (590, 1940), (965, 2200), (287, 1844), (1220, 3515), (6, 160), (46.4, 294)))},
+         {f"t{i}": [1, 0] for i in range(7)}, "Data sheets; 20 x 20 x 1 mm of 135 GPa and 1550 kg/m3 has 0.344 of the solid's I and 0.19 of its weight", needs=(), fast=True),
+    case("STR-CTL-27-aluminium-plate-own-poisson", "A simply supported 500 mm square plate of 6061, 10 mm, 5 kPa, with its Poisson ratio of 0.33",
+         lambda m: (lambda r: {"mpa": r["sigma_max_mpa"], "mm": r["deflection_max_mm"], "trusted": float(r["valid_range_ok"])})(m.call(
+             "plate_check", shape="rectangular", a_mm=500, b_mm=500, thickness_mm=10, pressure_kpa=5, material="AL6061-T6", poisson=0.33)),
+         {"mpa": [3.6743, "0.2%"], "mm": [0.19703, "0.3%"], "trusted": [1, 0]},
+         "Navier's series: 0.0479 x 1.33 / 1.3 q a^2 and 0.004062 q a^4 / D", needs=(), fast=True),
 ]
 
 MAST = dict(length_mm=30000, area_mm2=7680, i_min_mm4=4.9e9, material="Steel-A36", load_n=1e5)    # 4 legs L100x10, 1.6 m apart

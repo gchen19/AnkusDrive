@@ -156,8 +156,8 @@ def _named_state(fluid: str, t_k: float, k: float, pr: float, heat_per_volume: f
     return fp if fp.get("ok") else None
 
 
-def _contradictions(fluid: str, state: dict, props: dict) -> list:
-    """Why these film properties are not the named fluid's."""
+def _contradictions(fluid: str, state: dict, props: dict, heat_per_volume: float) -> list:
+    """Why these film properties, which make the fluid hold ``heat_per_volume`` (J/m3K), are not the named one's."""
     why = []
     # a gas's nu goes as 1 / pressure, so there it only shows a slip of over 1000
     for name, there, unit, factor in (("k_w_mk", "conductivity", "W/m/K", 10.0), ("pr", "prandtl", "", 10.0),
@@ -165,6 +165,10 @@ def _contradictions(fluid: str, state: dict, props: dict) -> list:
                                       ("beta_per_k", "expansion_per_k", "1/K", 100.0)):
         if props.get(name) and state.get(there):      # beta is negative in water below 4 C
             why.append(_pl.far_from(name, abs(props[name]), abs(state[there]), fluid, unit, factor=factor))
+    # a liquid holds the same heat per volume hot or cold, within some 20 %; nu and Pr, both of its viscosity, move together
+    if not any(why) and state["density"] > 300.0 and state.get("cp"):
+        why.append(_pl.far_from("k_w_mk x pr / nu_m2_s", heat_per_volume, state["density"] * state["cp"], fluid, "J/m3K", factor=3.0,
+                                fix="one of the three is not this fluid's (a gas has a pr of 0.7, water 7 at 20 C and 1.8 at 100)"))
     return [w for w in why if w]
 
 
@@ -278,7 +282,8 @@ def h_estimate(
         *(_pl.outside("temperature_c", t, name) for name, t in (("t_surface_c", t_surface_c), ("t_ambient_c", t_ambient_c)))) if w]
     named = _named_state(fluid, t_props_k, kf, pr_f, kf * pr_f / nu_f) if any(v is not None for v in given) else None
     if named:
-        warnings += _contradictions(fluid, named, {"k_w_mk": k_w_mk, "nu_m2_s": nu_m2_s, "pr": pr, "beta_per_k": beta_per_k if natural else None})
+        warnings += _contradictions(fluid, named, {"k_w_mk": k_w_mk, "nu_m2_s": nu_m2_s, "pr": pr, "beta_per_k": beta_per_k if natural else None},
+                                    kf * pr_f / nu_f)
     if (k_w_mk, nu_m2_s, pr) != (None, None, None):
         warnings += [f"{w}. nu_m2_s = {nu_f:.3g}: it is in m2/s, 1 cSt = 1e-6"
                      for w in _fluid_doubts(kf, kf * pr_f / nu_f, pr_f, "k_w_mk x pr / nu_m2_s")]

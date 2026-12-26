@@ -1025,4 +1025,39 @@ CASES += [
     good("ok-dc-resistance-filled-plastic", "A strip of conductive ABS, the plastic named", stands(
         "em_dc_resistance", "resistance_ohm", length_mm=100, area_mm2=10, conductor="ABS", conductivity_s_m=5.8),
         {"resistance_ohm": [1724, "0.1%"]}, "L / (sigma A)"),
+    # numbers in their bands that contradict each other, or what the call names
+    bad("transient-1d-k-in-w-per-mm", UNIT, "Cooling of a 304 plate with k = 0.0162 (W/mm/K)", said(
+        "thermal_transient_1d", half_thickness_mm=20, h_conv=500, duration_s=120, k=0.0162, rho=8000, cp=500, t_initial_c=200),
+        r"k / \(rho x cp\).*not physical.*W/mm/K", "the centre is at 127 C, and came out 200"),
+    bad("transient-1d-alpha-a-hundredfold", UNIT, "The plate with alpha = 4e-4 beside its k of 16.2", said(
+        "thermal_transient_1d", half_thickness_mm=20, h_conv=500, duration_s=120, k=16.2, alpha_m2_s=4e-4, t_initial_c=200),
+        r"k / alpha_m2_s.*graphite", "304 is 4.05e-6 m2/s; the ratio says it holds a hundredth of a solid's heat"),
+    bad("h-duct-water-with-the-prandtl-of-air", SIZE, "h of water at 2 m/s in a 20 mm duct with pr = 0.71", said(
+        "h_estimate", geometry="duct", characteristic_mm=20, length_mm=2000, t_surface_c=60, t_ambient_c=40, velocity_m_s=2, fluid="water",
+        k_w_mk=0.63, nu_m2_s=0.66e-6, pr=0.71), r"k_w_mk x pr / nu_m2_s.*water", "Pr is 4.3 at 40 C: h is 10400, and came out 4020"),
+    bad("skin-depth-magnetic-copper", SIZE, "Skin depth of copper at 10 kHz with mu_r = 100", said(
+        "em_skin_depth", frequency_hz=1e4, conductor="copper", mu_r=100), r"mu_r = 100.*not magnetic", "0.66 mm, and came out 0.066"),
+    bad("dc-resistance-area-in-m2", UNIT, "Resistance of 1 m of 2.5 mm2 copper, its area as 2.5e-6", said(
+        "em_dc_resistance", length_mm=1000, area_mm2=2.5e-6, conductor="copper", voltage_v=1), r"area_mm2.*m2", "6.9 mohm, and came out 6900 ohm"),
+    good("ok-transient-1d-vacuum-panel", "An evacuated panel, k 0.0045", stands(
+        "thermal_transient_1d", half_thickness_mm=10, h_conv=8, duration_s=3600, k=0.0045, rho=200, cp=800), {}, "fumed silica, 2.8e-8 m2/s"),
+    good("ok-transient-1d-moon-soil", "The Moon's soil, k 0.01 at 1700 kg/m3", stands(
+        "thermal_transient_1d", half_thickness_mm=100, h_conv=5, duration_s=86400, k=0.01, rho=1700, cp=750), {}, "dust in a vacuum, 7.8e-9 m2/s"),
+    good("ok-transient-1d-steel-powder", "A bed of steel powder, k 0.2", stands(
+        "thermal_transient_1d", half_thickness_mm=5, h_conv=20, duration_s=600, k=0.2, rho=4300, cp=500), {}, "a laser printer's, 9e-8 m2/s"),
+    good("ok-transient-1d-foams", "Aluminium foam, k 8 at 270 kg/m3", stands(
+        "thermal_transient_1d", half_thickness_mm=20, h_conv=50, duration_s=60, k=8, rho=270, cp=900), {}, "a tenth of the metal: 3.3e-5 m2/s"),
+    good("ok-transient-1d-graphite-foam", "Graphite foam, k 150 at 500 kg/m3", stands(
+        "thermal_transient_1d", half_thickness_mm=20, h_conv=50, duration_s=60, k=150, rho=500, cp=700), {}, "4.3e-4 m2/s"),
+    good("ok-h-hot-water-in-a-duct", "The duct with the water's own figures", stands(
+        "h_estimate", "h_conv_w_m2k", geometry="duct", characteristic_mm=20, length_mm=2000, t_surface_c=60, t_ambient_c=40, velocity_m_s=2,
+        fluid="water", k_w_mk=0.63, nu_m2_s=0.66e-6, pr=4.3), {"h_conv_w_m2k": [10360, "1%"]}, "Gnielinski at Re 6.06e4, times 1.046"),
+    good("ok-skin-depth-drawn-stainless", "Skin depth at 1 MHz of 304 wire, drawn until mu_r is 5", stands(
+        "em_skin_depth", "skin_depth_mm", frequency_hz=1e6, conductor="stainless-304", mu_r=5), {"skin_depth_mm": [0.191, "1%"]},
+        "cold work turns some of it to martensite"),
+    good("ok-dc-resistance-tungsten-filament", "1 m of 5 um tungsten wire", stands(
+        "em_dc_resistance", "resistance_ohm", length_mm=1000, area_mm2=1.96e-5, conductivity_s_m=1.8e7), {"resistance_ohm": [2834, "0.1%"]},
+        "L / (sigma A); the finest wire that is drawn by the metre"),
+    good("ok-dc-resistance-platinum-film", "A Pt1000 sensor: 47 mm of 10 x 0.5 um track", stands(
+        "em_dc_resistance", "resistance_ohm", length_mm=47, area_mm2=5e-6, conductivity_s_m=9.4e6), {"resistance_ohm": [1000, "0.1%"]}, "L / (sigma A)"),
 ]

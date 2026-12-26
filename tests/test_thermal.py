@@ -339,6 +339,22 @@ def test_radiation_general_enclosure_area_ratio():
     assert big["flux_w_m2"] > eq["flux_w_m2"], (big["flux_w_m2"], eq["flux_w_m2"])
 
 
+def test_a_conductivity_beside_the_heat_a_solid_holds():
+    def plate(**a):
+        return th.thermal_transient_1d(20, 500, 120, t_initial_c=200, **a)
+    slip = plate(k=0.0162, rho=8000, cp=500)                # W/mm/K
+    assert slip["valid_range_ok"] is False and "k / (rho x cp)" in slip["warnings"][0] and "W/mm/K" in slip["warnings"][0], slip
+    for a in (dict(k=16.2, alpha_m2_s=4e-4), dict(k=400, alpha_m2_s=1.2e-3), dict(k=16.2, rho=80, cp=500)):
+        r = plate(**a)
+        assert r["valid_range_ok"] is False and "graphite" in r["warnings"][0], r
+    # steel, an evacuated panel, a bed of steel powder, a melting wax, foams of aluminium and graphite, silver, graphite film, diamond, foam rubber, the soil
+    # of the Moon, the slowest coolant (FC-72)
+    for k, rho, cp in ((16.2, 8000, 500), (0.0045, 200, 800), (0.2, 4300, 500), (0.2, 900, 10000), (8, 270, 900), (40, 270, 710), (150, 500, 700),
+                       (429, 10490, 235), (700, 850, 850), (2000, 3515, 510), (0.06, 500, 1500), (0.01, 1700, 750), (0.057, 1680, 1100)):
+        assert th.property_doubts(k=k, rho=rho, cp=cp) == [], (k, rho, cp, th.property_doubts(k=k, rho=rho, cp=cp))
+    assert th.property_doubts(k=30, rho=2700, cp=9, t_c=-253) == []        # an aluminium alloy at 20 K
+
+
 def test_radiation_hrad_is_small_dt_limit():
     # as ΔT→0 the net flux linearizes to h_rad·ΔT (the thermal_lumped screen form).
     r = th.radiation_exchange(100.5, 99.5, 0.9, 0.9)   # ΔT = 1 K

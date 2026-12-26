@@ -37,6 +37,7 @@ from __future__ import annotations
 import math
 
 from . import plausibility
+from ._digits import sig
 from .acoustics import medium, sound_dies_out
 
 # Air at 20 °C, 1 atm (defaults; both are arguments).
@@ -162,19 +163,19 @@ def monopole_sphere(
     p_surf = rho * c * abs(u_amp) * ka / math.sqrt(1.0 + ka * ka)
 
     out = {
-        "a_m": round(a_m, 9),
-        "freq_hz": round(freq_hz, 6),
-        "k_per_m": round(k, 9),
-        "ka": round(ka, 9),
-        "u_amp": round(u_amp, 9),
-        "rho": round(rho, 6), "c": round(c, 6),
-        "radiation_efficiency": round(sigma, 9),
+        "a_m": sig(a_m, 9),
+        "freq_hz": sig(freq_hz, 6),
+        "k_per_m": sig(k, 9),
+        "ka": sig(ka, 9),
+        "u_amp": sig(u_amp, 9),
+        "rho": sig(rho, 6), "c": sig(c, 6),
+        "radiation_efficiency": sig(sigma, 9),
         "radiated_power_w": W,
         "surface_pressure_abs": p_surf,
         "r_m": None,
         "farfield_pressure_abs": None,
         # the range-independent product |p|·r — the BEM far field is matched on this
-        "farfield_pressure_x_r": round(p_surf * a_m, 9),
+        "farfield_pressure_x_r": sig(p_surf * a_m, 9),
         "fidelity": "exact",
         "band_pct": None,
         "valid_range_ok": True,
@@ -182,7 +183,7 @@ def monopole_sphere(
         "escalate_to": "acoustic_radiation_submit",
     }
     if r_m is not None:
-        out["r_m"] = round(r_m, 9)
+        out["r_m"] = sig(r_m, 9)
         out["farfield_pressure_abs"] = p_surf * (a_m / r_m)
     why = doubts(rho, c, u_amp, freq_hz, a_m)
     if freq_hz * a_m > 3000.0:                       # its breathing resonance: c_solid / 2 pi a * sqrt(2 (1 + nu))

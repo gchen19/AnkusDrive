@@ -54,18 +54,30 @@ def property_doubts(material: str | dict | None = None, names: dict | None = Non
             why.append(_pl.far_from(name, value, materials.numeric(card, accessor), card["name"], unit))
     if given.get("rho") and given.get("cp") and not any(why):
         names = names or {}
-        why.append(storage_doubt(given.get("k"), float(given["rho"]) * float(given["cp"]),
-                                 f"{names.get('rho', 'rho')} x {names.get('cp', 'cp')}"))
+        name = f"{names.get('rho', 'rho')} x {names.get('cp', 'cp')}"
+        why.append(storage_doubt(given.get("k"), rho * cp, name, cold=t_c < _CRYOGENIC_C))
+        # metals but magnesium, ceramics and glass are over 2100 kg/m3. Lighter, dust in a vacuum is as slow (the Moon's soil 1e-8 m2/s),
+        # and an evacuated panel 2.5e-8; plastics conduct over 0.1, powders in air 0.15
+        if rho >= 2100.0 and 0.0 < k < 0.1 and t_c >= _CRYOGENIC_C and (
+                slow := _pl.outside("thermal_diffusivity_m2_s", k / (rho * cp), f"{names.get('k', 'k')} / ({name})")):
+            why.append(f"{slow}. Is {names.get('k', 'k')} = {k:.3g} in W/mm/K? Steel is 50 W/m/K, which is 0.05")
     return [w for w in why if w]
 
 
-def storage_doubt(k, heat_per_volume: float, name: str) -> str | None:
-    """Why nothing holds this much heat (J/m3K), or nothing that holds it conducts ``k`` (W/m/K)."""
+def storage_doubt(k, heat_per_volume: float, name: str, cold: bool = False) -> str | None:
+    """Why nothing holds this much heat (J/m3K), or nothing that holds it conducts ``k`` (W/m/K). ``cold``: near absolute
+    zero, where a solid holds next to none."""
     if why := _pl.outside("heat_per_volume_j_m3k", heat_per_volume, name):
         return why
     if k is not None and float(k) > 2.0 and heat_per_volume < 5e3:      # hydrogen at 2000 C conducts 0.9; foams hold 1e4
         return (f"{name} = {heat_per_volume:.3g} J/m3K is a gas's, and k = {float(k):.3g} W/m/K a solid's: nothing has both. "
                 "Check the units: solids and liquids hold 1e6 to 5e6 J/m3K")
+    # a foam has the diffusivity of its solid: silver, the best metal, 1.7e-4 m2/s, graphite foam 2e-4 (k 40) to 4.5e-4 (k 150),
+    # graphite film 1e-3 (k 700), diamond 1.2e-3
+    if k is not None and not cold and 2.0 < float(k) < 500.0 and float(k) / heat_per_volume > (2e-4 if float(k) < 30.0 else 5e-4):
+        return (f"{name} = {heat_per_volume:.3g} J/m3K with k = {float(k):.3g} W/m/K spreads heat at {float(k) / heat_per_volume:.2g} m2/s: silver, the "
+                "best metal, has 1.7e-4, and only graphite and diamond more, which conduct far better. Check the units: solids hold 1e6 to "
+                "5e6 J/m3K, foams of them less, and conduct less by as much")
     return None
 
 

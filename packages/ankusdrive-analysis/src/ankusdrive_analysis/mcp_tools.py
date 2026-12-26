@@ -160,7 +160,7 @@ def gear_rating(
     tangential_force_n, or power_w + pinion_speed_rpm. Returns {tangential_force_n,
     pitch_dia_mm, pitch_line_velocity_m_s, lewis_form_factor, dynamic_factor,
     dynamic_factor_estimate, bending_stress_mpa, allowable_bending_mpa, bending_sf,
-    pass, warnings, valid_range_ok}. First-order screen, not full AGMA. Kv is
+    pass, warnings, valid_range_ok (null: the face is too wide to load evenly)}. First-order screen, not full AGMA. Kv is
     `dynamic_factor`, 1 (static) if left out: then above 10 m/s valid_range_ok and pass
     are false, as under 12 teeth without lewis_form_factor.
     The allowable defaults to the material's fatigue endurance (else 0.3·UTS);
@@ -229,7 +229,7 @@ def press_fit_stress(
 
     Returns {contact_pressure_mpa, hub_hoop_stress_mpa, torque_capacity_nm,
     axial_force_n, hub_yield_sf, youngs_modulus_mpa, youngs_basis, hub_yield_basis,
-    pass, warnings, valid_range_ok (false once the hub yields: the rest is elastic)}."""
+    pass, warnings, valid_range_ok (false once the hub yields or bursts: the rest is elastic)}."""
     return _run("press_fit_stress", shaft_dia_mm=shaft_dia_mm,
                  hub_outer_dia_mm=hub_outer_dia_mm, interference_mm=interference_mm,
                  engagement_length_mm=engagement_length_mm, material=material,
@@ -459,8 +459,8 @@ def plate_check(
 ) -> dict:
     """Handbook bending of a uniformly loaded flat plate (NO solver) — the
     "do I need FEM at all?" screen. `shape`: 'rectangular' (a_mm × b_mm, short side
-    drives; Roark/Timoshenko ν=0.3 coefficients σ=β·q·b²/t², δ=α·q·b⁴/(E·t³),
-    interpolated in a/b) | 'circular' (diameter_mm; exact closed forms).
+    drives; Roark/Timoshenko coefficients σ=β·q·b²/t², δ=α·q·b⁴/(E·t³),
+    interpolated in a/b, at `poisson`) | 'circular' (diameter_mm; exact closed forms).
     `support`: 'simply_supported' | 'clamped' (all edges). E from youngs_gpa or a
     Materials-DB `material` (which also supplies yield for yield_safety_factor).
     Exact within thin-plate theory, and the limits are returned as flags
@@ -1019,7 +1019,7 @@ def cfd_pipe_flow(
 
     Returns {reynolds, regime, velocity_m_s, flow_rate_m3_s, friction_factor,
     colebrook_friction_factor, relative_roughness, pressure_drop_pa, wall_shear_pa,
-    hagen_poiseuille_pa, laminar, valid_range_ok, warnings, fidelity, band_pct, escalate_to}."""
+    hagen_poiseuille_pa, laminar, valid_range_ok (null: a liquid past 50 m/s), warnings, fidelity, band_pct, escalate_to}."""
     params = {"diameter_mm": diameter_mm, "length_mm": length_mm, "fluid": fluid,
               "roughness_mm": roughness_mm}
     for k, v in (("flow_rate_lpm", flow_rate_lpm), ("velocity_m_s", velocity_m_s),
@@ -1082,8 +1082,8 @@ def fsi_plate_deflection(
     solid rectangle I = width·thickness³/12 unless an explicit `i_mm4` is given. E
     from `youngs_gpa` or a Materials-DB `material`. `support`='cantilever' (clamped
     one edge): δ_tip = q·L⁴/(8·E·I), root moment q·L²/2, reaction q·L; 'clamped-
-    clamped': centre δ = q·L⁴/(384·E·I), reaction q·L/2 each. Valid while δ ≲
-    thickness (small-deflection); past that escalate to an NLGEOM follower-pressure
+    clamped': centre δ = q·L⁴/(384·E·I), reaction q·L/2 each. Valid while δ ≤
+    0.2·L (cantilever) or ≲ thickness (both ends held); past that escalate to an NLGEOM follower-pressure
     ccx solve.
 
     Returns {support, pressure_pa, line_load_n_per_mm, total_load_n, I_mm4,
@@ -1303,7 +1303,8 @@ def cost_estimate(
     again.
 
     Returns {material_cost, process_cost, tooling_amortized, unit_cost, mass_kg,
-    fidelity, band_pct, warnings, breakdown:{…, density_kg_m3, price_usd_kg, density_basis,
+    fidelity, band_pct, valid_range_ok (false: density_kg_m3 is not the material's),
+    warnings, breakdown:{…, density_kg_m3, price_usd_kg, density_basis,
     price_basis, machine_time_hr, machine_time_basis, base_machine_time_hr,
     tolerance_class, tolerance_factor, tolerance_applied, tolerance_basis}}. Errors
     on a material with no usable density/price and no override, an unknown

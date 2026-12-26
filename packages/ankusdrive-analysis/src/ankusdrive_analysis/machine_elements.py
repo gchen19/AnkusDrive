@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import math
 
-from . import materials
+from . import fem_trust, materials
 from . import plausibility as P
 from ._digits import given, sig
 
@@ -77,6 +77,13 @@ def _mat_value(material: str | None, accessor: str):
     try:
         return materials.numeric(card, accessor)
     except KeyError:
+        return None
+
+
+def _category(material: str) -> str | None:
+    try:
+        return materials.get(material).get("category")
+    except materials.MaterialNotFound:
         return None
 
 
@@ -350,6 +357,8 @@ def bearing_life(
     return P.disown(out, why)
 
 
+_SPRING_STEEL = "Steel-1045"
+
 # Shigley Table 10-2: alpha of the free length that never buckles, 2.63 D / alpha for steel (the 2.63 moves by 1 %
 # between a Poisson ratio of 0.29 and 0.34, so it serves the other spring metals too)
 _SPRING_ENDS = {
@@ -366,7 +375,7 @@ def spring_check(
     active_coils: float,
     force_n: float | None = None,
     deflection_mm: float | None = None,
-    material: str = "Steel-1045",
+    material: str = _SPRING_STEEL,
     shear_modulus_mpa: float | None = None,
     free_length_mm: float | None = None,
     allowable_shear_mpa: float | None = None,
@@ -385,7 +394,8 @@ def spring_check(
     Returns {spring_index, wahl_factor, rate_n_mm, force_n, deflection_mm,
     shear_stress_mpa, slenderness, buckling_flag, allowable_shear_mpa,
     shear_sf, pass, warnings, valid_range_ok}. valid_range_ok and pass go false where the
-    formulas do not hold: C outside 3 to 20, fewer than 2 active coils, or pushed solid."""
+    formulas do not hold: C outside 3 to 20, fewer than 2 active coils, or pushed solid; or where
+    shear_modulus_mpa is not that of the material."""
     P.positive(wire_dia_mm=wire_dia_mm, coil_mean_dia_mm=coil_mean_dia_mm, active_coils=active_coils, force_n=force_n,
                deflection_mm=deflection_mm, free_length_mm=free_length_mm)
     P.require("shear_modulus_mpa", shear_modulus_mpa, "shear_modulus_mpa")
@@ -417,9 +427,17 @@ def spring_check(
                    "is it in GPa? Steel is 79300 MPa")
     kw = (4 * c - 1) / (4 * c - 4) + 0.615 / c
 
+    e, nu = _mat_value(material, "youngs_mpa"), _mat_value(material, "poisson")
+    # the default steel is only named where its strength is used too. Metals keep within 2 times each other's G by grade; nylon moves
+    # that far with its water, and 9 times with glass. A card's E of wood or a laminate is along the fibre and says nothing of G
+    kind = _category(material)
+    if (e and nu and (shear_modulus_mpa or 0.0) >= 200.0 and kind not in ("composite", "wood")
+            and not (material == _SPRING_STEEL and allowable_shear_mpa)):
+        why.append(P.far_from("shear_modulus_mpa", shear_modulus_mpa, e / (2 * (1 + nu)), material, "MPa",
+                              9.0 if kind == "polymer" else 2.0,
+                              "is it in GPa or ksi, or is it E, which is 2 (1 + nu) times G? Leave it out to take the material's, or name the "
+                              "material it belongs to"))
     if shear_modulus_mpa is None:
-        e = _mat_value(material, "youngs_mpa")
-        nu = _mat_value(material, "poisson")
         shear_modulus_mpa = e / (2 * (1 + nu)) if (e and nu) else 79300.0
         why.append(_unlisted(material, "steel's shear modulus of 79300 MPa"))
         if not (e and nu) and not why[-1]:
@@ -523,6 +541,7 @@ def gear_rating(
     valid_range_ok and `pass` go false where that is no rating: above 10 m/s without
     dynamic_factor, under 12 teeth (undercut) without lewis_form_factor, or a load 500
     times under the tooth's strength (a warning only up to module 1.27) or over it.
+    valid_range_ok is None for a face over 40 modules or two pitch diameters.
 
     Returns {tangential_force_n, pitch_dia_mm, pitch_line_velocity_m_s,
     lewis_form_factor, dynamic_factor, dynamic_factor_estimate, bending_stress_mpa,
@@ -601,7 +620,9 @@ def gear_rating(
     elif kv is not None and dynamic_factor is None and 1.0 <= sf < kv:
         soft.append(f"this is the static stress: with a dynamic factor of {kv:.2g}, usual for hobbed teeth at {v:.3g} m/s, "
                     f"the safety factor is {sf / kv:.2g}. Pass dynamic_factor")
-    return P.disown({
+    # Niemann: a face of up to 30 modules in a stiff housing, 40 in turbine gears, and at most twice the pitch diameter
+    wide = face_width_mm > 40.0 * module_mm or face_width_mm > 2.0 * pitch_dia_mm
+    return P.undecided(P.disown({
         "tangential_force_n": sig(tangential_force_n, 1),
         "pitch_dia_mm": sig(pitch_dia_mm, 2),
         "pitch_line_velocity_m_s": sig(v, 3),
@@ -614,7 +635,9 @@ def gear_rating(
         "pass": sf >= 1.0,
         "warnings": [w for w in soft if w],
         **asked,
-    }, why)
+    }, why), f"face_width_mm = {face_width_mm:.4g} is {face_width_mm / module_mm:.3g} modules and {face_width_mm / pitch_dia_mm:.3g} pitch "
+             "diameters: past 40 or 2 the shafts bend and twist too much to load it evenly, and this stress is spread over all of it. The "
+             "face is usually 8 to 16 modules: check that it is in mm" if wide else None)
 
 
 def belt_drive(
@@ -728,16 +751,16 @@ def press_fit_stress(
     (#269). A material the corpus has no `youngs_mpa` for raises, naming both exits.
 
     `pass` is THREE-state. The hub yield check needs `yield_mpa`; a corpus card that
-    lacks it (Fused-Silica, Gold, Concrete, ...) leaves the check unperformed, and an
+    lacks it (cast iron, glass, concrete, ...) leaves the check unperformed, and an
     unperformed check is not a passed one — `pass` is then None with the reason in
-    `warnings`, never True. Callers that need a decision must test `is True` /
+    `warnings`, never True, or False past the strength it breaks at. Callers that need a decision must test `is True` /
     `is False` rather than truthiness.
 
     Returns {contact_pressure_mpa, hub_hoop_stress_mpa, torque_capacity_nm,
     axial_force_n, hub_yield_sf, youngs_modulus_mpa, youngs_basis
     ('explicit'|'material'), hub_yield_basis ('material'|'unavailable'), pass
     (True|False|None), warnings, valid_range_ok}. valid_range_ok and pass are false when the
-    hub yields (pressure and torque are elastic, so too high) or when the interference is
+    hub yields or breaks (pressure and torque are elastic, so too high) or when the interference is
     under the surface roughness or over 5 % of the diameter."""
     P.positive(shaft_dia_mm=shaft_dia_mm, hub_outer_dia_mm=hub_outer_dia_mm, engagement_length_mm=engagement_length_mm,
                friction_coef=friction_coef)
@@ -796,6 +819,11 @@ def press_fit_stress(
             "performed — `pass` is null (NOT a pass); pass a material the corpus "
             "carries yield_mpa for, or check the hub stress against your own limit"
         )
+        limit = fem_trust.strength({"youngs_mpa": e}, material)
+        if hoop > limit["limit_mpa"]:
+            ok = False
+            why.append(f"the hub bursts: {hoop:.4g} MPa of hoop stress at its bore, and {fem_trust._says(limit)}. There is no torque or axial force "
+                       "to count on. Take less interference or a tougher hub")
     else:
         ok = hub_sf >= 1.0
         if not ok:
