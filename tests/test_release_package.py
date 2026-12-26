@@ -537,6 +537,16 @@ def test_quantity_breaks_are_a_comparison_baseline_not_a_price():
         tab["basis"])
 
 
+def test_a_tiny_part_keeps_its_digits_in_the_table():
+    print("test_a_tiny_part_keeps_its_digits_in_the_table")
+    row = rel.quantity_break_table(1.0, "Steel-1045", [1000])["rows"][0]
+    _ok("its material is not free", 7.0e-6 < row["material_cost_usd"] < 7.2e-6, row)
+    _ok("the total is the unit price times the quantity",
+        abs(row["unit_cost_usd"] * 1000 / row["extended_cost_usd"] - 1.0) < 1e-5, row)
+    _ok("the unit price is the sum of its parts",
+        abs(row["material_cost_usd"] + row["process_cost_usd"] + row["tooling_amortized_usd"] - row["unit_cost_usd"]) < 1e-7, row)
+
+
 def test_an_unpriceable_material_degrades_rather_than_crashing():
     print("test_an_unpriceable_material_degrades_rather_than_crashing")
     tab = rel.quantity_break_table(1000.0, "Unobtainium", [1, 10])
@@ -828,6 +838,7 @@ def main():
         test_bom_csv_carries_its_identity_and_round_trips,
         test_bom_columns_leave_the_seam_for_orderable_parts,
         test_quantity_breaks_are_a_comparison_baseline_not_a_price,
+        test_a_tiny_part_keeps_its_digits_in_the_table,
         test_an_unpriceable_material_degrades_rather_than_crashing,
         test_manifest_pins_the_identity_and_every_checksum,
         test_the_manifest_holds_nothing_that_could_vary_on_its_own,
