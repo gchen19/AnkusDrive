@@ -156,7 +156,7 @@ def custom_tool(spec, depth=0.0):
     """A caller's own tool: a shaft on the axis, optionally with a lever at its top."""
     known = {"name", "diameter_mm", "length_mm", "lever_reach_mm", "lever_width_mm", "lever_height_mm", "swing_deg"}
     extra = set(spec) - known
-    if extra or not {"diameter_mm", "length_mm"} <= set(spec):
+    if extra or any(spec.get(k) is None for k in ("diameter_mm", "length_mm")):
         raise ValueError(f"a tool needs diameter_mm and length_mm (measured from the screw head) and may give "
                          f"{sorted(known - {'diameter_mm', 'length_mm'})}; got {sorted(spec)}")
     size = {k: positive(spec[k], k) for k in known - {"name", "swing_deg", "lever_reach_mm"} if spec.get(k) is not None}

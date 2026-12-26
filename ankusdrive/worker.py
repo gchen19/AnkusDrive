@@ -19160,7 +19160,10 @@ def _h_access_check(p):
     # sub-tick budget_s (e.g. 1e-9) can read elapsed == 0.0 and skip the "out of time"
     # refusal, degrading to a partial result instead. perf_counter is high-resolution on
     # every platform, so late() fires deterministically for a tiny budget.
-    started, budget = time.perf_counter(), access.positive(p.get("budget_s") or 75.0, "budget_s")
+    # `is None`, not `or`: an explicit budget_s=0 must reach positive() and be refused like
+    # any other non-positive value, not be silently replaced by the 75 s default.
+    started, budget = time.perf_counter(), access.positive(
+        75.0 if p.get("budget_s") is None else p.get("budget_s"), "budget_s")
 
     def late():
         return time.perf_counter() - started >= budget
@@ -23469,7 +23472,10 @@ def _ngs_submit(p, kind, target, spec, finish, named, meta):
             out = solvers.run_wheel(target, {"spec": spec}, timeout_s=7200.0, exe=exe)
         except (ValueError, RuntimeError) as e:
             raise type(e)(named(str(e))) from None
-        out["warnings"] = warnings + out.pop("notes", [])
+        # out["warnings"] already holds run_wheel's own notes (e.g. "not a finite number,
+        # given as null: ..." when a probe B or force came back NaN/inf); keep them, or the
+        # only hint that a result was silently nulled is lost.
+        out["warnings"] = warnings + out.get("warnings", []) + out.pop("notes", [])
         why = doubts + [named(w) for w in out.pop("doubts", [])]
         finish(out)
         failed = [k for k, g in out["gates"].items() if not g["pass"]]

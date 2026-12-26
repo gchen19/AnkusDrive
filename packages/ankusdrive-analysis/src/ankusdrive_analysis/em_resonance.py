@@ -195,6 +195,13 @@ def _solve(mesh, spec, order, deg_tol, most=_MAX_DOF):
             part = ng.Integrate(ng.CF(tuple(eps * e[k] * e[k] for k in range(3))), mesh, order=iorder)
             curl = ng.Integrate(ng.CF(tuple(b[k] * b[k] / mu for k in range(3))), mesh, order=iorder)
             inside = ng.Integrate(eps * e * e, mesh, order=iorder, region_wise=True)
+            # GetMaterials() repeats a name once per solid and region_wise gives one value
+            # per solid, so a body made of several solids appears several times. Sum the
+            # energy per name, or dict() would keep only the last solid's value and the
+            # shares would stop adding up to 1 (and collapse to one key -> no split at all).
+            e_in = {}
+            for _name, _v in zip(mesh.GetMaterials(), inside):
+                e_in[_name] = e_in.get(_name, 0.0) + float(_v)
             qw = float(c @ wall @ c) / stored
             qd = float(c @ diel @ c) / stored
             modes.append({
@@ -203,7 +210,7 @@ def _solve(mesh, spec, order, deg_tol, most=_MAX_DOF):
                 "inv_q_wall": qw, "inv_q_diel": qd,
                 "e_xyz": [round(float(v) / sum(part), 4) for v in part],
                 "h_xyz": [round(float(v) / sum(curl), 4) for v in curl],
-                "e_in": dict(zip(mesh.GetMaterials(), (float(v) for v in inside)))})
+                "e_in": e_in})
     return modes, info
 
 

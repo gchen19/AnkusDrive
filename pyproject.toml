@@ -96,7 +96,7 @@ dependencies = [
     # X.Y.Z --analysis A.B.C; publish.yml uploads this one first). While the pin is a
     # .dev version, which is never on PyPI, install both from a checkout:
     # `pip install -e packages/ankusdrive-analysis -e .`.
-    "ankusdrive-analysis==0.1.0",
+    "ankusdrive-analysis==0.2.0",
     "mcp>=1.10,<3",
     "Pillow>=10.0",
     "numpy>=1.24",

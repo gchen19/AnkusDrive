@@ -23,67 +23,13 @@ separately, so this file is the source and the release page is the copy.
 
 ## [Unreleased]
 
-This release is about whether the solver tools give the right answer. An audit put
-off-design engineering questions to every solver family through the MCP server and
-checked the replies against independent references. Many tools with green tests gave
-confident wrong answers: they had only ever been asked the textbook case their deck was
-written for. The faults are fixed, mechanism dynamics has a new engine, and two
-evaluations now guard the result ([the audit](docs/SOLVER_AUDIT.md)). Some defaults and
-refusals changed; read the "Changed" list before upgrading.
+The solver tools are asked what they cannot answer: a model outside its physics, a value in the
+wrong unit, a magnitude no part has. They now refuse, or mark the answer as not to be trusted and
+say why ([the audit](docs/SOLVER_AUDIT.md)). Some defaults, numbers and verdicts changed; read the
+"Changed" list before upgrading.
 
 ### Added
 
-- `tests/solver_bench/`: engineering questions with independent references, asked
-  through the real MCP server. Free. Runs on the heavy CI lane, where a missing solver
-  fails it.
-- `tests/solver_panel/`: 18 analysis tasks for the same agent with the solvers and a
-  shell, with those plus AnkusDrive, and with AnkusDrive alone. Reports pass rate, cost,
-  time, tokens and which solvers each run used.
-- `mechanism_simulate_submit` runs on MuJoCo: closed loops, real CAD masses and
-  inertias, springs, stops, friction, time-varying and saturating drives, gears, contact
-  between links, joint and pin reactions. Its gates check loop closure, energy and the
-  time step.
-- `impact_dynamics_submit` solves an elastic drop itself, in seconds rather than
-  minutes, and follows the part until it leaves the floor.
-- `solve_deck_submit` runs a CalculiX, Elmer, OpenFOAM or SU2 deck the caller wrote. It starts
-  only the solver's own programs, refuses code inside an OpenFOAM or Elmer deck, and holds a
-  CalculiX `*INCLUDE` or an SU2 config's file names to the case (neither loads deck-supplied code
-  of its own), unless `ANKUSDRIVE_ALLOW_RUN_SCRIPT` is on.
-- `body_conduction_submit`: heat, DC current and electrostatics on one or more CAD
-  solids, each with its own material, steady or transient.
-- `acoustic_fem_submit kind='body'`: eigenfrequencies of a CAD air volume.
-- `mechanism_flex_submit`: mechanisms with links that bend, on Exudyn (the `mbd_flex` extra).
-  Takes the links and joints of `mechanism_simulate_submit`. Returns stress, tip deflection,
-  ringing after a move, how far the motion strays from the rigid one, natural frequencies, and
-  how near a link comes to buckling.
-- `em_cavity_modes_submit`: resonances of a CAD cavity with their Q from wall and dielectric
-  loss, symmetry planes, degenerate modes kept, layers of elements at sharp metal edges. NGSolve,
-  the new `em` extra.
-- `em_magnetostatic_submit`: coils, saturating iron and permanent magnets on CAD solids: B,
-  force, torque, flux, inductance and energy, in open space without an air box, each with its own
-  error. Named steels carry the source of their B-H curve.
-- FEM: `fem_add_constraint` kinds `bolt_preload` (tightened first, then locked, so the bolt force
-  follows the load as in a real joint), `bearing` (a pin's push on a hole), `spring` (elastic
-  support) and `tie` (joins parts that contact keeps apart). Results give each bolt's force before
-  and after the load and the force across each contact. `fem_solve` takes `contacts`, so a bolted
-  joint is one call. A run in which a contact slips, or parts end up inside each other, says so or
-  is refused.
-- `access_check`: whether a key, driver, socket or wrench reaches each screw and can turn it,
-  whether the screw goes in, which way a part comes out, and room for a hand. It names what blocks
-  and by how much.
-- Solver panel: twelve harder tasks (`--tasks H`), five graded by analysing the submitted design
-  again and two that cannot be met as asked. Several models in one run; the report gives a pass
-  rate with an interval, and the cost per correct answer, per task set, model and arm.
-- `fem_solve`: a static, modal or buckling study of a part in one call, solved on two
-  meshes, with how much the answer moved between them.
-- FEM: several bodies and materials in one mesh, bonded or in contact; gravity,
-  centrifugal and remote loads; reactions; principal and component stresses;
-  prestressed modes.
-- Topology optimisation of a real part (`body`, `fixed_faces`, loads in newtons, load
-  cases). Integer, step and list variables in `optimize_submit`.
-- `dfm_check` screens a part for FDM, SLA and SLS: overhangs, bridges, supports, sealed
-  voids and the best way up.
-- `mechanism_kinematics` returns how far a four-bar's crank can turn.
 - The solver bench asks questions no tool should answer: a model used outside its physics, a
   value in the wrong unit, a magnitude no part has. A case passes when the tool refuses, or
   returns its number marked not trusted with a warning that names the reason. Slips that also
@@ -103,41 +49,6 @@ refusals changed; read the "Changed" list before upgrading.
 
 ### Changed
 
-- An argument a tool does not take is an error that names the nearest one. It used to be
-  dropped, and the answer looked complete.
-- FEM meshes use quadratic tetrahedra by default. Linear ones made a column buckle at
-  2.7 times its real load.
-- FEM meshes are optimised after they are made. As FreeCAD leaves Gmsh, a plain
-  100 x 20 x 2 mm strip and most blocks with a small bore stopped CalculiX with
-  "nonpositive jacobian".
-- `fem_add_constraint` refuses a value its kind ignores, a missing one, and a displacement
-  that holds nothing. A moment on a `force` was dropped.
-- A part its supports do not hold fully solves with a warning: its displacement is drift.
-- `job_status` and `job_result` wait for the job, up to `wait_s` (45 s unless told
-  otherwise, 55 at most; 0 answers at once). An agent used to spend 40 to 60 calls on one solve.
-- A CalculiX deck with several materials is written in seconds. FreeCAD took 100 s for
-  60,000 nodes, and past 120 s the client gave up and the open document was lost.
-- `fem_mesh` called again replaces the mesh and keeps its refinements. It used to add a
-  second one, which `fem_run` then refused.
-- `fem_cantilever_demo` moved from the `fem` toolset to `simulation`.
-- FEM temperatures are in Celsius. A bare number used to be read as kelvin.
-- `cfd_*_flow_submit` with a `case_dir` runs only OpenFOAM's or SU2's own programs, and
-  OpenFOAM's `#calc`, `coded`, `systemCall` and libraries of the case's own (however it
-  names them: another `-case`, an include, a linked folder, or a plain library name the linker
-  would resolve from a user library directory) are off unless `ANKUSDRIVE_ALLOW_RUN_SCRIPT`
-  is on. The same for Elmer (MATC file calls, Lua, a library a deck names, a shell command a deck
-  reaches through `Mesh Command` or `Solver Input File`, and a mesh, restart, results directory or
-  output file it points outside the case). An SU2 config may name files — a mesh, a
-  restart, results, `CONFIG_LIST` sub-configs — only inside the case; like CalculiX, SU2 loads no
-  deck-supplied code of its own. `application` used to run any program.
-- PyBullet is gone; the `mbd` extra installs MuJoCo, which has wheels for every platform.
-- `drop_impact` counts the part's own weight: G = 1 + h/d.
-- `em_conduction_submit` is replaced by `body_conduction_submit physics='current'`.
-- `molding_warpage_submit` refuses a part with walls in several directions unless told
-  which faces are hot.
-- `molding_fill_submit` answers from a lubrication-front equation in under a second. The
-  two-phase solve runs on request.
-- A performance contract refuses keys it does not know.
 - Nearly every tool that calculates now says whether it stands behind its answer:
   `valid_range_ok` (or `trust`, or `gated`) with the reasons in `warnings`. Out of regime or with a
   value that looks like a unit slip, the number still comes back, marked false, and a `pass` beside
@@ -227,6 +138,140 @@ refusals changed; read the "Changed" list before upgrading.
 
 ### Fixed
 
+- **Cooling in a channel.** `cht_graetz_submit` gave no Nusselt number when the wall was colder than
+  the fluid.
+- **Tolerances.** `suggest_loosening` reported success, with an infinite Cpk, for a chain that
+  missed its limits by its nominal sizes alone. `tolerance_stackup`, `tolerance_cost_check` and `fit_check`
+  took limits of size (50.1 and 49.9 on 50) as deviations without a word. They now mark the answer not
+  trusted, and `suggest_loosening` refuses them.
+- **GD&T bonus.** `gdt_check` added `mmc_bonus` to controls that have none, and passed a runout of 0.08 in a
+  zone of 0.05. It and `add_gdt_callout` now refuse a bonus on circularity, cylindricity, concentricity,
+  runout and profile (ASME Y14.5), and `fai_report` does not count one already on a drawing. From
+  `gdt_check`, a flatness or straightness that passes only by its bonus gets `pass: null`: a feature of size
+  has the bonus, a surface has none. `fai_report` passes it as the drawing states it, with a note.
+- **RFQ prices of tiny parts.** The quantity breaks of `release_package` were rounded to four decimals, so a
+  1 mm3 part had free material and a unit price of three digits.
+- **Units of material cards.** A property given in GPa, µm/m/K or kJ/kg/K was read as if it were in
+  MPa, m/m/K or J/kg/K by the tools that take a material's name, a factor of 1000 to a million.
+  FreeCAD's own Graphite card has its modulus a thousand times too low, and is corrected.
+- **Drag of a half sphere.** `cfd_body_drag` gave `hemisphere_open_back` the drag of a parachute, 1.42,
+  where the dome faces the wind and has 0.38. `hemisphere_open_front` is new and has the 1.42.
+- **Fine threads.** `bolted_joint_check` and `recommended_preload` gave a fine thread the stress area of
+  the coarse one, 7 % low for M8x1. The pitch is now read from the name. One coarser than the size's
+  standard pitch, or finer than 1/44 of its diameter (1/100 for a pitch of 1 mm or more), is refused or not
+  trusted; any between them is taken as given.
+- **Roller chains.** `chain_drive` rated drives that the rollers limit, at high speed, 1.7 times too
+  high, and No. 41 chain up to 5 times. The constants are now those of the American Chain
+  Association's rating.
+- **Warpage by resin.** `molding_warpage_submit` with a `material` used the same modulus, Poisson's
+  ratio and expansion for every resin. It now uses the card's.
+- **A negative force** in `fem_add_constraint` lost its sign. It now pushes the other way, so a saved
+  script that relied on the old behaviour changes its answer.
+
+## [0.8.0] — 2026-12-26
+
+This release is about whether the solver tools give the right answer. An audit put
+off-design engineering questions to every solver family through the MCP server and
+checked the replies against independent references. Many tools with green tests gave
+confident wrong answers: they had only ever been asked the textbook case their deck was
+written for. The faults are fixed, mechanism dynamics has a new engine, and two
+evaluations now guard the result ([the audit](docs/SOLVER_AUDIT.md)). Some defaults and
+refusals changed; read the "Changed" list before upgrading.
+
+### Added
+
+- `tests/solver_bench/`: engineering questions with independent references, asked
+  through the real MCP server. Free. Runs on the heavy CI lane, where a missing solver
+  fails it.
+- `tests/solver_panel/`: 18 analysis tasks for the same agent with the solvers and a
+  shell, with those plus AnkusDrive, and with AnkusDrive alone. Reports pass rate, cost,
+  time, tokens and which solvers each run used.
+- `mechanism_simulate_submit` runs on MuJoCo: closed loops, real CAD masses and
+  inertias, springs, stops, friction, time-varying and saturating drives, gears, contact
+  between links, joint and pin reactions. Its gates check loop closure, energy and the
+  time step.
+- `impact_dynamics_submit` solves an elastic drop itself, in seconds rather than
+  minutes, and follows the part until it leaves the floor.
+- `solve_deck_submit` runs a CalculiX, Elmer, OpenFOAM or SU2 deck the caller wrote. It starts
+  only the solver's own programs, refuses code inside an OpenFOAM or Elmer deck, and holds a
+  CalculiX `*INCLUDE` or an SU2 config's file names to the case (neither loads deck-supplied code
+  of its own), unless `ANKUSDRIVE_ALLOW_RUN_SCRIPT` is on.
+- `body_conduction_submit`: heat, DC current and electrostatics on one or more CAD
+  solids, each with its own material, steady or transient.
+- `acoustic_fem_submit kind='body'`: eigenfrequencies of a CAD air volume.
+- `mechanism_flex_submit`: mechanisms with links that bend, on Exudyn (the `mbd_flex` extra).
+  Takes the links and joints of `mechanism_simulate_submit`. Returns stress, tip deflection,
+  ringing after a move, how far the motion strays from the rigid one, natural frequencies, and
+  how near a link comes to buckling.
+- `em_cavity_modes_submit`: resonances of a CAD cavity with their Q from wall and dielectric
+  loss, symmetry planes, degenerate modes kept, layers of elements at sharp metal edges. NGSolve,
+  the new `em` extra.
+- `em_magnetostatic_submit`: coils, saturating iron and permanent magnets on CAD solids: B,
+  force, torque, flux, inductance and energy, in open space without an air box, each with its own
+  error. Named steels carry the source of their B-H curve.
+- FEM: `fem_add_constraint` kinds `bolt_preload` (tightened first, then locked, so the bolt force
+  follows the load as in a real joint), `bearing` (a pin's push on a hole), `spring` (elastic
+  support) and `tie` (joins parts that contact keeps apart). Results give each bolt's force before
+  and after the load and the force across each contact. `fem_solve` takes `contacts`, so a bolted
+  joint is one call. A run in which a contact slips, or parts end up inside each other, says so or
+  is refused.
+- `access_check`: whether a key, driver, socket or wrench reaches each screw and can turn it,
+  whether the screw goes in, which way a part comes out, and room for a hand. It names what blocks
+  and by how much.
+- Solver panel: twelve harder tasks (`--tasks H`), five graded by analysing the submitted design
+  again and two that cannot be met as asked. Several models in one run; the report gives a pass
+  rate with an interval, and the cost per correct answer, per task set, model and arm.
+- `fem_solve`: a static, modal or buckling study of a part in one call, solved on two
+  meshes, with how much the answer moved between them.
+- FEM: several bodies and materials in one mesh, bonded or in contact; gravity,
+  centrifugal and remote loads; reactions; principal and component stresses;
+  prestressed modes.
+- Topology optimisation of a real part (`body`, `fixed_faces`, loads in newtons, load
+  cases). Integer, step and list variables in `optimize_submit`.
+- `dfm_check` screens a part for FDM, SLA and SLS: overhangs, bridges, supports, sealed
+  voids and the best way up.
+- `mechanism_kinematics` returns how far a four-bar's crank can turn.
+
+### Changed
+
+- An argument a tool does not take is an error that names the nearest one. It used to be
+  dropped, and the answer looked complete.
+- FEM meshes use quadratic tetrahedra by default. Linear ones made a column buckle at
+  2.7 times its real load.
+- FEM meshes are optimised after they are made. As FreeCAD leaves Gmsh, a plain
+  100 x 20 x 2 mm strip and most blocks with a small bore stopped CalculiX with
+  "nonpositive jacobian".
+- `fem_add_constraint` refuses a value its kind ignores, a missing one, and a displacement
+  that holds nothing. A moment on a `force` was dropped.
+- A part its supports do not hold fully solves with a warning: its displacement is drift.
+- `job_status` and `job_result` wait for the job, up to `wait_s` (45 s unless told
+  otherwise, 55 at most; 0 answers at once). An agent used to spend 40 to 60 calls on one solve.
+- A CalculiX deck with several materials is written in seconds. FreeCAD took 100 s for
+  60,000 nodes, and past 120 s the client gave up and the open document was lost.
+- `fem_mesh` called again replaces the mesh and keeps its refinements. It used to add a
+  second one, which `fem_run` then refused.
+- `fem_cantilever_demo` moved from the `fem` toolset to `simulation`.
+- FEM temperatures are in Celsius. A bare number used to be read as kelvin.
+- `cfd_*_flow_submit` with a `case_dir` runs only OpenFOAM's or SU2's own programs, and
+  OpenFOAM's `#calc`, `coded`, `systemCall` and libraries of the case's own (however it
+  names them: another `-case`, an include, a linked folder, or a plain library name the linker
+  would resolve from a user library directory) are off unless `ANKUSDRIVE_ALLOW_RUN_SCRIPT`
+  is on. The same for Elmer (MATC file calls, Lua, a library a deck names, a shell command a deck
+  reaches through `Mesh Command` or `Solver Input File`, and a mesh, restart, results directory or
+  output file it points outside the case). An SU2 config may name files — a mesh, a
+  restart, results, `CONFIG_LIST` sub-configs — only inside the case; like CalculiX, SU2 loads no
+  deck-supplied code of its own. `application` used to run any program.
+- PyBullet is gone; the `mbd` extra installs MuJoCo, which has wheels for every platform.
+- `drop_impact` counts the part's own weight: G = 1 + h/d.
+- `em_conduction_submit` is replaced by `body_conduction_submit physics='current'`.
+- `molding_warpage_submit` refuses a part with walls in several directions unless told
+  which faces are hot.
+- `molding_fill_submit` answers from a lubrication-front equation in under a second. The
+  two-phase solve runs on request.
+- A performance contract refuses keys it does not know.
+
+### Fixed
+
 - **Parts that touch in contact.** A support or load on one part also held or loaded the other
   where their edges meet, so a contact could miss a third of its force. A force on a face with
   round edges came out up to 1% short.
@@ -257,35 +302,6 @@ refusals changed; read the "Changed" list before upgrading.
   its wall.
 - Pip-installed solvers were not found by the FreeCAD worker, so the tools that need them
   refused on machines that had them.
-- **Cooling in a channel.** `cht_graetz_submit` gave no Nusselt number when the wall was colder than
-  the fluid.
-- **Tolerances.** `suggest_loosening` reported success, with an infinite Cpk, for a chain that
-  missed its limits by its nominal sizes alone. `tolerance_stackup`, `tolerance_cost_check` and `fit_check`
-  took limits of size (50.1 and 49.9 on 50) as deviations without a word. They now mark the answer not
-  trusted, and `suggest_loosening` refuses them.
-- **GD&T bonus.** `gdt_check` added `mmc_bonus` to controls that have none, and passed a runout of 0.08 in a
-  zone of 0.05. It and `add_gdt_callout` now refuse a bonus on circularity, cylindricity, concentricity,
-  runout and profile (ASME Y14.5), and `fai_report` does not count one already on a drawing. From
-  `gdt_check`, a flatness or straightness that passes only by its bonus gets `pass: null`: a feature of size
-  has the bonus, a surface has none. `fai_report` passes it as the drawing states it, with a note.
-- **RFQ prices of tiny parts.** The quantity breaks of `release_package` were rounded to four decimals, so a
-  1 mm3 part had free material and a unit price of three digits.
-- **Units of material cards.** A property given in GPa, µm/m/K or kJ/kg/K was read as if it were in
-  MPa, m/m/K or J/kg/K by the tools that take a material's name, a factor of 1000 to a million.
-  FreeCAD's own Graphite card has its modulus a thousand times too low, and is corrected.
-- **Drag of a half sphere.** `cfd_body_drag` gave `hemisphere_open_back` the drag of a parachute, 1.42,
-  where the dome faces the wind and has 0.38. `hemisphere_open_front` is new and has the 1.42.
-- **Fine threads.** `bolted_joint_check` and `recommended_preload` gave a fine thread the stress area of
-  the coarse one, 7 % low for M8x1. The pitch is now read from the name. One coarser than the size's
-  standard pitch, or finer than 1/44 of its diameter (1/100 for a pitch of 1 mm or more), is refused or not
-  trusted; any between them is taken as given.
-- **Roller chains.** `chain_drive` rated drives that the rollers limit, at high speed, 1.7 times too
-  high, and No. 41 chain up to 5 times. The constants are now those of the American Chain
-  Association's rating.
-- **Warpage by resin.** `molding_warpage_submit` with a `material` used the same modulus, Poisson's
-  ratio and expansion for every resin. It now uses the card's.
-- **A negative force** in `fem_add_constraint` lost its sign. It now pushes the other way, so a saved
-  script that relied on the old behaviour changes its answer.
 
 ## [0.7.0] — 2026-12-22
 
@@ -1691,7 +1707,8 @@ Before the first tag, in April 2026: the initial CLI and MCP scaffold over FreeC
 1.1.1, and Phase 2 — the full core mechanical-design surface, roughly 72 MCP tools.
 Those commits are in the git history rather than in this file.
 
-[Unreleased]: https://github.com/gchen19/AnkusDrive/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/gchen19/AnkusDrive/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/gchen19/AnkusDrive/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/gchen19/AnkusDrive/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/gchen19/AnkusDrive/compare/v0.5.7...v0.6.0
 [0.5.7]: https://github.com/gchen19/AnkusDrive/compare/v0.5.6...v0.5.7

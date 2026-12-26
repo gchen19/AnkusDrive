@@ -233,7 +233,7 @@ def test_tools():
     r = access.check_tool(shut, access.custom_tool({"diameter_mm": 10, "length_mm": 40}), dict(enumerate("abcde")), 200)
     _check("a tool that fits inside a closed box has no way in", not r["ok"] and "way in" in r["why"], r)
     for bad in ({"diameter_mm": 5}, {"diameter_mm": 5, "length_mm": 9, "dia": 3}, {"diameter_mm": -1, "length_mm": 9},
-                {"diameter_mm": 5, "length_mm": 9, "swing_deg": 30}):
+                {"diameter_mm": 5, "length_mm": 9, "swing_deg": 30}, {"diameter_mm": None, "length_mm": 9}):
         try:
             access.custom_tool(bad)
             _check(f"refused: {bad}", False)
