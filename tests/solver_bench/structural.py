@@ -1311,3 +1311,40 @@ CASES = [
              ("plate_check", dict(shape="circular", diameter_mm=300, thickness_mm=10, pressure_kpa=100, youngs_gpa=70))))},
          {f"t{i}": [1, 0] for i in range(5)}, "Each is within its theory", needs=(), fast=True),
 ]
+
+MAST = dict(length_mm=30000, area_mm2=7680, i_min_mm4=4.9e9, material="Steel-A36", load_n=1e5)    # 4 legs L100x10, 1.6 m apart
+
+CASES += [
+    bad("STR-NEW-76-column-area-in-cm2", UNIT, "beam_buckling of a steel section with its 20.1 cm2 as mm2",
+        screen("beam_buckling", length_mm=3000, area_mm2=20.1, i_min_mm4=1.42e6, material="Steel-A36", load_n=1e5),
+        r"radius of gyration.*cm2", "A radius of gyration of 266 mm from 20 mm2: the column is refused at 1/100 of its load", needs=(), fast=True),
+    bad("STR-NEW-77-column-table-in-cm", UNIT, "beam_buckling with 20.1 cm2 and 142 cm4 as mm2 and mm4",
+        screen("beam_buckling", length_mm=3000, area_mm2=20.1, i_min_mm4=142, youngs_gpa=200, yield_mpa=275),
+        r"slenderness.*cm4", "31 N at a slenderness of 1129; the section's is 113", needs=(), fast=True),
+    bad("STR-NEW-78-column-inertia-in-cm4", UNIT, "beam_buckling of a stub with 142 cm4 as mm4",
+        screen("beam_buckling", length_mm=100, area_mm2=2010, i_min_mm4=142, youngs_gpa=200, yield_mpa=275),
+        r"radius of gyration.*cm4", "No section but a foil 2400 times as wide as thick has it", needs=(), fast=True),
+    bad("STR-NEW-79-collapse-of-carbon-fibre", OUT, "plastic_collapse of a carbon-epoxy bar",
+        screen("plastic_collapse", length_mm=500, width_mm=20, height_mm=40, material="CFRP-Carbon-Epoxy-UD", load_n=500),
+        r"no plastic hinge.*breaks", "It breaks at 16000 N, 1.2 % strain; it was given 24000", needs=(), fast=True),
+    bad("STR-NEW-80-collapse-of-acrylic", OUT, "plastic_collapse of a PMMA bar past its strength",
+        screen("plastic_collapse", length_mm=300, width_mm=20, height_mm=20, material="PMMA", load_n=350),
+        r"no plastic hinge.*breaks", "It breaks near 311 N; it was given a margin of 1.33", needs=(), fast=True),
+    bad("STR-NEW-81-collapse-of-grey-iron", OUT, "plastic_collapse of a GJL-250 bar",
+        screen("plastic_collapse", length_mm=300, width_mm=20, height_mm=20, material="EN-GJL-250"),
+        r"no plastic hinge.*breaks", "Grey iron stretches by under 1 %", needs=(), fast=True),
+    case("STR-CTL-26-sections-and-hinges", "Sections from a table, a lattice mast, a rolled tube, and beams that do yield",
+         lambda m: {f"t{i}": screen(t, "ok", **a)(m)["trusted"] for i, (t, a) in enumerate((
+             ("beam_buckling", dict(length_mm=3000, area_mm2=2010, i_min_mm4=1.42e6, material="Steel-A36", load_n=1e5)),
+             ("beam_buckling", MAST),
+             ("beam_buckling", dict(length_mm=8000, area_mm2=3142, i_min_mm4=3.927e8, youngs_gpa=70, yield_mpa=100)),
+             ("beam_buckling", dict(length_mm=3000, area_mm2=1030, i_min_mm4=1.59e5, youngs_gpa=210, yield_mpa=235)),
+             ("beam_buckling", dict(length_mm=3000, area_mm2=14.9, i_min_mm4=117, youngs_gpa=70, yield_mpa=240, load_n=5)),
+             ("beam_buckling", dict(length_mm=100, area_mm2=1000, i_min_mm4=83.3, youngs_gpa=205, yield_mpa=275)),
+             ("plastic_collapse", dict(length_mm=300, width_mm=20, height_mm=20, material="CastIron-Ductile-65-45-12")),
+             ("plastic_collapse", dict(length_mm=100, width_mm=10, height_mm=10, material="ABS")),
+             ("plastic_collapse", dict(length_mm=100, width_mm=10, height_mm=10, material="AL7075-T6"))))},
+         {f"t{i}": [1, 0] for i in range(9)}, "A mast's radius of gyration is 9 times the root of its area, a 1 m tube of 1 mm wall 6 times, "
+         "a metre's width of 1 mm sheet 0.009; an 8.5 mm tent pole has a slenderness of 1070; "
+         "ductile iron stretches by 12 %, ABS yields before it breaks though its card gives one number", needs=(), fast=True),
+]

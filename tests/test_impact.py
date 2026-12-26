@@ -141,6 +141,19 @@ def test_the_bar_hears_a_second_opinion():
         assert r["valid_range_ok"] is False and any(word in w for w in r["warnings"]), (odd, r["warnings"])
 
 
+def test_the_bar_past_yield():
+    a36 = dict(velocity_m_s=20, length_mm=100, material="Steel-A36")
+    r = im.bar_impact(**a36, tangent_mpa=2000)
+    assert r["valid_range_ok"] is True and abs(r["stress_mpa"] - 304.25) < 0.1 and "bilinear" in r["warnings"][0], r
+    # no hardening given, a tangent in GPa, a strike that strains it past 10 %, a brittle bar
+    for odd, word in ((dict(a36), "bilinear"), (dict(a36, tangent_mpa=0), "bilinear"), (dict(a36, tangent_mpa=2), "tangent_mpa is in MPa"),
+                      (dict(a36, tangent_mpa=2000, velocity_m_s=60), "past 10 %"),
+                      (dict(a36, material="PMMA", velocity_m_s=60, tangent_mpa=300), "PMMA breaks at 70 MPa")):
+        r = im.bar_impact(**odd)
+        assert r["valid_range_ok"] is False and any(word in w for w in r["warnings"]), (odd, r["warnings"])
+    assert im.bar_impact(**dict(a36, tangent_mpa=2000, velocity_m_s=55))["valid_range_ok"] is True      # 9.6 %
+
+
 def test_input_validation():
     nan = float("nan")
     for bad in (

@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import math
 
-from . import materials, plausibility
+from . import fem_trust, materials, plausibility
 from ._digits import sig
 
 _G = 9.80665  # m/s^2
@@ -255,13 +255,20 @@ def bar_impact(
             f"length_mm = {length_mm:.4g}" + (f" with area_mm2 = {area_mm2:.4g}" if area_mm2 is not None else "")
             + " is no bar: one is 1 to 1000 times as long as thick. A wire would buckle, and a squat part is for "
             "impact_dynamics_submit. Check the units (mm, mm2)")
-    cp = None
+    cp, notes = None, []
     if plastic:
         cp = math.sqrt(et * 1e6 / rho)
         stress = yield_mpa + rho * cp * (velocity_m_s - v_y) / 1e6
-        warnings.append(
+        # with a tangent_mpa that is what was asked for; without one, how the metal hardens is left out
+        (notes if et else warnings).append(
             f"strike speed exceeds the yield velocity {v_y:.2f} m/s — the face "
             "yields; stress is the bilinear plastic-wave value, not ρ·c₀·v₀")
+        if snaps := fem_trust.brittle(material):
+            warnings.append(f"{snaps} breaks at {yield_mpa:.4g} MPa and does not yield: past {v_y:.3g} m/s the bar shatters")
+        elif et and (velocity_m_s - v_y) / cp > 0.1:
+            warnings.append(
+                f"behind the plastic wave of {cp:.4g} m/s the strain is {100 * (velocity_m_s - v_y) / cp:.2g} %, and past 10 % this small-strain "
+                "model does not hold. Check that tangent_mpa is in MPa (steel hardens with 1000 to 5000), or use impact_dynamics_submit")
     else:
         stress = elastic
     if too_hard := past_small_strain(velocity_m_s, e_mpa, rho, yield_mpa):
@@ -280,6 +287,6 @@ def bar_impact(
         "fidelity": "exact",
         "band_pct": None,
         "valid_range_ok": not warnings,
-        "warnings": warnings,
+        "warnings": warnings + notes,
         "escalate_to": "impact_dynamics_submit",
     }

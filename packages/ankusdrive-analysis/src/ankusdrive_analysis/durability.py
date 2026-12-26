@@ -21,6 +21,7 @@ Stresses are MPa, lengths mm, forces N, temperatures °C — matching the rest o
 from __future__ import annotations
 
 import math
+import re
 
 from . import materials
 from . import plausibility as P
@@ -54,6 +55,27 @@ def _category(material: str | None):
         return materials.get(material).get("category")
     except materials.MaterialNotFound:
         return None
+
+
+# melting point in C of a card's category, and the share of it in kelvin past which a stress decides: metals
+# creep from 0.3 to 0.4 on (Ashby and Jones, Engineering Materials 1), austenite and iron-carbon castings from the upper end
+_CREEPS = {"steel": (1540.0, 0.35), "austenitic": (1425.0, 0.40), "cast_iron": (1150.0, 0.40), "aluminum": (660.0, 0.40),
+           "titanium": (1670.0, 0.30), "magnesium": (650.0, 0.35), "copper": (940.0, 0.35)}
+
+
+def _creep_onset(material, temp_c):
+    """(share of the melting point, share where creep starts, share of its strength that this metal holds for years) at this
+    temperature, or None below the start or for no metal. The last falls from the usual two thirds of yield by 3.1 for each
+    unit of the first, which gives 304 what ASME II-D allows it at 600 to 700 C (65 to 27 MPa), and stops at 0.05, its 11 MPa at 800."""
+    kind = _category(material)
+    # austenite expands by half as much again as other steels; the EN cards (X5CrNi18-10) all give 1.1e-5
+    if kind == "steel" and ((_mat_value(material, "cte_per_k") or 0.0) > 1.5e-5 or re.match(r"X\d+CrNi", str(material))):
+        kind = "austenitic"
+    if kind not in _CREEPS:
+        return None
+    melts, onset = _CREEPS[kind]
+    share = (temp_c + 273.15) / (melts + 273.15)
+    return (share, onset, max(2.0 / 3.0 - 3.1 * (share - onset), 0.05)) if share > onset else None
 
 
 def _misread(sf: float, name: str, why: list, soft: list) -> None:
@@ -285,14 +307,15 @@ def wear_estimate(
 
     k (wear_coef) is empirical — pass it explicitly when you have it, else it is
     looked up by the material_pair's category pair (order-of-magnitude only). H
-    (hardness_mpa) defaults to the Tabor estimate 3·σ_y of the softer pair member,
+    (hardness_mpa, not HB or HRC) defaults to the Tabor estimate 3·σ_y of the softer pair member,
     else 1000 MPa. Volume V is in mm³; with apparent_area_mm2 a mean depth_loss is
     reported, gated against max_depth_mm.
 
     Returns {wear_coef, hardness_mpa, volume_loss_mm3, depth_loss_mm,
     coef_basis, hardness_basis, pass, warnings, valid_range_ok}. valid_range_ok and
     `pass` are false when the contact pressure passes H/3, where wear stops being
-    proportional to load, or when max_depth_mm has no area to be checked with. Raises
+    proportional to load, when max_depth_mm has no area to be checked with, when
+    hardness_mpa is under the pair's own strength, or when the depth is over ten times the width of the face. Raises
     ValueError on non-positive H."""
     P.positive(wear_coef=wear_coef, hardness_mpa=hardness_mpa, apparent_area_mm2=apparent_area_mm2,
                max_depth_mm=max_depth_mm)
@@ -329,7 +352,15 @@ def wear_estimate(
         # case hardening makes a mild steel ten times harder than its yield says; a coat has its own hardness, from
         # hard anodising at 3000 MPa to diamond-like carbon at 40000, and Archard's is that of the face that rubs
         yields = [y for y in (_mat_value(m, "yield_mpa") for m in material_pair or []) if y]
-        if yields:
+        # no metal is dented by less than it breaks at; a plastic is by less than its dry yield once it is damp (nylon 6: 70 MPa for
+        # both), and a fibre composite across its fibres
+        holds = min(((v, m) for m in material_pair or [] if _category(m) != "composite" and (
+            v := 0.5 * (_mat_value(m, "yield_mpa") or 0.0) if _category(m) == "polymer" else _mat_value(m, "uts_mpa"))), default=None)
+        if holds and hardness_mpa < holds[0]:
+            why.append(f"hardness_mpa = {hardness_mpa:g} is under the {holds[0]:.4g} MPa that {holds[1]} holds, and a dent takes about three times "
+                       "that. Check the unit: HB and HV are kgf/mm2, times 9.81 in MPa, 60 HRC is 7000 MPa and 1 GPa 1000. If it is a soft "
+                       "coat's, name the coat's material")
+        elif yields:
             base = 3.0 * min(yields)
             coat = hardness_mpa > 20.0 * base and 2000.0 <= hardness_mpa <= 40000.0
             (soft if coat else why).append(P.far_from(
@@ -358,6 +389,10 @@ def wear_estimate(
     vol_m3 = k * load_n * sliding_dist_m / h_pa
     vol_mm3 = vol_m3 * 1e9
     depth_mm = (vol_mm3 / apparent_area_mm2) if apparent_area_mm2 else None
+    # a long carbon brush is worn to six times its width, a stick of chalk to nine
+    if depth_mm and depth_mm > 10.0 * math.sqrt(apparent_area_mm2):
+        why.append(f"a wear depth of {depth_mm:.4g} mm on a face of {apparent_area_mm2:.4g} mm2 is more than the part has. Check that "
+                   f"sliding_dist_m = {sliding_dist_m:.4g} is in metres (1 km is 1000), then wear_coef and hardness_mpa")
     ok = True if (max_depth_mm is None or depth_mm is None) else depth_mm <= max_depth_mm
     return P.disown({
         "wear_coef": k,
@@ -387,7 +422,8 @@ def creep_flag(
     below the service limit. Returns {operating_temp_c, service_temp_c, margin_c,
     stress_mpa, creep_risk, pass, reason, warnings, valid_range_ok}. valid_range_ok and
     `pass` are false where temperature alone does not decide: stress past the card's yield,
-    or a polymer held at over a quarter of it. Raises ValueError without a service
+    a polymer held at over a quarter of it, or a metal past 0.3 to 0.4 of its melting point under
+    more than it holds there for years. Raises ValueError without a service
     temperature."""
     if not (temp_c > -273.15 and math.isfinite(temp_c) and math.isfinite(stress_mpa)):
         raise ValueError(f"temp_c = {temp_c} is in degrees Celsius, above -273.15, and stress_mpa must be finite")
@@ -403,22 +439,29 @@ def creep_flag(
     if max(temp_c, t_svc) > 4000.0:
         why.append(f"{max(temp_c, t_svc):.4g} C is past the melting point of every solid (tantalum hafnium carbide, 3900): check "
                    "temp_c and max_service_temp_c")
-    y = (_mat_value(material, "yield_mpa")
-         if max_service_temp_c is None or material != _DEFAULT_MATERIAL else None)
+    named = max_service_temp_c is None or material != _DEFAULT_MATERIAL
+    y = _mat_value(material, "yield_mpa") if named else None
+    strength, creeps, onset = y or (_mat_value(material, "uts_mpa") if named else None), False, _creep_onset(material, temp_c)
     if y and abs(stress_mpa) >= y:
         why.append(f"{abs(stress_mpa):.3g} MPa is past {material}'s yield of {y:.3g} MPa at room temperature: it yields at once, "
                    "before it can creep")
     elif y and _category(material) == "polymer" and abs(stress_mpa) > 0.25 * y:
         # plastics design allows a sustained load of about a quarter of the short-term yield
+        creeps = True
         why.append(f"{abs(stress_mpa):.3g} MPa held on {material} is over a quarter of its yield of {y:.3g} MPa: polymers creep at "
                    "any temperature under such a load, so its service temperature says nothing. Use its creep-rupture curve")
+    elif strength and onset and temp_c < t_svc and abs(stress_mpa) > onset[2] * strength:
+        creeps = True
+        why.append(f"{abs(stress_mpa):.3g} MPa held on {material} at {temp_c:g} C, {onset[0]:.2f} of its melting point in kelvin: metals creep from "
+                   f"{onset[1]:g} of it on, and its service temperature is a limit of scaling and softening, not of load. Hold the stress "
+                   f"to a creep-rupture curve for the life you want: past about {onset[2] * strength:.0f} MPa there, temperature alone does not decide")
     card_t = _mat_value(material, "service_temp_c")
     if max_service_temp_c is not None and card_t is not None and abs(max_service_temp_c - card_t - 273.15) < 5.0:
         # with the default material the limit may well be another's: 677 C is alloy 718's
         (why if material != _DEFAULT_MATERIAL else soft).append(
             f"max_service_temp_c = {max_service_temp_c:g} is {material}'s {card_t:g} C in kelvin: pass it in degrees Celsius")
     margin = t_svc - temp_c
-    risk = temp_c >= t_svc
+    risk = temp_c >= t_svc or creeps
     return P.disown({
         "operating_temp_c": temp_c,
         "service_temp_c": t_svc,
@@ -427,6 +470,7 @@ def creep_flag(
         "creep_risk": risk,
         "pass": not risk,
         "reason": ("operating temp at/above service limit — run a creep analysis"
-                   if risk else "below service temperature"),
+                   if temp_c >= t_svc else "below service temperature, but under a stress it creeps at — run a creep analysis"
+                   if creeps else "below service temperature"),
         "warnings": soft,
     }, why)

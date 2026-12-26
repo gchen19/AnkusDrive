@@ -118,6 +118,10 @@ def plastic_collapse(
 
     warnings: list[str] = fem_trust.given_doubts(material, yield_mpa=yield_mpa)
     warnings += fem_trust.size_doubts(length_mm=length_mm, width_mm=width_mm, height_mm=height_mm)
+    if snaps := fem_trust.brittle(material):
+        warnings.append(
+            f"no plastic hinge forms in {snaps}, which is brittle: it breaks as its surface reaches its strength, at yield_load_n = "
+            f"{_newtons(p_yield)}, and never carries collapse_load_n")
     if h > L / 4.0:
         warnings.append(
             f"height {h:g} > L/4 — stocky beam, transverse shear is not "

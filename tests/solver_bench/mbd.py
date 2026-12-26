@@ -667,6 +667,18 @@ ADVERSARIAL = [
     dict(id="sim-dtcheck-off-fine-step", needs=["mujoco"], problem="The compressor at its own step with check_dt false", run=lambda m: trusted(crank_drive(m, check_dt=False)),
          want={"trusted": [1, 0]}, reference="0.35 degree a step"),
 ]
+ADVERSARIAL += [
+    dict(id="bar-impact-tangent-in-gpa", kind="wrong-unit", needs=[], fast=True, problem="A36 at 20 m/s with its 2000 MPa tangent as 2 (GPa into MPa)",
+         run=lambda m: m.call("bar_impact", velocity_m_s=20, length_mm=100, material="Steel-A36", tangent_mpa=2), want={"not_trusted": r"plastic wave.*strain.*tangent_mpa"},
+         reference="the plastic wave of 16 m/s would shorten the bar by 86 %"),
+    dict(id="bar-impact-acrylic-past-its-strength", kind="out-of-regime", needs=[], fast=True, problem="PMMA at 60 m/s with a tangent modulus",
+         run=lambda m: m.call("bar_impact", velocity_m_s=60, length_mm=100, material="PMMA", tangent_mpa=300), want={"not_trusted": r"PMMA breaks"},
+         reference="it breaks at 70 MPa and does not harden"),
+    dict(id="bar-impact-bilinear", needs=[], fast=True, problem="A36 at 20 m/s with a tangent modulus of 2000 MPa", run=lambda m: (lambda r: {
+             "stress_mpa": r["stress_mpa"], "stands": float(r["valid_range_ok"] is True)})(m.call(
+                 "bar_impact", velocity_m_s=20, length_mm=100, material="Steel-A36", tangent_mpa=2000)),
+         want={"stress_mpa": [304.25, 0.1], "stands": [1, 0]}, reference="250 + rho cp (20 - 6.31), cp = sqrt(2000 MPa / 7850)"),
+]
 for c in ADVERSARIAL:
     c.update(family="mbd")
 CASES += ADVERSARIAL

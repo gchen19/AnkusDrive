@@ -41,6 +41,8 @@ _DUCTILE = {"aluminum", "steel", "metal", "polymer", "copper", "magnesium", "tit
 CRUSH_TO_TENSILE = 20.0     # glass and strong concrete are 22 times as strong pressed as pulled, grey iron 3, alumina 8
 # a name with one of these is of another solid than the metal in it: alumina, titanium carbide
 _COMPOUND = ("alumina", "aluminide", "oxide", "nitride", "carbide", "boride", "silicate", "filled", "foam")
+# plastics that break at a few per cent in tension
+_CRAZES = {"PMMA", "PMMA-Generic", "Acrylic Glass", "PS", "PLA"}
 # names of a metal and not of a grade: steel yields anywhere from 200 to 2000 MPa
 _ONLY_A_METAL = {"steel", "carbonsteel", "aluminum", "aluminium", "copper", "coppergeneric", "cu", "brass", "cartridgebrass"}
 
@@ -242,6 +244,21 @@ def yield_strain(material, yield_mpa):
     from . import materials
     e = materials.numeric(named_card(material) or {}, "youngs_mpa")
     return yield_mpa / e if e else None
+
+
+def brittle(material):
+    """The name of the ``material``'s card if it breaks without yielding: composites, glass, grey iron, concrete, the plastics
+    that craze. A card's equal yield and strength say nothing: ABS and nylon have them too, and bend plastically."""
+    from . import materials
+    card = named_card(material) if material else None
+    if not card:
+        return None
+    stretch, stiff = materials.numeric(card, "elongation_pct"), materials.numeric(card, "youngs_mpa")
+    # a metal that stretches by under 5 % is brittle; in the library only flake-graphite irons and concrete are under 150 GPa in
+    # these two categories
+    snaps = (stretch < 5.0 if stretch else card.get("category") in ("composite", "glass", "carbon")
+             or card.get("category") in ("steel", "aggregate") and bool(stiff) and stiff < 150000.0)
+    return card["name"] if snaps or card["name"] in _CRAZES else None
 
 
 def unheld(mpa, limit):

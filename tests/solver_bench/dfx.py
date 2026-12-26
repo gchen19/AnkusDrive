@@ -957,3 +957,69 @@ CASES += [
                  m.call("cnc_time_estimate", model=_box(m, 5, 5, 2), material="AL6061-T6", mrr_cm3_min=0.02, stock_allowance_mm=0.5)))[1],
              {"rough_min": [(6 * 6 * 3 - 50) / 20, 1e-3], "stands": [1, 0]}, "0.1 x 0.3 mm at 600 mm/min is 18 mm3/min")},
 ]
+
+HRC = {"load_n": 100, "sliding_dist_m": 1000, "wear_coef": 1e-4, "material_pair": ["Steel-1045", "Steel-1045"], "apparent_area_mm2": 100}
+PRINT = {"volume_mm3": 10000, "bbox_mm": [60, 40, 30], "area_mm2": 9000}
+
+
+def _sliced_beside_a_card(m):
+    m.call("new_document", name="cube")
+    return m.job("slice_gcode_submit", body=_box(m, 20, 20, 20), material="ABS", density_g_cc=0.105)
+
+
+CASES += [
+    _wrong("creep-stainless-at-red-heat", "out-of-regime", "100 MPa held on 304 at 750 C, under its 800 C service limit", "creep_flag",
+           {"stress_mpa": 100, "temp_c": 750, "material": "SS304"}, r"metals creep.*creep-rupture",
+           "At 0.6 of its melting point; ASME II-D allows it about 17 MPa, and it was passed"),
+    _wrong("creep-aluminium-by-its-limit", "out-of-regime", "200 MPa held on 6061-T6 at 165 C, under its 170 C limit", "creep_flag",
+           {"stress_mpa": 200, "temp_c": 165, "material": "AL6061-T6"}, r"metals creep.*creep-rupture",
+           "Kaufman: 6061-T6 breaks in 1000 h under some 150 MPa there"),
+    _wrong("creep-mild-steel-by-its-limit", "out-of-regime", "200 MPa held on A36 at 395 C, under its 400 C limit", "creep_flag",
+           {"stress_mpa": 200, "temp_c": 395, "material": "Steel-A36"}, r"metals creep.*creep-rupture",
+           "EN 10216-2: such a steel breaks in 1e5 h under about 140 MPa at 400 C"),
+    _wrong("slice-density-lost-digit", "wrong-unit", "Mass of an ABS print with its 1.05 g/cm3 as 0.105", "slice_estimate",
+           {**PRINT, "material": "ABS", "density_g_cc": 0.105}, r"density_g_cc = 0\.105.*of ABS", "1.05 g for 10.5"),
+    _wrong("slice-steel-lost-digit", "wrong-unit", "Mass of a 304 print with its 8.0 g/cm3 as 0.8", "slice_estimate",
+           {**PRINT, "material": "SS304", "density_g_cc": 0.8}, r"density_g_cc = 0\.8.*of SS304", "8 g for 80"),
+    _case("slicer-density-lost-digit", "The same ABS density, given to the slicer itself", _sliced_beside_a_card,
+          {"not_trusted": r"density_g_cc = 0\.105.*of ABS"}, "0.84 g for 8.4", ["prusaslicer"], kind="wrong-unit"),
+    _wrong("wear-hardness-in-rockwell", "wrong-unit", "Wear of a hardened 1045 pair with its 60 HRC as MPa", "wear_estimate",
+           {**HRC, "hardness_mpa": 60}, r"hardness_mpa.*HB.*9\.81", "60 HRC is 7000 MPa: the wear is 100 times too high"),
+    _wrong("wear-hardness-in-brinell", "wrong-unit", "Wear of a 1045 pair with its 180 HB as MPa", "wear_estimate",
+           {**HRC, "hardness_mpa": 180}, r"hardness_mpa.*HB.*9\.81", "180 HB is 1765 MPa"),
+    _wrong("wear-hardness-in-brinell-quenched", "wrong-unit", "The same pair hardened to 400 HB, as MPa", "wear_estimate",
+           {**HRC, "hardness_mpa": 400}, r"hardness_mpa.*HB.*9\.81", "3900 MPa; 400 is over the steel's yield, and under the 565 it breaks at"),
+    _wrong("wear-deeper-than-the-part", "wrong-unit", "Wear of a 10 x 10 mm face over 1 km, given as 1e6 (mm into m)", "wear_estimate",
+           {"load_n": 100, "sliding_dist_m": 1e6, "wear_coef": 1e-4, "hardness_mpa": 930, "apparent_area_mm2": 100},
+           r"sliding_dist_m.*metres", "108 mm deep, for 0.1"),
+    _wrong("slice-filament-of-17-mm", "wrong-unit", "A print from 17.5 mm filament", "slice_estimate",
+           {**PRINT, "filament_dia_mm": 17.5}, r"filament_dia_mm.*1\.75", "Filament is 1.75 or 2.85 mm"),
+
+    _stands("creep-steel-at-200", "150 MPa on A36 at 200 C", "creep_flag", {"stress_mpa": 150, "temp_c": 200, "material": "Steel-A36"},
+            {}, "0.26 of its melting point: a steel does not creep there"),
+    _stands("creep-aluminium-at-80", "150 MPa on 6061-T6 at 80 C", "creep_flag", {"stress_mpa": 150, "temp_c": 80, "material": "AL6061-T6"},
+            {}, "ASME II-D: no time-dependent allowable under 150 C"),
+    _stands("creep-exhaust", "5 MPa on a 304 exhaust at 750 C", "creep_flag", {"stress_mpa": 5, "temp_c": 750, "material": "SS304"},
+            {}, "A third of what ASME allows there"),
+    _stands("creep-furnace-tray", "10 MPa on a 304 furnace tray at 750 C", "creep_flag", {"stress_mpa": 10, "temp_c": 750, "material": "SS304"},
+            {}, "ASME II-D allows it about 17 MPa there"),
+    _stands("creep-stainless-steam-pipe", "100 MPa on 304 at 450 C", "creep_flag", {"stress_mpa": 100, "temp_c": 450, "material": "SS304"},
+            {}, "ASME II-D allows about 118 MPa, set by yield and not by time"),
+    _stands("wear-brinell-in-mpa", "Wear of the 1045 pair with 180 HB as 1765 MPa", "wear_estimate", {**HRC, "hardness_mpa": 1765},
+            {"depth_loss_mm": [0.05666, "0.1%"]}, "k F s / (H A)"),
+    _stands("wear-damp-nylon", "Wear of a damp nylon 6 pad on steel, 65 MPa hard", "wear_estimate",
+            {"load_n": 50, "sliding_dist_m": 1e4, "wear_coef": 1e-6, "hardness_mpa": 65, "material_pair": ["Polyamide 6", "Steel-1045"],
+             "apparent_area_mm2": 400}, {"depth_loss_mm": [0.01923, "0.1%"]}, "Its card's yield is that of dry nylon, 70 MPa"),
+    _stands("wear-stick-of-chalk", "A 10 mm stick of chalk worn down by 75 mm", "wear_estimate",
+            {"load_n": 2, "sliding_dist_m": 589, "wear_coef": 0.01, "hardness_mpa": 2, "apparent_area_mm2": 78.5},
+            {"depth_loss_mm": [75.03, "0.1%"]}, "8.5 times its width, and there is as much of it"),
+    _stands("wear-carbon-brush", "A 5 x 8 mm motor brush worn down", "wear_estimate",
+            {"load_n": 2, "sliding_dist_m": 2e7, "wear_coef": 2e-6, "hardness_mpa": 150, "apparent_area_mm2": 40},
+            {"depth_loss_mm": [13.33, "0.1%"]}, "Twice as deep as it is wide, as a brush is meant to wear"),
+    _case("slice-foamed-pla", "Mass of a print in foaming PLA of 0.5 g/cm3",
+          _trust("slice_estimate", "mass_g", **PRINT, material="PLA", density_g_cc=0.5), {"mass_g": [5, 1e-9], "stands": [1, 0]},
+          "PLA that foams in the nozzle is sold down to about 0.45", fast=True),
+    _case("slice-steel-filament", "Mass of a print of 7.8 g/cm3 with no material named, from 2.85 mm stock",
+          _trust("slice_estimate", "mass_g", **PRINT, density_g_cc=7.8, filament_dia_mm=2.85), {"mass_g": [78, 1e-9], "stands": [1, 0]},
+          "The PLA it falls back on was not named", fast=True),
+]

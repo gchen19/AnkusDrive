@@ -26,6 +26,7 @@ from __future__ import annotations
 import math
 
 from . import materials, plausibility
+from ._digits import sig
 
 # SINGLE SOURCE OF TRUTH (issue #106): the per-resin melt/mold/eject
 # temperatures are NOT stored here — they live, cited, on the polymer cards in
@@ -82,7 +83,18 @@ def melt_too_hot(t_melt_c, material=None, name: str = "t_melt_c") -> str | None:
     if t_melt_c <= limit:
         return None
     return (f"{name} = {t_melt_c:g} C: {material or 'every thermoplastic'} decomposes below that"
-            + (f", it is molded at {usual:g} C" if usual else "") + ". Check that it is in C, not kelvin")
+            + (f", it is molded at {usual:g} C" if usual else "") + ". Check that it is in C, not kelvin or Fahrenheit")
+
+
+def _off_the_card(material, t_melt_c, t_eject_c) -> list:
+    """Why the named resin, a key of ``_POLYMERS``, is not molded at these temperatures. Its grades spread by 30 K either way."""
+    if material is None:
+        return []
+    melt, _mold, eject = _POLYMERS[material][:3]
+    return [f"t_melt_c = {t_melt_c:g} C: {material} is not molten there, it is molded at {melt:g} C. Check the temperature"
+            if t_melt_c < melt - 50.0 else None,
+            f"t_eject_c = {t_eject_c:g} C: {material} is still soft there, it is ejected at {eject:g} C. Check that it is in C, not Fahrenheit"
+            if t_eject_c > eject + 50.0 else None]
 
 
 def flow_too_short(flow_length_mm: float, wall_mm: float, name: str = "flow_length_mm") -> str | None:
@@ -143,15 +155,20 @@ def molding_screen(
             f"need t_mold_c < t_eject_c < t_melt_c, got {t_mold} / {t_eject} / {t_melt}")
 
     s = wall_thickness_mm
-    t_cool = (s * s / (math.pi ** 2 * alpha)) * math.log(
-        8.0 * (t_melt - t_mold) / (math.pi ** 2 * (t_eject - t_mold)))
-    t_cool = max(t_cool, 0.0)  # an eject temp very near melt can drive ln below 0
+    # Fourier number at ejection: under 0.03 the terms left out shift the time by over 3 %, and at 0 it goes negative
+    fourier = math.log(8.0 * (t_melt - t_mold) / (math.pi ** 2 * (t_eject - t_mold))) / math.pi ** 2
+    t_cool = s * s / alpha * fourier if fourier > 0.0 else None
 
     why = [plausibility.outside("molded_wall_mm", s, "wall_thickness_mm"),
            plausibility.outside("melt_diffusivity_mm2_s", alpha, "alpha_mm2_s"),
            plausibility.far_from("alpha_mm2_s", alpha_mm2_s, defaults[3], material, "mm2/s"),
            plausibility.outside("mold_temp_c", t_mold, "t_mold_c"),
-           melt_too_hot(t_melt, _SCREEN_CHART[material][0] if material else None)]
+           melt_too_hot(t_melt, _SCREEN_CHART[material][0] if material else None),
+           *_off_the_card(material, t_melt, t_eject)]
+    if fourier < 0.03:
+        why.append(f"t_eject_c = {t_eject:g} C is too near t_melt_c = {t_melt:g} C for a series of one term, which "
+                   + ("has no cooling time here" if t_cool is None else "gives too short a time")
+                   + ": check the three temperatures, all in C (ABS: 240, 60 and 95)")
     warnings: list[str] = []
     fidelity, band = "exact", None
     flow_ratio = fill_ok = None
@@ -170,8 +187,7 @@ def molding_screen(
                 "raise melt/pressure")
     if s > 4.0:
         warnings.append(
-            f"wall {s:g} mm is thick for injection molding — cooling t ∝ s² "
-            f"({t_cool:.1f} s) dominates the cycle; consider coring it out")
+            f"wall {s:g} mm is thick for injection molding — cooling, t ∝ s², dominates the cycle; consider coring it out")
 
     return plausibility.disown({
         "material": material,
@@ -180,14 +196,14 @@ def molding_screen(
         "t_mold_c": t_mold,
         "t_eject_c": t_eject,
         "alpha_mm2_s": alpha,
-        "cooling_time_s": round(t_cool, 3),
+        "cooling_time_s": sig(t_cool, 3),
         "flow_length_mm": flow_length_mm,
         "flow_ratio": (round(flow_ratio, 2) if flow_ratio is not None else None),
         "flow_ratio_limit": lt_limit,
         "fill_ok": fill_ok,
         "fidelity": fidelity,
         "band_pct": band,
-        "valid_range_ok": not warnings,
+        "valid_range_ok": True,            # what fill_ok says and how thick the wall is are verdicts on the part
         "warnings": warnings,
         # the VOF fill solve is the higher-fidelity twin — escalate when the
         # (correlation) fill check is in play so a short shot can be confirmed on
