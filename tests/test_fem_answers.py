@@ -518,8 +518,11 @@ def test_loads_no_part_carries():
     assert not fem_trust.pressure_doubt(1000.0, "pressure") and not fem_trust.pressure_doubt(-5.0, "pressure")
     for g, slip in ((1, False), (9.81, True), (9.80665, True), (9810, True), (10, False), (50, False), (20000, False), (1.05e6, False), (196200, True), (9806.65 * 12.5, True), (122583, True), (147100, True), (3e6, True)):
         assert bool(fem_trust.gravity_doubt(g)) == slip, g
-    assert "ultracentrifuge" in fem_trust.gravity_unsure(6e5) and not fem_trust.gravity_unsure(2e4) and not fem_trust.gravity_unsure(196200)
+    assert "ultracentrifuge" in fem_trust.gravity_unsure(6e5) and not fem_trust.gravity_unsure(2e4) and fem_trust.gravity_unsure(49033.25) and not fem_trust.gravity_unsure(196200)
     assert fem_trust.too_hot("nickel aluminium bronze", 1400.0) and fem_trust.too_hot("nickel brass", 1200.0)
+    assert not fem_trust.too_hot("Low Brass", 960.0) and not fem_trust.too_hot("Brass-C23000", 980.0)
+    hub = machine_elements.press_fit_stress(30, 60, 0.5, 30, "Concrete")
+    assert hub["valid_range_ok"] is None and hub["pass"] is None, hub
 
 
 def test_real_materials_past_the_usual():
@@ -1073,6 +1076,18 @@ def test_a_steel_of_no_grade_is_open_in_every_reader():
         w.call("fem_run", analysis=r["analysis"])
         seen = w.call("fem_modal_results", analysis=r["analysis"])
         assert seen["valid_range_ok"] is None and sum("Under the loads that prestress it: no strength" in t for t in seen["warnings"]) == 1, seen
+
+
+def test_a_gravity_only_a_centrifuge_makes_is_open():
+    if not _live():
+        return
+    with Worker() as w:
+        w.call("new_document", name="t")
+        cube = w.call("add_primitive", kind="box", w=2, d=2, h=2)["handle"]
+        for g, says, verdict in ((-49033.25, "reads as 5 g", None), (-9806.65 * 20, "reads as 20 g", False)):
+            r = w.call("fem_solve", bodies=cube, materials={**STEEL, "yield_strength": "250 MPa"}, char_length=[1], conditions=[
+                {"kind": "fixed", "faces": [1]}, {"kind": "gravity", "direction": [0, 0, g]}])
+            assert (r["valid_range_ok"] if r["trust"]["trusted"] else False) is verdict and says in str(r), r
 
 
 def test_two_materials_write_their_deck_quickly():

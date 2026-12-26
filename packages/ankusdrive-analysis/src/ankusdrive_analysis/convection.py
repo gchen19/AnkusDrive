@@ -278,12 +278,12 @@ def h_estimate(
     open_ = richardson = None
     warnings += [w for w in (
         _pl.outside("size_mm", characteristic_mm, "characteristic_mm"), _pl.outside("size_mm", length_mm, "length_mm"),
-        _expansion_doubt(beta_per_k, kf * pr_f / nu_f, fluid) if natural and beta_per_k is not None else None,
+        _expansion_doubt(beta_per_k, kf * pr_f / nu_f, fluid) if beta_per_k is not None and (natural or beta_per_k and geometry != "duct") else None,
         _pl.outside("conductivity_w_mk", k_w_mk, "k_w_mk"),
         *(_pl.outside("temperature_c", t, name) for name, t in (("t_surface_c", t_surface_c), ("t_ambient_c", t_ambient_c)))) if w]
     named = _named_state(fluid, t_props_k, kf, pr_f, kf * pr_f / nu_f) if any(v is not None for v in given) else None
     if named:
-        warnings += _contradictions(fluid, named, {"k_w_mk": k_w_mk, "nu_m2_s": nu_m2_s, "pr": pr, "beta_per_k": beta_per_k if natural else None},
+        warnings += _contradictions(fluid, named, {"k_w_mk": k_w_mk, "nu_m2_s": nu_m2_s, "pr": pr, "beta_per_k": None if geometry == "duct" else beta_per_k},
                                     kf * pr_f / nu_f)
     if (k_w_mk, nu_m2_s, pr) != (None, None, None):
         warnings += [f"{w}. nu_m2_s = {nu_f:.3g}: it is in m2/s, 1 cSt = 1e-6"
@@ -353,8 +353,10 @@ def h_estimate(
             warnings.append(f"Ra = {rayleigh:.3g} above the 1e12 correlation limit")
     else:
         reynolds = velocity_m_s * L / nu_f
-        # a gas expands as 1/T; of a liquid given by its other properties nobody said how much: a middling one is taken
-        beta = props.get("beta_per_k") or (1.0 / t_film_k if gas else 5e-4)
+        # a gas expands as 1/T; of a liquid given by its other properties nobody said how much: an oil and hot water 7e-4, a solvent 1.5e-3
+        beta, told = props.get("beta_per_k"), True
+        if beta is None:
+            beta, told = 1.0 / t_film_k if gas else 7e-4 if pr_f > 20.0 or kf * pr_f / nu_f > 3.5e6 else 1.5e-3, gas
         if geometry != "duct":
             richardson = _GRAVITY * abs(beta * (t_surface_c - t_ambient_c)) * L / velocity_m_s ** 2
         if geometry == "duct":
@@ -426,10 +428,13 @@ def h_estimate(
         still = _churchill_chu(still, pr_f, *((0.60, 0.559) if geometry == "cylinder_crossflow" else (0.825, 0.492)))
         if (shift := (still / nusselt) ** 3 / 3.0) <= _BAND_PCT[correlation] / 100.0:
             pass
-        elif not gas and not props.get("beta_per_k"):
+        elif not told:
+            unchecked = (f"buoyancy was not checked, and {velocity_m_s:g} m/s is slow: a liquid that expands by {beta:g} per K, as some do, gives "
+                         f"off {still * kf / L:.3g} W/m2/K by it alone. Pass beta_per_k")
             if still >= nusselt:
-                open_ = (f"buoyancy was not checked, and {velocity_m_s:g} m/s is slow: a liquid that expands by 5e-4 per K, as many do, gives off "
-                         f"{still * kf / L:.3g} W/m2/K by it alone. Pass beta_per_k")
+                open_ = unchecked
+            else:
+                notes.append(unchecked)
         elif still >= nusselt:
             warnings.append(f"Gr / Re^2 = {richardson:.3g}: buoyancy drives the flow more than {velocity_m_s:g} m/s does, and this h leaves it out. "
                             f"It alone gives about {still * kf / L:.3g} W/m2/K. Compare the natural-convection geometry")

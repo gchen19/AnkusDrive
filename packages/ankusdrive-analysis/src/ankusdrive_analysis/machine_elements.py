@@ -821,8 +821,7 @@ def press_fit_stress(
             "carries yield_mpa for, or check the hub stress against your own limit"
         )
         limit = material_trust.strength({"youngs_mpa": e}, material)
-        if hoop > material_trust.STIFF_STRAIN * e:   # as far as only glass fibre goes
-            open_ = material_trust.unheld(hoop, limit)
+        open_ = material_trust.unheld(hoop, limit)
         if hoop > limit["limit_mpa"]:
             ok = False
             why.append(f"the hub bursts: {hoop:.4g} MPa of hoop stress at its bore, and {material_trust._says(limit)}. There is no torque or axial force "

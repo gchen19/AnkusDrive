@@ -153,6 +153,11 @@ def test_outside_the_data_is_disowned():
     slow = cv.h_estimate("flat_plate", 300, 60, 20, velocity_m_s=0.02, **liquid)
     assert slow["valid_range_ok"] is None and "beta_per_k" in slow["warnings"][-1], slow
     assert cv.h_estimate("flat_plate", 300, 60, 20, velocity_m_s=1.0, **liquid)["valid_range_ok"] is True
+    assert cv.h_estimate("flat_plate", 300, 60, 20, velocity_m_s=0.02, beta_per_k=0.0, **liquid)["valid_range_ok"] is True
+    acetone = cv.h_estimate("flat_plate", 300, 40, 20, velocity_m_s=0.4, fluid="acetone", k_w_mk=0.16, nu_m2_s=4e-7, pr=4.3)
+    assert acetone["valid_range_ok"] is None, acetone
+    small = cv.h_estimate("flat_plate", 300, 80, 20, velocity_m_s=0.05, beta_per_k=3e-6)
+    assert small["valid_range_ok"] is False and "beta_per_k" in " ".join(small["warnings"]), small
     for words, bad in (("nu_m2_s", {**plate, **water, "nu_m2_s": 1.0}), ("k_w_mk", {**plate, **water, "nu_m2_s": 1e-6, "k_w_mk": 6e3}),
                        ("Mach 0.7", {**plate, "velocity_m_s": 250}), ("Re = ", {**plate, "characteristic_mm": 0.1, "velocity_m_s": 1}),
                        ("Ra = ", dict(geometry="vertical_plate", characteristic_mm=0.1, t_surface_c=65)),

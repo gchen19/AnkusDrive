@@ -140,7 +140,7 @@ say why ([the audit](docs/SOLVER_AUDIT.md)). Some defaults, numbers and verdicts
   - a fluid as dense as a liquid with a gas's speed of sound, or the reverse;
   - a duct of 170 to 850 m in `acoustic_fem_submit` driven below 1 Hz;
   - a GD&T zone of 10 to 100 mm that is over ten times the deviation;
-  - a gravity of 100 000 to 2 000 000 g;
+  - a gravity of 100 000 to 2 000 000 g, or from 15 000 g up a whole number of g in mm/s2;
   - a brittle material pressed with 20 to 50 times its tensile strength when no compressive strength is known.
 - `gear_rating` on a face wider than 40 modules or two pitch diameters, and `cfd_pipe_flow` for a liquid
   past 50 m/s, give `valid_range_ok: null`.
