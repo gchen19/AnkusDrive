@@ -2963,7 +2963,7 @@ def add_gdt_callout(page: str, control: str, zone: float,
     datums: ordered datum reference frame, e.g. ["A", "B", "C"]. With datums the
         plan routes it to CMM; datum-free form controls go to the surface plate.
     feature: optional enumerated feature id (drawing_gate `enumerated_features`).
-    mmc_bonus: material-condition bonus tolerance, mm.
+    mmc_bonus: material-condition bonus tolerance, mm, for the controls gdt_check gives one.
     modifier: free text in the tolerance compartment (e.g. "Ⓜ").
     x / y: page position mm (origin bottom-left, +Y up).
 
@@ -4014,8 +4014,8 @@ def tolerance_stackup(
     are read as 3-sigma; cpk/pct_in_spec use spec_min/spec_max if given, else the
     worst-case bounds. Returns {nominal, worstcase:{min,max,spread},
     rss:{sigma,min_3s,max_3s}, montecarlo:{mean,std,cpk,pct_in_spec,spec}, warnings,
-    valid_range_ok (false: a tolerance as large as its dimension, or
-    under 1000 samples)}.
+    valid_range_ok (false: a tolerance as large as its dimension, limits of size
+    given as deviations, or under 1000 samples)}.
 
     Instead of a hand-built chain, pass a live `handle` (+ `axis`, '+z'/'-x'/… or
     [x,y,z]) and the chain is derived off the solid: planar step faces

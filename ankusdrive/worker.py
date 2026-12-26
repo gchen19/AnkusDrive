@@ -12514,7 +12514,8 @@ def _h_add_gdt_callout(p):
     concentricity / circularity / cylindricity, and rendered with a Ø); `datums` is
     the ordered datum reference frame (e.g. ["A","B","C"]); `feature` optionally
     names the enumerated feature the frame controls; `mmc_bonus` is a
-    material-condition bonus carried into inspection; `modifier` is a free text
+    material-condition bonus carried into inspection, refused where ASME Y14.5
+    gives none (tolerance.check_bonus); `modifier` is a free text
     modifier printed in the tolerance compartment (e.g. "Ⓜ").
 
     It renders as a real compartmented frame (not loose text) and is read back as a
@@ -12530,6 +12531,7 @@ def _h_add_gdt_callout(p):
     zone = float(p["zone"])
     if zone <= 0:
         raise ValueError("GD&T tolerance zone must be > 0")
+    _T.check_bonus(control, float(p.get("mmc_bonus", 0.0) or 0.0))
     spec = {"control": control, "zone": zone,
             "datums": [str(d) for d in (p.get("datums") or [])],
             "mmc_bonus": float(p.get("mmc_bonus", 0.0) or 0.0),
