@@ -743,7 +743,10 @@ def test_modal_of_a_pulled_strip_and_of_a_free_bar():
         for prestress in (True, False):
             r = w.call("fem_modal", analysis=p.a, n_modes=1, prestress=prestress)
             assert r["prestressed_by"] == (["Force"] if prestress else []), r
-            p.do("fem_run")
+            run = p.do("fem_run")
+            # a free-vibration modal run (prestress off) applies no forces, so whole_forces is
+            # skipped; the leftover Force constraint must not raise a spurious rescaling warning
+            assert not any("rescale" in m.lower() for m in run.get("warnings", [])), run.get("warnings")
             r = p.do("fem_modal_results")
             assert r["prestressed"] is prestress, r
             got[prestress] = r["frequencies_hz"][0]

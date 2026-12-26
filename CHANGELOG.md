@@ -278,6 +278,10 @@ refusals changed; read the "Changed" list before upgrading.
 - **Parts that touch in contact.** A support or load on one part also held or loaded the other
   where their edges meet, so a contact could miss a third of its force. A force on a face with
   round edges came out up to 1% short.
+- **Forces left unscaled in silence.** The rescaling that cancels that 1% loss is skipped when a
+  deck's force cards don't line up with the applied loads — the right fallback, so nothing is
+  ever mis-scaled, but until now it passed without a word. A run that hits it now reports the
+  possible shortfall as a warning.
 - **Mechanisms.** The bending moment of a joint on a part that also carries a loop closure was
   wrong: 5.9 N·m for 2.4 on a slider-crank's guide.
 - **Stale answers.** A solve was reused when only the position of a hole, the mesh order or
