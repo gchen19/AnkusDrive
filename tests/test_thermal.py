@@ -150,6 +150,7 @@ def test_lumped_impossible_numbers():
 def test_property_and_temperature_doubts():
     doubts = th.property_doubts
     assert doubts("Copper", k=350, rho=8900, cp=385) == [] == doubts(None, k=3.98) == doubts("Copper", k=None)
+    assert not doubts(None, k=0.035, rho=9, cp=1400) and doubts(None, k=0.5, rho=9, cp=1400)          # melamine foam
     assert "Copper" in doubts("Copper", k=3.98)[0] and "kg/m3" in doubts(None, rho=7.9)[0]
     al, abs_, steel = (materials.get(n) for n in ("AL6061-T6", "ABS", "SS304"))
     assert th.temperature_doubts({"t": 600.0}, [al]) == [] and "melted" in th.temperature_doubts({"t": 700.0}, [al])[0]

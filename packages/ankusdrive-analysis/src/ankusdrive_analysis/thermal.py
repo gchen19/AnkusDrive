@@ -50,6 +50,8 @@ def property_doubts(material: str | dict | None = None, names: dict | None = Non
         band, accessor, unit = _PROPERTIES[key]
         name = (names or {}).get(key, key)
         why.append(_pl.outside(band, value, name))
+        if key == "rho" and not why[-1] and not 0.0 < k < 0.1:         # a foam that light conducts 0.03 W/m/K
+            why[-1] = _pl.feather(value, name)
         if card and not why[-1]:
             why.append(_pl.far_from(name, value, materials.numeric(card, accessor), card["name"], unit))
     if given.get("rho") and given.get("cp") and not any(why):
