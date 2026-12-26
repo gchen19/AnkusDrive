@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from pathlib import Path
 
 _SEED_PATH = Path(__file__).with_name("seed.json")
@@ -232,37 +233,105 @@ def parse_range(s) -> tuple[float, float]:
     return lo, hi
 
 
-# Units other than the one a property's values are counted in here (MPa, 1/K, J/kg/K, W/m/K,
-# kg/m^3, S/m), and what brings them to it. FreeCAD's own cards write some moduli in GPa and some
-# expansions in µm/m/K.
-_UNIT_SCALE = {"GPa": 1e3, "kPa": 1e-3, "Pa": 1e-6, "µm/m/K": 1e-6, "um/m/K": 1e-6, "ppm/K": 1e-6,
-               "kJ/kg/K": 1e3, "W/cm/K": 1e2, "g/cm^3": 1e3, "S/cm": 1e2, "MS/m": 1e6}
+# Per canonical unit, the other units a value may be written in and what brings them to it. FreeCAD's own
+# cards write some moduli in GPa and some expansions in µm/m/K. A unit in neither place is refused.
+_UNIT_SCALE = {
+    "MPa": {"GPa": 1e3, "kPa": 1e-3, "Pa": 1e-6, "N/mm^2": 1.0, "kN/mm^2": 1e3},
+    "1/K": {"m/m/K": 1.0, "mm/mm/K": 1.0, "µm/m/K": 1e-6, "ppm/K": 1e-6},
+    "J/kg/K": {"kJ/kg/K": 1e3},
+    "W/m/K": {"W/cm/K": 1e2},
+    "kg/m^3": {"g/cm^3": 1e3},
+    "S/m": {"S/cm": 1e2, "MS/m": 1e6},
+}
+
+_SUPERSCRIPT = str.maketrans("⁻⁰¹²³⁴⁵⁶⁷⁸⁹", "-0123456789")
 
 
-def quantity_value(s) -> float:
-    """The number in an SI quantity string, counted in the unit the cards' properties use whatever
-    unit it is written in: ``"119 GPa"`` -> 119000.0 (MPa), ``"23.1 µm/m/K"`` -> 2.31e-5 (1/K).
-    A bare number is taken to be in that unit already. Raises ValueError on an unparseable value."""
-    value, unit = parse_quantity(s)
-    return value * _UNIT_SCALE.get(unit, 1.0)
+def _spelling(unit: str) -> str:
+    """One spelling for a unit however it is written: ``kJ/(kg*K)``, ``kJ/kg·K`` and
+    ``kJ kg^-1 K^-1`` are all ``kJ/K/kg``. Whatever follows the first ``/`` divides."""
+    u = re.sub("[⁻⁰¹²³⁴⁵⁶⁷⁸⁹]+", lambda m: "^" + m[0].translate(_SUPERSCRIPT), unit)
+    u = re.sub(r"(?:°|º|\bdeg)\s*C\b|℃", "C", u).replace("µ", "u").replace("μ", "u")
+    u = re.sub(r"\s*\^\s*", "^", re.sub(r"[()]", " ", u))
+    u = re.sub(r"([A-Za-z])(-?\d)", r"\1^\2", u)                   # cm3, K-1
+    top, slash, bottom = u.partition("/")
+    over, under = ([f for f in re.split(r"[\s*·⋅∙×/]+", part) if f] for part in (top, bottom))
+    if not slash:                                                  # beside a "/" a negative power is ambiguous: no match
+        under = [f.replace("^-", "^").removesuffix("^1") for f in over if "^-" in f]
+        over = [f for f in over if "^-" not in f]
+    if under:                                                      # a difference of 1 C is one of 1 K; a temperature is not
+        over, under = (["K" if f == "C" else f for f in part] for part in (over, under))
+    return "/".join(["*".join(sorted(f for f in over if f != "1")) or ("1" if under else ""), *sorted(under)])
+
+
+# card field -> the unit its values are counted in, and per such unit {spelling: scale}
+_FIELD_UNIT = {field: unit for field, scale, unit in _NUMERIC.values() if scale == 1.0}
+_SCALES = {unit: {_spelling(u): scale for u, scale in {unit: 1.0, **_UNIT_SCALE.get(unit, {})}.items()}
+           for unit in _FIELD_UNIT.values()}
+
+
+def quantity_value(s, field: str, label: str | None = None) -> float:
+    """The number in an SI quantity string, counted in the unit the cards' ``field`` uses (see
+    _NUMERIC) whatever unit it is written in: ``"119 GPa"`` as a YoungsModulus -> 119000.0 (MPa),
+    ``"23.1 µm/m/K"`` as a cte -> 2.31e-5 (1/K). A bare number is taken to be in that unit already.
+    Raises ValueError on an unparseable value, a unit not known here, or one of another quantity; it
+    names ``label`` (default: the field), the text and the unit expected."""
+    want = _FIELD_UNIT[field]
+    expected = f"expected {want}" if want else "expected a bare number"
+    try:
+        value, unit = parse_quantity(s)
+    except ValueError as e:
+        raise ValueError(f"{label or field} = {s!r} is not a number, then a space and a unit; {expected}") from e
+    if not unit:
+        return value
+    spelt = _spelling(unit)
+    if spelt in _SCALES[want]:
+        return value * _SCALES[want][spelt]
+    why = ("is a unit of another quantity" if any(spelt in known for known in _SCALES.values())
+           else "is not a unit taken here")
+    other = f" (or {', '.join(_UNIT_SCALE[want])})" if want in _UNIT_SCALE else ""
+    raise ValueError(f"{label or field} = {s!r}: {unit!r} {why}; {expected}{other}")
+
+
+def card_value(card: dict, key: str, field: str | None = None) -> float:
+    """:func:`quantity_value` of ``card[key]``, whose error names the card too. ``field`` is the
+    property it is, where a card keeps it under another key."""
+    return quantity_value(card[key], field or key, f"material {card.get('name', 'card')!r}: {key}")
 
 
 def numeric(card: dict, key: str):
     """Return a card property as a single float in canonical units (see _NUMERIC /
     _NUMERIC_RANGE), whatever unit the card writes it in, or None if the card lacks that
-    property. Returns a float or None. Raises KeyError if key is not a known canonical accessor."""
+    property. Returns a float or None. Raises KeyError if key is not a known canonical accessor,
+    ValueError if the card's value has no number or a unit that is not the property's."""
     if key in _NUMERIC_RANGE:
         field, end, scale, _unit = _NUMERIC_RANGE[key]
         if field not in card:
             return None
-        lo, hi = parse_range(card[field])
+        try:
+            lo, hi = parse_range(card[field])
+        except ValueError as e:
+            raise ValueError(f"material {card.get('name', 'card')!r}: {field} = {card[field]!r} is not a range; "
+                             f"expected two bare numbers, low then high, in {_unit}") from e
         return (lo if end == "min" else hi) * scale
     if key not in _NUMERIC:
         raise KeyError(f"unknown numeric accessor: {key!r}")
     field, scale, _unit = _NUMERIC[key]
     if field not in card:
         return None
-    return quantity_value(card[field]) * scale
+    return card_value(card, field) * scale
+
+
+def _reader(faults: dict):
+    """:func:`numeric` for a call that goes over many cards: a value that cannot be read counts as
+    absent, and why is added to ``faults`` as a key, so one bad card does not end the call."""
+    def read(card: dict, key: str):
+        try:
+            return numeric(card, key)
+        except ValueError as e:
+            faults[f"{e}. Treated as absent"] = None
+            return None
+    return read
 
 
 # --- public API ---------------------------------------------------------------
@@ -291,15 +360,17 @@ def get(name: str) -> dict:
 
 def list_materials(category: str | None = None) -> dict:
     """List corpus materials, optionally filtered to one category. Returns
-    {count, category, materials:[{name, category}, ...]} sorted by name."""
-    corpus = _load_corpus()
-    cards = [
-        {"name": c["name"], "category": c.get("category", "unknown")}
-        for c in corpus.values()
-        if category is None or c.get("category") == category
-    ]
-    cards.sort(key=lambda c: c["name"])
-    return {"count": len(cards), "category": category, "materials": cards}
+    {count, category, materials:[{name, category}, ...], warnings} sorted by name;
+    warnings names each property of a listed card that cannot be read."""
+    listed = sorted((c for c in _load_corpus().values() if category is None or c.get("category") == category),
+                    key=lambda c: c["name"])
+    faults: dict = {}
+    read = _reader(faults)
+    for c in listed:
+        for key in (*_NUMERIC, *_NUMERIC_RANGE):
+            read(c, key)
+    cards = [{"name": c["name"], "category": c.get("category", "unknown")} for c in listed]
+    return {"count": len(cards), "category": category, "materials": cards, "warnings": list(faults)}
 
 
 def select(criteria: dict | None = None, rank_by: str = "specific_strength") -> dict:
@@ -313,7 +384,8 @@ def select(criteria: dict | None = None, rank_by: str = "specific_strength") -> 
 
     Returns {rank_by, count, criteria, candidates:[{name, score, ...numerics}, ...],
     warnings} best-first. An empty filter yields candidates:[] (not the closest miss), and
-    warnings names each criterion that no card meets, with the range they have.
+    warnings names each criterion that no card meets, with the range they have, and each
+    property the call needed that a card gives in a form that cannot be read: it counts as missing.
     Raises KeyError on an unknown criterion or rank_by, ValueError on a bound that is not finite."""
     criteria = criteria or {}
     corpus = _load_corpus()
@@ -332,10 +404,12 @@ def select(criteria: dict | None = None, rank_by: str = "specific_strength") -> 
             raise ValueError(f"{raw_key} must be finite, not {bound}")
         parsed.append((kind, acc, float(bound)))
 
-    survivors = [c for c in corpus.values() if _passes(c, parsed)]
+    faults: dict = {}
+    read = _reader(faults)
+    survivors = [c for c in corpus.values() if _passes(c, parsed, read)]
     scored = []
     for c in survivors:
-        score = _score(c, rank_by)
+        score = _score(c, rank_by, read)
         if score is None:
             continue  # can't rank a card missing the ranking property
         scored.append((score, c))
@@ -348,20 +422,20 @@ def select(criteria: dict | None = None, rank_by: str = "specific_strength") -> 
         candidates.append({
             "name": c["name"], "category": c.get("category"),
             "score": round(score, 4),
-            "yield_mpa": numeric(c, "yield_mpa"),
-            "density_g_cc": numeric(c, "density_g_cc"),
-            "youngs_gpa": numeric(c, "youngs_gpa"),
-            "cost_usd_kg": numeric(c, "cost_usd_kg"),
+            "yield_mpa": read(c, "yield_mpa"),
+            "density_g_cc": read(c, "density_g_cc"),
+            "youngs_gpa": read(c, "youngs_gpa"),
+            "cost_usd_kg": read(c, "cost_usd_kg"),
         })
     warnings = []
     for kind, acc, bound in () if candidates else parsed:
-        have = [v for v in (numeric(c, acc) for c in corpus.values()) if v is not None]
+        have = [v for v in (read(c, acc) for c in corpus.values()) if v is not None]
         if have and (bound > max(have) if kind == "min" else bound < min(have)):
             warnings.append(f"no material has {acc} {'over' if kind == 'min' else 'under'} {bound:g}: the list runs from "
                             f"{min(have):g} to {max(have):g}. Check the unit")
     return {
         "rank_by": rank_by, "count": len(candidates),
-        "criteria": criteria, "candidates": candidates, "warnings": warnings,
+        "criteria": criteria, "candidates": candidates, "warnings": [*warnings, *faults],
     }
 
 
@@ -417,9 +491,9 @@ def _norm(s: str) -> str:
     return "".join(ch for ch in s.lower() if ch.isalnum())
 
 
-def _passes(card: dict, parsed) -> bool:
+def _passes(card: dict, parsed, read) -> bool:
     for kind, acc, bound in parsed:
-        val = numeric(card, acc)
+        val = read(card, acc)
         if kind == "min":
             if val is None or val < bound:
                 return False
@@ -429,15 +503,15 @@ def _passes(card: dict, parsed) -> bool:
     return True
 
 
-def _score(card: dict, rank_by: str):
+def _score(card: dict, rank_by: str, read):
     expr = _RANKERS[rank_by][0]
     if expr == "__specific_strength":
-        y, d = numeric(card, "yield_mpa"), numeric(card, "density_g_cc")
+        y, d = read(card, "yield_mpa"), read(card, "density_g_cc")
         return None if (y is None or not d) else y / d
     if expr == "__specific_stiffness":
-        e, d = numeric(card, "youngs_gpa"), numeric(card, "density_g_cc")
+        e, d = read(card, "youngs_gpa"), read(card, "density_g_cc")
         return None if (e is None or not d) else e / d
-    return numeric(card, expr)
+    return read(card, expr)
 
 
 # --- the "I have no number for this material" exit hint (issues #238, #264) ----
@@ -482,7 +556,7 @@ def _category_members(material, accessor: str):
         try:
             if numeric(get(c["name"]), accessor) is not None:
                 members.append(c["name"])
-        except (KeyError, MaterialNotFound):
+        except (KeyError, ValueError):          # not there, or not readable
             continue
     return hit, sorted(members)
 
@@ -508,7 +582,7 @@ def _near_cards(material, accessor: str):
         try:
             if numeric(get(n), accessor) is not None:
                 out.append(n)
-        except (KeyError, MaterialNotFound):
+        except (KeyError, ValueError):          # not there, or not readable
             continue
     return sorted(out)
 
@@ -549,10 +623,10 @@ def exit_hint(material, accessor: str) -> str:
     # what is actually missing, and point at the cards in its own category that
     # have it (which is where a substitute would come from).
     try:
-        card = get(str(material))
+        card, read = get(str(material)), _reader({})
         siblings = [c["name"] for c in
                     list_materials(card.get("category"))["materials"]
-                    if numeric(get(c["name"]), accessor) is not None]
+                    if read(get(c["name"]), accessor) is not None]
     except Exception:
         card, siblings = None, []
     if card is not None:

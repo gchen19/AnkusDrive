@@ -55,11 +55,10 @@ def _layer_conductivity(layer: dict) -> float:
         k = float(layer["k"])
     elif layer.get("material"):
         card = materials.get(layer["material"])
-        val = card.get("thermal_conductivity")
-        if val is None:
+        if card.get("thermal_conductivity") is None:
             raise ValueError(
                 f"material {layer['material']!r} has no thermal_conductivity")
-        k = materials.quantity_value(val)
+        k = materials.card_value(card, "thermal_conductivity")
     else:
         raise ValueError("each layer needs k (W/m·K) or a material name")
     if k <= 0:
