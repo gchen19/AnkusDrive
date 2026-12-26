@@ -561,7 +561,7 @@ def test_each_shape_has_its_own_reynolds_range():
     # a model car in the garage, a dome past a sphere's drag crisis, a slender body in creeping water, a small wing
     for shape, area, v in (("car_modern", 2200, 5), ("hemisphere_closed", 4e6, 30), ("streamlined_body", 100, 1),
                            ("airfoil_symmetric", 1e4, 10), ("cube_face_on", 100, 1)):
-        _stands(cfd.bluff_body_drag(shape, area, v), "was measured at", shape)
+        _stands(cfd.bluff_body_drag(shape, area, v), "was measured in", shape)
 
 
 def test_an_argument_the_shape_has_no_use_for_is_refused():
@@ -571,6 +571,15 @@ def test_an_argument_the_shape_has_no_use_for_is_refused():
     assert cfd.body_drag(**tube, velocity_m_s=5.0) == cfd.cylinder_crossflow_drag(20, 5.0, 500)
     assert cfd.body_drag(**cube, velocity_m_s=5.0, cd=0.9, model=None) == cfd.bluff_body_drag("cube_face_on", 2500, 5.0, cd=0.9)
     assert cfd.body_drag("list", diameter_mm=20) == cfd.bluff_body_drag("list")
+    for name, words in (({"shape": "sphre", "diameter_mm": 20}, "unknown shape 'sphre'"), ({"shape": "sphere"}, "needs diameter_mm"),
+                        ({"shape": "cube_face_on"}, "needs frontal_area_mm2")):
+        try:
+            cfd.body_drag(**name, velocity_m_s=5.0)
+        except ValueError as e:
+            assert words in str(e), e
+        else:
+            raise AssertionError(name)
+    assert cfd.body_drag("my part", velocity_m_s=5.0, cd=0.7, frontal_area_mm2=500)["cd_source"] == "override"
     for body, stray in ((ball, {"cd": 0.1}), (ball, {"cd": float("nan")}), (ball, {"frontal_area_mm2": 314}), (ball, {"model": "b1"}),
                         (ball, {"length_mm": 5}), (tube, {"cd": 1.2}), (tube, {"flow_direction": [1, 0, 0]}), (cube, {"diameter_mm": 20}),
                         (cube, {"model": "b1"})):

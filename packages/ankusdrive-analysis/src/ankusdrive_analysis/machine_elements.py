@@ -91,6 +91,12 @@ def tensile_stress_area_mm2(dia_mm: float, pitch_mm: float | None = None) -> flo
 
 # --- ratings ------------------------------------------------------------------
 
+def too_fine_a_pitch(dia_mm: float, pitch_mm: float) -> bool:
+    """Whether a pitch is finer than any ISO metric thread of that diameter has: ISO 261 Table 1 lets 0.5 mm go to 22 mm, 0.75 to 33,
+    1 to 80, 1.5 to 150, 2 to 200 and 3 to 300."""
+    return dia_mm > (100.0 if pitch_mm >= 1.0 else 44.0) * pitch_mm
+
+
 def bolted_joint_check(
     bolt_dia_mm: float | None = None,
     pitch_mm: float | None = None,
@@ -143,8 +149,16 @@ def bolted_joint_check(
             why.append(f"bolt_dia_mm = {bolt_dia_mm:g} is not the diameter of {bolt_size}: give one or the other")
         if pitch_mm is None:
             pitch_mm = standards.thread_pitch(bolt_size)
+        elif (own := standards.named_pitch(bolt_size)) and abs(pitch_mm / own - 1.0) > 0.01:
+            why.append(f"pitch_mm = {pitch_mm:g} is not the pitch of {bolt_size}: give one or the other")
+        if pitch_mm > 1.001 * card["coarse_pitch_mm"]:
+            why.append(f"no {card['designation']} has a pitch of {pitch_mm:g} mm: the coarse one is {card['coarse_pitch_mm']:g} mm, "
+                       f"finer ones {card['fine_pitches_mm']}. What follows the x in bolt_size is the pitch, not the length")
         if abs(pitch_mm - card["coarse_pitch_mm"]) < 1e-6:
             at = card["tensile_stress_area_mm2"]      # tabulated for the coarse thread; a fine one is cut less deep
+        elif too_fine_a_pitch(bolt_dia_mm, pitch_mm):         # a micrometer's 12 x 0.25 has no ISO name: it is given by diameter
+            why.append(f"a pitch of {pitch_mm:g} mm is finer than any {card['designation']} has (ISO 261), and the stress area "
+                       "too large for it: it is mm, 1.25 for an M8")
         if property_class is not None and proof_strength_mpa is None:
             proof_strength_mpa = standards.proof_strength_mpa(bolt_size, property_class)
     if bolt_dia_mm is None:

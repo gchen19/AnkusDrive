@@ -178,7 +178,7 @@ def laminate_properties(
     `nu`/`poisson`, `yield_mpa`, `cte`/`cte_per_k`, `density_kg_m3`,
     `thermal_conductivity_w_mk`). `width_mm` scales EI / first-ply (per-unit-width
     ABD is width-independent). With `delta_T` (K) the bimetal thermal curvature is
-    computed; with it, `force_n` (in-plane, total across the width) or `moment_nmm`
+    computed; with it, `force_n` (along the neutral axis, total across the width) or `moment_nmm`
     (about the neutral axis) the layer stresses, thermal ones included, and the first-ply
     margin to yield are returned. Layers are isotropic.
 
@@ -318,6 +318,13 @@ def laminate_properties(
     layer_stresses = None
     first_ply = unheld = None
     kappa_applied = eps0 = None
+    # A force along the neutral axis only stretches the stack; one at mid-thickness also bends it by F x their distance
+    offset = mid - na
+    if applied_f and applied_m is None and (bent := abs(offset) * max(na, h - na) * EA / ei_eff) > 0.05:
+        warnings.append(
+            f"force_n is taken along the neutral axis, {na:.4g} mm from the base. If it acts at mid-thickness, {mid:.4g} mm, it bends the "
+            f"stack too and the stress rises by up to {bent:.0%}: pass moment_nmm = {applied_f * offset:.4g} with it, or moment_nmm = 0 "
+            "if both ends are held flat")
     if applied_f is not None or applied_m is not None or eps_base is not None:
         f = applied_f or 0.0
         m = applied_m or 0.0

@@ -966,6 +966,13 @@ CASES += [
     good("ok-h-estimate-developed-duct", "h of water at 0.05 m/s in a 5 mm tube, its length not said", stands(
         "h_estimate", "nusselt", geometry="duct", characteristic_mm=5, t_surface_c=60, t_ambient_c=20, velocity_m_s=0.05, fluid="water",
         k_w_mk=0.63, nu_m2_s=6.6e-7, pr=4.3), {"nusselt": [3.66, "0.5%"]}, "developed laminar flow at constant wall temperature"),
+    bad("h-estimate-duct-in-metres", UNIT, "h of water in a 5 mm tube whose bore is given in metres, its length not said", said(
+        "h_estimate", geometry="duct", characteristic_mm=0.005, t_surface_c=60, t_ambient_c=20, velocity_m_s=0.05, fluid="water",
+        k_w_mk=0.63, nu_m2_s=6.6e-7, pr=4.3), r"developed laminar.*is in mm", "461 kW/m2K, a thousand times the tube's"),
+    bad("h-estimate-oil-tube-no-length", REGIME, "h of oil of Pr 600 at 1 m/s in a 10 mm tube, its length not said", said(
+        "h_estimate", geometry="duct", characteristic_mm=10, t_surface_c=20, t_ambient_c=60, velocity_m_s=1, fluid="engine oil",
+        k_w_mk=0.14, nu_m2_s=5e-5, pr=600), r"right within 20 % past 9e\+03 diameters.*pass length_mm",
+        "Hausen: 1 m of it has Nu 18, not the 3.66 the flow settles to after 90 m"),
     good("ok-h-estimate-board-face-down", "h under a 100 x 100 mm board at 65 C, hot face down", stands(
         "h_estimate", "nusselt", geometry="horizontal_plate_down", characteristic_mm=25, t_surface_c=65, t_ambient_c=25),
         {"nusselt": [0.52 * 4.47e4 ** 0.2, "3%"]}, "Incropera 7th ed., eq. 9.32: 0.52 Ra^(1/5) from Ra = 1e4"),

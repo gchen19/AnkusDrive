@@ -586,7 +586,9 @@ _BLUFF_CD = {
     "hemisphere_open_back": (0.38, 1e4, 1e6),       # hollow, dome facing the flow, open side downstream
     "hemisphere_closed": (0.42, 1e4, 1e6),          # solid, dome facing the flow
     "cone_60deg": (0.50, 1e4, math.inf),            # 60 deg apex cone, point upstream
-    "streamlined_body": (0.04, 1e5, 1e7),           # 4:1 streamlined half-body with a turbulent layer; laminar has 0.25
+    # 4:1 streamlined body whose layer turns turbulent: Hoerner's Cf (3 l/d + 4.5 (d/l)^0.5 + 21 (d/l)^2), with the friction of
+    # a plate that has its transition at 5e5, stays within 25 % of 0.04 over this range. A laminar one separates: 0.25
+    "streamlined_body": (0.04, 1e5, 1e7),
     # section at zero incidence: cd 0.006 on the chord at a chord Re of 3e6 to 9e6 (Abbott & von Doenhoff), over 12 % thickness
     "airfoil_symmetric": (0.045, 1e6, 2e7),
     # a contemporary passenger car. 40 CFR 1037.530 wants Re over 1e6 on a vehicle's width in the tunnel: 8e5 on 2.2 m2
@@ -645,10 +647,10 @@ def bluff_body_drag(
     why = body_doubts(1000.0 * math.sqrt(area), U, mu, rho, fluid)
     if source == "table" and not lowest <= Re <= highest:
         why.append(
-            f"Re = {Re:.3g} is outside the {lowest:.0e} {f'to {highest:.0e}' if highest < math.inf else 'and up'} "
-            f"the Cd of {shape!r} was measured at"
+            f"Re = {Re:.3g} is outside the range the Cd of {shape!r} was measured in, {lowest:.0e} "
+            + (f"to {highest:.0e}" if highest < math.inf else "and up")
             + (": at low Re the real Cd is far higher (about 24/Re below Re = 1)"
-               if Re < 1e4 else ""))
+               if Re < 1e4 else ". If you know its cd there, pass it"))
     if source == "override" and cd_value > 5.0 and Re > 1e3:
         why.append(f"cd = {cd_value:.3g}: the largest measured on any shape at this Re is about 2.3. Is it in counts "
                    "(1 count is 0.0001)?")
@@ -681,7 +683,7 @@ def bluff_body_drag(
     }, why)
 
 
-_DRAG_TAKES = {"sphere": ("diameter_mm",), "cylinder": ("diameter_mm", "length_mm")}
+_DRAG_TAKES = {"sphere": ("diameter_mm",), "cylinder": ("diameter_mm", "length_mm")}     # the first is the one it needs
 
 
 def body_drag(shape: str = "sphere", **values) -> dict:
@@ -689,12 +691,16 @@ def body_drag(shape: str = "sphere", **values) -> dict:
     name, ``bluff_body_drag``. ValueError names an argument that shape has no use for."""
     takes = _DRAG_TAKES.get(shape, ("frontal_area_mm2", "cd")) + ("velocity_m_s", "fluid", "mu_pa_s", "rho_kg_m3")
     values = {name: value for name, value in values.items() if value is not None}
+    if shape not in ("list", *_DRAG_TAKES, *_BLUFF_CD) and "cd" not in values:
+        raise ValueError(f"unknown shape {shape!r}; known: 'sphere', 'cylinder' and {sorted(_BLUFF_CD)}, or any name with a cd of your own")
     unused = sorted(values.keys() - takes)
     if unused and shape != "list":
         raise ValueError(
             f"{', '.join(unused)}: not used for shape {shape!r}, which takes {', '.join(takes)}. "
             + ("Its Cd is computed from the Reynolds number; for a Cd of your own give another shape name with cd and frontal_area_mm2"
                if shape in _DRAG_TAKES else "The area is given, or measured on a model along flow_direction; only a sphere and a cylinder are sized by diameter"))
+    if missing := [name for name in (takes[0], "velocity_m_s") if name not in values and shape != "list"]:
+        raise ValueError(f"shape {shape!r} needs {' and '.join(missing)}")
     if shape == "sphere":
         return sphere_drag(**values)
     if shape == "cylinder":

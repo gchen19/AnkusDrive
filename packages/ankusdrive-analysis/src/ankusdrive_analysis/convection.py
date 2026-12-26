@@ -334,6 +334,8 @@ def h_estimate(
                 nusselt = 0.52 * rayleigh ** 0.2
             if not low <= rayleigh <= high:
                 warnings.append(f"Ra = {rayleigh:.3g} outside the {low:g}-{high:g} range")
+            if pr_f < 0.6 and not (high > 1e10 and rayleigh > 1e7):      # the 1/3 power holds for any Pr
+                warnings.append(f"Pr = {pr_f:.3g} is below the horizontal plate's 0.6: a liquid metal sheds less")
         else:
             correlation = "churchill_chu_horizontal_cylinder"
             nusselt = _churchill_chu(rayleigh, pr_f, 0.60, 0.559)
@@ -366,8 +368,12 @@ def h_estimate(
                     gz = reynolds * pr_f * characteristic_mm / length_mm
                     nusselt += 0.0668 * gz / (1.0 + 0.04 * gz ** (2.0 / 3.0))
                 else:
-                    notes.append("developed laminar flow assumed, the least h a duct of any length has: pass length_mm for the "
-                                 "entry length's higher h")
+                    # Hausen's entry term is within the band past 0.075 Re Pr diameters; few ducts are over 1000 long
+                    settled = 0.075 * reynolds * pr_f
+                    (notes if 1.0 <= settled <= 1000.0 else warnings).append(
+                        f"developed laminar flow assumed, the least h a duct has. It is right within {_BAND_PCT[correlation]:.0f} % past {settled:.3g} "
+                        "diameters of length, and a shorter duct has more: pass length_mm"
+                        + (". The fluid takes the wall's temperature at once: characteristic_mm, the hydraulic diameter, is in mm" if settled < 1.0 else ""))
             else:
                 correlation = "duct_gnielinski"
                 f = (0.790 * math.log(reynolds) - 1.64) ** -2

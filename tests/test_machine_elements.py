@@ -788,6 +788,22 @@ def test_a_fine_thread_by_name_has_its_own_stress_area():
         raise AssertionError("an M8 with a pitch of 2 mm")
 
 
+def test_a_pitch_no_thread_of_that_size_has():
+    """The finest: ISO 261 Table 1, 0.5 mm up to 22 mm, 1 mm up to 80. The coarsest: the coarse thread."""
+    def bolt(**a):
+        return me.bolted_joint_check(**{"proof_strength_mpa": 970, "preload_n": 25000, **a})
+    for name in ("M8x0.1", "M8x0.125"):
+        _disowned(bolt(bolt_size=name), "finer than any M8")
+    _disowned(bolt(bolt_size="M8", pitch_mm=0.1), "finer than any M8")
+    _disowned(bolt(bolt_size="M8x2.0"), "no M8 has a pitch of 2 mm")
+    _disowned(bolt(bolt_size="M8x1.0", pitch_mm=1.25), "not the pitch of M8x1.0")
+    _refused("pitch", bolt, bolt_size="M8x30")
+    for a in ({"bolt_size": "M8x0.75"}, {"bolt_size": "M8x0.5"}, {"bolt_size": "M8x1.25", "pitch_mm": 1.25}, {"bolt_size": "M10", "pitch_mm": 1.0, "preload_n": 45000}):
+        _stands(bolt(**a))
+    for d, p in ((22, 0.5), (33, 0.75), (80, 1.0), (150, 1.5), (300, 3.0)):
+        assert not me.too_fine_a_pitch(d, p) and me.too_fine_a_pitch(10 * d, p), (d, p)
+
+
 def test_spring_buckling_by_how_it_is_seated():
     """Shigley eq. 10-10, L0 < 2.63 D / alpha: 5.26 D between flat parallel seats, 2.63 D pivoted at both ends."""
     spring = {"wire_dia_mm": 2.5, "coil_mean_dia_mm": 20, "active_coils": 8, "force_n": 90, "shear_modulus_mpa": 79300,

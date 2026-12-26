@@ -300,6 +300,21 @@ def test_each_correlation_ends_where_its_book_ends_it():
     # developed laminar flow at a constant wall temperature, Incropera eq. 8.55; its note does not take the answer away
     duct = cv.h_estimate("duct", 5, 60, 20, velocity_m_s=0.05, fluid="water", k_w_mk=0.63, nu_m2_s=6.6e-7, pr=4.3)
     assert duct["valid_range_ok"] is True and abs(duct["nusselt"] - 3.66) < 0.01 and "pass length_mm" in duct["warnings"][0], duct
+    # the length it names is where Hausen's entry term adds the band; oil needs 90 m of its tube, and no one has that
+    settled = float(re.search(r"past ([\d.e+]+) diameters", duct["warnings"][0])[1])
+    assert abs(cv.h_estimate("duct", 5, 60, 20, velocity_m_s=0.05, fluid="water", k_w_mk=0.63, nu_m2_s=6.6e-7, pr=4.3,
+                             length_mm=5 * settled)["nusselt"] / 3.66 - 1.20) < 0.005
+    oil_tube = dict(geometry="duct", characteristic_mm=10, t_surface_c=20, t_ambient_c=60, velocity_m_s=1.0, fluid="engine oil", k_w_mk=0.14,
+                    nu_m2_s=5e-5, pr=600)
+    for more, ok in (({}, False), ({"length_mm": 1000}, True)):
+        r = cv.h_estimate(**oil_tube, **more)
+        assert r["valid_range_ok"] is ok and ("pass length_mm" in " ".join(r["warnings"])) is not ok, r
+    slip = cv.h_estimate("duct", 0.005, 60, 20, velocity_m_s=0.05, fluid="water", k_w_mk=0.63, nu_m2_s=6.6e-7, pr=4.3)      # 5 mm in metres
+    assert slip["valid_range_ok"] is False and "is in mm" in " ".join(slip["warnings"]), slip
+    # both plate relations are for Pr from about 0.7 up
+    for side in ("up", "down"):
+        r = cv.h_estimate(f"horizontal_plate_{side}", 20, 60, 20, fluid="mercury", k_w_mk=8.5, nu_m2_s=1.1e-7, pr=0.025, beta_per_k=1.8e-4)
+        assert r["valid_range_ok"] is False and "liquid metal" in " ".join(r["warnings"]), r
     # Incropera 7th ed., eq. 9.32: 0.52 Ra^(1/5) for 1e4 <= Ra <= 1e9
     for size, ok in ((25, True), (12, False), (600, True), (800, False)):
         r = cv.h_estimate("horizontal_plate_down", size, 65, 25)

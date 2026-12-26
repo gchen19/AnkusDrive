@@ -61,8 +61,8 @@ def bolted_joint_check(
     property_class: str | None = None,
 ) -> dict:
     """Rate a bolted joint (VDI 2230-lite). Geometry from bolt_dia_mm (+pitch_mm) OR
-    a standard thread named via bolt_size ("M8"/"M8x1.0") that pulls dia/pitch and
-    the standards-table tensile stress area; proof strength from the ISO 898-1
+    a standard thread named via bolt_size ("M8"/"M8x1.0") that pulls dia, pitch and
+    tensile stress area; proof strength from the ISO 898-1
     property_class ("8.8") when given. Preload from torque via T=K*F*d (pass
     torque_nm OR preload_n). Returns {preload_n, tensile_stress_area_mm2,
     bolt_stress_mpa, preload_pct_proof, bolt_stress_with_load_mpa,
@@ -631,8 +631,8 @@ def laminate_properties(
     `youngs_gpa` (+ optional `nu`/`poisson`, `yield_mpa`, `cte`/`cte_per_k`,
     `density_kg_m3`, `thermal_conductivity_w_mk`); explicit values override the
     card. Ply keys (E2, G12, angle) are refused. `width_mm` scales EI / first-ply.
-    `delta_T` (K) gives the thermal curvature; with it, `force_n` (in-plane, total
-    across width) or `moment_nmm` (about the neutral axis) come the layer stresses,
+    `delta_T` (K) gives the thermal curvature; with it, `force_n` (along the neutral
+    axis, total across width) or `moment_nmm` (about it) come the layer stresses,
     thermal ones included, and the first-ply margin. load_factor_to_yield multiplies
     force and moment at that delta_T.
 

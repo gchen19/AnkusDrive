@@ -293,6 +293,23 @@ def test_an_unsymmetric_stack_is_answered():
                   [{"material": "Steel-1045", "thickness": 1}, {"E": 450e3, "thickness": 0.003}]):
         r = lm.laminate_properties(stack)
         assert r["valid_range_ok"] is True and r["warnings"], r
+    # a force at mid-thickness also bends the stack: the answer for one along the neutral axis is not that one's
+    pair = [{"material": "AL6061-T6", "thickness": 1}, {"material": "ABS", "thickness": 2}]
+    r = lm.laminate_properties(pair, width_mm=10, force_n=100)
+    offset = 1.5 - r["neutral_axis_mm"]
+    assert r["valid_range_ok"] is False and f"pass moment_nmm = {100 * offset:.4g}" in r["warnings"][0], r
+    both = lm.laminate_properties(pair, width_mm=10, force_n=100, moment_nmm=100 * offset)
+    assert both["valid_range_ok"] is True, both
+    # force and moment balance about mid-thickness: the stresses carry 100 N through it, and no moment
+    n = m = 0.0
+    for z0, z1, layer in ((-1.5, -0.5, both["layer_stresses"][0]), (-0.5, 1.5, both["layer_stresses"][1])):
+        lo, hi = layer["sigma_bottom_mpa"], layer["sigma_top_mpa"]
+        n += 10 * (z1 - z0) * (lo + hi) / 2
+        m += 10 * (z1 - z0) * (z0 * (2 * lo + hi) + z1 * (lo + 2 * hi)) / 6
+    assert abs(n - 100) < 0.01 and abs(m) < 0.02, (n, m, both)
+    assert lm.laminate_properties(pair, width_mm=10, force_n=100, moment_nmm=0)["valid_range_ok"] is True
+    film = [{"material": "Steel-1045", "thickness": 1}, {"E": 450e3, "nu": 0.25, "thickness": 0.003}]
+    assert lm.laminate_properties(film, width_mm=10, force_n=100)["valid_range_ok"] is True
     # what does take the answer away still does
     assert lm.laminate_properties(strip, delta_T=5000)["valid_range_ok"] is False
     assert lm.laminate_properties([{**strip[0], "cte": None}, strip[1]], delta_T=dt)["valid_range_ok"] is False
