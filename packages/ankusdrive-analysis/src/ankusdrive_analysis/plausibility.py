@@ -53,7 +53,7 @@ BANDS = {
                                  "steel is 1.3e-5 m2/s (13 mm2/s), plastics 1e-7, water 1.4e-7, air 2.2e-5"),
     "current_density_a_mm2": (0.0, 5000.0, "A/mm2", "none to superconducting strand",
                               "copper carries about 5 A/mm2 for long and melts within 4 ms at 5000"),
-    "flux_density_t": (0.0, 50.0, "T", "none to the strongest steady magnet, 45 T",
+    "flux_density_t": (0.0, 101.0, "T", "none to the strongest pulsed magnet that survives, 100 T",
                        "a strong permanent magnet has 0.5 T at its face, iron saturates near 2 T"),
     "electric_field_v_m": (0.0, 2e9, "V/m", "none to the breakdown of diamond", "air breaks down at 3e6 V/m, plastics near 2e7"),
     "relative_permeability": (0.99, 1e6, "", "a diamagnet to annealed metallic glass",
@@ -94,6 +94,15 @@ def positive(**values) -> None:
     for name, value in values.items():
         if value is not None and not 0.0 < float(value) < math.inf:
             raise ValueError(f"{name} must be > 0, not {value}")
+
+
+def limit(name: str, value, smallest: float = 0.0) -> None:
+    """Raise ``ValueError`` unless ``value`` can be the limit a screen holds a part to: finite, and 0 for no
+    limit or at least ``smallest`` mm, under which nothing is made and it was typed in metres."""
+    if not 0.0 <= float(value) < math.inf:
+        raise ValueError(f"{name} must be >= 0 and finite, not {value}")
+    if 0.0 < float(value) < smallest:
+        raise ValueError(f"{name} = {value:g} holds nothing back, for nothing that fine is made: it is in mm (0.8, not 0.0008)")
 
 
 def far_from(name: str, value, reference, source: str, unit: str = "", factor: float = 10.0,

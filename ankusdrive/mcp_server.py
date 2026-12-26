@@ -2190,7 +2190,8 @@ def register_handle(object: str, prefix: str = "manual") -> dict:
 def mass_properties(handle: str, density: float | None = None) -> dict:
     """Mass properties of a shaped object: volume (mm³), surface area (mm²),
     centroid, bounding box, inertia tensor. If density (kg/mm³) is given,
-    also returns mass (kg). Steel = 7.9e-6, aluminum = 2.7e-6, ABS = 1.05e-6.
+    also returns mass (kg) and valid_range_ok (false: no material has it, so check the
+    unit). Steel = 7.9e-6, aluminum = 2.7e-6, ABS = 1.05e-6.
     """
     params = {"handle": handle}
     if density is not None:
@@ -4041,7 +4042,8 @@ def fit_check(hole: dict, shaft: dict) -> dict:
     """Classify a hole/shaft pair. hole and shaft are {nominal, plus, minus}
     (signed deviations) or {nominal, tol}. Returns {fit_class:'clearance'|
     'transition'|'interference', min_clearance, max_clearance, nominal_clearance,
-    prob_interference} (prob from a normal model with half-band = 3-sigma)."""
+    prob_interference (normal model, half-band = 3-sigma), warnings, valid_range_ok
+    (false: not all in mm)}."""
     return _call("fit_check", hole=hole, shaft=shaft)
 
 

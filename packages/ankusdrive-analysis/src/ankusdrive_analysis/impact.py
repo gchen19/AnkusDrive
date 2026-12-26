@@ -139,8 +139,8 @@ def drop_impact(
         g_peak = deceleration_limit_g
         if deceleration_limit_g > _MAX_G_LIMIT:
             warnings.append(
-                f"deceleration_limit_g = {deceleration_limit_g:.3g} is past what any part is rated for (a gun launch is "
-                "10000 g): give it in g, not m/s2 or mm/s2")
+                f"deceleration_limit_g = {deceleration_limit_g:.3g} stops the part in {required_crush:.2g} mm, a bare strike and no "
+                "cushion (a gun launch is 10000 g): give it in g, not m/s2 or mm/s2")
 
     if odd := odd_fall(h):
         warnings.append(odd)

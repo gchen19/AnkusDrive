@@ -382,6 +382,23 @@ def test_a_chain_with_no_margin_is_refused_not_loosened():
     _ok("and it points the other way", "do not loosen" in res["note"], res["note"])
 
 
+def test_loosening_needs_a_target_and_limits():
+    print("test_loosening_needs_a_target_and_limits")
+    nan = float("nan")
+    chain = [{"nominal": 30, "tol": 0.05}]
+    for bad in ({"target_cpk": nan}, {"target_cpk": 0}, {"spec_max": nan}, {"spec_min": 30.1, "spec_max": 29.9}, {"step_grades": nan},
+                {"coarsest_it": nan}, {"samples": 2}):
+        try:
+            got = tc.suggest_loosening(chain, **{"spec_min": 29.8, "spec_max": 30.2, **bad})
+        except ValueError:
+            got = None
+        _check(f"{bad} is refused", got, None)
+    _check("and the plain question is answered", tc.suggest_loosening(chain, 29.8, 30.2)["ok"], True)
+    for limits, ok in ((29.8, 30.2), True), ((31, 32), False):
+        res = tc.suggest_loosening([{"nominal": 30, "tol": 0}], *limits)
+        _check(f"an exact 30 in {limits}", (res["ok"], res["cpk_after"]), (ok, None))
+
+
 def test_the_loop_is_reproducible():
     print("test_the_loop_is_reproducible")
     # The cpk gate is Monte-Carlo; an unseeded RNG would make the recommended
@@ -499,6 +516,7 @@ def main():
         test_loosening_opens_the_most_expensive_link_first,
         test_an_already_loose_chain_returns_no_savings,
         test_a_chain_with_no_margin_is_refused_not_loosened,
+        test_loosening_needs_a_target_and_limits,
         test_the_loop_is_reproducible,
         test_target_cpk_controls_how_far_it_goes,
         test_cost_estimate_default_is_byte_identical_to_before,

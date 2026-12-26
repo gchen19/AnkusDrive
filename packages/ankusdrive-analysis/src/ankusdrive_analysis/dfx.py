@@ -75,6 +75,7 @@ def min_wall(process: str, override: float | None = None) -> float:
     if limit is None:
         raise ValueError("casting has no default minimum wall; pass min_wall_mm (about "
                          "1 for die or investment casting, 3 to 5 for sand)")
+    P.limit("min_wall_mm", limit, 0.01)          # micro-milled walls reach 0.01 mm
     return float(limit)
 
 
@@ -112,6 +113,12 @@ def dfm_check(
     Returns {process, pull_axis, min_wall_mm, draft_violations, undercut_faces,
     min_wall_violations, findings, score, pass, sheet?}."""
     min_wall_mm = min_wall(process, min_wall_mm)
+    if not 0.0 <= min_draft_deg < 90.0:
+        raise ValueError(f"min_draft_deg must be finite, from 0 to 90, not {min_draft_deg}")
+    for f in faces:
+        for k in ("draft_deg", "wall_mm"):
+            if f.get(k) is not None and not math.isfinite(f[k]):
+                raise ValueError(f"{f.get('name')}: {k} must be finite, not {f[k]}")
 
     graded = ("draft_deg", "wall_mm") if process in MOULDED else ("wall_mm",)
     if faces and sheet is None and not any(f.get(k) is not None for f in faces for k in graded):
@@ -188,7 +195,7 @@ def dfa_check(
     fasteners for the same function score higher. ``handling_difficulty`` follows
     ``insertion_axes`` (1 -> 'low', 2-3 -> 'medium', >=4 -> 'high'), nudged up one
     band when fewer than half the parts are symmetric. ``symmetry_score`` is just
-    the symmetric fraction clamped to [0, 1].
+    the symmetric fraction.
 
     ``assembly_score`` is in [0, 1] and **decreases monotonically** as part_count
     or fastener_count rises: it is the efficiency ratio scaled by a handling
@@ -201,7 +208,8 @@ def dfa_check(
 
     Returns {part_count, fastener_count, insertion_axes, handling_difficulty,
     assembly_efficiency, assembly_score, symmetry_score, fidelity, band_pct}.
-    Raises ValueError on a non-positive part_count or negative counts."""
+    Raises ValueError on a non-positive part_count, negative counts or a symmetric_fraction
+    outside 0 to 1."""
     if part_count <= 0:
         raise ValueError("part_count must be > 0")
     if fastener_count < 0:
@@ -217,7 +225,9 @@ def dfa_check(
     total_ops = part_count + fastener_count
     assembly_efficiency = theoretical_min / total_ops
 
-    sym = max(0.0, min(symmetric_fraction, 1.0))
+    sym = float(symmetric_fraction)
+    if not 0.0 <= sym <= 1.0:
+        raise ValueError(f"symmetric_fraction = {sym:g} is a fraction from 0 to 1, not percent")
 
     if insertion_axes >= 4:
         band = "high"

@@ -37,6 +37,8 @@ qualified AS9102 submission and every export says so.
 
 import math
 
+from .analysis import tolerance
+
 # --- characteristic kinds -----------------------------------------------------
 
 DIMENSIONAL = "dimension"     # a placed drawing dimension (size or location)
@@ -433,8 +435,8 @@ def evaluate(chars, results=None):
 
     Returns a row per characteristic with ``measured``, ``status``
     (``pass`` | ``fail`` | ``not_evaluated``), ``margin``, and ``reason``.
-    A row with no supplied measurement, or no limits to judge against, is
-    ``not_evaluated`` — never a silent pass."""
+    A row with no supplied measurement, one that is not a number or an offset with other
+    keys than x and y, or no limits to judge against, is ``not_evaluated`` — never a silent pass."""
     lookup = {}
     for k, v in (results or {}).items():
         try:
@@ -455,13 +457,20 @@ def evaluate(chars, results=None):
             rows.append(row)
             continue
 
-        if c.get("kind") == GEOMETRIC:
+        geometric = c.get("kind") == GEOMETRIC
+        try:
+            value = (tolerance.position_deviation(measured) if geometric and isinstance(measured, dict)
+                     else float(measured))
+            if not math.isfinite(value):
+                raise ValueError(f"the measurement {value} is not a number")
+        except (TypeError, ValueError) as exc:
+            row["reason"] = str(exc)
+            rows.append(row)
+            continue
+
+        if geometric:
             g = c.get("gdt", {})
-            if isinstance(measured, dict):
-                dev = 2.0 * math.hypot(float(measured.get("x", 0.0)),
-                                       float(measured.get("y", 0.0)))
-            else:
-                dev = abs(float(measured))
+            dev = abs(value)
             effective = float(g.get("zone", 0.0)) + max(0.0, float(
                 g.get("mmc_bonus", 0.0) or 0.0))
             margin = effective - dev
@@ -473,15 +482,14 @@ def evaluate(chars, results=None):
 
         lo, hi = c.get("lower"), c.get("upper")
         if lo is None or hi is None:
-            row["measured"] = float(measured)
+            row["measured"] = value
             row["reason"] = "characteristic has no limits — cannot accept or reject"
             rows.append(row)
             continue
-        m = float(measured)
-        margin = min(m - lo, hi - m)
-        row.update({"measured": round(m, 6), "margin": round(margin, 6),
+        margin = min(value - lo, hi - value)
+        row.update({"measured": round(value, 6), "margin": round(margin, 6),
                     "status": "pass" if margin >= 0 else "fail",
-                    "reason": f"{m:g} vs [{lo:g}, {hi:g}]"})
+                    "reason": f"{value:g} vs [{lo:g}, {hi:g}]"})
         rows.append(row)
     return rows
 

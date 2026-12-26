@@ -198,6 +198,10 @@ def test_fracture_where_k_does_not_decide():
     _disowned(dur.fracture_check(100, 0.01), "crack_len_mm")
     _stands(dur.fracture_check(100, 0.02))
     _stands(dur.fracture_check(40, 0.005, fracture_toughness_mpa_sqrt_m=0.85))      # a scratch in glass
+    _stands(dur.fracture_check(1500, 0.01, fracture_toughness_mpa_sqrt_m=12))       # a pore in cemented carbide
+    _disowned(dur.fracture_check(1500, 0.01, fracture_toughness_mpa_sqrt_m=50), "crack_len_mm")
+    _disowned(dur.fracture_check(100, 0.01, "AL6061-T6", fracture_toughness_mpa_sqrt_m=20), "crack_len_mm")
+    _disowned(dur.fracture_check(40000, 1, "CastIron-GrayClass40"), "stress_mpa")
     # a toughness on its own does not borrow the default steel's yield
     _stands(dur.fracture_check(500, 0.5, fracture_toughness_mpa_sqrt_m=100))
     _refused("fracture_toughness", dur.fracture_check, 100, 1, fracture_toughness_mpa_sqrt_m=29e6)
@@ -221,6 +225,16 @@ def test_wear_where_archard_does_not_hold():
     _disowned(dur.wear_estimate(100, 1000, wear_coef=4.5e-14, hardness_mpa=2200), "m2/N")
     _stands(dur.wear_estimate(100, 1000, wear_coef=1e-10, hardness_mpa=2200))               # full lubrication
     _refused("two names", dur.wear_estimate, 100, 1000, material_pair=["Steel-1045"])
+    # hard anodising, chrome on copper and diamond-like carbon: the face that rubs is the coat's
+    for base, h in (("AL1100-O", 3900), ("Copper Generic", 9000), ("AL6061-T6", 20000)):
+        r = dur.wear_estimate(50, 1e4, [base, "Steel-1045"], 1e-5, h, 200)
+        _stands(r)
+        assert "coat" in r["warnings"][0], r
+    _disowned(dur.wear_estimate(50, 1e4, ["AL1100-O", "Steel-1045"], 1e-5, 102000), "hardness_mpa")
+    _disowned(dur.wear_estimate(50, 1e4, ["AL1100-O", "Steel-1045"], 1e-5, 3.9), "hardness_mpa")
+    soft = dur._mat_value("AL1100-O", "yield_mpa")          # the coat cracks when the metal under it yields
+    _stands(dur.wear_estimate(190 * soft, 1e4, ["AL1100-O", "Steel-1045"], 1e-5, 3900, 200))
+    _disowned(dur.wear_estimate(210 * soft, 1e4, ["AL1100-O", "Steel-1045"], 1e-5, 3900, 200), "pressure")
 
 
 def test_creep_screen_reads_the_stress_too():
@@ -231,6 +245,9 @@ def test_creep_screen_reads_the_stress_too():
     _disowned(dur.creep_flag(0.26 * y, 23, "PP"), "creep-rupture")
     _disowned(dur.creep_flag(50, 300, "AL6061-T6", max_service_temp_c=443), "kelvin")
     _stands(dur.creep_flag(50, 190, "AL6061-T6", max_service_temp_c=200))
+    alloy718 = dur.creep_flag(200, 600, max_service_temp_c=677)                     # no steel was named
+    _stands(alloy718)
+    assert "kelvin" in alloy718["warnings"][0], alloy718
     _refused("-273.15", dur.creep_flag, 50, -300)
 
 

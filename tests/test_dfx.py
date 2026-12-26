@@ -167,6 +167,40 @@ def test_nonsense_inputs_are_refused():
     assert tolerance.stackup([{"nominal": 10, "tol": 0}])["worstcase"]["spread"] == 0.0
 
 
+def test_a_limit_that_is_no_number_passes_nothing():
+    nan = float("nan")
+    thin = [{"name": "a", "draft_deg": 0.1, "wall_mm": 0.3}]
+    assert dfx.dfm_check(thin)["pass"] is False
+    for bad, words in (({"min_wall_mm": nan}, "min_wall_mm"), ({"min_draft_deg": nan}, "min_draft_deg"), ({"min_wall_mm": -1.0}, "min_wall_mm"),
+                       ({"faces": [{"name": "a", "draft_deg": nan, "wall_mm": 2.0}]}, "a: draft_deg"),
+                       ({"faces": [{"name": "a", "draft_deg": 2.0, "wall_mm": nan}]}, "a: wall_mm")):
+        assert words in _raises(dfx.dfm_check, **{"faces": thin, **bad})
+    ok = [{"name": "a", "draft_deg": 2.0, "wall_mm": 0.3}]
+    assert dfx.dfm_check(ok, min_wall_mm=0)["pass"] is True             # 0 is no limit
+    assert "0.0008" in _raises(dfx.dfm_check, ok, min_wall_mm=0.0008)   # 0.8 mm in metres
+    assert dfx.dfm_check(ok, min_wall_mm=0.01)["pass"] is True
+
+    def sheet(bend=(), **kw):
+        return dfx.dfm_check([], process="sheet", sheet={"thickness_mm": 2, "material": "Steel-A36", "bends": [
+            {"id": "b1", "angle_deg": 90, "inner_radius_mm": 2, "outer_length_mm": 25, **dict(bend)}], **kw})
+    assert sheet()["pass"] is True
+    for t in (0.002, 0.012):                                # 2 and 12 mm in metres
+        r = sheet(thickness_mm=t)
+        assert r["pass"] is False and r["sheet"]["findings"][0]["code"] == "thickness_unit", r
+    assert sheet(thickness_mm=0.1)["pass"] is True
+    short = {"bend": {"outer_length_mm": 5}}
+    assert sheet(**short)["pass"] is False and sheet(**short, min_flange_t=0, hole_to_bend_t=0)["pass"] is True     # rule off
+    for bad in ({"thickness_mm": nan}, {"thickness_mm": 0}, {"min_flange_t": nan}, {"bend": {"inner_radius_mm": nan}},
+                {"bend": {"outer_length_mm": nan}}, {"bend": {"angle_deg": -90}}):
+        _raises(sheet, **bad)
+
+
+def test_symmetry_is_a_fraction():
+    for bad in (40, -5, float("nan")):
+        assert "percent" in _raises(dfx.dfa_check, 10, 4, symmetric_fraction=bad)
+    assert dfx.dfa_check(10, 4, symmetric_fraction=1.0)["symmetry_score"] == 1.0
+
+
 def test_billet_is_what_is_bought():
     # Ti-6Al-4V tub, 48.992 cm3 from a 458.304 cm3 billet at 4.43 g/cm3 and $30/kg
     kw = {"material": "Ti-6Al-4V", "process": "cnc", "density_kg_m3": 4430.0, "price_usd_kg": 30.0}
@@ -228,6 +262,10 @@ def test_tolerance_in_micrometres():
     # a sand casting, a coating, an offset and a big weldment
     real = [{"nominal": 20, "tol": 5}, {"nominal": 0.02, "tol": 0.01}, {"nominal": 0, "tol": 6}, {"nominal": 4000, "tol": 16}]
     assert tolerance.stackup(real)["valid_range_ok"] is True
+    # one that could leave nothing of the part, and those that could not; grout between a floor and a frame
+    for n, t, ok in ((3, 5, False), (4, 4, False), (20, 10, False), (1, 1, True), (-15, 8, True), (100, 40, True)):
+        assert tolerance.stackup([{"nominal": n, "tol": t}])["valid_range_ok"] is ok, (n, t)
+    assert tolerance.stackup([{"nominal": 0.1, "plus": 0.2, "minus": 0}])["valid_range_ok"] is True
     assert tolerance.fit_class(0.02)["valid_range_ok"] is False
     assert tolerance.fit_class(0.2, "H6/h6")["valid_range_ok"] is True
 

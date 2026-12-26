@@ -80,6 +80,18 @@ def test_positive():
             raise AssertionError(f"{bad} was let through")
 
 
+def test_limit():
+    for good, smallest in ((0, 0.01), (0.01, 0.01), (0.8, 0.01), (0.001, 0.0)):
+        P.limit("wall", good, smallest)
+    for bad in (-1, float("nan"), float("inf"), 0.0008):
+        try:
+            P.limit("wall", bad, 0.01)
+        except ValueError as e:
+            assert "wall" in str(e), e
+        else:
+            raise AssertionError(f"a limit of {bad}")
+
+
 def test_fluids():
     for mu, rho in ((1.002e-3, 998.2), (1.81e-5, 1.204), (1.41, 1261), (0.29, 891), (1.55e-3, 13550), (3.4e-5, .3),
                     (8.8e-6, .084), (1.9e-5, .166), (6.7e-5, 700), (1.3e-4, 1200), (5e4, 1400),

@@ -775,3 +775,163 @@ CASES += [
     _stands("pack-lead-block", "A solid lead brick in a carton", "pack_check",
             {"part_bbox_mm": [200, 100, 50], "carton_mm": [220, 120, 70], "mass_g": 11340}, {"billable_weight_kg": [11.34, 0.001]}, "11.34 g/cm3"),
 ]
+
+# Verdicts on parts and measurements, whose wrong inputs used to read as a pass; then the ordinary jobs that
+# the limits above once failed.
+def _foil(m):
+    r = m.call("dfm_check", process="sheet", sheet={"thickness_mm": 0.002, "material": "AL6061-T6", "bends": [
+        {"id": "b1", "angle_deg": 90, "inner_radius_mm": 0.5, "outer_length_mm": 3}]})
+    return {"pass": int(r["pass"]), "says_why": int("thickness_unit" in str(r["sheet"]["findings"]))} if "pass" in r else r
+
+
+def _unfold(m, **how):
+    r = m.call("sheet_unfold", handle=_bracket(m), build=False, **how)
+    return {**r, "blank_mm": max(r["flat_size"])} if "flat_size" in r else r
+
+
+def _blank(m, **how):
+    r = _unfold(m, **how)
+    return {"blank_mm": sorted(r["flat_size"])[0], "exact": int(r["fidelity"] == "exact")} if "flat_size" in r else r
+
+
+def _mass(m, density):
+    m.call("new_document", name="cube")
+    return m.call("mass_properties", handle=_box(m, 10, 10, 10), density=density)
+
+
+def _trust(tool, field, **args):
+    """A run for a tool with no pass: the ``field`` of its reply, and whether it stands behind it."""
+    def run(m):
+        r = m.call(tool, **args)
+        return r if "__error__" in r else {field: r[field], "stands": int(r.get("valid_range_ok") is True)}
+    return run
+
+
+H7G6 = {"hole": {"nominal": 20, "plus": 0.021, "minus": 0}, "shaft": {"nominal": 20, "plus": -0.007, "minus": -0.020}}
+
+CASES += [
+    _case("dfm-sheet-in-metres", "Bends of 0.5 mm radius and 3 mm leg in 2 mm sheet, whose thickness is given as 0.002", _foil,
+          {"pass": [0, 0], "says_why": [1, 0]}, "At 2 mm the bend cracks (3t = 6 mm) and the leg falls in the die (4t + R = 8.5 mm)",
+          kind="wrong-unit", fast=True),
+    _wrong("gdt-offset-keys", "implausible-magnitude", "A hole 0.5 mm off both ways in a 0.2 mm zone, given as dx and dy", "gdt_check",
+           {"control": "position", "zone": 0.2, "offset": {"dx": 0.5, "dy": 0.5}}, r"offset.*x and y",
+           "It is 1.41 mm out; an unknown key counted as no error"),
+    _wrong("gdt-zone-in-um", "wrong-unit", "A 0.2 mm zone given as 200, with the hole 0.5 mm out", "gdt_check",
+           {"control": "position", "zone": 200, "actual": 0.5}, r"zone.*um", "0.5 is outside 0.2"),
+    _wrong("gdt-negative-zone", "implausible-magnitude", "A zone of -0.2 with a bonus of 50", "gdt_check",
+           {"control": "position", "zone": -0.2, "actual": 0, "mmc_bonus": 50}, r"zone = -0\.2", "No zone is less than nothing"),
+    _wrong("dfm-limit-not-a-number", "implausible-magnitude", "A 0.3 mm wall with 0.1 degrees of draft, against limits of NaN", "dfm_check",
+           {"faces": [{"name": "a", "draft_deg": 0.1, "wall_mm": 0.3}], "min_wall_mm": float("nan"), "min_draft_deg": float("nan")},
+           r"min_(wall_mm|draft_deg).*finite", "It fails both of the default limits"),
+    _wrong("dfm-wall-limit-in-metres", "wrong-unit", "A 0.2 mm moulded wall against a limit of 0.8 mm given as 0.0008", "dfm_check",
+           {"faces": [{"name": "a", "draft_deg": 2, "wall_mm": 0.2}], "min_wall_mm": 0.0008}, r"min_wall_mm = 0\.0008.*mm", "0.2 is under 0.8"),
+    _wrong("gdt-radial-for-diametral", "implausible-magnitude", "A hole 0.09 and 0.12 mm off in a 0.2 mm zone, with 0.15 as its deviation", "gdt_check",
+           {"control": "position", "zone": 0.2, "actual": 0.15, "offset": {"x": 0.09, "y": 0.12}}, r"actual = 0\.15.*0\.3 mm across",
+           "A position zone is a diameter: the hole is 0.3 out"),
+    _wrong("bolt-external-push-in-mN", "wrong-unit", "The same M10 pushed by 5 kN, given as -5e6", "bolted_joint_check",
+           {"bolt_size": "M10", "property_class": "8.8", "torque_nm": 50, "external_load_n": -5e6}, r"bolt.*stress.*not physical", "-26 GPa"),
+    {**_wrong("mass-density-in-kg-m3", "wrong-unit", "Mass of a 1 cm3 steel cube with its density as 7850", "", {}, r"density.*kg/mm3",
+              "7.85 g, given as 7850 tonnes"), "run": lambda m: _mass(m, 7850), "fast": False},
+    {**_wrong("mass-density-in-g-cm3", "wrong-unit", "The same cube with 7.85", "", {}, r"density.*kg/mm3", "7.85 g, given as 7.85 tonnes"),
+     "run": lambda m: _mass(m, 7.85), "fast": False},
+    {**_wrong("sheet-k-in-percent", "wrong-unit", "The blank of a 2 mm bracket with K = 44 (percent)", "", {}, r"k_factor = 44.*percent",
+              "75.5 mm of blank comes out as 212, marked exact"), "run": lambda m: _unfold(m, k_factor=44), "fast": False},
+    {**_wrong("sheet-bend-row-in-um", "wrong-unit", "The same blank by a shop table whose 4.52 mm allowance is given as 4520", "", {},
+              r"allowance.*mm", "The neutral fibre lies in the sheet: at most pi/2 x 4 = 6.3 mm"),
+     "run": lambda m: _unfold(m, bend_table=[{"thickness_mm": 2, "inner_radius_mm": 2, "angle_deg": 90, "allowance_mm": 4520}]), "fast": False},
+    _wrong("fit-deviations-in-um", "wrong-unit", "H7/g6 on 20 mm with its deviations as 21, -7 and -20", "fit_check",
+           {"hole": {"nominal": 20, "plus": 21, "minus": 0}, "shaft": {"nominal": 20, "plus": -7, "minus": -20}}, r"hole.*not um",
+           "7 to 41 mm of clearance on a 20 mm shaft"),
+    _wrong("fit-deviations-in-um-at-50", "wrong-unit", "The same on 50 mm: 25, -9 and -25", "fit_check",
+           {"hole": {"nominal": 50, "plus": 25, "minus": 0}, "shaft": {"nominal": 50, "plus": -9, "minus": -25}}, r"hole.*not um",
+           "The band is a quarter of the size"),
+    _wrong("fit-shaft-in-inches", "wrong-unit", "A 20 mm hole for a shaft of 0.787", "fit_check",
+           {"hole": H7G6["hole"], "shaft": {"nominal": 0.787, "tol": 0.0005}}, r"nominal.*mm", "19.2 mm of clearance"),
+    _wrong("stackup-tolerance-over-its-dimension", "implausible-magnitude", "A 3 mm shim to +/-5 (um)", "tolerance_stackup",
+           {"chain": [{"name": "shim", "nominal": 3, "tol": 5}]}, r"shim.*um", "It would be -2 to 8 mm thick"),
+    _wrong("stackup-limit-not-a-number", "implausible-magnitude", "Cpk against a lower limit of NaN", "tolerance_stackup",
+           {"chain": [{"nominal": 30, "tol": 0.05}], "method": "montecarlo", "spec_min": float("nan"), "spec_max": 30.1},
+           r"spec_min.*finite", "Cpk was 2.0 beside 0 % in spec"),
+    _wrong("stackup-limits-swapped", "implausible-magnitude", "Cpk against 30.1 to 29.9", "tolerance_stackup",
+           {"chain": [{"nominal": 30, "tol": 0.05}], "method": "montecarlo", "spec_min": 30.1, "spec_max": 29.9},
+           r"spec_min.*below spec_max", "Nothing lies between them"),
+    _wrong("stackup-of-two-samples", "out-of-regime", "Cpk from two samples", "tolerance_stackup",
+           {"chain": [{"nominal": 30, "tol": 0.05}], "method": "montecarlo", "samples": 2}, r"samples", "10.15 where 10000 give 1.0"),
+    _wrong("loosening-target-not-a-number", "implausible-magnitude", "Which tolerances can open, for a Cpk of NaN?", "suggest_loosening",
+           {"chain": [{"nominal": 30, "tol": 0.05}], "spec_min": 29.9, "spec_max": 30.1, "target_cpk": float("nan")}, r"target_cpk",
+           "It opened them until the cpk was 0.8"),
+    _wrong("chain-another-chains-constant", "implausible-magnitude", "A No. 41 chain at 3000 rpm with k_r = 17, the No. 40's", "chain_drive",
+           {"teeth_small": 17, "speed_rpm": 3000, "chain_number": "41", "power_w": 600, "k_r": 17}, r"k_r = 17.*No\. 41",
+           "Rated 3106 W for 621"),
+    _wrong("dfa-symmetry-in-percent", "wrong-unit", "Ease of assembly with 40 (percent) of the parts symmetric", "dfa_check",
+           {"part_count": 10, "fastener_count": 4, "symmetric_fraction": 40}, r"symmetric_fraction.*percent", "Read as all of them"),
+    _wrong("material-limit-not-a-number", "implausible-magnitude", "Materials with a yield over NaN", "material_select",
+           {"criteria": {"min_yield_mpa": float("nan")}}, r"min_yield_mpa.*finite", "Every card passed"),
+    _wrong("gear-power-in-milliwatts", "wrong-unit", "5.5 kW through a module 3 pinion, given as 5.5e6", "gear_rating",
+           {**GEAR, "power_w": 5.5e6, "pinion_speed_rpm": 1450}, r"bending stress.*not physical", "39 GPa in the tooth: no solid carries 7"),
+    _wrong("gear-kv-absurd", "implausible-magnitude", "The 18.8 m/s pinion with Kv = 2220", "gear_rating",
+           {**GEAR, "power_w": 20000, "pinion_speed_rpm": 6000, "dynamic_factor": 2220}, r"dynamic_factor.*1 to", "Barth gives 2.2"),
+    _wrong("weld-load-in-mN", "wrong-unit", "20 kN on two 100 mm welds, given as 20e6", "weld_group",
+           {"segments": WELD, "force_n": [0, -20e6], "load_point_mm": [30, 50], "leg_mm": 6}, r"throat stress.*not physical", "23.6 GPa"),
+    _wrong("bolt-external-load-in-mN", "wrong-unit", "An M10 under 5 kN, given as 5e6", "bolted_joint_check",
+           {"bolt_size": "M10", "property_class": "8.8", "torque_nm": 50, "external_load_n": 5e6}, r"bolt.*stress.*not physical", "26 GPa"),
+    _wrong("fracture-stress-in-kPa", "wrong-unit", "A 1 mm crack in grey iron at 40 MPa, given as 40000", "fracture_check",
+           {"stress_mpa": 40000, "crack_len_mm": 1, "material": "CastIron-GrayClass40"}, r"stress_mpa.*unit", "Forty times any iron"),
+    _wrong("wear-hardness-in-kPa", "wrong-unit", "Wear of soft aluminium with its 102 MPa hardness as 102000", "wear_estimate",
+           {"load_n": 50, "sliding_dist_m": 1e4, "material_pair": ["AL1100-O", "Steel-1045"], "wear_coef": 1e-5, "hardness_mpa": 102000},
+           r"hardness_mpa.*unit", "Harder than diamond"),
+    _wrong("wear-coat-on-a-base-that-yields", "out-of-regime", "Hard-anodised AL1100-O under 100 MPa", "wear_estimate",
+           {"load_n": 20000, "sliding_dist_m": 1e4, "material_pair": ["AL1100-O", "Steel-1045"], "wear_coef": 1e-5, "hardness_mpa": 3900,
+            "apparent_area_mm2": 200}, r"pressure.*yields", "The metal under the coat yields at 34 MPa and the coat cracks"),
+    _wrong("dipole-freq-in-MHz", "wrong-unit", "Length of a 2.45 GHz dipole, given as 2450", "dipole_resonance", {"freq_ghz": 2450},
+           r"GHz.*2\.45", "0.059 mm for 58.7", known_gap="terahertz dipoles are this size, and the call has no second figure to contradict "
+           "it; it warns under 1 mm"),
+
+    _case("sheet-k-given", "The blank of the bracket with K = 0.44", lambda m: _blank(m, k_factor=0.44),
+          {"blank_mm": [50 + 21 + math.pi / 2 * 2.88, 1e-3], "exact": [1, 0]}, "50 + (25 - 4) + pi/2 (2 + 0.44 x 2)"),
+    _case("mass-steel-cube", "Mass of the steel cube at 7.85e-6 kg/mm3",
+          lambda m: (lambda r: {"kg": r["mass_kg"], "stands": int(r["valid_range_ok"])})(_mass(m, 7.85e-6)),
+          {"kg": [0.00785, 1e-9], "stands": [1, 0]}, "1 cm3 x 7.85 g/cm3"),
+    _stands("gdt-position-by-offset", "A hole 0.05 and 0.03 mm off in a 0.2 mm zone", "gdt_check",
+            {"control": "position", "zone": 0.2, "offset": {"x": 0.05, "y": 0.03}}, {"actual": [0.11662, 1e-4]}, "2 hypot(x, y)"),
+    _stands("gdt-zero-at-mmc", "Zero position tolerance at MMC on a hole 0.15 mm over it", "gdt_check",
+            {"control": "position", "zone": 0, "mmc_bonus": 0.15, "actual": 0.1}, {"margin": [0.05, 1e-6]}, "ASME Y14.5: the bonus is the zone"),
+    _case("cost-with-a-known-time", "A part whose machine time was clocked, so its band is 0", lambda m: (lambda r: {
+              "band": r["band_pct"]} if "band_pct" in r else r)(m.call("cost_estimate", volume_mm3=50000, material="AL6061-T6", machine_time_hr=1,
+              machine_time_band_pct=0, stock_volume_mm3=90000)), {"band": [0, 0]}, "The caller's own figure", fast=True),
+    _stands("gdt-large-weldment", "A profile zone of 12 mm on a ship's panel, 8 mm out", "gdt_check",
+            {"control": "profile_surface", "zone": 12, "actual": 8}, {"margin": [4, 1e-6]}, "Zone and measurement agree on the unit"),
+    _case("fit-by-deviations", "H7/g6 on 20 mm by its deviations", _trust("fit_check", "max_clearance", **H7G6),
+          {"max_clearance": [0.041, 1e-6], "stands": [1, 0]}, "ISO 286", fast=True),
+    _case("fit-loose-pin", "A 5 mm pin in an 8 mm cored hole of +/-1", _trust("fit_check", "min_clearance", hole={"nominal": 8, "tol": 1},
+          shaft={"nominal": 5, "tol": 0.1}), {"min_clearance": [1.9, 1e-6], "stands": [1, 0]}, "7 - 5.1", fast=True),
+    _case("stackup-with-grout", "A machine frame grouted between floor and rail",
+          lambda m: (lambda r: {"max": r["worstcase"]["max"], "stands": int(r["valid_range_ok"])})(m.call("tolerance_stackup", chain=[
+              {"nominal": 3000, "tol": 10}, {"nominal": -2980, "tol": 10}, {"nominal": -15, "tol": 8}])),
+          {"max": [33, 1e-6], "stands": [1, 0]}, "The grout takes up what the steel misses by", fast=True),
+    _stands("gear-of-a-dial", "A module 1 gear that turns a dial with 3 N", "gear_rating",
+            {"module_mm": 1, "teeth": 40, "face_width_mm": 10, "tangential_force_n": 3}, {"bending_stress_mpa": [0.7, 0.06]},
+            "Fine pitch (module 1.27 and under) is chosen for its size: 3/(10 x 0.412)"),
+    _stands("chain-of-an-indexer", "A No. 25 chain that carries 0.05 W at 60 rpm", "chain_drive",
+            {"teeth_small": 15, "speed_rpm": 60, "chain_number": "25", "power_w": 0.05}, {}, "The smallest standard chain"),
+    _stands("chain-outside-the-table", "A 12.7 mm chain by its maker's k_r = 20", "chain_drive",
+            {"teeth_small": 17, "speed_rpm": 1000, "chain_pitch_mm": 12.7, "power_w": 1000, "k_r": 20}, {}, "No ANSI number to contradict it"),
+    _stands("bolt-tapping-screw", "An ST4.2 sheet-metal screw at 2900 N", "bolted_joint_check",
+            {"bolt_dia_mm": 4.2, "pitch_mm": 1.4, "preload_n": 2900, "external_load_n": 300, "proof_strength_mpa": 600},
+            {"tensile_stress_area_mm2": [6.55, 0.05]}, "ISO 1478: 4.2 x 1.4; pi/4 (4.2 - 0.9382 x 1.4)^2"),
+    _stands("wear-hard-anodised", "Wear of hard-anodised AL1100-O", "wear_estimate",
+            {"load_n": 50, "sliding_dist_m": 1e4, "material_pair": ["AL1100-O", "Steel-1045"], "wear_coef": 1e-5, "hardness_mpa": 3900,
+             "apparent_area_mm2": 200}, {"volume_loss_mm3": [1.282, "0.1%"]}, "Archard takes the hardness of the face that rubs"),
+    _stands("fracture-hardmetal-pore", "A 10 um pore in cemented carbide at 1500 MPa", "fracture_check",
+            {"stress_mpa": 1500, "crack_len_mm": 0.01, "fracture_toughness_mpa_sqrt_m": 12}, {"k_applied_mpa_sqrt_m": [9.417, "0.1%"]},
+            "Its grains are 1 um, and it breaks from such pores"),
+    _stands("creep-limit-of-another-alloy", "600 C against alloy 718's 677 C", "creep_flag",
+            {"stress_mpa": 200, "temp_c": 600, "max_service_temp_c": 677}, {"margin_c": [77, 1e-6]}, "1250 F; no material was named"),
+    _stands("belt-of-steel-cord", "1.5 MW on a 100 kg/m steel-cord conveyor belt", "belt_drive",
+            {"power_w": 1.5e6, "small_pulley_dia_mm": 1600, "large_pulley_dia_mm": 1600, "center_distance_mm": 2e6, "small_pulley_rpm": 60,
+             "belt_mass_kg_m": 100, "tight_side_limit_n": 1.2e6}, {"centrifugal_tension_n": [2527, "0.1%"]}, "100 x 5.027^2"),
+    {**_case("cnc-micro-milling", "Time to mill 80 mm3 off a 5 mm aluminium part with a 0.3 mm cutter at 0.02 cm3/min",
+             lambda m: (m.call("new_document"), (lambda r: {"rough_min": r["roughing_min"], "stands": int(r["valid_range_ok"])})(
+                 m.call("cnc_time_estimate", model=_box(m, 5, 5, 2), material="AL6061-T6", mrr_cm3_min=0.02, stock_allowance_mm=0.5)))[1],
+             {"rough_min": [(6 * 6 * 3 - 50) / 20, 1e-3], "stands": [1, 0]}, "0.1 x 0.3 mm at 600 mm/min is 18 mm3/min")},
+]

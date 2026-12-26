@@ -274,6 +274,9 @@ def machinability_screen(
     machined_area_mm2, min_internal_radius_mm, max_l_over_d_seen, findings,
     undercut_faces, score, pass, fidelity, band_pct, basis, escalate_to,
     limitations}``."""
+    plausibility.limit("max_l_over_d", max_l_over_d)
+    plausibility.limit("min_tool_radius_mm", min_tool_radius_mm, 0.004)     # the finest end mills are 0.01 mm across
+    plausibility.limit("min_wall_mm", min_wall_mm, 0.01)
     cover = setup_cover(faces)
     machined = [f for f in faces if not f.get("on_stock")]
     machined_area = sum(float(f.get("area_mm2") or 0.0) for f in machined)
@@ -484,11 +487,13 @@ def machining_time(
     cutting_min, setup_min_total, removed_volume_mm3, stock_volume_mm3,
     removal_fraction, machined_area_mm2, setups, material_class, mrr_cm3_min,
     finish_cm2_min, utilisation, tolerance, fidelity, band_pct, basis, warnings, valid_range_ok}``; the last
-    is false for an MRR 300 times off the material's.
+    is false for an MRR 300 times over the material's, or as far under it for a week of roughing.
     Raises ValueError on a non-positive volume/bbox, a part larger than its own
     stock envelope, a utilisation outside (0, 1], or an unusable material."""
     plausibility.positive(part_volume_mm3=part_volume_mm3, mrr_cm3_min=mrr_cm3_min, finish_cm2_min=finish_cm2_min)
-    if len(bbox_mm) != 3 or any(float(d) <= 0 for d in bbox_mm):
+    if machined_area_mm2 is not None and not 0.0 <= machined_area_mm2 < math.inf:
+        raise ValueError(f"machined_area_mm2 must be >= 0 and finite, not {machined_area_mm2}")
+    if len(bbox_mm) != 3 or not all(0.0 < float(d) < math.inf for d in bbox_mm):
         raise ValueError("bbox_mm must be [l, w, h] with every dimension > 0")
     if not (0.0 < utilisation <= 1.0):
         raise ValueError("utilisation must be in (0, 1]")
@@ -530,16 +535,22 @@ def machining_time(
         if finish_cm2_min is not None:
             cls = dict(cls, finish_cm2_min=float(finish_cm2_min))
 
+    roughing_min = (removed / 1000.0) / cls["mrr_cm3_min"]
+    # a 0.3 mm cutter takes 0.02 cm3/min off a small part
+    micro = mrr_cm3_min is not None and mrr_cm3_min < 1.0 and roughing_min < 1e4
     try:                                            # aerospace aluminium at 100 kW is 200 times the shop rate
         why = plausibility.far_from("mrr_cm3_min", mrr_cm3_min, material_class(material)["mrr_cm3_min"],
                                     f"{material} on a shop mill", "cm3/min", 300.0,
-                                    "check the unit, mm3/min is 1000 times more")
+                                    "taken as a micro cutter's. It is cm3/min, not l/min" if micro
+                                    else "check the unit, mm3/min is 1000 times more")
     except ValueError:                              # no rate known for it, so nothing to compare with
+        why = None
+    if why and micro:
+        warnings.append(why)
         why = None
 
     tol = tolerance_cost.time_factor(tolerance_class, process="cnc")
 
-    roughing_min = (removed / 1000.0) / cls["mrr_cm3_min"]
     finishing_min = (float(machined_area_mm2) / 100.0) / cls["finish_cm2_min"]
     cutting_min = (roughing_min + finishing_min) / utilisation * tol["factor"]
     setup_total = float(setups) * float(setup_min)

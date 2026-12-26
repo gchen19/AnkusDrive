@@ -3912,6 +3912,8 @@ def _h_step_measure(p):
     out = {"volume_mm3": solid.Volume, "area_mm2": solid.Area,
            "centroid": list(_vec3(solid.CenterOfMass)), "inertia_mm5": tensor}
     if p.get("density_kg_m3") is not None:
+        from ankusdrive.analysis import plausibility
+        plausibility.require("density_kg_m3", p["density_kg_m3"])
         rho = float(p["density_kg_m3"]) * 1e-9          # kg/m3 -> kg/mm3
         out["mass_kg"] = solid.Volume * rho
         out["inertia_kg_mm2"] = [[v * rho for v in row] for row in tensor]
@@ -5748,10 +5750,19 @@ def _solid_of(shape):
     return shape
 
 
+def _density_kg_mm3(value, name="density"):
+    """(value, why it is no material's density or None). Every other tool takes kg/m3 or g/cm3."""
+    from ankusdrive.analysis import plausibility
+    plausibility.positive(**{name: value})
+    why = plausibility.outside("density_kg_m3", float(value) * 1e9, f"{name}, read in kg/m3,")
+    return float(value), why and f"{why}. {name} here is in kg/mm3: steel is 7.85e-6"
+
+
 @handler("mass_properties")
 def _h_mass_properties(p):
     """Volume, surface area, CG, mass (if density given), and principal inertia
-    of a shaped object. density in kg/mm³ (e.g. steel = 7.9e-6)."""
+    of a shaped object. density in kg/mm³ (e.g. steel = 7.9e-6): with one no material has,
+    valid_range_ok is false."""
     _, shape = _shape_of(p["handle"])
     solid = _solid_of(shape)
     cg = solid.CenterOfMass
@@ -5771,10 +5782,11 @@ def _h_mass_properties(p):
         ],
     }
     if "density" in p:
-        density = float(p["density"])
-        mass = shape.Volume * density
+        from ankusdrive.analysis import plausibility
+        density, why = _density_kg_mm3(p["density"])
         out["density_kg_per_mm3"] = density
-        out["mass_kg"] = mass
+        out["mass_kg"] = shape.Volume * density
+        plausibility.disown(out, [why])
     return out
 
 
@@ -8405,7 +8417,9 @@ def _h_bom_extract(p):
     IN the list rather than being silently dropped."""
     import os as _os
     asm = _resolve(p["assembly"])
-    density = float(p["density"]) if "density" in p else None
+    density, why = _density_kg_mm3(p["density"]) if "density" in p else (None, None)
+    if why:                                 # a bare list has no field to disown it in
+        raise ValueError(why)
     recursive = p.get("recursive", True)
     orderable = bool(p.get("orderable", False))
     counts = {}
@@ -9477,7 +9491,14 @@ def _requirements_gate(assembly_handle, req, links_by_inst=None):
     violations = []
 
     density = req.get("density_kg_mm3")
-    if density is not None and total_vol > 0:
+    if density is not None:
+        try:
+            density, why = _density_kg_mm3(density, "density_kg_mm3")
+        except (TypeError, ValueError) as exc:
+            density, why = math.nan, str(exc)
+        if why:
+            violations.append({"requirement": "density_kg_mm3", "error": why})
+    if density is not None and total_vol > 0 and math.isfinite(density):
         report["mass_g"] = round(total_vol * float(density) * 1000.0, 3)
     # Volume-weighted centre of mass over the leaves (via _shape_com, which is
     # robust to compounds — a boolean-cut gear, a bearing).
@@ -9497,8 +9518,8 @@ def _requirements_gate(assembly_handle, req, links_by_inst=None):
             violations.append({"requirement": "max_mass_g",
                                "error": "needs density_kg_mm3 to compute mass"})
         else:
-            mass_g = total_vol * float(density) * 1000.0
-            if mass_g > float(req["max_mass_g"]) + 1e-6:
+            mass_g = total_vol * density * 1000.0
+            if math.isfinite(density) and not mass_g <= float(req["max_mass_g"]) + 1e-6:       # NaN is no pass
                 violations.append({"requirement": "max_mass_g",
                                    "got_g": round(mass_g, 3),
                                    "limit_g": req["max_mass_g"],
@@ -9511,7 +9532,7 @@ def _requirements_gate(assembly_handle, req, links_by_inst=None):
             violations.append({"requirement": "cg_window", "error": "no volume"})
         else:
             bad = [ax for i, ax in enumerate("xyz")
-                   if cg[i] < win["min"][i] - 1e-6 or cg[i] > win["max"][i] + 1e-6]
+                   if not win["min"][i] - 1e-6 <= cg[i] <= win["max"][i] + 1e-6]
             if bad:
                 violations.append({"requirement": "cg_window", "cg_mm": cg,
                                    "window": win, "axes": bad,
@@ -21069,8 +21090,8 @@ def _h_topology_to_solid(p):
         field = np.array(density, dtype=float)
     except (TypeError, ValueError):
         field = np.zeros(0)
-    if field.ndim not in (2, 3) or not field.size:
-        raise ValueError("density must be a full nely×nelx or nelz×nely×nelx grid of numbers")
+    if field.ndim not in (2, 3) or not field.size or not np.isfinite(field).all():
+        raise ValueError("density must be a full nely×nelx or nelz×nely×nelx grid of finite numbers")
     is_3d = field.ndim == 3
 
     cell = p.get("cell_mm") if p.get("cell_mm") is not None else run.get("cell_mm", 1.0)
@@ -21097,6 +21118,9 @@ def _h_topology_to_solid(p):
         raise ValueError(f"keep_fraction is a share of the cells, 0 to 1, got {keep}")
     if threshold is None and keep is None:
         threshold = 0.5
+    if threshold is not None and float(threshold) <= 1.0 < 0.999 * field.max():
+        raise ValueError(f"density runs to {field.max():g}: it is the share of each cell that is solid, 0 to 1 and not percent, "
+                         "and threshold cuts on that scale")
     vox = topo.solid_voxels(
         field, threshold=None if threshold is None else float(threshold),
         cells=None if threshold is not None else round(float(keep) * total),
@@ -26704,7 +26728,10 @@ def _release_bom_rows(obj, p):
     row = {"part": getattr(obj, "Label", None) or obj.Name, "count": 1,
            "total_volume_mm3": shape.Volume if shape is not None else 0.0}
     if p.get("density") is not None:
-        row["total_mass_kg"] = row["total_volume_mm3"] * float(p["density"])
+        density, why = _density_kg_mm3(p["density"])
+        if why:
+            raise ValueError(why)
+        row["total_mass_kg"] = row["total_volume_mm3"] * density
     return [row]
 
 
@@ -27090,7 +27117,7 @@ def _sheet_locate(handle, ref, width_mm=None, offset_mm=0.0):
     span = math.hypot(b[0] - a[0], b[1] - a[1])
     off = float(offset_mm or 0.0)
     width = span - off if width_mm is None else float(width_mm)
-    if off < -1e-9 or width <= 0 or off + width > span + 1e-9:
+    if not (off >= -1e-9 and width > 0 and off + width <= span + 1e-9):      # NaN fits none
         raise ValueError(
             f"offset_mm={off:g} + width_mm={width:g} does not fit the picked edge "
             f"(usable length {span:.4g} mm)")

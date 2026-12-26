@@ -211,6 +211,46 @@ def test_k_provenance_is_never_invisible():
         unknown["source"])
 
 
+def _refused(label, words, fn, *a, **k):
+    try:
+        got = fn(*a, **k)
+    except ValueError as e:
+        got = str(e)
+    _ok(label, words in str(got), got)
+
+
+def test_k_lies_in_the_sheet():
+    print("test_k_lies_in_the_sheet")
+    for k in (44, -1, 2, float("nan")):
+        _refused(f"K = {k} is refused", "not percent", sm.k_factor, T, R, k=k)
+        _refused(f"K = {k} at the flange", "not percent", sm.attach, _l_bracket(), 0, (0.0, 0.0), (0.0, 40.0), length_mm=20.0, k=k)
+        _refused(f"K = {k} at the unfold", "not percent", sm.unfold, _l_bracket(), k=k)
+    for k in (0.33, 0.5, 1.0):
+        _check(f"K = {k} stands", sm.k_factor(T, R, k=k)["k"], k)
+    _ok("over 0.5 the source asks about DIN", "DIN 6935" in sm.k_factor(T, R, k=0.88)["source"])
+
+
+def test_a_size_that_is_no_number_is_refused():
+    print("test_a_size_that_is_no_number_is_refused")
+    square = [[0, 0], [80, 0], [80, 50], [0, 50]]
+    for bad in (float("nan"), float("inf")):
+        _refused(f"a sheet {bad} thick", "thickness_mm", sm.new_part, bad, square)
+        _refused(f"a profile with {bad}", "finite", sm.new_part, T, [*square[:3], [0, bad]])
+        for kw in ({"length_mm": bad}, {"inner_radius_mm": bad}, {"kind": sm.TAB, "length_mm": bad}):
+            _refused(f"a flange with {kw}", list(kw)[-1], sm.attach, _l_bracket(), 0, (0.0, 0.0), (0.0, 40.0), **{"length_mm": 20.0, **kw})
+
+
+def test_a_bend_row_lies_in_the_sheet():
+    print("test_a_bend_row_lies_in_the_sheet")
+    def blank(**row):
+        return sm.unfold(_l_bracket(), bend_table=[{"thickness_mm": 2.0, "inner_radius_mm": 2.0, "angle_deg": 90, **row}])
+    for row in ({"allowance_mm": 197}, {"allowance_mm": float("nan")}, {"allowance_mm": -3}, {"deduction_mm": 3476}):
+        _refused(f"{row} is refused", "allowance", blank, **row)
+    for row in ({"allowance_mm": 4.52}, {"allowance_mm": -0.5}, {"deduction_mm": 3.476}):
+        _check(f"{row} is exact", blank(**row)["fidelity"], "exact")
+    _check("a row for no thickness matches none", blank(thickness_mm=float("nan"), allowance_mm=4.52)["fidelity"], "correlation")
+
+
 def test_min_bend_radius_does_not_track_the_k_class():
     print("test_min_bend_radius_does_not_track_the_k_class")
     # 6061-T6 forms in the SOFT K band but is precipitation-hardened and cracks
@@ -751,6 +791,9 @@ def main():
         test_outside_dimensions_are_refused_for_a_hem,
         test_k_factor_tracks_r_over_t_and_material,
         test_k_provenance_is_never_invisible,
+        test_k_lies_in_the_sheet,
+        test_a_size_that_is_no_number_is_refused,
+        test_a_bend_row_lies_in_the_sheet,
         test_min_bend_radius_does_not_track_the_k_class,
         test_u_channel_flat_matches_the_handbook,
         test_at_k_half_the_blank_has_exactly_the_folded_volume,
