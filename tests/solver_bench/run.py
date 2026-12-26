@@ -182,6 +182,12 @@ def reasons(reply):
     return "\n".join(out)
 
 
+def last_lines(reply):
+    """The end of a failed solver's output: on a CI machine nobody can look at the case."""
+    tail = next((r["stdout_tail"] for r in replies(reply) if r.get("ok") is False and r.get("stdout_tail")), "")
+    return f" ... {tail[-600:]}" if tail else ""
+
+
 def judge_distrust(reply, regex):
     """(verdict, what the tool said) for a question whose right answer is no answer, or a disowned one."""
     said = reasons(reply)
@@ -192,7 +198,7 @@ def judge_distrust(reply, regex):
     if stands or not refused(reply) and not any(k in DISOWNS and not v for k, v in fields):
         return "WRONG", f"stands behind it ({', '.join(stands) or 'no trust field is false'}): {said or str(reply)}"[:400]
     if not re.search(regex, said, re.I):            # a crash or a refusal of something else, or a wrong reason
-        return "no answer" if refused(reply) else "WRONG", f"does not say what is wrong: {said or str(reply)}"[:400]
+        return "no answer" if refused(reply) else "WRONG", f"does not say what is wrong: {said or str(reply)}"[:400] + last_lines(reply)
     return "right", said[:200]
 
 
@@ -225,7 +231,7 @@ def _run_case(m, case):
         else:
             verdict = "right" if all(within(got[k], w) for k, w in case["want"].items()) else "WRONG"
     except Exception as e:                              # noqa: BLE001 - the tool's reply had no such answer
-        verdict, got = "no answer", f"{type(e).__name__}: {e}"[:200]
+        verdict, got = "no answer", f"{type(e).__name__}: {e}"[:900]
     if isinstance(got, dict):
         got = {k: got.get(k) for k in case["want"]} if verdict != "no answer" or "__error__" not in got else str(got["__error__"])[:200]
     return {"id": case["id"], "family": case["family"], "verdict": verdict, "got": got, "want": case["want"],

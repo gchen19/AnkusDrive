@@ -24644,7 +24644,9 @@ def _cfd_body_submit(p):
             "stdout_tail": tail,
         }
         if rc or problem:
-            return {**out, "reason": problem or "meshing or the solve failed: see stdout_tail"}
+            out["reason"] = problem or "meshing or the solve failed: see stdout_tail"
+            return _solve_disown(out, _cfd.pipe_doubts(      # the question may be why
+                1000.0 * port_dh[inlet_i], velocity, mu, rho, fluid, name="the inlet's hydraulic diameter"))
         ports = _of.parse_ports(case_dir, rho_kg_m3=rho, inlet="inlet",
                                 outlets=list(outlet_names.values()))
         off = ports and abs(ports["imbalance_pct"]) > 1.0
@@ -25164,9 +25166,10 @@ def _cfd_external_body_submit(p):
         rc, tail, problem = _foam_mesh_then_solve(
             case_dir, built["cmds"], env_bashrc, lambda: _tunnel_mesh_problem(case_dir))
         if problem:
-            return {"ok": False, "reason": problem, "returncode": rc, "solver": "openfoam",
-                    "kind": "external", "mode": "body", "case_dir": case_dir,
-                    "base_cell_m": dom["base_cell_m"], "warnings": warnings}
+            return _solve_disown({
+                "ok": False, "reason": problem, "returncode": rc, "solver": "openfoam",
+                "kind": "external", "mode": "body", "case_dir": case_dir,
+                "base_cell_m": dom["base_cell_m"], "warnings": warnings}, ())
         parsed = _of.parse_forces(
             case_dir, velocity_m_s=velocity, rho_kg_m3=rho,
             reference_area_m2=frontal, reference_length_m=ref_len,

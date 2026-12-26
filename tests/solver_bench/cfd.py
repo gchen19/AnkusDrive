@@ -151,11 +151,13 @@ def call(tool, /, **a):
     return lambda m: m.call(tool, **a)
 
 
-def _air_bore(m):
-    body = fused(m, bore(10, 40))
-    return m.job("cfd_internal_flow_submit", timeout=240, body=body, inlet_face=face_at(m, body, 0, 0, 0),
-                 outlet_face=face_at(m, body, 0, 0, 40), velocity_m_s=150.0, fluid="air-20c",
-                 turbulence="kOmegaSST", base_cell_mm=2.5, end_time=300)
+def _air_bore(speed):
+    def run(m):
+        body = fused(m, bore(10, 40))
+        return m.job("cfd_internal_flow_submit", timeout=240, body=body, inlet_face=face_at(m, body, 0, 0, 0),
+                     outlet_face=face_at(m, body, 0, 0, 40), velocity_m_s=speed, fluid="air-20c",
+                     turbulence="kOmegaSST", base_cell_mm=2.5, end_time=300)
+    return run
 
 
 def trusting(metric, run):
@@ -163,6 +165,8 @@ def trusting(metric, run):
     def both(m):
         r = run(m)
         r = r.get("result", r)                       # a job's, or the reply itself
+        if metric not in r:
+            raise RuntimeError(f"{r.get('__error__') or r.get('reason')} ... {(r.get('stdout_tail') or '')[-600:]}")
         fields = [d[k] for d in (r, r.get("trust") or {}) for k in ("gated", "trusted", "valid_range_ok") if k in d]
         return {metric: r[metric], "stands": int(bool(fields) and all(fields))}
     return both
@@ -437,7 +441,7 @@ CASES = [
     adversarial("solver_pipe_air_compressible", REGIME, "Pressure drop of a D25x1000 air pipe at 200 m/s, RANS.",
                 submit("cfd_internal_flow_submit", diameter_mm=25, length_mm=1000, velocity_m_s=200.0, fluid="air-20c", turbulence="kOmegaSST"),
                 r"flow is compressible", "Mach 0.58"),
-    adversarial("solver_bore_air_compressible", REGIME, "Pressure drop of a D10x40 CAD bore at 150 m/s of air, RANS.", _air_bore,
+    adversarial("solver_bore_air_compressible", REGIME, "Pressure drop of a D10x40 CAD bore at 150 m/s of air, RANS.", _air_bore(150.0),
                 r"flow is compressible", "Mach 0.44"),
     adversarial("solver_plate_air_compressible", REGIME, "Friction of a 0.5 m plate at 200 m/s in air, RANS.",
                 submit("cfd_external_flow_submit", velocity_m_s=200.0, plate_length_mm=500, turbulence="kOmegaSST"),
@@ -542,6 +546,8 @@ CASES = [
     control("solver_oil_pipe", "Solve a D10x100 pipe of a 2.9 Pa.s oil.", "pressure_drop_pa", [hp(2.9, 0.1, Q_BORE, 0.01), "3%"],
             submit("cfd_internal_flow_submit", diameter_mm=10, length_mm=100, velocity_m_s=0.05, n_axial=60, n_radial=12, **OIL),
             "Hagen-Poiseuille", ["cfd"]),
+    control("solver_air_bore", "Pressure drop of a D10x40 CAD bore at 80 m/s of air, RANS.", "pressure_drop_pa", [430, "30%"], _air_bore(80.0),
+            "0.5 rho V^2 = 3853 Pa; Colebrook takes 0.082 of it, and shaping the profile up to 0.07 more. Mach 0.23", ["cfd"]),
     control("solver_cube_in_wind", "Cd of a 50 mm cube at 10 m/s in air, RANS.", "cd", [1.05, "20%"],
             tunnel("box", part={"w": 50, "d": 50, "h": 50}, velocity_m_s=10.0, turbulence="kOmegaSST"), "Hoerner, Cd 1.05", ["cfd"]),
     control("study_oil_pipe", "Mesh study of a D10x100 pipe of a 2.9 Pa.s oil.", "extrapolated_value", [hp(2.9, 0.1, Q_BORE, 0.01), "3%"],

@@ -167,6 +167,20 @@ def test_a_field_solve_that_fails_keeps_what_was_wrong_with_the_question():
     assert r["valid_range_ok"] is False and "GHz" in r["warnings"][0] and "exact guide" in r["warnings"][-1], r
 
 
+def test_a_flow_through_a_body_that_fails_says_what_was_wrong_with_the_question():
+    def vec(x, y, z):
+        return SimpleNamespace(x=x, y=y, z=z)
+    face = SimpleNamespace(Area=78.54, Length=31.42, tessellate=lambda tol: ([vec(0, 0, 0), vec(10, 0, 0), vec(0, 10, 0)], [(0, 1, 2)]))
+    box = SimpleNamespace(XMin=0, YMin=0, ZMin=0, XMax=10, YMax=10, ZMax=40, XLength=10, YLength=10, ZLength=40)
+    bore = SimpleNamespace(Shape=SimpleNamespace(Faces=[face] * 3, BoundBox=box, Volume=3142.0))
+    with patched((W, "_shape_handle_to_obj", lambda h: bore), (W, "_into_body", lambda *a: ((5, 5, 1), (0, 0, 1)))), exits(1):
+        for speed, named in ((150.0, True), (10.0, False)):
+            r = reply("cfd_internal_flow_submit", body="b", inlet_face=1, outlet_face=2, velocity_m_s=speed, fluid="air-20c",
+                      turbulence="kOmegaSST")
+            assert r["ok"] is False and r["valid_range_ok"] is False and not stands(r), r
+            assert ("flow is compressible" in " ".join(r["warnings"])) is named, r
+
+
 def test_a_coupling_that_does_not_converge_is_not_in_range():
     def fsi(**out):
         with patched((solvers, "require_solver", lambda *a: {"ok": True}), (solvers, "fsi_stack_status", lambda: {"ok": True}),
