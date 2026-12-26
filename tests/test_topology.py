@@ -168,7 +168,7 @@ def test_a_layout_past_yield_is_disowned():
     fine = _bar(500, **steel, yield_mpa=355)
     assert fine["valid_range_ok"] and "not checked" not in fine["strength"] and fine["safety_factor"] > 1.5, fine["strength"]
     for kw, word in (({"newtons": 3000, "yield_mpa": 235}, "past yield"), ({"newtons": 60000}, "every solid of 210 GPa"),
-                     ({"newtons": 1e6, "youngs_mpa": None}, "every solid (at most about 7000 MPa)"),
+                     ({"newtons": 1e6, "youngs_mpa": None}, "every solid (at most about 10000 MPa)"),
                      # one iteration leaves every cell at 0.25, where no cell counted as stressed
                      ({"newtons": 2000, "keep": 0.25, "max_iter": 1, "yield_mpa": 355}, "past yield"),
                      # the caller's strength does not make 1200 MPa a small strain of a plastic
