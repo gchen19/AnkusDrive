@@ -230,6 +230,12 @@ def _graetz(m):
     return {"nu": r["nu_fit"]}
 
 
+def _graetz_cooled(m):
+    r = solve(m, "cht_graetz_submit", velocity_m_s=0.02, gap_m=0.002, length_m=0.3, mu_fluid=1e-3, k_fluid=0.6,
+              cp_fluid=4180, t_in_c=60, t_wall_c=20, nx=1700, ny=20)
+    return {"nu": r["nu_fit"], "stands": int(r["valid_range_ok"] is True)}
+
+
 def _incropera(m):
     h = {}
     for name, a in (("plate", dict(geometry="vertical_plate", characteristic_mm=710, t_surface_c=232, t_ambient_c=23)),
@@ -298,6 +304,8 @@ CASES = [
          {"outlet_c": [20 + 1e4 * 0.1 / (1000 * 0.001 * 0.005 * 4180), 1.5]}, "energy balance q L = m cp dT", ["thermal_transient"]),
     case("graetz_water", "Developed Nusselt number of water between isothermal plates 2 mm apart.", _graetz,
          {"nu": [7.541, "3%"]}, "Shah and London, parallel plates at constant wall temperature", ["thermal_transient"]),
+    case("graetz_water_cooled", "The same for warm water that the plates cool.", _graetz_cooled,
+         {"nu": [7.541, "3%"], "stands": [1, 0]}, "the same: constant properties know no direction of heat", ["thermal_transient"]),
     case("incropera_convection", "Convection coefficients of a fire screen, a steam pipe and a heated rod in a wind tunnel.", _incropera,
          {"plate": [7.0, "20%"], "pipe": [7.78, "20%"], "rod": [102, "20%"]}, "Incropera 6e Examples 9.2, 9.4 and 7.4 (measured)", []),
     case("hot_water_properties", "Viscosity and Prandtl number of water at 80 C.", _hot_water,
@@ -470,6 +478,9 @@ CASES = [
     adversarial("cold_plate_viscosity_in_cP", UNIT, "Water cold plate at 0.5 m/s, 5 mm gap, viscosity given as 1.0 (cP).",
                 submit("cht_channel_submit", k_solid=200.0, velocity_m_s=0.5, mu_fluid=1.0, nx=600), r"mu_fluid.*water.*unit",
                 "the viscosity is only used to check that Re = 5000 is laminar, and passes it as Re = 5", ["thermal_transient"]),
+    adversarial("cold_plate_viscosity_zero", MAGNITUDE, "The same cold plate, the viscosity rounded to 0.",
+                submit("cht_channel_submit", k_solid=200.0, velocity_m_s=0.01, mu_fluid=0.0), r"mu_fluid must be > 0",
+                "no liquid at these temperatures is without viscosity; it answered 'float division by zero'", ["thermal_transient"]),
     adversarial("cold_plate_of_ice", REGIME, "Outlet temperature of a water channel fed at -20 C.",
                 submit("cht_channel_submit", k_solid=200.0, velocity_m_s=0.01, t_in_c=-20.0, nx=600), r"freezes",
                 "water freezes at 0 C; a brine would, with its own properties, run", ["thermal_transient"]),

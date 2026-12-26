@@ -104,6 +104,39 @@ def test_an_answer_its_own_tool_disowns_is_not_evidence():
         assert pf.disowned(good) == [], good
 
 
+def test_a_failed_solve_is_told_from_a_part_that_fails():
+    for payload, why in (({"ok": False, "returncode": 1, "valid_range_ok": True, "cd": 0.3}, "returncode 1"),
+                         ({"ok": False, "error": "off the exact guide", "alpha": 130}, "off the exact guide"),
+                         ({"ok": False, "solver": "elmer", "reason": "wrote no results"}, "wrote no results")):
+        assert why in pf.failed(payload) and why in pf.disowned(payload)[0] and why in pf.check_trust(payload, None)[0], payload
+    # a verdict, a study with a failed point, a check of a part: ok false, and an answer
+    for payload in ({"ok": False, "failed": 1, "results": []}, {"ok": False, "n_failed": 1, "points": []}, {"ok": False, "violations": ["x"]},
+                    {"ok": True, "returncode": 0}, {"returncode": 1}, None, 3.0):
+        assert pf.failed(payload) is None and pf.disowned(payload) == [], payload
+
+
+def test_an_unchecked_answer_is_neither_disowned_nor_vouched_for():
+    open_ = {"valid_range_ok": None, "warnings": ["Pass mu_fluid"]}
+    assert pf.unsettled(open_) == ["Pass mu_fluid"] and pf.disowned(open_) == [] and pf.unsettled({"valid_range_ok": None})
+    for payload in ({}, None, 3.0, {"valid_range_ok": True, "warnings": ["x"]}, {"valid_range_ok": False, "warnings": ["x"]},
+                    {**open_, "ok": False, "returncode": 1}):
+        assert pf.unsettled(payload) == [], payload
+
+
+def test_the_part_that_holds_the_number_has_a_word_of_its_own():
+    # a study's point, a verdict's row: the reply as a whole stands, this number does not
+    study = {"valid_range_ok": True, "warnings": ["1 of 2 points"], "points": [
+        {"dp": {"value": 1.0, "valid_range_ok": False, "warnings": ["Mach 2"]}}, {"dp": {"value": 2.0}},
+        {"dp": {"value": 3.0, "valid_range_ok": None, "trust_reasons": ["Pass mu_fluid"]}}, {"ok": False, "returncode": 1, "dp": {"value": 4.0}}]}
+    for i, (bad, open_) in enumerate(((["Mach 2"], []), ([], []), ([], ["Pass mu_fluid"]), (["the solve failed (returncode 1)"], []))):
+        metric = f"points.{i}.dp.value"
+        assert (pf.disowned(study, metric), pf.unsettled(study, metric)) == (bad, open_), metric
+        assert pf.check_trust(study, None, metric) == bad, metric
+    for metric in (None, "", "valid_range_ok", "points.9.dp.value", "points.x", "nothing.here"):
+        assert pf.disowned(study, metric) == pf.unsettled(study, metric) == [], metric
+    assert pf.disowned([1.0, 2.0], "1") == pf.unsettled(3.0, "value") == []
+
+
 def test_requirement_schema_is_policed():
     ok = pf.validate_requirement({
         "name": "dp", "metric": "pressure_drop_pa", "tool": "cfd_internal_flow_submit",

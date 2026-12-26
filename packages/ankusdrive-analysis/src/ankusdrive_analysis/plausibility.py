@@ -159,7 +159,8 @@ def solid(name: str, youngs_mpa, density_kg_m3, yield_mpa=None) -> list:
 def disown(out: dict, why) -> dict:
     """Mark a tool's result ``out`` as not to be relied on, for each reason in ``why`` (None is
     skipped), and return it. No field an agent could read as a yes stays true: ``gated``,
-    ``valid_range_ok``, ``pass`` and ``trust.trusted`` go false wherever they are. The reasons join
+    ``valid_range_ok``, ``pass`` and ``trust.trusted`` go false wherever they are; a ``pass`` of None,
+    where nobody gave a limit, stays. The reasons join
     ``trust.reasons`` if there is a trust block, else ``warnings``. A result with none of the
     three trust fields gets ``valid_range_ok``, true when there is no reason; one ``undecided`` stays None."""
     why = [w for w in why if w]
@@ -167,10 +168,10 @@ def disown(out: dict, why) -> dict:
     if not isinstance(trust, dict):
         out["warnings"] = [*(out.get("warnings") or []), *why]
         if "gated" not in out:
-            ok = out.get("valid_range_ok", True)
-            out["valid_range_ok"] = None if ok is None else bool(ok)
+            held = out.get("valid_range_ok", True)
+            out["valid_range_ok"] = held if held is None else bool(held)
     if why:
-        out.update({k: False for k in ("gated", "valid_range_ok", "pass") if k in out})
+        out.update({k: False for k in ("gated", "valid_range_ok", "pass") if k in out and (k != "pass" or out[k] is not None)})
         if isinstance(trust, dict):
             trust.update(trusted=False, reasons=[*(trust.get("reasons") or []), *why])
     return out

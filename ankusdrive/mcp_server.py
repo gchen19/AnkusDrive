@@ -3532,7 +3532,8 @@ def fem_set_material(
     "PoissonRatio": "0.30", "Density": "7900 kg/m^3"}, or a whole material_get card. Values
     carry their unit. Calling again for the same solids replaces it. A thermal run also needs
     "ThermalConductivity" ('167 W/m/K'), "SpecificHeat" ('896 J/kg/K') and "ThermalExpansionCoefficient" ('23.6e-6 1/K').
-    "yield_strength" ('250 MPa') is what results are checked against."""
+    "yield_strength" ('250 MPa') is what results are checked against. A value that looks
+    like a unit slip comes back with valid_range_ok: false and warnings."""
     params = {"analysis": analysis, "body": body, "material": material, "name": name}
     if solids is not None:
         params["solids"] = solids
@@ -3567,7 +3568,8 @@ def fem_add_constraint(
     stiffness: float | None = None,
 ) -> dict:
     """Add a support or load. refs: [{handle, tag}], a face (f_...) or edge (e_...) tag;
-    after step_open: {"region": name}. Temperatures are °C, or a string such as '298 K'.
+    after step_open: {"region": name}. Temperatures are °C, or a string such as '298 K'. A
+    value that looks like a unit slip comes back with valid_range_ok: false and warnings.
 
     kind, and what it takes:
       fixed
@@ -3706,7 +3708,8 @@ def fem_set_nonlinear_material(
     more `ramp_increments` help convergence. Compare `plastic_collapse`.
 
     Returns {handle, name, hardening, yield_points, n_points,
-    solver_material_nonlinear, solver_geometric_nonlinear, ramp_increments}."""
+    solver_material_nonlinear, solver_geometric_nonlinear, ramp_increments}, and
+    valid_range_ok: false with warnings when the curve looks like a unit slip."""
     params = {"analysis": analysis, "base_material": base_material,
               "max_plastic_strain": max_plastic_strain, "hardening": hardening,
               "geometric_nonlinearity": geometric_nonlinearity,
@@ -4228,7 +4231,8 @@ def impact_dynamics_submit(
     contact_duration_s (main strike), strikes, separated,
     arrested, restitution, spin_rad_s, second_hit_expected, energy_end_ratio,
     peak_von_mises_mpa, peak_stress_location_mm, bar_stress_mpa, force_history,
-    gate: {pass, score, band_pct, checks, utilisation, warnings}, valid_range_ok, warnings}."""
+    gate: {pass, score, band_pct, checks, utilisation, warnings}, valid_range_ok (false: pass
+    is null), warnings}."""
     params: dict = {"body": body, "direction": direction, "method": method,
                     "plastic": plastic, "gravity": gravity}
     for k, v in (("contact", contact),
@@ -4557,7 +4561,8 @@ def acoustic_fem_submit(
     lx_m x ly_m rectangle swept up to ±span_pct% about mode (mode_nx, mode_ny), narrower
     when another mode is near: {f_solved_hz, f_exact_hz, mode_ratio}. `n_elements`, `nx`,
     `ny` are minimums, raised to resolve the wave. ok is false when a ratio is off by
-    over 2 % (duct) or 0.5 % (cavity). `case_dir`+`sif` runs a prepared Elmer case."""
+    over 2 % (duct) or 0.5 % (cavity). `case_dir`+`sif` runs a prepared Elmer case
+    (valid_range_ok null, unless built here and unedited)."""
     params = {"kind": kind, "c_m_s": c_m_s}
     if case_dir is not None:
         params.update({"case_dir": case_dir, "sif": sif})
@@ -4978,7 +4983,8 @@ def verify_performance(handle: str, tier: str = "auto") -> dict:
 
     Trust is part of the measurement, not a footnote: `trust: {converged: true}` or a
     `band_max_pct` cap makes an unconverged (or insufficiently mesh-converged) solve
-    come back `indeterminate` with the reason, never `pass`.
+    come back `indeterminate` with the reason, never `pass`. So does a solve that failed, and
+    a number its own tool disowns or could not check (valid_range_ok false or null).
 
     Solver-tier measurements are asynchronous, so this returns EITHER the finished
     verdict (screen-only, or everything already decided) or {job_id, status, pending,
@@ -4994,7 +5000,7 @@ def verify_performance(handle: str, tier: str = "auto") -> dict:
 
     Returns {handle, tier, ok, n_requirements, passed, failed, indeterminate, escalate,
     results: [{name, tier, metric, state, measured, limit, band_pct, worst_case,
-    best_case, margin, margin_pct, detail, trust_reasons?, screen?, job_id?}]}."""
+    best_case, margin, margin_pct, detail, trust_reasons?, valid_range_ok?, screen?, job_id?}]}."""
     return _call("verify_performance", handle=handle, tier=tier)
 
 
@@ -5041,8 +5047,8 @@ def study_submit(
     point that failed is a row with ok: false. Result: {ok, n_points, n_evaluated, n_cached,
     n_failed, points: [{index, params, handle?, ok, responses: {name: {ok, value, band_pct?,
     converged?, state?, detail?}}, warnings}], responses: {name: {n, n_missing, min, max, mean,
-    argmin, argmax}}, best?, valid_range_ok (false: it rests on a number its own tool disowns),
-    warnings}."""
+    argmin, argmax}}, best?, valid_range_ok (false: it rests on a number its own tool disowns,
+    null: on one it could not check), warnings}."""
     params = {"variables": variables, "responses": responses,
               "max_points": max_points}
     _check_conditions(*(responses if isinstance(responses, list) else [responses]))
@@ -5093,7 +5099,7 @@ def optimize_submit(
     best_value, objective, constraints: [{name, state, measured, limit, band_pct, margin_pct,
     detail, unverified?}], phases, history: [{i, tier, params, value, violation, feasible,
     cached}], n_evals, n_cached, budget, valid_range_ok (false when the winner rests on a number
-    its own tool disowns), warnings}."""
+    its own tool disowns, null when on one it could not check), warnings}."""
     params = {"variables": variables, "objective": objective, "tier": tier}
     _check_conditions(objective, *(constraints if isinstance(constraints, list) else [constraints]))
     for k, v in (("constraints", constraints), ("budget", budget),
@@ -5367,7 +5373,7 @@ def molding_fill_submit(
     Returns a job_id; job_result has {ok, backend, fill:{filled_fraction, front_x_frac, max_pressure_pa,
     ...}, gate:{pass, score, fidelity, short_shot, fill_time_s (null on a short shot),
     expected_fill_time_s, max_pressure_pa, pressure_ok, warnings}, flow_length_ratio, valid_range_ok
-    (false: pass is null, see warnings), warnings}."""
+    (false: pass is null, see warnings; null: a prepared case, not checked), warnings}."""
     params: dict = {}
     for k, v in (("length_mm", length_mm), ("wall_thickness_mm", wall_thickness_mm),
                  ("depth_mm", depth_mm), ("nx", nx), ("ny", ny),

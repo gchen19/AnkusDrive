@@ -207,13 +207,28 @@ def test_an_answer_that_rests_on_a_disowned_number_says_so():
             "ok": True, "value": i, **({"valid_range_ok": False, "warnings": ["Mach 2"]} if i in bad else {})}}}
             for i in range(3)]
     best = {"index": 0, "response": "dp"}
-    reasons, notes = st.disowned_points(table(0), best, ["dp"])
-    assert len(reasons) == 1 and "best one: Mach 2" in reasons[0] and not notes, reasons
+    reasons, doubts, notes = st.disowned_points(table(0), best, ["dp"])
+    assert len(reasons) == 1 and "best one: Mach 2" in reasons[0] and not doubts + notes, reasons
     # a bad point the answer does not rest on is named, no more
     for args in ((table(2), best, ["dp"]), (table(1, 2),), (table(0), best, ["other"])):
-        reasons, notes = st.disowned_points(*args)
-        assert not reasons and len(notes) == 1 and "Mach 2" in notes[0], (reasons, notes)
-    assert st.disowned_points(table(0, 1, 2))[0] and st.disowned_points(table()) == ([], [])
+        reasons, doubts, notes = st.disowned_points(*args)
+        assert not reasons + doubts and len(notes) == 1 and "Mach 2" in notes[0], (reasons, notes)
+    assert st.disowned_points(table(0, 1, 2))[0] and st.disowned_points(table()) == ([], [], [])
+
+
+def test_an_answer_that_rests_on_an_unchecked_number_says_so():
+    def table(*verdicts):
+        return [{"index": i, "params": {}, "responses": {"dp": {"ok": True, "value": i, **({"valid_range_ok": v, "warnings": ["no mu"]}
+                                                                                          if v is not True else {})}}}
+                for i, v in enumerate(verdicts)]
+    best = {"index": 0, "response": "dp"}
+    # (reasons, doubts, notes): the best point, a point beside it, a column nobody vouched for, one with a good point in it
+    for args, want in (((table(None, True), best, ["dp"]), (0, 1, 0)), ((table(True, None), best, ["dp"]), (0, 0, 1)),
+                       ((table(None, None),), (0, 1, 0)), ((table(None, False),), (0, 1, 1)), ((table(None, True),), (0, 0, 1)),
+                       ((table(False, None), best, ["dp"]), (1, 0, 1))):
+        got = st.disowned_points(*args)
+        assert tuple(map(len, got)) == want, (want, got)
+    assert "cannot vouch for 1 of 2 points (point 0, the best one: no mu)" in st.disowned_points(table(None, True), best, ["dp"])[1][0]
 
 
 def test_power_law_fit_recovers_a_known_exponent():

@@ -694,7 +694,7 @@ def flat_plate_drag(
 
     Length/width mm, velocity m/s; fluid μ,ρ from a name or explicit overrides. Returns
     {reynolds_l, cf_avg, drag_force_n (one side), drag_per_width_n_m, dynamic_pressure_pa,
-    wetted_area_m2, velocity_m_s, laminar}. Raises ValueError on non-positive
+    wetted_area_m2, velocity_m_s, laminar, valid_range_ok, warnings}. Raises ValueError on non-positive
     geometry/velocity."""
     mu, rho = _fluid_props(fluid, mu_pa_s, rho_kg_m3)
     plausibility.positive(length_mm=length_mm, velocity_m_s=velocity_m_s, width_mm=width_mm)
