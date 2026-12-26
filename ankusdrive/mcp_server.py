@@ -3949,8 +3949,9 @@ def material_select(
     max_density_g_cc, min_service_temp_c). rank_by: specific_strength |
     specific_stiffness | strength | stiffness | cost | density. Returns
     {rank_by, count, criteria, candidates:[{name, score, yield_mpa, density_g_cc,
-    youngs_gpa, cost_usd_kg}, ...]} best-first; an empty filter returns no
-    candidates rather than the closest miss."""
+    youngs_gpa, cost_usd_kg}, ...], warnings} best-first; an empty filter returns no
+    candidates rather than the closest miss. A card value in an unreadable unit counts
+    as missing, with a warning."""
     return _call("material_select", criteria=criteria or {}, rank_by=rank_by)
 
 
@@ -3958,7 +3959,7 @@ def material_select(
 def material_list(category: str | None = None) -> dict:
     """List available materials, optionally filtered to one category
     ('aluminum' | 'steel' | 'titanium' | 'magnesium' | 'polymer' | 'glass').
-    Returns {count, category, materials:[{name, category}, ...]} sorted by name."""
+    Returns {count, category, materials:[{name, category}, ...], warnings} sorted by name."""
     return _call("material_list", category=category)
 
 

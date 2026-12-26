@@ -12,6 +12,7 @@ Covers the §2 toys in docs/SIMULATION_EXAMPLES.md:
 
 Run:  python3 tests/test_materials.py
 """
+import math
 import sys
 import time
 import traceback
@@ -103,6 +104,129 @@ def test_filter_is_a_hard_gate():
             assert "min_yield_mpa" in str(e), e
         else:
             raise AssertionError(f"a bound of {bad} filtered nothing")
+
+
+def _refused(call, *said):
+    try:
+        got = call()
+    except ValueError as e:
+        assert all(w in str(e) for w in said), (said, str(e))
+        return str(e)
+    raise AssertionError(f"took it, as {got!r}")
+
+
+def _with_cards(*cards):
+    """The corpus with these cards added, as reload_corpus takes FreeCAD's; restore with reload_corpus()."""
+    materials.reload_corpus([{"category": "test", **c} for c in cards])
+
+
+_BAD = {"name": "Badalloy", "YoungsModulus": "200000 MPa", "Density": "490 lb/ft^3", "yield_strength": "9999 MPa",
+        "electrical_conductivity": "58 % IACS", "thermal_conductivity": "50 GPa", "specific_heat": "0.12 BTU/lb/F"}
+
+
+def test_unit_spellings():
+    for field, want, texts in (
+        ("Density", 7850.0, ("7.85 g/cm3", "7.85 g/cm^3", "7.85 g / cm^3", "7.85 g/cm³", "7.85 g cm^-3", "7850 kg/m3",
+                             "7850 kg/(m^3)", "7850 kg*m^-3", "7850 kg·m⁻³", "7850", 7850)),
+        ("specific_heat", 500.0, ("0.5 kJ/(kg*K)", "0.5 kJ/kg/K", "0.5 kJ/(kg·K)", "0.5 kJ/(K kg)", "0.5 kJ kg^-1 K^-1",
+                                  "500 J/(kg*degC)", "500 J/kg/°C", "500 J/kg K", "500")),
+        ("YoungsModulus", 210000.0, ("210 kN/mm^2", "210 kN/mm2", "210 GPa", "210000 N/mm^2", "210000 N/mm²", "210000 MPa", "210000")),
+        ("thermal_conductivity", 50.0, ("50 W/m/K", "50 W/(m*K)", "50 W/(m·K)", "50 W/m⋅K", "50 W/(m °C)", "50 W m^-1 K^-1", "0.5 W/cm/K")),
+        ("cte", 1.2e-5, ("1.2e-5 1/K", "1.2e-5 K^-1", "1.2e-5 /K", "1.2e-5 1/degC", "1.2e-5 °C^-1", "1.2e-5 m/(m*K)", "12 µm/m/K",
+                         "12 \u03bcm/(m·K)", "12 um/m/K", "12 ppm/K", "1.2e-5")),
+        ("max_service_temp", 120.0, ("120 C", "120 degC", "120 °C", "120 deg C", "120")),
+        ("fracture_toughness", 29.0, ("29 MPa*m^0.5", "29 MPa·m^0.5", "29 MPa m^(0.5)")),
+        ("electrical_conductivity", 5.8e7, ("5.8e7 S/m", "58 MS/m", "5.8e5 S/cm", "5.8e7 S m^-1")),
+        ("elongation", 12.0, ("12", "12 %")),
+    ):
+        for text in texts:
+            got = materials.quantity_value(text, field)
+            assert math.isclose(got, want, rel_tol=1e-12), (field, text, got)
+
+
+def test_shipped_units_keep_their_values():
+    for field, text, want in (
+        ("Density", "2700 kg/m^3", 2700.0), ("YoungsModulus", "68900 MPa", 68900.0), ("YoungsModulus", "119 GPa", 119000.0),
+        ("cte", "2.36e-5 1/K", 2.36e-5), ("cte", "2.36e-5 m/m/K", 2.36e-5), ("cte", "23.1 µm/m/K", 23.1 * 1e-6),
+        ("specific_heat", "896 J/kg/K", 896.0), ("specific_heat", "0.71 kJ/kg/K", 0.71 * 1e3), ("thermal_conductivity", "167 W/m/K", 167.0),
+        ("electrical_conductivity", "2.5e7 S/m", 2.5e7), ("fracture_toughness", "29 MPa*m^0.5", 29.0), ("max_service_temp", "150 C", 150.0),
+        ("rough_cost", "4.5 USD/kg", 4.5),
+    ):
+        assert materials.quantity_value(text, field) == want, (field, text)
+    # and no shipped card has a value the tools would refuse
+    assert materials.list_materials()["warnings"] == []
+
+
+def test_unknown_unit_is_refused():
+    _refused(lambda: materials.quantity_value("490 lb/ft^3", "Density"), "Density", "'490 lb/ft^3'", "expected kg/m^3")
+    said = _refused(lambda: materials.numeric(_BAD, "density_g_cc"), "Badalloy", "Density", "'490 lb/ft^3'", "expected kg/m^3")
+    assert "another quantity" not in said, said
+    for field, text in (("YoungsModulus", "210 GPA"), ("Density", "7850 kg/m^2"), ("Density", "7850 kg/m^-3"), ("Density", "7850 kg*m^3"),
+                        ("cte", "12 1"), ("max_service_temp", "393 K"), ("Density", "heavy"), ("Density", None)):
+        _refused(lambda f=field, t=text: materials.quantity_value(t, f), field, repr(text), "expected")
+    _refused(lambda: materials.numeric({"name": "X", "recommended_wall_mm": "0.8 mm"}, "recommended_wall_min_mm"),
+             "'X'", "recommended_wall_mm", "'0.8 mm'", "mm")
+
+
+def test_unit_of_another_quantity_is_refused():
+    for field, text, unit in (("Density", "7.85 GPa", "kg/m^3"), ("YoungsModulus", "7850 kg/m^3", "MPa"), ("cte", "50 W/(m*K)", "1/K"),
+                              ("thermal_conductivity", "500 J/kg/K", "W/m/K"), ("PoissonRatio", "0.3 MPa", "a bare number")):
+        _refused(lambda f=field, t=text: materials.quantity_value(t, f), field, repr(text), "another quantity", f"expected {unit}")
+
+
+def test_one_bad_card_does_not_break_the_corpus_calls():
+    clean = materials.select(criteria={"min_yield_mpa": 200})
+    listed = materials.list_materials()
+    try:
+        _with_cards(_BAD)
+        got = materials.select(criteria={"min_yield_mpa": 200})          # ranks by yield over density
+        assert got["candidates"] == clean["candidates"], "the other cards' ranking changed"
+        assert len(got["warnings"]) == 1 and all(w in got["warnings"][0] for w in (
+            "Badalloy", "Density", "'490 lb/ft^3'", "kg/m^3", "absent")), got["warnings"]
+        # as a card without a density: fails a minimum, passes a maximum, and is ranked by what it has
+        assert "Badalloy" not in [c["name"] for c in materials.select({"min_density_g_cc": 0.1}, "strength")["candidates"]]
+        top = materials.select({"max_density_g_cc": 9}, "strength")
+        assert top["candidates"][0]["name"] == "Badalloy" and top["candidates"][0]["density_g_cc"] is None, top["candidates"][0]
+        assert len(top["warnings"]) == 1, top["warnings"]
+        # a bad value the call does not need is not its business
+        assert materials.select({"min_yield_mpa": 99999}, "strength")["warnings"][1:] == []
+        after = materials.list_materials()
+        assert after["count"] == listed["count"] + 1, after["count"]
+        for field in ("Density", "electrical_conductivity", "thermal_conductivity", "specific_heat"):
+            assert sum(f"{field} = " in w for w in after["warnings"]) == 1, (field, after["warnings"])
+        assert len(after["warnings"]) == 4, after["warnings"]
+        assert materials.list_materials("aluminum")["warnings"] == []
+        # a hint made from the corpus passes over the bad card, and keeps the good one beside it
+        _with_cards(_BAD, {"name": "Goodalloy", "Density": "7.85 g/cm3"})
+        hint = materials.exit_hint("test", "density_g_cc")
+        assert "Goodalloy" in hint and "Badalloy" not in hint, hint
+    finally:
+        materials.reload_corpus()
+
+
+def test_tools_name_the_bad_property():
+    """What an agent reads when a tool is handed the bad card, or a bad unit of its own."""
+    from ankusdrive.analysis import cht, em, thermal
+    lumped = dict(mass_g=100, power_w=5, h_conv=10, area_mm2=1e4)
+    slab = dict(half_thickness_mm=10, h_conv=10, duration_s=60)
+    try:
+        _with_cards(_BAD)
+        for call, field in (
+            (lambda: thermal.thermal_lumped(**lumped, material="Badalloy"), "specific_heat"),
+            (lambda: thermal.thermal_lumped(**lumped, c_p=500, material="Badalloy"), "thermal_conductivity"),
+            (lambda: thermal.thermal_transient_1d(**slab, k=50, material="Badalloy"), "Density"),
+            (lambda: cht.composite_wall([{"thickness_mm": 5, "material": "Badalloy"}], 80, 20), "thermal_conductivity"),
+            (lambda: em.skin_depth(1e4, conductor="Badalloy"), "electrical_conductivity"),
+            (lambda: em.write_induction_heating_case("unused", conductor="Badalloy"), "Density"),
+        ):
+            _refused(call, "Badalloy", field, repr(_BAD[field]), "expected")
+    finally:
+        materials.reload_corpus()
+    _refused(lambda: thermal.thermal_lumped(**lumped, c_p="0.12 BTU/lb/F"), "c_p = '0.12 BTU/lb/F'", "expected J/kg/K")
+    _refused(lambda: thermal.thermal_transient_1d(**slab, k=50, rho="7.85 GPa", cp=500), "rho = '7.85 GPa'", "expected kg/m^3")
+    a, b = (thermal.thermal_transient_1d(**slab, k=k, rho=rho, cp=cp) for k, rho, cp in (
+        (50, 7850, 500), ("50 W/(m*K)", "7.85 g/cm3", "0.5 kJ/(kg*K)")))
+    assert a == b, (a, b)
 
 
 def test_list_by_category():

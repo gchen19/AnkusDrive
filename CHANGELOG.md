@@ -168,6 +168,9 @@ say why ([the audit](docs/SOLVER_AUDIT.md)). Some defaults, numbers and verdicts
 - **Units of material cards.** A property given in GPa, µm/m/K or kJ/kg/K was read as if it were in
   MPa, m/m/K or J/kg/K by the tools that take a material's name, a factor of 1000 to a million.
   FreeCAD's own Graphite card has its modulus a thousand times too low, and is corrected.
+  A unit is now read in any usual spelling (`g/cm3`, `kJ/(kg*K)`, `kN/mm^2`, `°C`, `K^-1`), on a card or in an
+  argument such as `c_p`. One that is unknown, or of another quantity, is refused by name; it was taken as the
+  property's own unit. `material_select` and `material_list` count such a value as missing and say so in `warnings`.
 - **Flow through a round bore.** `cfd_internal_flow_submit` with a `body` could start its mesh from a point
   on the bore's axis, exactly on an edge between cells, where the mesher stopped on ARM Linux. The
   point now keeps off the cell faces.
