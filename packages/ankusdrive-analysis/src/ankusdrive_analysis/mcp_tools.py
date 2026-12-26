@@ -375,7 +375,7 @@ def wear_estimate(
     With apparent_area_mm2 a mean depth is reported and gated by max_depth_mm.
     Returns {wear_coef, hardness_mpa, volume_loss_mm3, depth_loss_mm, coef_basis,
     hardness_basis, pass, warnings, valid_range_ok}; the last and pass are false when the
-    pressure passes H/3 or max_depth_mm has no area."""
+    pressure passes H/3, H is under the pair's strength (HB, HRC) or max_depth_mm has no area."""
     params = {"load_n": load_n, "sliding_dist_m": sliding_dist_m}
     for k, v in (("material_pair", material_pair), ("wear_coef", wear_coef),
                  ("hardness_mpa", hardness_mpa),
@@ -396,8 +396,8 @@ def creep_flag(
     service temperature (Materials DB, or an override). A screen, not a
     Larson-Miller life model. pass = below the service limit. Returns
     {operating_temp_c, service_temp_c, margin_c, stress_mpa, creep_risk, pass,
-    reason, warnings, valid_range_ok}; the last and pass are false past yield, or for a
-    polymer held over a quarter of it."""
+    reason, warnings, valid_range_ok}; the last and pass are false past yield, for a
+    polymer held over a quarter of it, or for a metal loaded in its creep range."""
     params = {"stress_mpa": stress_mpa, "temp_c": temp_c, "material": material}
     if max_service_temp_c is not None:
         params["max_service_temp_c"] = max_service_temp_c
@@ -1321,7 +1321,7 @@ def cost_estimate(
 def slice_estimate(
     volume_mm3: float,
     bbox_mm: list,
-    material: str = "PLA",
+    material: str | None = None,
     infill_fraction: float = 1.0,
     layer_height_mm: float = 0.2,
     wall_fraction: float = 0.35,
@@ -1338,7 +1338,7 @@ def slice_estimate(
     perimeters over it and the estimate usually lands within 35 %. Without it the shell is a guessed
     `wall_fraction` of the volume, off by 2x or more on thin-walled parts.
 
-    `material` may be any Materials-DB card name (material_list / material_get), or
+    `material` (PLA by default) may be any Materials-DB card name (material_list / material_get), or
     anything at all if you supply `density_g_cc` yourself — it overrides the DB
     lookup. A generic word like 'polymer' is a CATEGORY, not a card, and 'nylon' is
     a near-miss for one, so neither carries a density; the error names both exits.
@@ -1346,8 +1346,8 @@ def slice_estimate(
     stock the filament length is computed against.
 
     Returns {mass_g, filament_g, deposited_volume_mm3, layer_count, print_time_min,
-    infill_fraction, fidelity, band_pct, warnings, valid_range_ok (false: volume, box, area and nozzle
-    contradict each other)}. Errors on a material with no density and no override, a
+    infill_fraction, fidelity, band_pct, warnings, valid_range_ok (false: volume, box, area, nozzle,
+    filament and density contradict each other)}. Errors on a material with no density and no override, a
     negative volume, a bbox shorter than [x,y,z], or a non-positive layer height."""
     return _run("slice_estimate", volume_mm3=volume_mm3, bbox_mm=bbox_mm,
                  material=material, infill_fraction=infill_fraction,

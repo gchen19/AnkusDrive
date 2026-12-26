@@ -77,6 +77,17 @@ def test_a_wire_is_no_column():
         assert r["valid_range_ok"], (section, r["warnings"])
 
 
+def test_a_section_from_a_table_in_cm():
+    steel = dict(youngs_gpa=200, yield_mpa=275)
+    for length, a, i, word in ((3000, 20.1, 1.42e6, "radius of gyration"), (100, 2010, 142, "radius of gyration"), (3000, 20.1, 142, "slenderness")):
+        r = bk.beam_buckling(length, area_mm2=a, i_min_mm4=i, **steel)
+        assert r["valid_range_ok"] is False and any(word in w and "cm4" in w for w in r["warnings"]), r
+    # the section itself, a mast of four angles, a 1 m tube of 1 mm wall, a rod of slenderness 480
+    for length, a, i in ((3000, 2010, 1.42e6), (30000, 7680, 4.9e9), (8000, 3142, 3.927e8), (1200, 78.5, 491)):
+        r = bk.beam_buckling(length, area_mm2=a, i_min_mm4=i, **steel)
+        assert r["valid_range_ok"] is True and not r["warnings"], r
+
+
 def test_weak_axis_drives_rectangles():
     # a 10x20 rectangle buckles about its thin direction: I = 20*10^3/12 —
     # identical to passing the explicit area + I_min

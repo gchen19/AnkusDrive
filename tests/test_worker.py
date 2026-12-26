@@ -4857,7 +4857,7 @@ def test_slice_gcode_cube_end_to_end_matches_analytic():
         res = w.call("job_result", job_id=sub["job_id"])["result"]
         assert res["ok"], res
         assert res["layer_count"] > 90, res["layer_count"]
-        assert res["print_time_s"] and res["filament_g"] > 0, res
+        assert res["print_time_s"] and res["filament_g"] > 0 and res["valid_range_ok"] is True, res
         # sliced volume vs the analytic estimate for the same body
         assert 0.95 < res["deposited_ratio"] < 1.10, res["deposited_ratio"]
         # a 40 mm bridge gets no support unless the slicer is told to, and that is said

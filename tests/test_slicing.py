@@ -148,6 +148,23 @@ def test_unknown_material_raises():
     assert abs(r["mass_g"] - 1000.0 * 1e-3 * 7.85) < 1e-3, r["mass_g"]
 
 
+def test_density_beside_the_material_it_is_not_of():
+    part = dict(volume_mm3=10000.0, bbox_mm=[60, 40, 30], area_mm2=9000.0)
+    for card, rho in (("SS304", 0.8), ("ABS", 0.105), ("PLA", 12.4)):
+        r = _mcp_slice_estimate(**part, material=card, density_g_cc=rho)
+        assert r["valid_range_ok"] is False and f"of {card}" in r["warnings"][0], r
+    # foamed, filled with steel, and the default, which nobody named
+    for kw in (dict(material="PLA", density_g_cc=0.45), dict(material="PLA", density_g_cc=4.0), dict(density_g_cc=12.0), dict(material="SS304"),
+               dict(filament_dia_mm=2.85), dict(filament_dia_mm=1.0)):
+        r = _mcp_slice_estimate(**part, **kw)
+        assert r["valid_range_ok"] is True and not r["warnings"], (kw, r)
+    assert "check the unit" in sl.density_doubt(None, 1240).lower() and not sl.density_doubt(None, 1.24) and not sl.density_doubt("ABS", None)
+    assert sl.slice_estimate(**part)["mass_g"] == sl.slice_estimate(**part, material="PLA")["mass_g"]
+    for dia in (17.5, 0.00175):
+        r = _mcp_slice_estimate(**part, filament_dia_mm=dia)
+        assert r["valid_range_ok"] is False and "1.75" in r["warnings"][0], r
+
+
 def test_mcp_signature_takes_the_density_override(): # issue #264, gate half 1
     # #264 (the sibling of #238) was a LAYER error, not a math one: slice_estimate
     # accepted density_g_cc/filament_dia_mm and the worker handler forwarded **p,

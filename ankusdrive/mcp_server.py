@@ -6104,7 +6104,7 @@ def slice_gcode_submit(
     layer_height_mm: float = 0.2,
     infill_fraction: float = 0.2,
     supports: bool = False,
-    material: str = "PLA",
+    material: str | None = None,
     density_g_cc: float | None = None,
     extra_args: list | None = None,
 ) -> dict:
@@ -6116,7 +6116,7 @@ def slice_gcode_submit(
 
     Pass a `body` handle (exported to STL in the modeller) or a prepared
     `stl_path`. `infill_fraction` is 0..1 (full infill auto-switches the fill
-    pattern — PrusaSlicer's default refuses 100%); `material`/`density_g_cc` set
+    pattern — PrusaSlicer's default refuses 100%); `material` (PLA) or `density_g_cc` sets
     the filament density used to turn the sliced volume into grams. With a `body`
     the result also carries the analytic estimate and the `deposited_ratio`
     between them (a 20 mm cube at 100% lands ~1.008 — the skirt).
@@ -6125,12 +6125,11 @@ def slice_gcode_submit(
     for {ok, warnings (the slicer's own print warnings, and a part off the bed),
     gcode_path, filament_mm, filament_cm3, filament_g, support_cm3, print_time_s,
     print_time_text, layer_count, printer {profile, bed_mm, max_height_mm}, config (the
-    slicer's echoed settings), analytic?, deposited_ratio?}. Load a printer profile with
+    slicer's echoed settings), valid_range_ok, analytic?, deposited_ratio?}. Load a printer profile with
     extra_args=["--load", "profile.ini"]."""
     params = {"layer_height_mm": layer_height_mm,
-              "infill_fraction": infill_fraction, "supports": supports,
-              "material": material}
-    for k, v in (("body", body), ("stl_path", stl_path),
+              "infill_fraction": infill_fraction, "supports": supports}
+    for k, v in (("body", body), ("stl_path", stl_path), ("material", material),
                  ("density_g_cc", density_g_cc), ("extra_args", extra_args)):
         if v is not None:
             params[k] = v

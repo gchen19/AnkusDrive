@@ -52,6 +52,20 @@ def _section(width_mm, height_mm, diameter_mm, area_mm2, i_min_mm4):
         "give a section: width_mm+height_mm, diameter_mm, or area_mm2+i_min_mm4")
 
 
+def _section_doubts(area, i_min, slenderness) -> list:
+    """Why a section given as numbers is of no column, for a table in cm2 and cm4 looks the same."""
+    shape = math.sqrt(i_min / area) / math.sqrt(area)
+    # over the root of the area, the radius of gyration is 0.28 for a round bar, 6 for a 1 m tube of 1 mm wall and 9 for a lattice
+    # mast; it is 0.01 for a strip 800 times as wide as thick
+    if not 0.01 <= shape <= 15.0:
+        return [f"a radius of gyration of {math.sqrt(i_min / area):.4g} mm with an area of {area:.4g} mm2 is of no section. Check the units: "
+                "1 cm2 is 100 mm2 and 1 cm4 is 10000 mm4"]
+    if slenderness > 500.0:                            # a table read in cm makes it ten times what it is
+        return [f"a slenderness of {slenderness:.4g} is of no column, for those stay under 200. Check the units of the section: 1 cm2 is "
+                "100 mm2 and 1 cm4 is 10000 mm4. A thin rod or strip goes in by its diameter_mm, or width_mm and height_mm"]
+    return []
+
+
 def _resolve(explicit, material, accessor, what):
     if explicit is not None:
         plausibility.positive(**{what: explicit})
@@ -115,6 +129,8 @@ def beam_buckling(
 
     warnings: list[str] = fem_trust.given_doubts(material, youngs_gpa=youngs_gpa, yield_mpa=yield_mpa)
     warnings += fem_trust.size_doubts(length_mm=length_mm, width_mm=width_mm, height_mm=height_mm, diameter_mm=diameter_mm)
+    if area_mm2 is not None:
+        warnings += _section_doubts(area, i_min, lam)
     if lam >= lam_t:
         governing = "euler"
         sigma_cr = math.pi ** 2 * e_mpa / lam ** 2

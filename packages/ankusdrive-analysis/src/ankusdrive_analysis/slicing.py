@@ -53,12 +53,20 @@ def _mat_value(material: str | None, accessor: str):
         return None
 
 
+def density_doubt(material: str | None, density_g_cc: float | None) -> str | None:
+    """Why this is no density, or not that of the ``material`` named beside it. None if it is, or either is not given."""
+    if density_g_cc is None:
+        return None
+    return plausibility.outside("density_kg_m3", density_g_cc * 1e3, "density_g_cc (in kg/m3)") or plausibility.far_from(
+        "density_g_cc", density_g_cc, _mat_value(material, "density_g_cc"), str(material), "g/cm3")
+
+
 # --- FDM slice estimate -------------------------------------------------------
 
 def slice_estimate(
     volume_mm3: float,
     bbox_mm: list,
-    material: str = "PLA",
+    material: str | None = None,
     infill_fraction: float = 1.0,
     layer_height_mm: float = 0.2,
     wall_fraction: float = 0.35,
@@ -72,7 +80,7 @@ def slice_estimate(
 
     `bbox_mm` is the part's axis-aligned bounding box [x, y, z] in mm; build
     height is bbox_mm[2]. Filament density is read from the Materials DB
-    (`density_g_cc` canonical) by name, or taken from the explicit `density_g_cc`
+    (`density_g_cc` canonical) by name (PLA if none is given), or taken from the explicit `density_g_cc`
     override; an unknown material with no override raises ValueError.
 
     Solid mass is the part filled 100%::
@@ -108,7 +116,7 @@ def slice_estimate(
 
     Returns {mass_g, filament_g, deposited_volume_mm3, layer_count,
     print_time_min, infill_fraction, fidelity, band_pct, warnings, valid_range_ok};
-    the last is false when volume, box, area and nozzle cannot belong to one print."""
+    the last is false when volume, box, area, nozzle, filament and density cannot belong to one print."""
     plausibility.positive(layer_height_mm=layer_height_mm, nozzle_mm=nozzle_mm, print_speed_mm_s=print_speed_mm_s,
                           area_mm2=area_mm2, filament_dia_mm=filament_dia_mm)
     if not 0.0 <= volume_mm3 < math.inf:
@@ -143,6 +151,10 @@ def slice_estimate(
     if density_g_cc is not None and plausibility.outside("density_kg_m3", density_g_cc * 1e3):
         raise ValueError(f"density_g_cc = {density_g_cc:g} is no filament's density: PLA is 1.24 g/cm3, metal-filled ones up "
                          "to 8. Check the unit: 1240 kg/m3 is 1.24")
+    why.append(density_doubt(material, density_g_cc))
+    if not 1.0 <= filament_dia_mm <= 4.0:
+        why.append(f"filament_dia_mm = {filament_dia_mm:g} is no filament's: they are 1.75 or 2.85 mm")
+    material = material or "PLA"
     rho = density_g_cc if density_g_cc is not None else _mat_value(material, "density_g_cc")
     if not rho:
         # Both exits, or the instruction is unfollowable (#264, the sibling of #238):

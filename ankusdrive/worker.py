@@ -18478,20 +18478,21 @@ def _h_slice_gcode_submit(p):
 
     Returns the degradation dict or {job_id, status, cache_hit}; poll job_result
     for {ok, warnings, gcode_path, filament_mm, filament_cm3, filament_g, support_cm3,
-    print_time_s, print_time_text, layer_count, printer, config, analytic?,
+    print_time_s, print_time_text, layer_count, printer, config, valid_range_ok, analytic?,
     deposited_ratio?, stdout_tail}."""
     info = _require_solver("prusaslicer")
     if not info["ok"]:                               # graceful degradation (verified)
         return info
 
     from ankusdrive import jobs
+    from ankusdrive.analysis import plausibility
     from ankusdrive.analysis import slicing as _slicing
     slicer_bin = info["path"]
 
     layer_height_mm = float(p.get("layer_height_mm", 0.2))
     infill_fraction = float(p.get("infill_fraction", 0.2))
     supports = bool(p.get("supports", False))
-    material = p.get("material", "PLA")
+    material = p.get("material")
     density = p.get("density_g_cc")
 
     body = p.get("body")
@@ -18517,7 +18518,8 @@ def _h_slice_gcode_submit(p):
         raise ValueError("provide a `body` handle or a prepared `stl_path`")
 
     rho = (float(density) if density is not None
-           else _slicing._mat_value(material, "density_g_cc"))
+           else _slicing._mat_value(material or "PLA", "density_g_cc"))
+    doubt = _slicing.density_doubt(material, density)
     gcode_path = os.path.join(work_dir, "out.gcode")
     argv = [slicer_bin] + _slicing.slicer_cmd(
         stl_path, gcode_path, layer_height_mm=layer_height_mm,
@@ -18560,6 +18562,7 @@ def _h_slice_gcode_submit(p):
                     out["deposited_ratio"] = round(
                         stats["filament_cm3"] * 1000.0
                         / analytic["deposited_volume_mm3"], 4)
+            plausibility.disown(out, [doubt])
         elif out["ok"]:
             _no_results(out, "PrusaSlicer")
         else:
