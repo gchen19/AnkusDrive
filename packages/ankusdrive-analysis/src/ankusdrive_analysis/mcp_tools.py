@@ -1051,7 +1051,7 @@ def grid_convergence(
     Returns {observed_order, order_used, order_clamped, extrapolated_value, gci_pct, band_pct,
     gci_coarse_pct, relative_error_pct, diverging, monotonic, asymptotic_ratio, safety_factor,
     refinement_ratios, valid_range_ok (false: the levels diverge or wander by over 5 %, the band
-    is void; null: they diverge by 0.5 to 5 %), warnings}."""
+    is void; null: they diverge or creep by 0.5 to 5 %), warnings}."""
     params = {"values": values, "assumed_order": assumed_order,
               "dimensions": dimensions}
     for k, v in (("cell_sizes", cell_sizes), ("cell_counts", cell_counts)):

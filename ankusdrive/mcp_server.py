@@ -4618,7 +4618,7 @@ def harmonic_response_submit(
     Returns the degradation dict or {job_id, status, cache_hit}; poll job_result
     for {ok, f1_solved_hz, f1_eb_hz, f1_ratio, static_solved_m, static_exact_m,
     static_ratio, peak_over_static, q_factor, q_ratio, frf:[[f_hz, tip_re_m]],
-    valid_range_ok (null: a prepared case), warnings, case_dir}."""
+    valid_range_ok (false: the tip swings past length/10, null: a prepared case), warnings, case_dir}."""
     params = {}
     if case_dir is not None:
         params.update({"case_dir": case_dir, "sif": sif})
@@ -6405,7 +6405,7 @@ def topology_to_solid(
     The body is stair-stepped cells: use it for stiffness and as a guide to remodel; peak
     stress on it depends on the mesh. Returns {handle, volume (mm³), solid_cells,
     total_cells, mass_fraction, n_solids (>1 = split load path), threshold, bbox_mm,
-    warnings}."""
+    warnings, valid_range_ok? (the job's)}."""
     params = {}
     for k, v in (("density", density), ("threshold", threshold), ("cell_mm", cell_mm),
                  ("thickness_mm", thickness_mm), ("name", name), ("placement", placement),

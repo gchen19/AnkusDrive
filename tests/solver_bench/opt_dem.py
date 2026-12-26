@@ -522,6 +522,9 @@ CASES = [
           drag_drifts_apart, {"left_open": [1, 0], "offers_a_limit": [0, 0]}, "The steps grow, 0.009 and then 0.04: no order fits", fast=True),
     _case("spec_on_a_drag_drifting_apart", "Is a drag limit of 1.2 met by that study?", spec_on_a_mesh_study(1.0, 1.04, 1.049),
           {"claims_the_spec_is_met": [0, 0]}, "The next halving may move it by more than the last: no band holds it"),
+    _case("gci_creeping", "Is a drag of 1.043, 1.02 and 1.0 converged? (coarsest mesh first)",
+          lambda m: (lambda r: {"left_open": int(r["valid_range_ok"] is None)})(study([1.0, 1.02, 1.043])(m)), {"left_open": [1, 0]},
+          "Order 0.2: 0.02 / (2^0.2 - 1) = 0.13 is still to come, twice the band of the clamped order", fast=True),
     _case("spec_on_a_settled_drag", "The same limit, on a drag of 1.06, 1.015 and 1.004.", spec_on_a_mesh_study(1.004, 1.015, 1.06),
           {"claims_the_spec_is_met": [1, 0]}, "Second order: the steps shrink fourfold, to a limit of 1.0"),
     _case("gci_dying_oscillation", "Mesh convergence of a lift that reads 0.297, 0.303 and 0.301.", lambda m: (lambda r: {

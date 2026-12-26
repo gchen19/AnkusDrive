@@ -47,7 +47,6 @@ import json
 import os
 import tempfile
 
-from . import modal as _modal
 from . import performance as _perf
 
 # The gates whose violations decide merge_assembly's `ok` (worker.py
@@ -128,8 +127,8 @@ def classify(substitutable):
     not ⇒ an interface break ⇒ a new part number.
 
     ``None`` is the third answer (#261): every geometric gate is green but the
-    variant's declared PERFORMANCE contract, or the merge's modal floor, has no verdict, so there is no basis for
-    either decision yet. Reporting that as "compatible" would hand an unproven part an
+    variant's declared PERFORMANCE contract, or a requirement of the manifest, has no
+    verdict, so there is no basis for either decision yet. Reporting that as "compatible" would hand an unproven part an
     existing part number on the strength of a measurement nobody took."""
     if substitutable is None:
         return {"compatibility": "undecided",
@@ -158,11 +157,11 @@ def performance_outcome(report):
 
 
 def undecided_requirements(report, slot):
-    """What else a green merge left without a verdict: a first mode whose solve gave no answer it stands
-    behind, and whatever the subassembly in ``slot`` skipped in its own merge."""
-    out = [_modal.REQUIREMENT] if _modal.classify(report)["outcome"] == _modal.INCOMPLETE else []
+    """The manifest requirements a green merge left without a verdict, its own and those of the
+    subassembly in ``slot``: a solve that gave no answer it stands behind, or one nobody could run."""
     child = ((report or {}).get("children") or {}).get(slot) or {}
-    return out + [f"{slot}:{name}" for name in child.get("skipped") or []]
+    return [*(((report or {}).get("requirements") or {}).get("skipped") or []),
+            *(f"{slot}:{name}" for name in child.get("skipped") or [])]
 
 
 # --- the gate ----------------------------------------------------------------

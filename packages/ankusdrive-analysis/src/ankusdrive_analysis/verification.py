@@ -104,15 +104,15 @@ def grid_convergence(
     Richardson estimate at h→0.
 
     Things that make the number untrustworthy are reported, never smoothed over:
-    ``diverging`` True means the differences grow with refinement (a stress singularity): there
-    is no limit and ``extrapolated_value`` is None. ``monotonic`` False means the solutions oscillate (the extrapolation is not
+    ``diverging`` True means the differences grow with refinement (a stress singularity, or within
+    0.5 % the scatter of the solves): no limit can be fitted and ``extrapolated_value`` is None. ``monotonic`` False means the solutions oscillate (the extrapolation is not
     meaningful — the usual cause is an unconverged solve, not a mesh effect), and the band is at
     least the spread of the levels;
     ``asymptotic_ratio`` far from 1 means the meshes are not yet in the asymptotic range
     where the theory applies; ``order_clamped`` True means the fitted order was outside
     0.5–4 and the band was computed with the clamped value. Where the levels diverge, oscillate or creep
     (an order under 0.5) by more than 5 %, ``valid_range_ok`` is False and the band is void. It is None
-    where they diverge by less, and True within 0.5 %, the scatter of the solves, which the band then covers.
+    where they diverge or creep by less, and True within 0.5 %, the scatter of the solves, which the band then covers.
 
     Returns {n_levels, values, cell_sizes, refinement_ratios, observed_order,
     order_used, order_clamped, extrapolated_value, gci_pct, gci_coarse_pct, band_pct,
@@ -158,7 +158,7 @@ def grid_convergence(
                 "recommends — the solutions are too close for the fit to separate "
                 "discretization error from noise")
 
-    diverging = late = scatter = False
+    diverging = creeps = late = scatter = False
     spread = max(vals) - min(vals)
     if len(vals) == 3:
         fit = _observed_order(vals[0], vals[1], vals[2], ratios[0], ratios[1])
@@ -168,10 +168,11 @@ def grid_convergence(
         # The formula's absolute value turned that into a positive order.
         e21, e32 = abs(fit["eps21"]), abs(fit["eps32"])
         diverging = bool(e21 and e32 and e21 * math.log(ratios[1]) >= e32 * math.log(ratios[0]))
-        scatter = bool(e21) and spread <= _NOISE * abs(vals[0]) and (diverging or not monotonic)
+        creeps = monotonic and not diverging and round(observed, 6) < _ORDER_MIN
+        scatter = bool(e21) and spread <= _NOISE * abs(vals[0]) and (diverging or creeps or not monotonic)
         if scatter:
             observed = None
-            warnings.append(f"the levels differ by {100 * spread / abs(vals[0]):.2g} %, and no closer as the mesh is refined: that is the scatter of the "
+            warnings.append(f"the levels differ by {100 * spread / abs(vals[0]):.2g} %, and hardly closer as the mesh is refined: that is the scatter of the "
                             "solves, not the mesh. They agree, and gci_pct covers their spread")
         elif not monotonic and fit["sign"] != 0:
             warnings.append(
@@ -179,6 +180,9 @@ def grid_convergence(
                 "extrapolation assumes monotone convergence, so extrapolated_value means "
                 "nothing and gci_pct is no less than the spread of the levels — check that "
                 "every level actually converged before blaming the mesh")
+        elif creeps:
+            warnings.append(f"observed order {observed:.3g} is under {_ORDER_MIN}: the answer still creeps, and more may be to come than the band "
+                            f"below holds, which takes {_ORDER_MIN}. Refine once more, by a larger ratio")
         late = fit["sign"] == 0 and bool(e21) and not scatter
         if late:
             warnings.append("the two coarser levels agree and the finest does not: the answer started to move only there, so the "
@@ -209,7 +213,7 @@ def grid_convergence(
 
     order_used = observed if observed is not None else float(assumed_order)
     order_clamped = False
-    if diverging:
+    if diverging or creeps:
         order_used, order_clamped = _ORDER_MIN, True
     elif order_used is None or not math.isfinite(order_used):
         order_used, order_clamped = float(assumed_order), True
@@ -243,14 +247,14 @@ def grid_convergence(
         gci32 = fs * e_a32 / (r32 ** order_used - 1.0)
         if gci21 > 0:
             asym = gci32 / (r21 ** order_used * gci21)
-            if not 0.85 < asym < 1.15 and not diverging and not scatter:
+            if not 0.85 < asym < 1.15 and monotonic and not (diverging or creeps):
                 warnings.append(
                     f"asymptotic ratio {asym:.3g} is far from 1 — the mesh sequence has "
                     "not reached the range where the extrapolation theory holds; treat "
                     "gci_pct as a lower bound on the real uncertainty")
 
     # two finer levels alike to the last digit (eps21 = 0) have converged, whatever the coarsest said
-    aimless = diverging or not monotonic and vals[0] != vals[1] or observed is not None and observed < _ORDER_MIN
+    aimless = diverging or creeps or not monotonic and vals[0] != vals[1]
     void = spread > _VOID * abs(f1) and (aimless or f1 == 0)
     return {
         "n_levels": len(vals),
@@ -271,6 +275,6 @@ def grid_convergence(
         "safety_factor": fs,
         "converged_fit": converged_fit,
         "fidelity": "verification",
-        "valid_range_ok": False if void else None if late or diverging and not scatter else True,
+        "valid_range_ok": False if void else None if late or (diverging or creeps) and not scatter else True,
         "warnings": warnings,
     }

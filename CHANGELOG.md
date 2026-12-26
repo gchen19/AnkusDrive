@@ -149,18 +149,22 @@ refusals changed; read the "Changed" list before upgrading.
   (`valid_range_ok: null`), the requirement is `indeterminate`.
 - `merge_assembly` does the same for `min_first_mode_hz`: a first mode its own solve disowns fails the
   merge (steel typed as 7.9 kg/m3 passed at half the frequency asked for), and one it could not check
-  is `skipped`. A `bore_fit` or `sliding` check whose `basic_size_mm` is not in mm fails too.
-- `substitutability_check` gives no verdict when the modal floor, or a requirement inside a swapped
-  subassembly, was left undecided. `merge_assembly` lists the latter under `children`.
-- `render_fem_results` returns the run's `trust` with the picture.
+  is `skipped`. A `material` without `YoungsModulus`, `PoissonRatio` or `Density` fails; it was skipped.
+  A `bore_fit` or `sliding` check whose `basic_size_mm` is not in mm, or no size on the pin, fails too.
+- `substitutability_check` gives no verdict when the merge skipped a requirement, or a swapped
+  subassembly did in its own. `merge_assembly` lists the latter under `children`.
+- `render_fem_results` and `ankusdrive fem cantilever` give the run's `trust` with its result, and
+  `topology_to_solid` the job's `valid_range_ok`.
+- `harmonic_response_submit` returns `valid_range_ok`: false when the tip swings past a tenth of the length
+  at resonance or the root past any strength. It refuses a Poisson's ratio no solid has.
 - A solver that exits cleanly and writes nothing is `ok: false`, and a failed solve no longer comes
   back marked trusted. `molding_fill_submit` with `stages='fill_pack'` fails when its packing run does.
 - `sheet_*` tools refuse a K-factor outside 0 to 1. `gdt_check` refuses an `offset` with keys other
   than x and y, which it read as zero and passed. `dfa_check` refuses a `symmetric_fraction` outside
   0 to 1. `dfm_check` and `cnc_machinability_check` refuse limits given in metres.
 - `mass_properties`, `gdt_check`, `fit_check` and `grid_convergence` return `valid_range_ok`: false for
-  a density in kg/m3, a zone or deviation in um, mesh levels that diverge or oscillate by more than 5 %.
-  Levels that diverge by 0.5 to 5 % give null. The band of levels that oscillate covers their spread.
+  a density in kg/m3, a zone or deviation in um, mesh levels that diverge, oscillate or creep by more than 5 %.
+  Levels that diverge or creep by 0.5 to 5 % give null. The band of levels that oscillate covers their spread.
 - `beam_modal` returns by default only the modes its theory holds for, up to three.
 - Glass is taken as 70 GPa and 2500 kg/m3 (was 72 and 2520), and has a strength.
 - CFD: a gas above Mach 0.3 or losing over a tenth of its pressure, a laminar solve of a turbulent

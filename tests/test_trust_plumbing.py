@@ -353,7 +353,8 @@ OPEN = {**GOOD, "valid_range_ok": None, "warnings": ["nobody gave a strength"]}
 
 def first_mode(f1, verdict):
     """merge_assembly's modal gate, on a solve that gave f1 and this verdict: (gate, its classified outcome)."""
-    spec = {"value": 600.0, "fixture": {"clamp": {"axis": "z"}}, "material": {"Density": "7900 kg/m^3"}}
+    spec = {"value": 600.0, "fixture": {"clamp": {"axis": "z"}},
+            "material": {"YoungsModulus": "210 GPa", "PoissonRatio": "0.3", "Density": "7900 kg/m^3"}}
     with patched((W, "_fixture_world_plane", lambda *a: ([0, 0, 0], [0, 0, 1], 0.5)), (W, "_faces_on_world_plane", lambda *a: ["Face1"]),
                  (W, "_solve_fused_first_mode", lambda *a: (f1, {"frequencies_hz": [f1], **verdict}, {"nodes": 9}))):
         solid = MagicMock()
@@ -374,6 +375,15 @@ def test_a_modal_floor_is_not_met_by_a_mode_its_solve_disowns():
         assert not said or said in got["reason"], got
 
 
+def test_a_modal_floor_on_half_a_material_card_fails():
+    """FreeCAD refuses to start CalculiX on one, which was taken for a solve that did not finish: no violation."""
+    card = {"YoungsModulus": "210 GPa", "PoissonRatio": "0.3", "Density": "7900 kg/m^3"}
+    for material, lacks in (*(({k: v for k, v in card.items() if k != out}, out) for out in card), ({**card, "Density": None}, "Density"),
+                            ("Steel", "Density"), (None, "Density")):
+        r = W._first_mode_requirement("a", {"value": 600.0, "fixture": {"clamp": {"axis": "z"}}, "material": material}, [], {})
+        assert not r.get("skipped") and lacks in r["violation"]["error"] and r["report"]["solve"] == modal.ERROR, (material, r)
+
+
 def test_a_merge_says_what_a_subassembly_left_undecided():
     child = {"requirements": {"skipped": ["min_first_mode_hz"]}, "performance": {"skipped": ["pump:dp"]},
              "children": {"valve": {"skipped": ["seat:leak"]}, "shaft": {}}}
@@ -382,15 +392,22 @@ def test_a_merge_says_what_a_subassembly_left_undecided():
 
 
 def test_a_clearance_gate_does_not_take_a_band_for_a_size_in_metres():
-    lo, hi, _ = W._resolve_fit_band({"fit_class": "H7/g6", "basic_size_mm": 20})
+    def band(size, *pin):
+        return W._resolve_fit_band({"fit_class": "H7/g6", "basic_size_mm": size},
+                                   SimpleNamespace(BoundBox=SimpleNamespace(**dict(zip(("XLength", "YLength", "ZLength"), pin)))))
+    lo, hi, _ = band(20, 20, 20, 60)
     assert abs(lo - 0.0035) < 1e-9 and abs(hi - 0.0205) < 1e-9, (lo, hi)            # ISO 286: 7 to 41 um on the diameter
-    W._resolve_fit_band({"fit_class": "H7/g6", "basic_size_mm": 0.5})               # a watch pivot
-    try:
-        W._resolve_fit_band({"fit_class": "H7/g6", "basic_size_mm": 0.02})
-    except ValueError as e:
-        assert "mm" in str(e), e
-    else:
-        raise AssertionError("a 20 mm bore typed as 0.02 took the clearance of a 0.02 mm one")
+    # a watch pivot and its journal, a disc, a shaft with a collar, a 2 mm pin on a 300 mm lever
+    for good in ((0.5, 6, 6, 9), (0.5, 0.5, 0.5, 2), (200, 200, 8, 200), (50, 80, 80, 400), (2, 300, 40, 12)):
+        assert band(*good)[0] > 0, good
+    # 20 and 200 mm in metres (the table's guard alone lets 0.2 through), and a size the pin has no room for
+    for bad in ((0.02, 20, 20, 60), (0.2, 200, 200, 600), (0.2, 200, 200, 8), (200, 20, 20, 60)):
+        try:
+            band(*bad)
+        except ValueError as e:
+            assert "in mm" in str(e), e
+        else:
+            raise AssertionError(f"{bad}: took the clearance of another size")
 
 
 def test_the_picture_of_a_run_carries_its_verdict():

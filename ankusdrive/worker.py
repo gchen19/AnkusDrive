@@ -8780,7 +8780,7 @@ def _parallel_axis_distance(shape_a, dir_a, shape_b):
     return (dv - dir_a.multiply(dv.dot(dir_a))).Length
 
 
-def _resolve_fit_band(chk):
+def _resolve_fit_band(chk, pin):
     """Resolve a bore_fit / sliding check's clearance band. A check may carry an
     explicit ``min_clearance_mm`` (+ optional ``max_clearance_mm``), OR a named ISO
     fit class (``fit_class`` e.g. ``"H7/g6"`` + ``basic_size_mm``) which is resolved
@@ -8788,7 +8788,8 @@ def _resolve_fit_band(chk):
     (hole Ø − shaft Ø); the geometric gate measures the RADIAL gap (surface-to-
     surface), so they are halved here. Returns ``(lo, hi, source)`` where ``hi`` may
     be None. Raises ValueError if a named fit class is not a clearance fit (a
-    transition/interference class belongs on ``press_fit``, not ``bore_fit``)."""
+    transition/interference class belongs on ``press_fit``, not ``bore_fit``), or if
+    ``pin``, the shape inside, cannot have a feature of that size."""
     if "fit_class" in chk:
         from ankusdrive.analysis import tolerance as _tol
         if "basic_size_mm" not in chk:
@@ -8800,6 +8801,10 @@ def _resolve_fit_band(chk):
                 f"clearance fit — use a `press_fit` check for an interference class")
         if not fc["valid_range_ok"]:            # a size in metres reads the smallest band of the table
             raise ValueError("; ".join(fc["warnings"]))
+        # a round part is no narrower than its diameter in two of its three extents
+        size, across = float(chk["basic_size_mm"]), sorted((pin.BoundBox.XLength, pin.BoundBox.YLength, pin.BoundBox.ZLength))[1]
+        if not across / 500.0 <= size <= 2.0 * across:
+            raise ValueError(f"basic_size_mm = {size:g} is no size on a part {across:.4g} mm across: check that it is in mm")
         return fc["min_clearance"] / 2.0, fc["max_clearance"] / 2.0, chk["fit_class"]
     return float(chk["min_clearance_mm"]), chk.get("max_clearance_mm"), "explicit"
 
@@ -8821,7 +8826,7 @@ def _gate_bore_fit(by_name, links_by_inst, chk):
     if sp is None or sb is None:
         return [{**chk, "error": "pin/bore has no shape"}]
     try:
-        lo, hi, _src = _resolve_fit_band(chk)
+        lo, hi, _src = _resolve_fit_band(chk, sp)
     except (ValueError, NotImplementedError) as e:
         return [{**chk, "error": str(e)}]
     try:
@@ -9095,7 +9100,7 @@ def _gate_sliding(by_name, links_by_inst, chk):
     if ss is None or sb is None:
         return [{**chk, "error": "shaft/bore has no shape"}]
     try:
-        lo, _hi, _src = _resolve_fit_band(chk)
+        lo, _hi, _src = _resolve_fit_band(chk, ss)
     except (ValueError, NotImplementedError) as e:
         return [{**chk, "error": str(e)}]
     try:
@@ -9698,10 +9703,12 @@ def _first_mode_requirement(assembly_handle, spec, shapes, links_by_inst):
             "tied is reserved"}}
 
     material = spec.get("material")
-    if not material:
+    lacks = {"YoungsModulus", "PoissonRatio", "Density"} - {
+        k for k, v in (material.items() if isinstance(material, dict) else ()) if v not in (None, "")}
+    if lacks:                            # CalculiX would not start, and a run that failed fails no merge
         return {"violation": {"requirement": "min_first_mode_hz",
-                              "error": "needs a `material` "
-                              "{YoungsModulus, PoissonRatio, Density} for the modal solve"},
+                              "error": "needs a `material` {YoungsModulus, PoissonRatio, Density} for the "
+                              f"modal solve: no {', '.join(sorted(lacks))}"},
                 "report": {"min_hz": value, "bonding": bonding,
                            "solve": _modal.ERROR}}
 
@@ -21194,6 +21201,7 @@ def _h_topology_to_solid(p):
         "nelx": field.shape[2], "nely": field.shape[1], "nelz": field.shape[0] if is_3d else None,
         "bbox_mm": [round(bb.XLength, 4), round(bb.YLength, 4), round(bb.ZLength, 4)],
         "warnings": warnings,
+        **{k: run[k] for k in ("valid_range_ok",) if k in run},
     }
 
 
@@ -23068,7 +23076,7 @@ def _h_harmonic_response_submit(p):
     for k in ("nx", "ny", "n_sweep"):
         if p.get(k) is not None:
             params[k] = int(p[k])
-    _vib.check_harmonic_beam(**{k: params[k] for k in ("youngs_pa", "density_kg_m3") if k in params})
+    _vib.check_harmonic_beam(**{k: params[k] for k in ("youngs_pa", "density_kg_m3", "poisson") if k in params})
     key = _solve_key(p, "harmonic_response", {"beam": params})
 
     def _work():
@@ -23107,7 +23115,8 @@ def _h_harmonic_response_submit(p):
         if out["ok"] and bad:
             out.update({"ok": False, "reason": "; ".join(bad) + ". Widen span_pct (under 100) if the "
                         "resonance lies outside it, or refine nx and ny"})
-        return _elmer.seal(cdir, built["sif"], _solve_disown(out, []))
+        return _elmer.seal(cdir, built["sif"], _solve_disown(out, _vib.harmonic_beam_doubts(
+            built["length_m"], built["height_m"], built["youngs_pa"], built["static_exact_m"], built["q_factor"])))
 
     return jobs.submit("harmonic_response", _work, key=key,
                        meta={"mode": "beam"})

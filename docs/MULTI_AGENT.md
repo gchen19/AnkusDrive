@@ -773,6 +773,7 @@ surfaced: a `KeyError` in the test that blocked an unrelated PR.
 The solve's own trust verdict decides with the floor. A frequency it disowns (a density of
 7.9 kg/m3 for steel) fails the merge as an `error`, whatever its size, with the reason in the
 violation. One above the floor that it could not check is `incomplete`, cause `unsettled`.
+A `material` that lacks one of its three numbers is a violation too.
 
 Two-sided gate-validated in `tests/test_requirements_gates.py` (tier-1: mass/CG) and
 `tests/test_merge_modal_gate.py` (physics tier: a two-box "tuning-fork" whose clamped
@@ -959,7 +960,8 @@ not freshness.
   named `performance` gate like any other. An *unproven* one produces a third answer:
   `substitutable: null`, verdict `performance_unproven`, and a classification that
   explicitly declines the part-number decision, because handing an unverified part an
-  existing part number is the silent pass #226 exists to prevent.
+  existing part number is the silent pass #226 exists to prevent. A manifest requirement
+  the merge skipped, or a swapped subassembly's, does the same; `undecided` names it.
 - **`component_contract_check`** — the builder brief gains an optional `performance`
   slice (`{requirements: [{name, limit}], required?}`). `performance_spec:<name>`
   asks whether the part declared what it was briefed for *and no looser*;

@@ -326,7 +326,8 @@ def test_performance_is_part_of_the_swap_verdict():
         open_["requirements"] = {"report": {"first_mode": {"min_hz": 600.0, "solve": "incomplete", "cause": "unsettled",
                                                            "skipped_reason": "not checked"}}, "skipped": ["min_first_mode_hz"]}
         inside = {**_merge_report(ok=True), "children": {"peg": {"ok": True, "skipped": ["pin:dp"]}}}
-        for rep, names in ((open_, ["min_first_mode_hz"]), (inside, ["peg:pin:dp"])):
+        bare = {**_merge_report(ok=True), "requirements": {"report": {}, "skipped": ["max_noise_db"]}}        # one no gate knows
+        for rep, names in ((open_, ["min_first_mode_hz"]), (inside, ["peg:pin:dp"]), (bare, ["max_noise_db"])):
             r = _swap(tmp, _merge_report(ok=True), rep)
             assert r["substitutable"] is None and r["undecided"] == names, r
 

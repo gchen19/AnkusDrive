@@ -152,8 +152,11 @@ def cmd_fem_cantilever(args):
         tets=r["tets"],
         max_disp_mm=f"{r['max_displacement_mm']:.4f}",
         max_vM_MPa=f"{r['max_vonmises_mpa']:.2f}",
+        trusted=r["trust"]["trusted"],
         workdir=r["workdir"],
     )
+    for why in (*r["trust"]["reasons"], *r.get("warnings", ())):
+        print(f"warning: {why}", file=sys.stderr)
 
 
 def cmd_container_setup(args):
