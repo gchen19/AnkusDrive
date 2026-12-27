@@ -21,6 +21,174 @@ Only the latest release is patched; there are no maintenance branches. See
 GitHub release notes are generated from the sections below rather than written
 separately, so this file is the source and the release page is the copy.
 
+## [Unreleased]
+
+The solver tools are asked what they cannot answer: a model outside its physics, a value in the
+wrong unit, a magnitude no part has. They now refuse, or mark the answer as not to be trusted and
+say why ([the audit](docs/SOLVER_AUDIT.md)). Some defaults, numbers and verdicts changed; read the
+"Changed" list before upgrading.
+
+### Added
+
+- The solver bench asks questions no tool should answer: a model used outside its physics, a
+  value in the wrong unit, a magnitude no part has. A case passes when the tool refuses, or
+  returns its number marked not trusted with a warning that names the reason. Slips that also
+  make a sensible question are listed as known gaps, each with its reason. `run.py --fast` runs
+  the hand calculations without FreeCAD or any solver, and does so on every pull request.
+- One table of plausible magnitudes (`plausibility.py`) for the solver tools: moduli, densities,
+  viscosities, conductivities and so on, each from the least to the greatest any material has.
+- FEM results carry `trust: {trusted, reasons, not_checked?}`. A linear stress is not trusted once
+  a whole wall is past the material's yield, a buckling factor once its critical stress is over
+  half of yield, a deflection once the part turns by over 0.15 rad, a temperature past melting. A
+  preload is held to the same limits before a modal or buckling answer is trusted. Bonded parts are
+  each judged by their own stress, brittle ones in compression too.
+- New arguments: `gear_rating` takes `dynamic_factor`, `belt_drive` takes `belt_mass_kg_m`,
+  `thermal_lumped` takes `k_w_mk` and `density_kg_m3`, `spring_check` takes `end_condition`, and
+  `topology_optimize_submit` on a body takes `yield_mpa` or `material` and returns the peak stress and
+  a safety factor.
+
+### Changed
+
+- Nearly every tool that calculates now says whether it stands behind its answer:
+  `valid_range_ok` (or `trust`, or `gated`) with the reasons in `warnings`. Out of regime or with a
+  value that looks like a unit slip, the number still comes back, marked false, and a `pass` beside
+  it is not true: false, or null where a solver's gate then gives no verdict or no limit was given.
+  `valid_range_ok: null` means that something needed to judge was not given.
+- The tools that calculate refuse NaN, infinite and negative sizes, speeds, limits and properties
+  by name. Several returned them as a valid answer or a pass, and a few ran without end.
+- `verify_performance`, `study_submit` and `optimize_submit` no longer count a number as proof when
+  its solve failed or the tool that gave it does not stand behind it. When the tool could not tell
+  (`valid_range_ok: null`), the requirement is `indeterminate`.
+- `merge_assembly` does the same for `min_first_mode_hz`: a first mode its own solve disowns fails the
+  merge (steel typed as 7.9 kg/m3 passed at half the frequency asked for), and one it could not check
+  is `skipped`. A `material` without `YoungsModulus`, `PoissonRatio` or `Density` fails; it was skipped.
+  A `bore_fit` or `sliding` check whose `basic_size_mm` is not in mm, or no size on the pin, fails too.
+- `substitutability_check` gives no verdict when the merge skipped a requirement, or a swapped
+  subassembly did in its own. `merge_assembly` lists the latter under `children`.
+- `render_fem_results` and `ankusdrive fem cantilever` give the run's `trust` with its result, and
+  `topology_to_solid` the job's `valid_range_ok`.
+- `harmonic_response_submit` returns `valid_range_ok`: false when the tip swings past a tenth of the length
+  at resonance or the root past any strength. It refuses a modulus, density or Poisson's ratio no solid has.
+- A prepared `case_dir` of an Elmer or moulding tool is run as it stands and returns `valid_range_ok: null`,
+  so a performance requirement on it is `indeterminate`. An Elmer case that AnkusDrive built keeps the verdict
+  of its build for as long as its deck and mesh are unchanged.
+- `thermal_lumped` checks the Biot number, which its one temperature rests on. Without `k_w_mk` and
+  `density_kg_m3`, or a `material`, it may not be able to tell: `valid_range_ok` is then null, and a
+  performance requirement `indeterminate`.
+- A solver that exits cleanly and writes nothing is `ok: false`, and a failed solve no longer comes
+  back marked trusted. `molding_fill_submit` with `stages='fill_pack'` fails when its packing run does.
+- `sheet_*` tools refuse a K-factor outside 0 to 1. `gdt_check` refuses an `offset` with keys other
+  than x and y, which it read as zero and passed. `dfa_check` refuses a `symmetric_fraction` outside
+  0 to 1. `dfm_check` and `cnc_machinability_check` refuse limits given in metres.
+- `mass_properties`, `gdt_check`, `fit_check` and `grid_convergence` return `valid_range_ok`: false for
+  a density in kg/m3, a zone or deviation in um, mesh levels that diverge, oscillate or creep by more than 5 %.
+  Levels that diverge or creep by 0.5 to 5 % give null. The band of levels that oscillate covers their spread.
+- `beam_modal` returns by default only the modes its theory holds for, up to three.
+- Glass is taken as 70 GPa and 2500 kg/m3 (was 72 and 2520), and has a strength.
+- CFD: a gas above Mach 0.3 or losing over a tenth of its pressure, a laminar solve of a turbulent
+  flow, and a viscosity far from the named fluid's are not trusted. `cfd_pipe_flow` refuses a
+  velocity and a flow rate that contradict each other; it used to ignore one.
+- Machine elements: `gear_rating` above 10 m/s needs `dynamic_factor`, `belt_drive` above 30 m/s
+  needs `belt_mass_kg_m`, and `bearing_life` past half the dynamic rating, or past the static rating
+  of a named bearing, is not a rating. A material name that is not in the list no longer borrows
+  steel's strength unsaid.
+- `mechanism_flex_submit` is not gated once a link passes its yield, and `mechanism_simulate_submit`
+  with `check_dt=false` judges its time step instead of skipping that gate.
+- `monopole_sphere` and `acoustic_radiation_submit` doubt a skin that swings further than the body's
+  radius. The default `u_amp` of 1 m/s does that to small or slow bodies: give the real one.
+- `cfd_body_drag` judges each shape by the Reynolds numbers its drag was measured at, so a car on a
+  motorway is trusted and one at walking pace is not. It refuses an argument the shape does not use,
+  such as `cd` for a sphere; it used to drop it.
+- `spring_check` takes a spring's ends as flat and parallel unless told otherwise, so it flags buckling
+  from 5.26 coil diameters of free length (was 2.6, the limit for hinged ends).
+- `laminate_properties` trusts an unsymmetric stack, which it solves exactly. A `force_n` on one is
+  doubted when the bending it causes matters and `moment_nmm` does not say what holds it.
+- `h_estimate` trusts a laminar plate in oil and a long laminar duct without its length, when the note
+  says from what length that holds. A hot plate facing down uses a newer correlation, 0.52 Ra^(1/5),
+  named `radziemska_lewandowski_hot_side_down` (was `lloyd_moran_hot_side_down`) and good for Ra 1e4 to 1e9
+  (was 1e5 to 1e10). At 80 C in air at 20 C its h is 10 % lower for a characteristic length of 100 mm and
+  19 % lower for 200.
+- `gear_rating` reads the Lewis form factor from the table, so a bending stress is up to 8 % higher: 4 to
+  8 % from 17 to 50 teeth, under 3 % outside 16 to 75. `seal_check` allows 25 % squeeze on a moving ring
+  under 2 mm thick, and its warnings name a missed limit.
+- A density, Young's modulus, yield strength, conductivity or heat capacity given beside a named material, and
+  more than nine times above or below that material's own, is not trusted:
+  790 kg/m3 for steel is a lost digit. Nothing compared the two before.
+- The closed-form tools give at least six significant digits. Fixed decimals turned a watch part's
+  torque, a pin's mass or a bond wire's section into 0 or a single digit.
+- Other pairs of facts in one call that cannot both be true are not trusted: a solid as stiff as steel
+  and lighter than water, a shear modulus twice off the named metal's (its Young's modulus, say), a
+  hardness under the named metal's strength (HB or HRC read as MPa), a Prandtl number that is not the
+  named liquid's, a `mu_r` over 1.1 for copper, an area and a second moment no section has together.
+- `creep_flag` weighs the stress of a metal near its creep range: 304 at 750 C and 100 MPa passed. Carbon steel
+  is held to about what P265GH bears for 100 000 hours (EN 10216-2).
+- `weld_group` measures each continuous run of weld against four times its leg (AWS D1.1), so two separate
+  15 mm welds with a 6 mm leg fail. `beam_modal` counts shear by how the ends are held: a clamped beam
+  loses nearly twice what a hinged one does.
+- `plastic_collapse` does not trust the collapse load of a brittle material, which breaks at
+  `yield_load_n`. `press_fit_stress` fails a hub without a yield on file, such as cast iron, once it is
+  past the strength it breaks at.
+- `molding_screen` gives `cooling_time_s: null`, not 0, where its formula has no answer, and does not trust
+  a melt or ejection temperature far off the named resin's.
+- `wear_estimate` does not trust a wear deeper than ten times the width of the face, nor `beam_buckling` an
+  explicit section with a slenderness over 500 that no `load_n` shows to be meant.
+- These give `valid_range_ok: null`, because the input alone does not settle them:
+  - `h_estimate` for a forced flow that buoyancy may shift by more than the correlation's band;
+  - the analysis package's `flat_plate_drag` for a Reynolds number of 100 to 1000;
+  - a density of 3 to 10 kg/m3 (melamine foam, or steel in g/cm3) in `mass_properties` and `cost_estimate`;
+  - a linear iron core that only grain-oriented steel could be;
+  - a fluid as dense as a liquid with a gas's speed of sound, or the reverse;
+  - a duct of 170 to 850 m in `acoustic_fem_submit` driven below 1 Hz;
+  - a GD&T zone of 10 to 100 mm that is over ten times the deviation;
+  - a gravity of 100 000 to 2 000 000 g, or from 15 000 g up a whole number of g in mm/s2;
+  - a brittle material pressed with 20 to 50 times its tensile strength when no compressive strength is known.
+- `gear_rating` on a face wider than 40 modules or two pitch diameters, and `cfd_pipe_flow` for a liquid
+  past 50 m/s, give `valid_range_ok: null`.
+- Trusted where they were not: `plate_check` with a `poisson` other than 0.3, which it now applies;
+  `fsi_plate_deflection` of a cantilever up to a deflection of 0.2 of its length; `bar_impact` past yield
+  with a `tangent_mpa`; `molding_screen` for a thick wall or a short shot, which stay as warnings.
+- `cost_estimate` and `slice_gcode_submit` return `valid_range_ok`. The `material` of the slicing tools
+  defaults to none, taken as PLA.
+
+### Fixed
+
+- **Cooling in a channel.** `cht_graetz_submit` gave no Nusselt number when the wall was colder than
+  the fluid.
+- **Tolerances.** `suggest_loosening` reported success, with an infinite Cpk, for a chain that
+  missed its limits by its nominal sizes alone. `tolerance_stackup`, `tolerance_cost_check` and `fit_check`
+  took limits of size (50.1 and 49.9 on 50) as deviations without a word. They now mark the answer not
+  trusted, and `suggest_loosening` refuses them.
+- **GD&T bonus.** `gdt_check` added `mmc_bonus` to controls that have none, and passed a runout of 0.08 in a
+  zone of 0.05. It and `add_gdt_callout` now refuse a bonus on circularity, cylindricity, concentricity,
+  runout and profile (ASME Y14.5), and `fai_report` does not count one already on a drawing. From
+  `gdt_check`, a flatness or straightness that passes only by its bonus gets `pass: null`: a feature of size
+  has the bonus, a surface has none. `fai_report` passes it as the drawing states it, with a note.
+- **RFQ prices of tiny parts.** The quantity breaks of `release_package` were rounded to four decimals, so a
+  1 mm3 part had free material and a unit price of three digits.
+- **Units of material cards.** A property given in GPa, µm/m/K or kJ/kg/K was read as if it were in
+  MPa, m/m/K or J/kg/K by the tools that take a material's name, a factor of 1000 to a million.
+  FreeCAD's own Graphite card has its modulus a thousand times too low, and is corrected.
+- **Flow through a round bore.** `cfd_internal_flow_submit` with a `body` could start its mesh from a point
+  on the bore's axis, exactly on an edge between cells, where the mesher stopped on ARM Linux. The
+  point now keeps off the cell faces.
+- **Drag of a half sphere.** `cfd_body_drag` gave `hemisphere_open_back` the drag of a parachute, 1.42,
+  where the dome faces the wind and has 0.38. `hemisphere_open_front` is new and has the 1.42. The old name says so in
+  its `warnings`, for scripts that meant the parachute.
+- **Fine threads.** `bolted_joint_check` and `recommended_preload` gave a fine thread the stress area of
+  the coarse one, 7 % low for M8x1. The pitch is now read from the name. One coarser than the size's
+  standard pitch, or finer than 1/44 of its diameter (1/100 for a pitch of 1 mm or more), is refused or not
+  trusted; any between them is taken as given.
+- **Roller chains.** `chain_drive` rated drives that the rollers limit, at high speed, 1.7 times too
+  high, and No. 41 chain up to 5 times. The constants are now those of the American Chain
+  Association's rating. A 12.7 mm pitch without `chain_number` is rated as No. 40 with a warning, and is
+  `valid_range_ok: null` for a load the light No. 41 of that pitch would not carry.
+- **Warpage by resin.** `molding_warpage_submit` with a `material` used the same modulus, Poisson's
+  ratio and expansion for every resin. It now uses the card's.
+- **Random vibration of lightly damped parts.** `random_vibration` of a modal run counted the flanks of a resonance too
+  heavily above a Q of about 100 000: 7 % too much there, four times at ten million.
+- **A negative force** in `fem_add_constraint` lost its sign. It now pushes the other way, so a saved
+  script that relied on the old behaviour changes its answer.
+
 ## [0.8.0] — 2026-12-26
 
 This release is about whether the solver tools give the right answer. An audit put

@@ -261,6 +261,22 @@ echo "== Solver panel and benchmark: honest marking (free) =="
 python3 tests/test_solver_panel.py
 
 echo
+echo "== Magnitude bands: no shipped material outside, no unit slip inside =="
+python3 tests/test_plausibility.py
+
+echo
+echo "== Small parts: an answer keeps its digits =="
+python3 tests/test_digits.py
+
+echo
+echo "== Solver benchmark, fast tier: impossible input to the hand calculations (no solver) =="
+if $VENV_PY -c "import mcp" 2>/dev/null; then
+    $VENV_PY tests/solver_bench/run.py --fast
+else
+    echo "    SKIP: no mcp"
+fi
+
+echo
 echo "== Scenario panel — harder parts on the real tool surface, replayed (free, review item 9) =="
 # Each scenario's correct build, replayed through the paid run's agent loop and the
 # real server, must PASS its geometry checker and a wrong build must FAIL it. No
@@ -469,6 +485,10 @@ python3 tests/test_verification.py
 echo
 echo "== DOE studies (sampling; swept Hagen-Poiseuille D^-4 oracle; async fan-out) =="
 python3 tests/test_study.py
+
+echo
+echo "== How a verdict travels (failed or unsure solve -> reply -> verify/study/optimize; stand-in solver, no FreeCAD) =="
+python3 tests/test_trust_plumbing.py
 
 echo
 echo "== Optimize-to-spec (bounded Nelder-Mead; closed-form binding-constraint oracle) =="

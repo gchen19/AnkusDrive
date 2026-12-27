@@ -61,12 +61,13 @@ def bolted_joint_check(
     property_class: str | None = None,
 ) -> dict:
     """Rate a bolted joint (VDI 2230-lite). Geometry from bolt_dia_mm (+pitch_mm) OR
-    a standard thread named via bolt_size ("M8"/"M8x1.0") that pulls dia/pitch and
-    the standards-table tensile stress area; proof strength from the ISO 898-1
+    a standard thread named via bolt_size ("M8"/"M8x1.0") that pulls dia, pitch and
+    tensile stress area; proof strength from the ISO 898-1
     property_class ("8.8") when given. Preload from torque via T=K*F*d (pass
     torque_nm OR preload_n). Returns {preload_n, tensile_stress_area_mm2,
     bolt_stress_mpa, preload_pct_proof, bolt_stress_with_load_mpa,
-    tightening_stress_mpa, separation_load_n, separation_margin, pass, governing}.
+    tightening_stress_mpa, separation_load_n, separation_margin, pass, governing,
+    warnings, valid_range_ok (false: not a bolt's numbers, see warnings)}.
     `preload_target_pct` is the preload aimed for, as a fraction of proof (0.75 default;
     0.65 for a reused bolt, 0.90 for a permanent joint): under 0.7 of it fails, and so does
     torque_nm whose torsion adds up past proof, which 0.90 reaches at K = 0.2."""
@@ -94,8 +95,9 @@ def bearing_life(
     L10h=L10*1e6/(60n). Supply the dynamic rating C as dynamic_load_c_n, or pull it
     from the deep-groove ball catalog by designation (e.g. "6205" -> C=14.0 kN, also
     reporting bore/OD/width, C0 and static safety factor). Returns {l10_million_rev,
-    l10_hours, load_ratio, dynamic_load_c_n, exponent, pass, ...} (pass vs
-    target_hours when given)."""
+    l10_hours, load_ratio, dynamic_load_c_n, exponent, pass, warnings, valid_range_ok,
+    ...} (pass vs target_hours when given). valid_range_ok and pass are false past 0.5 C
+    or C0, under C/1000, or over speed: the life does not hold there."""
     params = {"equivalent_load_p_n": equivalent_load_p_n,
               "speed_rpm": speed_rpm, "kind": kind}
     for k, v in (("dynamic_load_c_n", dynamic_load_c_n),
@@ -115,18 +117,24 @@ def spring_check(
     free_length_mm: float | None = None,
     shear_modulus_mpa: float | None = None,
     allowable_shear_mpa: float | None = None,
+    end_condition: str = "fixed_fixed",
 ) -> dict:
     """Rate a helical compression spring (Wahl). rate k=G d^4/(8 D^3 Na); corrected
     shear tau=Kw 8FD/(pi d^3). Pass force_n OR deflection_mm. Returns
     {spring_index, wahl_factor, rate_n_mm, force_n, deflection_mm, shear_stress_mpa,
-    slenderness, buckling_flag, allowable_shear_mpa, shear_sf, pass}.
+    slenderness, buckling_flag, allowable_shear_mpa, shear_sf, pass, warnings,
+    valid_range_ok}; the last and pass are false for an index outside 3-20 or a spring
+    pushed solid. Leave free_length_mm out for an extension spring. buckling_flag is
+    free_length/D over 5.26 for `end_condition` 'fixed_fixed' (flat parallel seats), 3.72
+    'fixed_pinned', 2.63 'pinned_pinned' or 1.32 'fixed_free'.
 
     G and the allowable come from `material` unless overridden. `shear_modulus_mpa`
     sets G directly; `allowable_shear_mpa` replaces the 0.45·UTS estimate, which
     falls back to 700 MPa (spring steel) for a material carrying no UTS — pass it
     explicitly for anything else, since shear_sf and `pass` scale with it."""
     params = {"wire_dia_mm": wire_dia_mm, "coil_mean_dia_mm": coil_mean_dia_mm,
-              "active_coils": active_coils, "material": material}
+              "active_coils": active_coils, "material": material,
+              "end_condition": end_condition}
     for k, v in (("force_n", force_n), ("deflection_mm", deflection_mm),
                  ("free_length_mm", free_length_mm),
                  ("shear_modulus_mpa", shear_modulus_mpa),
@@ -146,11 +154,15 @@ def gear_rating(
     material: str = "Steel-4140-QT",
     lewis_form_factor: float | None = None,
     allowable_bending_mpa: float | None = None,
+    dynamic_factor: float | None = None,
 ) -> dict:
-    """Rate spur-gear tooth bending (Lewis): sigma=Ft/(b*m*Y). Pass
+    """Rate spur-gear tooth bending (Lewis): sigma=Kv*Ft/(b*m*Y). Pass
     tangential_force_n, or power_w + pinion_speed_rpm. Returns {tangential_force_n,
-    pitch_dia_mm, pitch_line_velocity_m_s, lewis_form_factor, bending_stress_mpa,
-    allowable_bending_mpa, bending_sf, pass}. First-order screen, not full AGMA.
+    pitch_dia_mm, pitch_line_velocity_m_s, lewis_form_factor, dynamic_factor,
+    dynamic_factor_estimate, bending_stress_mpa, allowable_bending_mpa, bending_sf,
+    pass, warnings, valid_range_ok (null: the face is too wide to load evenly)}. First-order screen, not full AGMA. Kv is
+    `dynamic_factor`, 1 (static) if left out: then above 10 m/s valid_range_ok and pass
+    are false, as under 12 teeth without lewis_form_factor.
     The allowable defaults to the material's fatigue endurance (else 0.3·UTS);
     `allowable_bending_mpa` overrides it with an AGMA/spec number."""
     params = {"module_mm": module_mm, "teeth": teeth,
@@ -158,7 +170,8 @@ def gear_rating(
     for k, v in (("tangential_force_n", tangential_force_n), ("power_w", power_w),
                  ("pinion_speed_rpm", pinion_speed_rpm),
                  ("lewis_form_factor", lewis_form_factor),
-                 ("allowable_bending_mpa", allowable_bending_mpa)):
+                 ("allowable_bending_mpa", allowable_bending_mpa),
+                 ("dynamic_factor", dynamic_factor)):
         if v is not None:
             params[k] = v
     return _run("gear_rating", **params)
@@ -173,17 +186,20 @@ def belt_drive(
     friction_coef: float = 0.3,
     vbelt_groove_deg: float | None = None,
     tight_side_limit_n: float | None = None,
+    belt_mass_kg_m: float | None = None,
 ) -> dict:
     """Rate a belt drive (Eytelwein/capstan). Wrap theta=pi-2asin((D-d)/2C),
     Fe=P/V, T1/T2=e^(mu*theta) (V-belt divides mu by sin(beta/2)). Returns
-    {wrap_angle_deg, belt_speed_m_s, effective_force_n, tension_ratio, tight_side_n,
-    slack_side_n, transmissible_power_w, pass}."""
+    {wrap_angle_deg, belt_speed_m_s, effective_force_n, tension_ratio,
+    centrifugal_tension_n, tight_side_n, slack_side_n, transmissible_power_w, pass,
+    warnings, valid_range_ok}. `belt_mass_kg_m` adds the centrifugal tension mV^2; above
+    30 m/s without it valid_range_ok and pass are false."""
     params = {"power_w": power_w, "small_pulley_dia_mm": small_pulley_dia_mm,
               "large_pulley_dia_mm": large_pulley_dia_mm,
               "center_distance_mm": center_distance_mm,
               "small_pulley_rpm": small_pulley_rpm, "friction_coef": friction_coef}
     for k, v in (("vbelt_groove_deg", vbelt_groove_deg),
-                 ("tight_side_limit_n", tight_side_limit_n)):
+                 ("tight_side_limit_n", tight_side_limit_n), ("belt_mass_kg_m", belt_mass_kg_m)):
         if v is not None:
             params[k] = v
     return _run("belt_drive", **params)
@@ -213,7 +229,7 @@ def press_fit_stress(
 
     Returns {contact_pressure_mpa, hub_hoop_stress_mpa, torque_capacity_nm,
     axial_force_n, hub_yield_sf, youngs_modulus_mpa, youngs_basis, hub_yield_basis,
-    pass, warnings}."""
+    pass, warnings, valid_range_ok (false once the hub yields or bursts: the rest is elastic)}."""
     return _run("press_fit_stress", shaft_dia_mm=shaft_dia_mm,
                  hub_outer_dia_mm=hub_outer_dia_mm, interference_mm=interference_mm,
                  engagement_length_mm=engagement_length_mm, material=material,
@@ -230,9 +246,9 @@ def seal_check(
 ) -> dict:
     """Rate an O-ring gland (pairs with oring_groove): squeeze=W-depth, fill=
     (pi/4 W^2)/(width*depth). Squeeze must sit in the application band (static_radial,
-    static_axial 15-30%; dynamic, i.e. reciprocating, 10-20%; others are refused), fill
+    static_axial 15-30%; dynamic, i.e. reciprocating, 10-20%, to 25% under 2 mm; others are refused), fill
     below max_gland_fill_pct. Returns {squeeze_mm, squeeze_pct, gland_fill_pct,
-    squeeze_range_pct, within_squeeze, within_fill, pass}."""
+    squeeze_range_pct, within_squeeze, within_fill, pass, warnings, valid_range_ok}."""
     return _run("seal_check", cross_section_dia_mm=cross_section_dia_mm,
                  groove_depth_mm=groove_depth_mm, groove_width_mm=groove_width_mm,
                  application=application, max_gland_fill_pct=max_gland_fill_pct)
@@ -248,14 +264,15 @@ def chain_drive(
     k_r: float | None = None,
 ) -> dict:
     """Rate an ANSI roller-chain drive (ASME B29.1). Rated at the lower of the
-    link-plate-fatigue (HP1=0.004*N1^1.08*n1^0.9*P^(3-0.07P), low speed) and
+    link-plate-fatigue (HP1=0.004*N1^1.08*n1^0.9*P^(3-0.07P), 0.0022 for No. 41, low speed) and
     roller-impact (HP2=1000*Kr*N1^1.5*P^0.8/n1^1.5, high speed) envelopes, P in
     inches. Give chain_pitch_mm (matching add_sprocket) OR a chain_number
     ("40","60",...) for pitch+Kr; strands scale by the B29.1 factor. Powers in W.
     Returns {rated_power_w, type1_power_w, type2_power_w, governing, strands,
-    strand_factor, ..., power_sf?, pass}. `k_r` overrides the roller-impact
-    constant the chain_number lookup supplies (29 for the 25-240 series, 17 for
-    the lightweight #41) — needed for a chain outside the ANSI table."""
+    strand_factor, ..., power_sf?, pass, warnings, valid_range_ok}; the last and pass are
+    false where the pins gall (too fast for the pitch). `k_r` overrides the roller-impact
+    constant (17 for No. 40-240, 29 for No. 25 and 35, 3.4 for No. 41) for a chain
+    outside the ANSI table: give it with chain_pitch_mm."""
     params = {"teeth_small": teeth_small, "speed_rpm": speed_rpm, "strands": strands}
     for k, v in (("chain_pitch_mm", chain_pitch_mm), ("chain_number", chain_number),
                  ("power_w", power_w), ("k_r", k_r)):
@@ -279,7 +296,8 @@ def weld_group(
     required_leg = f_r/(0.707*allowable); given leg_mm, throat stress f_r/(0.707*leg)
     is checked vs allowable. Returns {weld_length_mm, centroid_mm, Ix_mm3, Iy_mm3,
     J_mm3, direct_shear_n_per_mm, max_shear_n_per_mm, worst_point_mm,
-    required_leg_mm, throat_stress_mpa?, shear_sf?, pass (null without leg_mm)}.
+    required_leg_mm, throat_stress_mpa?, shear_sf?, pass (null without leg_mm), warnings,
+    valid_range_ok}.
     `weld_type` only labels the group."""
     params = {"segments": segments, "force_n": force_n, "load_point_mm": load_point_mm,
               "allowable_shear_mpa": allowable_shear_mpa, "weld_type": weld_type}
@@ -305,7 +323,8 @@ def fatigue_check(
     infinite life); a tensile mean ≥ σ_uts fails outright. Returns
     {stress_amplitude_mpa, mean_stress_mpa, endurance_mpa, uts_mpa,
     equiv_reversed_mpa, safety_factor, life_cycles, required_cycles, pass,
-    governing_mode, endurance_basis}.
+    governing_mode, endurance_basis, warnings, valid_range_ok}; the last and pass are false
+    when the peak passes yield or the life is under 1000 cycles.
 
     The S-N line runs from (1e3, `s1000_fraction`·UTS) to (`endurance_cycles`, σ_e).
     Both default to the steel convention (0.9 and 1e6); aluminium and other
@@ -332,7 +351,8 @@ def fracture_check(
     mm; Y (geometry_factor) defaults 1.12 (edge crack), 1.0 for a centre crack.
     K_IC from the material (or override). Critical crack a_c = (K_IC/(Y·σ))²/π.
     Returns {k_applied_mpa_sqrt_m, k_ic_mpa_sqrt_m, geometry_factor, safety_factor,
-    margin, critical_crack_mm, pass}; a crack past a_c gives SF<1 and margin<0."""
+    margin, critical_crack_mm, pass, warnings, valid_range_ok}; a crack past a_c gives SF<1
+    and margin<0. valid_range_ok and pass are false over 0.8 of yield (not fracture)."""
     params = {"stress_mpa": stress_mpa, "crack_len_mm": crack_len_mm,
               "material": material, "geometry_factor": geometry_factor}
     if fracture_toughness_mpa_sqrt_m is not None:
@@ -354,7 +374,8 @@ def wear_estimate(
     magnitude). H (hardness_mpa) defaults to Tabor 3·σ_y of the softer member.
     With apparent_area_mm2 a mean depth is reported and gated by max_depth_mm.
     Returns {wear_coef, hardness_mpa, volume_loss_mm3, depth_loss_mm, coef_basis,
-    hardness_basis, pass}."""
+    hardness_basis, pass, warnings, valid_range_ok}; the last and pass are false when the
+    pressure passes H/3, H is under the pair's strength (HB, HRC) or max_depth_mm has no area."""
     params = {"load_n": load_n, "sliding_dist_m": sliding_dist_m}
     for k, v in (("material_pair", material_pair), ("wear_coef", wear_coef),
                  ("hardness_mpa", hardness_mpa),
@@ -375,7 +396,8 @@ def creep_flag(
     service temperature (Materials DB, or an override). A screen, not a
     Larson-Miller life model. pass = below the service limit. Returns
     {operating_temp_c, service_temp_c, margin_c, stress_mpa, creep_risk, pass,
-    reason}."""
+    reason, warnings, valid_range_ok}; the last and pass are false past yield, for a
+    polymer held over a quarter of it, or for a metal loaded in its creep range."""
     params = {"stress_mpa": stress_mpa, "temp_c": temp_c, "material": material}
     if max_service_temp_c is not None:
         params["max_service_temp_c"] = max_service_temp_c
@@ -437,8 +459,8 @@ def plate_check(
 ) -> dict:
     """Handbook bending of a uniformly loaded flat plate (NO solver) — the
     "do I need FEM at all?" screen. `shape`: 'rectangular' (a_mm × b_mm, short side
-    drives; Roark/Timoshenko ν=0.3 coefficients σ=β·q·b²/t², δ=α·q·b⁴/(E·t³),
-    interpolated in a/b) | 'circular' (diameter_mm; exact closed forms).
+    drives; Roark/Timoshenko coefficients σ=β·q·b²/t², δ=α·q·b⁴/(E·t³),
+    interpolated in a/b, at `poisson`) | 'circular' (diameter_mm; exact closed forms).
     `support`: 'simply_supported' | 'clamped' (all edges). E from youngs_gpa or a
     Materials-DB `material` (which also supplies yield for yield_safety_factor).
     Exact within thin-plate theory, and the limits are returned as flags
@@ -447,7 +469,8 @@ def plate_check(
 
     Returns {shape, support, aspect_ratio, beta, alpha, sigma_max_mpa,
     deflection_max_mm, yield_safety_factor, thin_plate_ok, small_deflection_ok,
-    fidelity, band_pct, valid_range_ok, warnings, escalate_to}."""
+    fidelity, band_pct, valid_range_ok (null: could not tell,
+    see warnings), warnings, escalate_to}."""
     params = {"shape": shape, "thickness_mm": thickness_mm,
               "pressure_kpa": pressure_kpa, "support": support, "poisson": poisson}
     for k, v in (("a_mm", a_mm), ("b_mm", b_mm), ("diameter_mm", diameter_mm),
@@ -552,7 +575,8 @@ def elastica_deflection(
 
     Returns {alpha, tip_slope_deg, tip_disp_mm (transverse), tip_x_mm (axial
     projection), axial_drawin_mm, linear_tip_mm, nonlinear_over_linear, youngs_mpa,
-    I_mm4, fidelity, band_pct, valid_range_ok, warnings, escalate_to}."""
+    I_mm4, fidelity, band_pct, valid_range_ok (null: could not tell,
+    see warnings), warnings, escalate_to}."""
     params = {"load_n": load_n, "length_mm": length_mm}
     for k, v in (("youngs_gpa", youngs_gpa), ("width_mm", width_mm),
                  ("height_mm", height_mm), ("i_mm4", i_mm4), ("material", material)):
@@ -583,7 +607,8 @@ def hertz_contact(
 
     Returns {e_star_mpa, effective_radius_mm, contact_radius_mm (line: half-width),
     peak_pressure_mpa, mean_pressure_mpa, approach_mm (null for line), a_over_R, fidelity,
-    band_pct, valid_range_ok, warnings, escalate_to}."""
+    band_pct, valid_range_ok (null: could not tell,
+    see warnings), warnings, escalate_to}."""
     params = {"load_n": load_n, "radius_mm": radius_mm}
     for k, v in (("youngs1_gpa", youngs1_gpa), ("poisson1", poisson1),
                  ("material1", material1), ("radius2_mm", radius2_mm),
@@ -609,8 +634,8 @@ def laminate_properties(
     `youngs_gpa` (+ optional `nu`/`poisson`, `yield_mpa`, `cte`/`cte_per_k`,
     `density_kg_m3`, `thermal_conductivity_w_mk`); explicit values override the
     card. Ply keys (E2, G12, angle) are refused. `width_mm` scales EI / first-ply.
-    `delta_T` (K) gives the thermal curvature; with it, `force_n` (in-plane, total
-    across width) or `moment_nmm` (about the neutral axis) come the layer stresses,
+    `delta_T` (K) gives the thermal curvature; with it, `force_n` (along the neutral
+    axis, total across width) or `moment_nmm` (about it) come the layer stresses,
     thermal ones included, and the first-ply margin. load_factor_to_yield multiplies
     force and moment at that delta_T.
 
@@ -623,7 +648,8 @@ def laminate_properties(
     k_through_w_mk, k_inplane_w_mk, delta_T, thermal_curvature_per_mm,
     radius_of_curvature_mm, timoshenko_curvature_per_mm, applied_force_n,
     applied_moment_nmm, kappa_applied_per_mm, axial_strain, layer_stresses,
-    first_ply, fidelity, band_pct, valid_range_ok, warnings, escalate_to}."""
+    first_ply, fidelity, band_pct, valid_range_ok (null: could not tell,
+    see warnings), warnings, escalate_to}."""
     params = {"layers": layers, "width_mm": width_mm}
     for k, v in (("delta_T", delta_T), ("force_n", force_n),
                  ("moment_nmm", moment_nmm)):
@@ -637,7 +663,7 @@ def beam_modal(
     width_mm: float,
     height_mm: float,
     boundary: str = "cantilever",
-    n_modes: int = 3,
+    n_modes: int | None = None,
     youngs_gpa: float | None = None,
     density_kg_m3: float | None = None,
     material: str | None = None,
@@ -647,15 +673,16 @@ def beam_modal(
     eigen-solve is gated against. f_n = (βL)_n²/(2π)·sqrt(E·I/(ρ·A·L⁴)); the beam bends
     in `height_mm` (I = width·height³/12, so a slender beam's lowest mode is the
     thinnest-direction bend). `boundary`: 'cantilever' | 'simply_supported' |
-    'clamped_clamped' | 'free_free' | 'clamped_pinned' (up to 5 modes each). Material
+    'clamped_clamped' | 'free_free' | 'clamped_pinned' (up to 5 modes each;
+    default up to 3, those shear lowers by under 10 %). Material
     via `youngs_gpa`+`density_kg_m3`, or a Materials-DB `material` name. Slender-beam
     theory — accurate while length ≫ height (thick beams need a Timoshenko correction).
 
     Returns {boundary, n_modes, frequencies_hz, beta_l, first_mode_hz, youngs_gpa,
-    density_kg_m3, area_mm2, I_mm4, slenderness}."""
+    density_kg_m3, area_mm2, I_mm4, slenderness, warnings, valid_range_ok}."""
     params = {"length_mm": length_mm, "width_mm": width_mm, "height_mm": height_mm,
-              "boundary": boundary, "n_modes": n_modes}
-    for k, v in (("youngs_gpa", youngs_gpa), ("density_kg_m3", density_kg_m3),
+              "boundary": boundary}
+    for k, v in (("n_modes", n_modes), ("youngs_gpa", youngs_gpa), ("density_kg_m3", density_kg_m3),
                  ("material", material)):
         if v is not None:
             params[k] = v
@@ -763,6 +790,8 @@ def thermal_lumped(
     t_ambient_c: float = 25.0,
     duration_s: float | None = None,
     emissivity: float = 0.8,
+    k_w_mk: str | float | None = None,
+    density_kg_m3: str | float | None = None,
 ) -> dict:
     """Lumped first-order transient warm-up (no mesh). ΔT_ss = P/(h·A),
     τ = m·c_p/(h·A), T(t) = T_amb + ΔT_ss·(1−e^(−t/τ)). c_p is an explicit
@@ -770,13 +799,17 @@ def thermal_lumped(
     the `h_estimate` correlation screen rather than guessing. With duration_s
     the temperature + fraction-of-steady reached are returned. Those are convection
     alone; use the *_with_radiation_c pair when radiation_significant (it exceeds a
-    tenth of h_conv). Returns {t_ambient_c, delta_t_steady_k, t_steady_c,
+    tenth of h_conv). One temperature holds up to a Biot number of 0.1: name the
+    `material`, or give k_w_mk and density_kg_m3, to have it checked (valid_range_ok
+    false above, null unchecked). Returns {t_ambient_c, delta_t_steady_k, t_steady_c,
     time_constant_s, t_final_c, reached_steady_pct, h_rad_w_m2k,
-    t_steady_with_radiation_c, t_final_with_radiation_c, radiation_significant}."""
+    t_steady_with_radiation_c, t_final_with_radiation_c, radiation_significant, biot,
+    valid_range_ok, warnings}."""
     params = {"mass_g": mass_g, "power_w": power_w, "h_conv": h_conv,
               "area_mm2": area_mm2, "t_ambient_c": t_ambient_c,
               "emissivity": emissivity}
-    for k, v in (("c_p", c_p), ("material", material), ("duration_s", duration_s)):
+    for k, v in (("c_p", c_p), ("material", material), ("duration_s", duration_s),
+                 ("k_w_mk", k_w_mk), ("density_kg_m3", density_kg_m3)):
         if v is not None:
             params[k] = v
     return _run("thermal_lumped", **params)
@@ -803,7 +836,7 @@ def thermal_transient_1d(
     As Bi→0 the body is isothermal and this collapses to the lumped exponential
     exp(−t/τ) (cross-checked via t_center_lumped_c / lumped_agrees). Returns {biot,
     fourier, eigenvalue_1, c1, t_center_c, t_surface_c, t_center_lumped_c,
-    time_constant_s, one_term_valid, lumped_agrees}."""
+    time_constant_s, one_term_valid, lumped_agrees, valid_range_ok, warnings}."""
     params = {"half_thickness_mm": half_thickness_mm, "h_conv": h_conv,
               "duration_s": duration_s, "t_initial_c": t_initial_c,
               "t_ambient_c": t_ambient_c}
@@ -986,7 +1019,7 @@ def cfd_pipe_flow(
 
     Returns {reynolds, regime, velocity_m_s, flow_rate_m3_s, friction_factor,
     colebrook_friction_factor, relative_roughness, pressure_drop_pa, wall_shear_pa,
-    hagen_poiseuille_pa, laminar, warnings, fidelity, band_pct, escalate_to}."""
+    hagen_poiseuille_pa, laminar, valid_range_ok (null: a liquid past 50 m/s), warnings, fidelity, band_pct, escalate_to}."""
     params = {"diameter_mm": diameter_mm, "length_mm": length_mm, "fluid": fluid,
               "roughness_mm": roughness_mm}
     for k, v in (("flow_rate_lpm", flow_rate_lpm), ("velocity_m_s", velocity_m_s),
@@ -1021,7 +1054,8 @@ def grid_convergence(
 
     Returns {observed_order, order_used, order_clamped, extrapolated_value, gci_pct, band_pct,
     gci_coarse_pct, relative_error_pct, diverging, monotonic, asymptotic_ratio, safety_factor,
-    refinement_ratios, warnings}."""
+    refinement_ratios, valid_range_ok (false: the levels diverge or wander by over 5 %, the band
+    is void; null: they diverge or creep by 0.5 to 5 %), warnings}."""
     params = {"values": values, "assumed_order": assumed_order,
               "dimensions": dimensions}
     for k, v in (("cell_sizes", cell_sizes), ("cell_counts", cell_counts)):
@@ -1048,8 +1082,8 @@ def fsi_plate_deflection(
     solid rectangle I = width·thickness³/12 unless an explicit `i_mm4` is given. E
     from `youngs_gpa` or a Materials-DB `material`. `support`='cantilever' (clamped
     one edge): δ_tip = q·L⁴/(8·E·I), root moment q·L²/2, reaction q·L; 'clamped-
-    clamped': centre δ = q·L⁴/(384·E·I), reaction q·L/2 each. Valid while δ ≲
-    thickness (small-deflection); past that escalate to an NLGEOM follower-pressure
+    clamped': centre δ = q·L⁴/(384·E·I), reaction q·L/2 each. Valid while δ ≤
+    0.2·L (cantilever) or ≲ thickness (both ends held); past that escalate to an NLGEOM follower-pressure
     ccx solve.
 
     Returns {support, pressure_pa, line_load_n_per_mm, total_load_n, I_mm4,
@@ -1083,7 +1117,8 @@ def fsi_interface_balance(
     returns the reference analytic load (residual 0) the real solve closes on.
 
     Returns {area_mm2, reference_load_n, fluid_force_n, solid_reaction_n,
-    residual_n, relative_residual, balanced, fidelity, escalate_to}."""
+    residual_n, relative_residual, balanced, fidelity, valid_range_ok (false when a
+    force is ten times off pressure·area), warnings, escalate_to}."""
     params = {"pressure_pa": pressure_pa, "length_mm": length_mm,
               "width_mm": width_mm}
     for k, v in (("solid_reaction_n", solid_reaction_n),
@@ -1177,7 +1212,7 @@ def moldability_screen(
     escalate_to='molding_fill_submit'.
 
     Returns {thickness:{…}, shrinkage:{…}, material, pass, score, fidelity,
-    band_pct, warnings, escalate_to}."""
+    band_pct, valid_range_ok, warnings, escalate_to}."""
     params: dict[str, Any] = {"t_ambient_c": t_ambient_c, "sink_factor": sink_factor,
                               "warn_ratio": warn_ratio, "fail_ratio": fail_ratio}
     for k, v in (("wall_samples", wall_samples), ("nominal_mm", nominal_mm),
@@ -1222,7 +1257,7 @@ def pack_check(
     compare). void_fraction = 1−vol(part)/vol(carton); dim_weight_kg =
     vol(carton cm³)/dim_factor (default 5000 metric DIM); billable_weight_kg =
     max(actual, dimensional). Returns {fits, void_fraction, dim_weight_kg,
-    actual_mass_kg, billable_weight_kg, pass}."""
+    actual_mass_kg, billable_weight_kg, pass, warnings, valid_range_ok}."""
     return _run("pack_check", part_bbox_mm=part_bbox_mm, carton_mm=carton_mm,
                  mass_g=mass_g, dim_factor=dim_factor)
 
@@ -1268,7 +1303,8 @@ def cost_estimate(
     again.
 
     Returns {material_cost, process_cost, tooling_amortized, unit_cost, mass_kg,
-    fidelity, band_pct, warnings, breakdown:{…, density_kg_m3, price_usd_kg, density_basis,
+    fidelity, band_pct, valid_range_ok (false: density_kg_m3 is not the material's),
+    warnings, breakdown:{…, density_kg_m3, price_usd_kg, density_basis,
     price_basis, machine_time_hr, machine_time_basis, base_machine_time_hr,
     tolerance_class, tolerance_factor, tolerance_applied, tolerance_basis}}. Errors
     on a material with no usable density/price and no override, an unknown
@@ -1286,7 +1322,7 @@ def cost_estimate(
 def slice_estimate(
     volume_mm3: float,
     bbox_mm: list,
-    material: str = "PLA",
+    material: str | None = None,
     infill_fraction: float = 1.0,
     layer_height_mm: float = 0.2,
     wall_fraction: float = 0.35,
@@ -1303,7 +1339,7 @@ def slice_estimate(
     perimeters over it and the estimate usually lands within 35 %. Without it the shell is a guessed
     `wall_fraction` of the volume, off by 2x or more on thin-walled parts.
 
-    `material` may be any Materials-DB card name (material_list / material_get), or
+    `material` (PLA by default) may be any Materials-DB card name (material_list / material_get), or
     anything at all if you supply `density_g_cc` yourself — it overrides the DB
     lookup. A generic word like 'polymer' is a CATEGORY, not a card, and 'nylon' is
     a near-miss for one, so neither carries a density; the error names both exits.
@@ -1311,7 +1347,8 @@ def slice_estimate(
     stock the filament length is computed against.
 
     Returns {mass_g, filament_g, deposited_volume_mm3, layer_count, print_time_min,
-    infill_fraction, fidelity, band_pct, warnings}. Errors on a material with no density and no override, a
+    infill_fraction, fidelity, band_pct, warnings, valid_range_ok (false: volume, box, area, nozzle,
+    filament and density contradict each other)}. Errors on a material with no density and no override, a
     negative volume, a bbox shorter than [x,y,z], or a non-positive layer height."""
     return _run("slice_estimate", volume_mm3=volume_mm3, bbox_mm=bbox_mm,
                  material=material, infill_fraction=infill_fraction,
@@ -1334,8 +1371,8 @@ def gdt_check(
     parallelism | angularity | concentricity | runout | total_runout |
     profile_line | profile_surface. actual is the measured deviation; for position
     pass offset={x,y} to use the diametral 2*hypot(x,y). mmc_bonus adds bonus
-    tolerance. Returns {control, zone, effective_zone, actual, margin, pass,
-    datum_refs}."""
+    tolerance (not to circularity, cylindricity, concentricity, runout, profile). All in mm. Returns {control, zone, effective_zone, actual, margin, pass,
+    datum_refs, warnings, valid_range_ok}."""
     params = {"control": control, "zone": zone, "mmc_bonus": mmc_bonus}
     if actual is not None:
         params["actual"] = actual

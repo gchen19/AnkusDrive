@@ -39,7 +39,8 @@ has FIVE outcomes here, of which only two are verdicts about the part:
   * ``PASS``          — the recorded row passed, and the record is current.
   * ``FAIL``          — the recorded row failed. A real VERDICT: it fails the merge.
   * ``INDETERMINATE`` — the measurement was taken and could not decide (the band
-    straddles the limit, or a trust demand was unmet). #226's third state, propagated.
+    straddles the limit, a trust demand was unmet, the solve failed, or the tool disowns its
+    number or could not check it). #226's third state, propagated.
   * ``UNVERIFIED``    — no verdict on record for this requirement: never verified, or a
     solve is still in flight.
   * ``STALE``         — a verdict IS on record, but the part's geometry changed since,

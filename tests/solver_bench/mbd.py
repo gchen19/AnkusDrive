@@ -403,3 +403,288 @@ for c in CASES:
 for c in FLEX:
     c.update(family="mbd", needs=["exudyn"])
 CASES += FLEX
+
+
+# --- questions no answer fits: a wrong unit, or a mechanism these models do not describe; worst first, positive controls last ---
+STEEL_BAR = {"name": "bar", "box_mm": [400, 10, 10], "com_mm": [200, 0, 0], "joint_type": "fixed", "density_g_cm3": 7.85}
+
+
+def still_bar(m, pull=0, gravity=None, seconds=0, **k):
+    """A clamped 400 x 10 x 10 mm bar with ``pull`` N down on its end; ``flexible`` and the rest as given."""
+    bar_ = {**STEEL_BAR, "flexible": {"youngs_mpa": 210000, "yield_mpa": 350}, **k}
+    return m.job("mechanism_flex_submit", timeout=120, duration_s=seconds, links=[bar_], **({"gravity": gravity} if gravity else {}),
+                 **({"loads": [{"link": 0, "at_mm": [400, 0, 0], "force_n": [0, 0, -pull]}]} if pull else {}))
+
+
+def trusted(reply):
+    """1 when the tool stands behind its answer without a word, 0 when not."""
+    r = reply["result"]
+    return {"trusted": float(r["gated"] is True and not r["warnings"])}
+
+
+def flex_in_metres(m):
+    """The 800 mm tube arm with every length typed in metres, turned through 90 degrees in 0.4 s."""
+    return m.job("mechanism_flex_submit", timeout=120, duration_s=0.5, links=[
+        {"name": "arm", "box_mm": [0.8, 0.03, 0.03], "com_mm": [0.4, 0, 0], "joint_axis": [0, 0, 1], "material": "AL6061-T6", "flexible": True}],
+        drivers=[{"link": 0, "angle_deg": [[-1, 0], [0, 0], [0.4, 90], [1, 90]]}])
+
+
+def crank_drive(m, scale=1.0, rpm=600, seconds=0.2, mass=1.0, tool="mechanism_simulate_submit", links=None, **k):
+    """The compressor's slider-crank; ``scale`` multiplies its lengths and ``mass`` its masses."""
+    s = [round(scale * v, 9) for v in (40, 10, 140, 30, 180)]
+    parts = [{"name": "crank", "box_mm": [s[0], s[1], s[1]], "com_mm": [s[0] / 2, 0, 0], "mass_g": 300 * mass, "joint_axis": [0, -1, 0]},
+             {"name": "rod", "box_mm": [s[2], s[1], s[1]], "com_mm": [s[2] / 2, 0, 0], "mass_g": 200 * mass, "parent": 0,
+              "joint_axis": [0, -1, 0], "joint_at_mm": [s[0], 0, 0]},
+             {"name": "piston", "box_mm": [s[3]] * 3, "mass_g": 500 * mass, "joint_type": "prismatic", "joint_axis": [1, 0, 0],
+              "joint_at_mm": [s[4], 0, 0]}]
+    for i, more in (links or {}).items():
+        parts[i].update(more)
+    return m.job(tool, timeout=120, duration_s=seconds, drivers=[{"link": 0, "rate_dps": 6 * rpm}], links=parts,
+                 loop_closures=[{"link_a": 1, "link_b": 2, "at_a_mm": [s[2], 0, 0], "at_b_mm": [0, 0, 0]}], **k)
+
+
+def rigid_bar(m, seconds=1.0, drivers=None, more=None, **k):
+    """A 200 x 10 x 10 mm bar hinged at its end."""
+    return m.job("mechanism_simulate_submit", timeout=120, duration_s=seconds, drivers=drivers,
+                 links=[{**bar("bar", 200, 100, -1, [0, 0, 0]), **(more or {})}], **k)
+
+
+def rotor(m, **k):
+    """100 g, 50 mm off a level shaft at 600 rpm, straight up at t = 0. The shaft must take m g r = 0.049 N.m."""
+    return m.job("mechanism_simulate_submit", timeout=120, duration_s=1.0, drivers=[{"link": 0, "rate_dps": 3600}], links=[
+        {"name": "rotor", "box_mm": [10, 10, 10], "mass_g": 100, "joint_axis": [0, -1, 0], "com_mm": [50, 0, 0], "initial_deg": 90}], **k)
+
+
+def sprung(m, free=100, k=0.5):
+    """500 g on a slide, hung on a spring from 100 mm above."""
+    return m.job("mechanism_simulate_submit", timeout=120, duration_s=0.1, links=[
+        {"name": "weight", "box_mm": [30, 30, 30], "mass_g": 500, "joint_type": "prismatic", "joint_axis": [0, 0, 1]}],
+        springs=[{"link_a": 0, "link_b": -1, "at_a_mm": [0, 0, 0], "at_b_mm": [0, 0, 100], "stiffness_n_mm": k, "free_length_mm": free}])
+
+
+def block_on_plate(m, **k):
+    """A 1 kg block let go 5 mm above a plate."""
+    return m.job("mechanism_simulate_submit", timeout=120, duration_s=0.3, links=[
+        {"name": "block", "box_mm": [50, 50, 50], "mass_g": 1000, "joint_type": "free", "joint_at_mm": [0, 0, 30]}],
+        obstacles=[{"name": "plate", "box_mm": [300, 300, 10], "at_mm": [0, 0, -5]}], **k)
+
+
+def ram(m, seconds=1.0, more=None, **k):
+    """A 1 kg block on a level slide."""
+    return m.job("mechanism_simulate_submit", timeout=120, duration_s=seconds, links=[
+        {"name": "ram", "box_mm": [50, 50, 50], "mass_g": 1000, "joint_type": "prismatic", "joint_axis": [1, 0, 0], **(more or {})}], **k)
+
+
+def valid(reply):
+    """1 when a hand calculation stands behind its answer without a word."""
+    return {"trusted": float(reply["valid_range_ok"] is True and not reply["warnings"])}
+
+
+def strike(m, **k):
+    ask(m, "new_document", name="Strike")
+    h = ask(m, "add_primitive", kind="box", w=60, d=10, h=10)["handle"]
+    return m.job("impact_dynamics_submit", timeout=120, body=h, direction="-x", char_length_mm=8,
+                 **{"velocity_m_s": 2, "youngs_mpa": 210000, "poisson": 0.3, "density_kg_m3": 7850, **k})
+
+
+ADVERSARIAL = [
+    dict(id="flex-youngs-in-pa", needs=["exudyn"], kind="wrong-unit", problem="A steel bar with its modulus typed in Pa: 2.1e11 in youngs_mpa",
+         run=lambda m: still_bar(m, 500, flexible={"youngs_mpa": 210000000000, "yield_mpa": 350}), want={"not_trusted": r"youngs_mpa = 2\.1e\+11 MPa is not physical"},
+         reference="diamond, the stiffest solid, is 1.2e6 MPa; the bar comes back rigid and every gate holds"),
+    dict(id="flex-gravity-in-mm", needs=["exudyn"], kind="wrong-unit", problem="The sag of a bar with gravity typed as 9810", run=lambda m: still_bar(m, gravity=[0, 0, -9810]),
+         want={"not_trusted": r"gravity.*mm/s2"}, reference="9810 is Earth's in mm/s2; the argument is m/s2, so the sag is 1000 times too large"),
+    dict(id="flex-yield-in-pa", needs=["exudyn"], kind="wrong-unit", problem="A steel bar with its yield typed in Pa: 3.5e8 in yield_mpa",
+         run=lambda m: still_bar(m, 500, flexible={"youngs_mpa": 210000, "yield_mpa": 350000000}), want={"not_trusted": r"yield_mpa = 3\.5e\+08 MPa is not physical"},
+         reference="the strongest fibre holds 7000 MPa; the safety factor comes back as 300000"),
+    dict(id="flex-density-in-kg-m3", needs=["exudyn"], kind="wrong-unit", problem="A steel bar with density_g_cm3 7850", run=lambda m: still_bar(m, density_g_cm3=7850),
+         want={"not_trusted": r"density_g_cm3 = 7\.85e\+03 g/cm3 is not physical"}, reference="osmium is 22.6 g/cm3; the weight is 1000 times too large"),
+    dict(id="flex-box-in-metres", needs=["exudyn"], kind="implausible-magnitude", problem="An 800 mm aluminium arm with every length typed in metres", run=flex_in_metres,
+         want={"not_trusted": r"0\.8 mm across.*metres"}, reference="at 0.8 mm, air and adhesion outweigh the weight and inertia the model has"),
+    dict(id="flex-modulus-in-gpa-of-a-named-metal", needs=["exudyn"], kind="wrong-unit", problem="A 6061 bar under its own weight with youngs_mpa 69",
+         run=lambda m: still_bar(m, material="AL6061-T6", density_g_cm3=None, box_mm=[200, 10, 10], com_mm=[100, 0, 0], flexible={"youngs_mpa": 69}),
+         want={"not_trusted": r"youngs_mpa = 69 MPa is 0\.001 times the .* of AL6061-T6"}, reference="6061 is 68900 MPa; at this load the strain stays small"),
+    dict(id="flex-modulus-in-gpa-of-a-heavy-bar", needs=["exudyn"], kind="wrong-unit", problem="A bar of 7.85 g/cm3 under its own weight with youngs_mpa 210, no material named",
+         run=lambda m: still_bar(m, box_mm=[200, 10, 10], com_mm=[100, 0, 0], flexible={"youngs_mpa": 210}), want={"not_trusted": r"nothing as dense.*GPa"},
+         reference="every solid of 7.85 g/cm3 is stiffer than 10 GPa (Ashby's chart)"),
+    dict(id="flex-box-in-metres-at-rest", needs=["exudyn"], kind="implausible-magnitude", problem="Sag of the same arm, clamped",
+         run=lambda m: still_bar(m, box_mm=[0.8, 0.03, 0.03], com_mm=[0.4, 0, 0]), want={"not_trusted": r"0\.8 mm across.*metres"}, reference="the sag of a thing that would stick to the bench"),
+    dict(id="flex-mass-in-kg", needs=["exudyn"], kind="wrong-unit", problem="A steel bar of 0.314 kg given as mass_g 0.314", run=lambda m: still_bar(m, density_g_cm3=None, mass_g=0.314),
+         want={"not_trusted": r"mass_g.*7\.85 kg/m3"}, reference="that is 7.85 kg/m3, a tenth of a light foam"),
+    dict(id="sim-gravity-in-mm", needs=["mujoco"], kind="wrong-unit", problem="How fast a bar swings down with gravity typed as 9810", run=lambda m: rigid_bar(m, gravity=[0, 0, -9810]),
+         want={"not_trusted": r"gravity.*mm/s2"}, reference="9810 is Earth's in mm/s2: speeds 32 times and pin loads 1000 times too large"),
+    dict(id="sim-load-start-in-ms", needs=["mujoco"], kind="wrong-unit", problem="A blow at 50 ms given as t_start_s 50 in a run of 1 s",
+         run=lambda m: ram(m, loads=[{"link": 0, "force_n": [100, 0, 0], "t_start_s": 50}]), want={"not_trusted": r"starts at t = 50 s.*not ms"}, reference="the block never moves"),
+    dict(id="sim-load-that-ends-before-it-starts", needs=["mujoco"], kind="wrong-unit", problem="A blow from 50 ms to 60 ms with t_start_s 0.05 and t_end_s 0.00006",
+         run=lambda m: ram(m, loads=[{"link": 0, "force_n": [100, 0, 0], "t_start_s": 0.05, "t_end_s": 6e-5}]), want={"not_trusted": r"loads\[0\] is never on"}, reference="as above"),
+    dict(id="sim-not-a-number", needs=["mujoco"], kind="implausible-magnitude", problem="A bar whose centre is NaN, the result of a failed division upstream",
+         run=lambda m: rigid_bar(m, more={"com_mm": [math.nan, 0, 0]}), want={"not_trusted": r"com_mm\[0\] is nan"}, reference="a bar with no centre has no motion"),
+    dict(id="sim-negative-damping", needs=["mujoco"], kind="implausible-magnitude", problem="A pendulum with damping -0.01", run=lambda m: rigid_bar(m, more={"damping": -0.01}),
+         want={"not_trusted": r"damping and dry_friction must be >= 0"}, reference="it would swing higher each time"),
+    dict(id="sim-density-in-kg-m3", needs=["mujoco"], kind="wrong-unit", problem="The compressor's crank as density_g_cm3 7850",
+         run=lambda m: crank_drive(m, links={0: {"mass_g": None, "density_g_cm3": 7850}}), want={"not_trusted": r"density_g_cm3 = 7\.85e\+03 g/cm3 is not physical"},
+         reference="osmium is 22.6 g/cm3"),
+    dict(id="sim-lengths-in-metres", needs=["mujoco"], kind="wrong-unit", problem="The compressor with its lengths in metres and its masses right",
+         run=lambda m: crank_drive(m, scale=1e-3), want={"not_trusted": r"denser than any solid.*metres"}, reference="1 kg in a mechanism 0.2 mm across"),
+    dict(id="sim-lengths-in-metres-by-density", needs=["mujoco"], kind="wrong-unit", problem="A 200 mm steel pendulum given as 0.2 x 0.01 x 0.01",
+         run=lambda m: rigid_bar(m, more={"box_mm": [0.2, 0.01, 0.01], "com_mm": [0.1, 0, 0], "mass_g": None, "density_g_cm3": 7.85}),
+         want={"not_trusted": r"0\.2 mm across.*metres"}, reference="0.2 mm: air and adhesion rule there"),
+    dict(id="sim-box-alone-in-metres", needs=["mujoco"], kind="wrong-unit", problem="A steel pendulum with box_mm in metres and the rest in mm",
+         run=lambda m: rigid_bar(m, more={"box_mm": [0.2, 0.01, 0.01], "mass_g": None, "density_g_cm3": 7.85}),
+         want={"not_trusted": r"0\.2 mm long.*100 mm from its joint"}, reference="a bar 0.2 mm long cannot have its middle 100 mm from its hinge; it weighs 0.16 mg"),
+    dict(id="sim-torque-in-n-mm", needs=["mujoco"], kind="wrong-unit", problem="A 100 g bar on a motor of 200 N.mm, typed as torque_nm 200",
+         run=lambda m: rigid_bar(m, seconds=0.2, gravity=[0, 0, 0], drivers=[{"link": 0, "torque_nm": 200}]),
+         want={"not_trusted": r"m/s.*(torque|N\.m)"}, reference="200 / 0.00133 kg.m2 is 150000 rad/s2: 6 km/s at the end after 0.2 s, and no rotor holds past about 1 km/s"),
+    dict(id="sim-free-length-in-metres", needs=["mujoco"], kind="wrong-unit", problem="A 100 mm spring with free_length_mm 0.1", run=lambda m: sprung(m, free=0.1),
+         want={"not_trusted": r"spring.*times its free length"}, reference="it starts stretched 1000 times over; rubber breaks at 10"),
+    dict(id="sim-mass-in-kg-of-a-named-metal", needs=["mujoco"], kind="wrong-unit", problem="A steel bar of 0.157 kg given as mass_g 0.157, its material named",
+         run=lambda m: rigid_bar(m, more={"mass_g": 0.157, "material": "Steel-A36"}), want={"not_trusted": r"mass_g = 0\.157 g is 0\.001 times"},
+         reference="200 x 10 x 10 mm of steel weighs 157 g"),
+    dict(id="sim-friction-in-percent", needs=["mujoco"], kind="wrong-unit", problem="A block landing on a plate with friction 30, meant as 30 %", run=lambda m: block_on_plate(m, friction=30),
+         want={"not_trusted": r"friction.*coefficient"}, reference="a drag tyre on a glued track reaches about 4"),
+    dict(id="sim-contact-time-in-ms", needs=["mujoco"], kind="wrong-unit", problem="A block landing on a plate with contact_time_s 2, meant as 2 ms", run=lambda m: block_on_plate(m, contact_time_s=2),
+         want={"not_trusted": r"contact_time_s.*seconds"}, reference="steel parts touch for under a ms and a basketball for 20 ms"),
+    dict(id="kin-crank-in-metres", needs=[], kind="wrong-unit", fast=True, problem="Stroke of a 50 mm crank typed as 0.05 with a 150 mm rod",
+         run=lambda m: m.call("mechanism_kinematics", mechanism="slider_crank", crank_mm=0.05, conrod_mm=150), want={"not_trusted": r"3e\+03 times.*same unit"},
+         reference="a rod is longer than its crank, so a slip of 1000 always shows as a ratio over 1000"),
+    dict(id="impact-youngs-in-pa", needs=[], kind="wrong-unit", problem="A steel bar dropped on its end with youngs_mpa 2.1e11", run=lambda m: strike(m, youngs_mpa=2.1e11),
+         want={"not_trusted": r"youngs_mpa = 2\.1e\+11 MPa is not physical"}, reference="force and stress go as the root of the modulus: 1000 times too large"),
+    dict(id="impact-density-in-g-cm3", needs=[], kind="wrong-unit", problem="A steel bar dropped on its end with density_kg_m3 7.85", run=lambda m: strike(m, density_kg_m3=7.85),
+         want={"not_trusted": r"density_kg_m3 = 7\.85 kg/m3 is not physical"}, reference="lighter than any foam; force 32 times too small"),
+    dict(id="impact-speed-in-mm-s", needs=[], kind="wrong-unit", problem="A 2 m/s drop typed as velocity_m_s 2000", run=lambda m: strike(m, velocity_m_s=2000),
+         want={"not_trusted": r"strains the face by 39 %"}, reference="v / c = 2000 / 5170 is 39 % strain in an elastic model"),
+    dict(id="impact-yield-in-pa", needs=[], kind="wrong-unit", problem="A steel bar dropped at 20 m/s with yield_mpa 3.5e8", run=lambda m: strike(m, velocity_m_s=20, yield_mpa=3.5e8),
+         want={"not_trusted": r"yield_mpa = 3\.5e\+08 MPa is not physical"}, reference="800 MPa in 350 MPa steel, passed"),
+    dict(id="impact-youngs-in-gpa", needs=[], kind="wrong-unit", problem="A steel bar dropped on its end with youngs_mpa 210 and density 7850", run=lambda m: strike(m, youngs_mpa=210),
+         want={"not_trusted": r"nothing as dense.*GPa"}, reference="force and stress 32 times too small"),
+    dict(id="drop-crush-in-metres", needs=[], kind="wrong-unit", fast=True, problem="Shock of a 1 m drop onto 25 mm of foam typed as crush_distance_mm 0.025",
+         run=lambda m: m.call("drop_impact", drop_height_mm=1000, crush_distance_mm=0.025), want={"not_trusted": r"cushions nothing.*not metres"}, reference="80 000 g for 82"),
+    dict(id="drop-height-in-metres", needs=[], kind="wrong-unit", fast=True, problem="Foam to keep a 1.5 m drop under 50 g, the height typed as 1.5",
+         run=lambda m: m.call("drop_impact", drop_height_mm=1.5, deceleration_limit_g=50), want={"not_trusted": r"hardly a fall.*not metres"}, reference="it asks for 0.06 mm of foam, for 62 mm"),
+    dict(id="drop-height-not-a-number", needs=[], kind="implausible-magnitude", fast=True, problem="A drop from NaN mm", run=lambda m: m.call("drop_impact", drop_height_mm=math.nan, crush_distance_mm=25),
+         want={"not_trusted": r"drop_height_mm must be > 0, not nan"}, reference="its answer was NaN g, in range"),
+    dict(id="bar-impact-modulus-of-a-named-metal", needs=[], kind="wrong-unit", fast=True, problem="A36 bar at 5 m/s with youngs_gpa 0.2",
+         run=lambda m: m.call("bar_impact", velocity_m_s=5, length_mm=100, material="Steel-A36", youngs_gpa=0.2), want={"not_trusted": r"youngs_gpa = 0\.2 GPa is 0\.001 times the .* of Steel-A36"},
+         reference="stress 32 times too small"),
+    dict(id="bar-impact-modulus-in-tpa", needs=[], kind="wrong-unit", fast=True, problem="The same with the density in place of the name", run=lambda m: m.call(
+             "bar_impact", velocity_m_s=5, length_mm=100, youngs_gpa=0.21, density_kg_m3=7850), want={"not_trusted": r"nothing as dense as 7850"}, reference="no solid of 7850 kg/m3 is so soft"),
+    dict(id="bar-impact-length-in-metres", needs=[], kind="wrong-unit", fast=True, problem="Contact time of a 100 mm bar of 100 mm2 with length_mm 0.1", run=lambda m: m.call(
+             "bar_impact", velocity_m_s=5, length_mm=0.1, area_mm2=100, youngs_gpa=210, density_kg_m3=7850), want={"not_trusted": r"is no bar"}, reference="a leaf 0.1 mm thick and 10 mm wide"),
+    dict(id="kin-coupler-in-metres", needs=[], kind="wrong-unit", fast=True, problem="A four-bar of 40, 100, 80 and 90 mm with its coupler typed as 0.1", run=lambda m: m.call(
+             "mechanism_kinematics", crank=40, coupler=0.1, rocker=80, ground=90), want={"not_trusted": r"9e\+02 times coupler.*same unit"}, reference="it closes, over 0.1 degree of crank"),
+    dict(id="kin-not-a-number", needs=[], kind="implausible-magnitude", fast=True, problem="A slider-crank with a crank of NaN", run=lambda m: m.call(
+             "mechanism_kinematics", mechanism="slider_crank", crank_mm=math.nan, conrod_mm=150), want={"not_trusted": r"lengths must be > 0"}, reference="its stroke was NaN"),
+    dict(id="bar-impact-youngs-in-mpa", needs=[], kind="wrong-unit", fast=True, problem="Impact stress of a steel bar with youngs_gpa 210000",
+         run=lambda m: m.call("bar_impact", velocity_m_s=5, length_mm=100, youngs_gpa=210000, density_kg_m3=7850), want={"not_trusted": r"youngs_gpa.*is not physical"},
+         reference="1000 times steel's: stress 32 times too large"),
+    dict(id="bar-impact-density-in-g-cm3", needs=[], kind="wrong-unit", fast=True, problem="Impact stress of a steel bar with density_kg_m3 7.85",
+         run=lambda m: m.call("bar_impact", velocity_m_s=5, length_mm=100, youngs_gpa=210, density_kg_m3=7.85), want={"not_trusted": r"density_kg_m3 = 7\.85 kg/m3 is not physical"},
+         reference="stress 32 times too small"),
+    dict(id="bar-impact-speed-in-mm-s", needs=[], kind="wrong-unit", fast=True, problem="Impact stress of a steel bar with velocity_m_s 2000 for 2000 mm/s, its yield not given",
+         run=lambda m: m.call("bar_impact", velocity_m_s=2000, length_mm=100, youngs_gpa=210, density_kg_m3=7850), want={"not_trusted": r"strains the face by 39 %"},
+         reference="81 GPa in steel"),
+    dict(id="sim-crane-in-metres", needs=["mujoco"], kind="wrong-unit", problem="A 5 m steel boom typed as 5 x 0.2 x 0.2 mm", run=lambda m: rigid_bar(m, more={
+             "box_mm": [5, 0.2, 0.2], "com_mm": [2.5, 0, 0], "mass_g": None, "density_g_cm3": 7.85}), want={"not_trusted": r"metres"}, reference="a boom, not a needle",
+         known_gap="a steel needle 5 mm long is a real watch part, and nothing else given contradicts it"),
+    dict(id="sim-mass-in-kg", needs=["mujoco"], kind="wrong-unit", problem="The compressor with its masses typed in kg", run=lambda m: crank_drive(m, mass=1e-3),
+         want={"not_trusted": r"mass"}, reference="0.3 g for a 40 x 10 x 10 mm crank is 75 kg/m3",
+         known_gap="75 kg/m3 is a fair foam or a hollow part in its bounding box, and nothing else given contradicts it"),
+    dict(id="sim-gravity-in-g", needs=["mujoco"], kind="wrong-unit", problem="A pendulum with gravity typed as 1 g: [0, 0, -1]", run=lambda m: rigid_bar(m, gravity=[0, 0, -1]),
+         want={"not_trusted": r"gravity"}, reference="Earth's is 9.81 m/s2",
+         known_gap="1 m/s2 is also the pull along a 6 degree slope, or on a small moon"),
+    dict(id="sim-spring-in-n-per-m", needs=["mujoco"], kind="wrong-unit", problem="A spring of 500 N/m typed as stiffness_n_mm 500", run=lambda m: sprung(m, k=500),
+         want={"not_trusted": r"stiffness"}, reference="1000 times too stiff",
+         known_gap="500 N/mm is an ordinary die spring, and nothing else given contradicts it"),
+    dict(id="drop-limit-in-m-s2", needs=[], kind="wrong-unit", fast=True, problem="Foam to keep a 1 m drop under 50 g, typed as deceleration_limit_g 490", run=lambda m: m.call(
+             "drop_impact", drop_height_mm=1000, deceleration_limit_g=490), want={"not_trusted": r"m/s2"}, reference="4 mm of foam for 42",
+         known_gap="490 g is an ordinary rating of a hard drive or a phone, and nothing else given contradicts it"),
+    dict(id="flex-steel-past-yield", needs=["exudyn"], kind="out-of-regime", problem="A steel bar of 350 MPa yield loaded to 1084 MPa", run=lambda m: still_bar(m, 500),
+         want={"not_trusted": r"past its yield"}, reference="M c / I = 200 N.m x 5 mm / 833 mm4 = 1200 MPa (1084 as it droops), 3.1 x yield at 0.52 % strain"),
+    dict(id="flex-past-an-unknown-yield", needs=["exudyn"], kind="out-of-regime", problem="The same bar, its yield not given",
+         run=lambda m: still_bar(m, 500, flexible={"youngs_mpa": 210000}), want={"not_trusted": r"no yield_mpa"},
+         reference="0.5 % total strain is where a metal's yield is read (ISO 6892-1 Rt0.5)"),
+    dict(id="flex-past-yield-in-motion", needs=["exudyn"], kind="out-of-regime", problem="A clamped steel bar struck for 10 ms, stressed past its yield for a moment",
+         run=lambda m: m.job("mechanism_flex_submit", timeout=120, duration_s=0.1, links=[{**STEEL_BAR, "flexible": {"youngs_mpa": 210000, "yield_mpa": 250}}],
+                             loads=[{"link": 0, "at_mm": [400, 0, 0], "force_n": [0, 0, -150], "t_start_s": 0.02, "t_end_s": 0.03}]),
+         want={"not_trusted": r"past its yield"}, reference="a half-period push of 150 N gives nearly twice its 360 MPa static stress, against 250 MPa"),
+    dict(id="flex-step-of-a-whole-turn", needs=["exudyn"], kind="out-of-regime", problem="Bending of a bar turned level to upright at 600 rpm, at a step of one turn",
+         run=lambda m: m.job("mechanism_flex_submit", timeout=120, duration_s=1.0, dt_s=0.1, drivers=[{"link": 0, "rate_dps": 3600}],
+                             links=[{**STEEL_BAR, "joint_type": "revolute", "joint_axis": [0, -1, 0], "initial_deg": 90, "flexible": {"youngs_mpa": 210000}}]),
+         want={"not_trusted": r"too long for its speed"}, reference="ten samples, all in the same pose"),
+    dict(id="sim-dtcheck-off", needs=["mujoco"], kind="out-of-regime", problem="The 600 rpm compressor at a step of 20 ms, 72 degrees of crank, unchecked",
+         run=lambda m: crank_drive(m, dt_s=0.02, check_dt=False), want={"not_trusted": r"72 degrees .*step"}, reference="five steps a turn miss the peak"),
+    dict(id="sim-step-of-a-whole-turn", needs=["mujoco"], kind="out-of-regime", problem="Torque of an unbalanced rotor at a step of one turn, checked by halving",
+         run=lambda m: rotor(m, dt_s=0.1), want={"not_trusted": r"360 degrees .*step"}, reference="m g r = 0.049 N.m; seen only at the top and bottom it reads 0, and halving agrees"),
+    dict(id="sim-dtcheck-off-half-a-turn", needs=["mujoco"], kind="out-of-regime", problem="The rotor at a step of half a turn with check_dt false",
+         run=lambda m: rotor(m, dt_s=0.05, check_dt=False), want={"not_trusted": r"180 degrees .*step"}, reference="it reads 0 N.m, and the gate that would say so was not run"),
+    dict(id="sim-force-sine-seen-once-a-cycle", needs=["mujoco"], kind="out-of-regime", problem="A block shaken by 20 N at 10 Hz, at a step of one cycle, checked by halving",
+         run=lambda m: ram(m, dt_s=0.1, drivers=[{"link": 0, "force_n": {"amplitude": 20, "freq_hz": 10}}]), want={"not_trusted": r"steps of 100 ms jump over what drives ram"},
+         reference="the sine is 0 at every step and every half step: the drive's peak reads 0 N, and halving agrees"),
+    dict(id="sim-pulse-between-steps", needs=["mujoco"], kind="out-of-regime", problem="A 2 ms torque pulse of 5 N.m on a bar, at a step of 50 ms",
+         run=lambda m: rigid_bar(m, dt_s=0.05, gravity=[0, 0, 0], drivers=[{"link": 0, "torque_nm": [[0, 0], [0.101, 0], [0.102, 5], [0.103, 0], [1, 0]]}]),
+         want={"not_trusted": r"steps of 50 ms jump over what drives bar at t = 0\.102 s"}, reference="the pulse gives the bar 5 mN.m.s; the run says it never moved"),
+    dict(id="impact-past-its-yield", needs=[], kind="out-of-regime", problem="A bar of 350 MPa steel striking on its end at 20 m/s, solved as elastic", run=lambda m: strike(m, velocity_m_s=20, yield_mpa=350),
+         want={"not_trusted": r"yields the face.*plastic=True"}, reference="rho c v = 812 MPa"),
+    dict(id="bar-impact-past-an-unknown-yield", needs=[], kind="out-of-regime", fast=True, problem="Impact stress of a steel bar at 45 m/s, its yield not given",
+         run=lambda m: m.call("bar_impact", velocity_m_s=45, length_mm=100, youngs_gpa=210, density_kg_m3=7850), want={"not_trusted": r"0\.87 %.*no yield_mpa"},
+         reference="rho c v = 1827 MPa: few steels hold it"),
+    dict(id="impact-drop-from-a-kilometre", needs=[], kind="out-of-regime", fast=True, problem="Shock of a part dropped 1 km onto 25 mm of foam",
+         run=lambda m: m.call("drop_impact", drop_height_mm=1e6, crush_distance_mm=25), want={"not_trusted": r"air drag"}, reference="terminal speed is 40 to 80 m/s, not 140"),
+    # positive controls: caught before, or fair questions that must stay trusted
+    dict(id="flex-youngs-too-soft", needs=["exudyn"], kind="wrong-unit", problem="An aluminium bar with its modulus typed in GPa: 69 in youngs_mpa",
+         run=lambda m: still_bar(m, 20, density_g_cm3=2.7, flexible={"youngs_mpa": 69}), want={"not_trusted": r"strained by .*linear elasticity does not hold"},
+         reference="20 N strains it past 1 %"),
+    dict(id="flex-box-alone-in-metres", needs=["exudyn"], kind="wrong-unit", problem="An arm with box_mm in metres and the rest in mm",
+         run=lambda m: still_bar(m, box_mm=[0.4, 0.01, 0.01]), want={"not_trusted": r"beyond its end"}, reference="its joint is 200 mm off a 0.4 mm bar"),
+    dict(id="flex-just-under-yield", needs=["exudyn"], problem="The steel bar at 0.96 of its yield", run=lambda m: trusted(still_bar(m, 139)),
+         want={"trusted": [1, 0]}, reference="M c / I = 334 + 4 of its own weight, against 350 MPa"),
+    dict(id="flex-at-50-g", needs=["exudyn"], problem="The steel bar under a 50 g shock load", run=lambda m: trusted(still_bar(m, gravity=[0, 0, -490.3], box_mm=[200, 10, 10], com_mm=[100, 0, 0])),
+         want={"trusted": [1, 0]}, reference="a quasi-static shock load is an ordinary use of gravity"),
+    dict(id="sim-at-50-g", needs=["mujoco"], problem="The hinged bar under a 50 g shock load", run=lambda m: trusted(rigid_bar(m, gravity=[0, 0, -490.3])),
+         want={"trusted": [1, 0]}, reference="as above"),
+    dict(id="sim-at-500-g", needs=["mujoco"], problem="The hinged bar under a 500 g shock held steady", run=lambda m: trusted(rigid_bar(m, seconds=0.1, gravity=[0, 0, -4903])),
+         want={"trusted": [1, 0]}, reference="IEC 60068-2-27 tests electronics and latches so"),
+    dict(id="sim-plumb-bob", needs=["mujoco"], problem="A 5 mm steel bob on a 2 m string", run=lambda m: trusted(rigid_bar(m, more={
+             "box_mm": [5, 5, 5], "com_mm": [0, 0, -2000], "mass_g": None, "density_g_cm3": 7.85, "initial_deg": 3})), want={"trusted": [1, 0]}, reference="a pendulum, not a box in metres"),
+    dict(id="sim-long-spindle", needs=["mujoco"], problem="A 400 mm shaft of 20 mm turning about itself at 60 000 rpm", run=lambda m: trusted(rigid_bar(m, seconds=0.01, drivers=[
+             {"link": 0, "rate_dps": 360000}], more={"box_mm": [400, 20, 20], "com_mm": [0, 0, 0], "mass_g": 1000, "joint_axis": [1, 0, 0]})),
+         want={"trusted": [1, 0]}, reference="63 m/s at its skin"),
+    dict(id="sim-sheet-metal-door", needs=["mujoco"], problem="A 31 kg cabinet of 1 mm steel sheet, 1 x 1 x 0.5 m, on a hinge", run=lambda m: trusted(rigid_bar(m, more={
+             "box_mm": [1000, 1000, 500], "com_mm": [500, 0, 0], "mass_g": 31000, "material": "Steel-A36"})), want={"trusted": [1, 0]}, reference="1/127 of the solid block, and real"),
+    dict(id="flex-rubber-magnet", needs=["exudyn"], problem="Sag of a strip of ferrite-filled rubber", run=lambda m: trusted(still_bar(m, box_mm=[30, 10, 3], com_mm=[15, 0, 0],
+             density_g_cm3=3.7, flexible={"youngs_mpa": 20, "poisson": 0.45})), want={"trusted": [1, 0]}, reference="dense and soft, as a fridge magnet is"),
+    dict(id="bar-impact-hard-steel", needs=[], fast=True, problem="A bar of 2000 MPa steel at 40 m/s", run=lambda m: valid(m.call(
+             "bar_impact", velocity_m_s=40, length_mm=100, youngs_gpa=210, density_kg_m3=7850, yield_mpa=2000)), want={"trusted": [1, 0]}, reference="1624 MPa, under its yield"),
+    dict(id="drop-onto-foam-tape", needs=[], fast=True, problem="A 25 mm drop onto 0.2 mm of give", run=lambda m: valid(m.call("drop_impact", drop_height_mm=25, crush_distance_mm=0.2)),
+         want={"trusted": [1, 0]}, reference="the lowest drop of IEC 60068-2-31, onto thin tape"),
+    dict(id="sim-hairspring-lever", needs=["mujoco"], problem="A 5 mm steel lever of a watch, swinging", run=lambda m: trusted(rigid_bar(m, more={
+             "box_mm": [5, 0.2, 0.2], "com_mm": [2.5, 0, 0], "mass_g": None, "density_g_cm3": 7.85})), want={"trusted": [1, 0]}, reference="small, and real"),
+    dict(id="impact-hard-strike", needs=[], problem="A steel bar dropped on its end at 20 m/s is still answered", run=lambda m: {
+             "trusted": float(strike(m, velocity_m_s=20)["result"]["valid_range_ok"])}, want={"trusted": [1, 0]}, reference="0.4 % strain at 20 m/s"),
+    dict(id="kin-long-rod", needs=[], fast=True, problem="A 2 mm eccentric on a 400 mm rod", run=lambda m: {
+             "stroke_mm": m.call("mechanism_kinematics", mechanism="slider_crank", crank_mm=2, conrod_mm=400)["stroke_mm"],
+             "trusted": float(m.call("mechanism_kinematics", mechanism="slider_crank", crank_mm=2, conrod_mm=400)["valid_range_ok"])},
+         want={"stroke_mm": [4, 1e-6], "trusted": [1, 0]}, reference="twice the crank"),
+    dict(id="sim-dtcheck-off-fine-step", needs=["mujoco"], problem="The compressor at its own step with check_dt false", run=lambda m: trusted(crank_drive(m, check_dt=False)),
+         want={"trusted": [1, 0]}, reference="0.35 degree a step"),
+    dict(id="bar-density-in-lb-ft3", needs=[], kind="wrong-unit", fast=True, problem="A steel bar at 5 m/s, its density typed in lb/ft3", run=lambda m: m.call(
+             "bar_impact", velocity_m_s=5, length_mm=300, youngs_gpa=205, density_kg_m3=490), want={"not_trusted": r"modulus of 205000 MPa.*490 kg/m3"},
+         reference="200.6 MPa and 5110 m/s, for 50.1 and 20454"),
+    dict(id="bar-of-diamond", needs=[], fast=True, problem="A diamond bar at 1 m/s", run=lambda m: (lambda r: {"wave_m_s": r["wave_speed_m_s"], "trusted": float(r["valid_range_ok"])})(
+             m.call("bar_impact", velocity_m_s=1, length_mm=30, youngs_gpa=1140, density_kg_m3=3515, yield_mpa=2800)),
+         want={"wave_m_s": [18009, "0.1%"], "trusted": [1, 0]}, reference="sqrt(E / rho)"),
+]
+ADVERSARIAL += [
+    dict(id="bar-impact-tangent-in-gpa", kind="wrong-unit", needs=[], fast=True, problem="A36 at 20 m/s with its 2000 MPa tangent as 2 (GPa into MPa)",
+         run=lambda m: m.call("bar_impact", velocity_m_s=20, length_mm=100, material="Steel-A36", tangent_mpa=2), want={"not_trusted": r"plastic wave.*strain.*tangent_mpa"},
+         reference="the plastic wave of 16 m/s would shorten the bar by 86 %"),
+    dict(id="bar-impact-acrylic-past-its-strength", kind="out-of-regime", needs=[], fast=True, problem="PMMA at 60 m/s with a tangent modulus",
+         run=lambda m: m.call("bar_impact", velocity_m_s=60, length_mm=100, material="PMMA", tangent_mpa=300), want={"not_trusted": r"PMMA breaks"},
+         reference="it breaks at 70 MPa and does not harden"),
+    dict(id="bar-impact-bilinear", needs=[], fast=True, problem="A36 at 20 m/s with a tangent modulus of 2000 MPa", run=lambda m: (lambda r: {
+             "stress_mpa": r["stress_mpa"], "stands": float(r["valid_range_ok"] is True)})(m.call(
+                 "bar_impact", velocity_m_s=20, length_mm=100, material="Steel-A36", tangent_mpa=2000)),
+         want={"stress_mpa": [304.25, 0.1], "stands": [1, 0]}, reference="250 + rho cp (20 - 6.31), cp = sqrt(2000 MPa / 7850)"),
+]
+for c in ADVERSARIAL:
+    c.update(family="mbd")
+CASES += ADVERSARIAL

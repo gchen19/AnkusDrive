@@ -149,6 +149,8 @@ Test-Module 'Reviewer scenarios (#368)' 'test_reviewer_scenarios.py'
 # The with/without-AnkusDrive panel: arms, prompts, cap, statistics; grader self-test needs cadquery.
 Test-Module 'A/B panel - fair arms, honest grader (free)' 'test_ab_panel.py'
 Test-Module 'Solver panel and benchmark marking' 'test_solver_panel.py'
+Test-Module 'Magnitude bands'                       'test_plausibility.py'
+Test-Module 'Small parts keep their digits'         'test_digits.py'
 # Review item 9's scenario panel, free tier: each correct build replayed through the
 # paid run's agent loop must pass its geometry checker, each wrong one must fail.
 $savedRel = $env:RUN_RELIABILITY
@@ -216,6 +218,7 @@ Test-Module 'Internal-flow / Hagen-Poiseuille toys'  'test_cfd.py'
 Test-Module 'Solution verification (Richardson/GCI)'  'test_verification.py'
 Test-Module 'Performance contracts (declare/verify)'  'test_performance.py'
 Test-Module 'DOE studies (sampling; swept D^-4 oracle)' 'test_study.py'
+Test-Module 'How a verdict travels (stand-in solver)' 'test_trust_plumbing.py'
 Test-Module 'Optimize-to-spec (Nelder-Mead; binding-constraint oracle)' 'test_optimize.py'
 Test-Module 'Optics toys (Snell/Fresnel oracle; rayoptics gate when present)' 'test_optics.py'
 

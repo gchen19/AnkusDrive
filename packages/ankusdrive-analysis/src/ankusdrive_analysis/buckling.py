@@ -19,7 +19,8 @@ from __future__ import annotations
 
 import math
 
-from . import materials
+from . import material_trust, materials, plausibility
+from ._digits import sig
 
 # theoretical effective-length factors
 _K_FACTORS = {
@@ -35,27 +36,41 @@ def _section(width_mm, height_mm, diameter_mm, area_mm2, i_min_mm4):
     always picks the WEAK axis, so a rectangle uses I = w·h³/12 with h the
     thinner dimension."""
     if area_mm2 is not None or i_min_mm4 is not None:
-        if not (area_mm2 and i_min_mm4) or min(area_mm2, i_min_mm4) <= 0:
+        if not (area_mm2 and i_min_mm4):
             raise ValueError("explicit section needs positive area_mm2 AND i_min_mm4")
+        plausibility.positive(area_mm2=area_mm2, i_min_mm4=i_min_mm4)
         return float(area_mm2), float(i_min_mm4)
     if diameter_mm is not None:
-        if diameter_mm <= 0:
-            raise ValueError("diameter_mm must be > 0")
+        plausibility.positive(diameter_mm=diameter_mm)
         a = math.pi * diameter_mm ** 2 / 4.0
         return a, math.pi * diameter_mm ** 4 / 64.0
     if width_mm and height_mm:
-        if min(width_mm, height_mm) <= 0:
-            raise ValueError("width_mm and height_mm must be > 0")
+        plausibility.positive(width_mm=width_mm, height_mm=height_mm)
         thick, thin = max(width_mm, height_mm), min(width_mm, height_mm)
         return thick * thin, thick * thin ** 3 / 12.0
     raise ValueError(
         "give a section: width_mm+height_mm, diameter_mm, or area_mm2+i_min_mm4")
 
 
+def _section_doubts(area, i_min, slenderness, p_cr, load_n) -> list:
+    """Why a section given as numbers is of no column, for a table in cm2 and cm4 looks the same."""
+    shape = math.sqrt(i_min / area) / math.sqrt(area)
+    # over the root of the area, the radius of gyration is 0.28 for a round bar, 6 for a 1 m tube of 1 mm wall and 9 for a lattice
+    # mast; it is 0.0091 for a metre's width of 1 mm sheet
+    if not 0.0075 <= shape <= 15.0:
+        return [f"a radius of gyration of {math.sqrt(i_min / area):.4g} mm with an area of {area:.4g} mm2 is of no section. Check the units: "
+                "1 cm2 is 100 mm2 and 1 cm4 is 10000 mm4. A thin sheet goes in by its width_mm and height_mm"]
+    # a table read in cm makes the slenderness ten times what it is, and a tent pole has 1000: the load tells them apart, for the
+    # table's column then holds 1e-4 of what it should
+    if slenderness > 500.0 and (load_n is None or p_cr < 0.01 * load_n):
+        return [f"a slenderness of {slenderness:.4g} is a thin rod's or tube's, for columns stay under 200. Check the units of the section: "
+                "1 cm2 is 100 mm2 and 1 cm4 is 10000 mm4. If they are right, give load_n, or a solid rod's diameter_mm"]
+    return []
+
+
 def _resolve(explicit, material, accessor, what):
     if explicit is not None:
-        if explicit <= 0:
-            raise ValueError(f"{what} must be > 0")
+        plausibility.positive(**{what: explicit})
         return float(explicit)
     if material:
         try:
@@ -100,8 +115,7 @@ def beam_buckling(
     governing, sigma_cr_mpa, p_cr_n, area_mm2, i_min_mm4, radius_gyration_mm,
     safety_factor, fidelity, band_pct, valid_range_ok, warnings, escalate_to}.
     Raises ValueError on a bad end condition, section, or material."""
-    if length_mm <= 0:
-        raise ValueError("length_mm must be > 0")
+    plausibility.positive(length_mm=length_mm, load_n=load_n)
     if end_condition not in _K_FACTORS:
         raise ValueError(
             f"unknown end_condition {end_condition!r}; choose from "
@@ -115,7 +129,8 @@ def beam_buckling(
     lam = k * length_mm / r_gyr
     lam_t = math.sqrt(2.0 * math.pi ** 2 * e_mpa / sy)
 
-    warnings: list[str] = []
+    warnings: list[str] = material_trust.given_doubts(material, youngs_gpa=youngs_gpa, yield_mpa=yield_mpa)
+    warnings += material_trust.size_doubts(length_mm=length_mm, width_mm=width_mm, height_mm=height_mm, diameter_mm=diameter_mm)
     if lam >= lam_t:
         governing = "euler"
         sigma_cr = math.pi ** 2 * e_mpa / lam ** 2
@@ -127,25 +142,30 @@ def beam_buckling(
                 f"slenderness {lam:.1f} < 10 — this is plain compression, not a "
                 "column; sigma_cr ~ yield")
     p_cr = sigma_cr * area
+    if area_mm2 is not None:
+        warnings += _section_doubts(area, i_min, lam, p_cr, load_n)
+    # not a limit on slenderness: Euler is exact for a 1 mm strip 1 m long (3460)
+    if p_cr < 1e-6 * 9.81 * area * length_mm:          # 1000 kg/m3, less than any structural solid
+        warnings.append(
+            f"slenderness {lam:.3g}: it buckles under less than its own weight, so it is a wire ({r_gyr:.2g} mm radius of "
+            f"gyration, {length_mm:g} mm long), not a column (those stay under 200). Check that the section is in mm")
 
     sf = None
     if load_n is not None:
-        if load_n <= 0:
-            raise ValueError("load_n must be > 0")
         sf = p_cr / load_n
 
     return {
         "end_condition": end_condition,
         "k_factor": k,
-        "slenderness": round(lam, 3),
-        "transition_slenderness": round(lam_t, 3),
+        "slenderness": sig(lam, 3),
+        "transition_slenderness": sig(lam_t, 3),
         "governing": governing,
-        "sigma_cr_mpa": round(sigma_cr, 4),
-        "p_cr_n": round(p_cr, 2),
-        "area_mm2": round(area, 4),
-        "i_min_mm4": round(i_min, 4),
-        "radius_gyration_mm": round(r_gyr, 4),
-        "safety_factor": (round(sf, 3) if sf is not None else None),
+        "sigma_cr_mpa": sig(sigma_cr, 4),
+        "p_cr_n": sig(p_cr, 2),
+        "area_mm2": sig(area, 4),
+        "i_min_mm4": sig(i_min, 4),
+        "radius_gyration_mm": sig(r_gyr, 4),
+        "safety_factor": sig(sf, 3),
         "fidelity": "exact",
         "band_pct": None,
         "valid_range_ok": not warnings,

@@ -26,7 +26,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 
-from ankusdrive import Worker  # noqa: E402
+from ankusdrive import Worker, WorkerError  # noqa: E402
 from ankusdrive import solvers  # noqa: E402
 from ankusdrive.analysis import cfd  # noqa: E402
 from tests.heavy_solve import scaled_timeout, skip_heavy  # noqa: E402
@@ -72,6 +72,15 @@ def test_body_drag_screen_measures_the_live_silhouette():
                        velocity_m_s=1e-4, fluid="glycerin-20c")
         assert creep["regime"] == "stokes" and creep["fidelity"] == "exact", creep
         assert w.call("cfd_body_drag", shape="list")["shapes"]["streamlined_body"] < 0.1
+        # an argument the shape does not use is named, not dropped
+        for stray, more in (("cd", dict(shape="sphere", diameter_mm=50, cd=0.1)), ("model", dict(shape="cylinder", diameter_mm=50, model=box["handle"])),
+                            ("model", dict(shape="cube_face_on", frontal_area_mm2=400, model=box["handle"]))):
+            try:
+                w.call("cfd_body_drag", velocity_m_s=30.0, **more)
+            except WorkerError as e:
+                assert f"{stray}: not used for shape" in str(e), e
+            else:
+                raise AssertionError(more)
 
 
 # --- solve tier: the wind tunnel itself -----------------------------------------

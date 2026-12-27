@@ -46,6 +46,7 @@ def test_beam_case_structure():
         lambda: vib.write_harmonic_beam_case(tempfile.mkdtemp(), damping_ratio=0.5),
         lambda: vib.write_harmonic_beam_case(tempfile.mkdtemp(), nx=4),
         lambda: vib.write_harmonic_beam_case(tempfile.mkdtemp(), n_sweep=3),
+        lambda: vib.write_harmonic_beam_case(tempfile.mkdtemp(), poisson=0.7),
     ):
         try:
             bad()
@@ -53,6 +54,21 @@ def test_beam_case_structure():
             pass
         else:
             raise AssertionError("expected ValueError")
+
+
+def test_a_tip_that_swings_past_linear_theory_is_doubted():
+    def doubts(**kw):
+        b = vib.write_harmonic_beam_case(tempfile.mkdtemp(), nx=20, ny=2, **kw)
+        return " ".join(vib.harmonic_beam_doubts(b["length_m"], b["height_m"], b["youngs_pa"], b["static_exact_m"], b["q_factor"]))
+    strip = dict(length_m=0.3, height_m=0.003, youngs_pa=70e9, density_kg_m3=2700)
+    # 4 T L^3 / (E h^2) = 0.171 mm per kPa, 25 times that at resonance: a tenth of the length at 7.0 kPa
+    assert not doubts() and not doubts(**strip) and not doubts(traction_pa=6900, **strip)
+    assert "0.103 times the length" in doubts(traction_pa=7200, **strip)
+    assert "traction_pa" in doubts(traction_pa=1e6, **strip)
+    assert "traction_pa" in doubts(traction_pa=-1e6, **strip)
+    # a thick steel bar is past any strength first: 1.758 E h x / L^2 = 4395 MPa at x = 10 mm, 1/20 of the length
+    assert "no solid" in doubts(length_m=0.2, height_m=0.05, traction_pa=6.25e6)
+    assert "size_mm" not in doubts(length_m=200.0, height_m=10.0) and "length = 2e+08 mm" in doubts(length_m=2e5, height_m=1e4)
 
 
 def test_frf_locator_on_synthetic_sdof():

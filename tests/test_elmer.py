@@ -50,6 +50,24 @@ def test_slab_mesh_files_are_well_formed():
     assert xs[0] == 0.0 and abs(xs[-1] - 0.02) < 1e-12
 
 
+def test_a_prepared_case_keeps_its_verdict_while_unedited():
+    with tempfile.TemporaryDirectory() as d:
+        sif = elmer.write_slab_transient_case(d, half_thickness_m=0.01, k=16, rho=7.9, cp=500, h_conv=500, t_initial_c=100, t_ambient_c=25,
+                                    duration_s=60)["sif"]
+        ran = {"ok": True, "case_dir": d}
+        assert elmer.prepared_trust(d, sif, dict(ran))["valid_range_ok"] is None        # nobody vouched for it
+        elmer.seal(d, sif, {"ok": True, "valid_range_ok": False, "warnings": ["rho"]})
+        assert elmer.prepared_trust(d, sif, dict(ran)) == {**ran, "valid_range_ok": False, "warnings": ["rho"]}
+        elmer.seal(d, sif, {"ok": True, "valid_range_ok": True, "warnings": []})
+        assert elmer.prepared_trust(d, sif, dict(ran))["valid_range_ok"] is True
+        with open(os.path.join(d, sif), "a", encoding="utf-8") as f:
+            f.write("! edited")
+        edited = elmer.prepared_trust(d, sif, dict(ran))
+        assert edited["valid_range_ok"] is None and "prepared case" in edited["warnings"][0], edited
+        failed = elmer.prepared_trust(d, sif, {"ok": False, "returncode": 1})
+        assert failed["valid_range_ok"] is False and "returncode 1" in failed["warnings"][0], failed
+
+
 def test_slab_sif_carries_material_bc_and_probes():
     sif = elmer.slab_transient_sif(
         k=15.0, rho=8000.0, cp=500.0, h_conv=375.0,

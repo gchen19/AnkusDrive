@@ -21,8 +21,10 @@ What makes the numbers usable rather than game-physics:
   Gauss-Newton from the given pose; a loop that cannot close is an error that says how
   far apart the points stay. Velocities are then made consistent with the drives, so
   peak torque is the running torque. Give a drive a ramp to size the start-up.
-* **Every run checks itself**: closure gap, energy balance, and (``check_dt``) a second
-  solve at half the step. ``gates`` says which passed.
+* **Every run checks itself**: closure gap, energy balance, how far a link turns in one
+  step, and (``check_dt``) a second solve at half the step. ``gates`` says which passed.
+* **An impossible question is disowned** (``doubts``): gravity in mm/s2, lengths in metres,
+  a part at 6 km/s. The numbers come back, ``gated`` false.
 """
 from __future__ import annotations
 
@@ -30,10 +32,21 @@ import math
 
 import numpy as np
 
+from . import plausibility
+
 _HARD = "0.9999 0.9999 0.001 0.5 2"      # solimp: as close to rigid as the solver allows
 _STIFFEN = 1e-3                          # and equality rows closer still, once they are built
 _MAX_STEPS = 400_000
 _MAX_RETRY = 40_000                      # steps a self-chosen finer step may cost
+_COARSE_DEG = 20.0                       # a sine sampled every 20 degrees can miss 1.5 % of its peak
+_FINE_DEG = 3.0                          # per step a slider-crank's torque is right within 2 %, by comparison with fine steps
+_MAX_G = 5000.0                          # m/s2: the 500 g shock test of equipment (IEC 60068-2-27); Earth's in mm/s2 is 9810
+_MIN_SIZE = 1e-3                         # m: below it adhesion outweighs gravity (Fearing 1995), and air damps more than any joint
+_MAX_PACKED = 1e7                        # kg/m3: 400 times osmium, room for a mass on a token box; metres for mm is 1e9 times
+_MAX_SPEED = 1000.0                      # m/s: about what the rims of the best carbon flywheels reach
+_MAX_STRETCH = 10.0                      # rubber's elongation at break; a steel extension spring stands 2 to 3
+_MAX_FRICTION = 5.0                      # a drag tyre on a glued track reaches 4
+_MAX_CONTACT_S = 0.1                     # a basketball bounces in 0.02 s
 _JT = {"revolute": "hinge", "prismatic": "slide", "ball": "ball", "free": "free",
        "fixed": None}
 
@@ -590,9 +603,30 @@ def _pinv(s, rcond):
     return q[:, None] * np.linalg.pinv(q[:, None] * s * q, rcond=rcond, hermitian=True) * q
 
 
+def _periods(spec) -> list:
+    """The swing of the lighter end of each spring, and of each link on its own sprung joint, s."""
+    links, out = spec["links"], []
+    for s in spec.get("springs") or []:
+        m = min([links[i]["mass_kg"] for i in (s["link_a"], s["link_b"]) if i >= 0] or [1.0])
+        if s["stiffness_n_m"] > 0:
+            out.append(2 * math.pi * math.sqrt(m / s["stiffness_n_m"]))
+    for lk in links:
+        jt, k = lk.get("joint_type", "revolute"), float(lk.get("stiffness", 0))
+        if k > 0 and jt in ("revolute", "prismatic"):
+            m = lk["mass_kg"]
+            if jt == "revolute":                               # its own inertia about the joint
+                ax = np.array(lk.get("joint_axis", [0, 0, 1]), float) / np.linalg.norm(lk.get("joint_axis", [0, 0, 1]))
+                xx, yy, zz, xy, xz, yz = lk.get("inertia_kg_m2") or [*_box_inertia(m, lk["half_extents_m"]), 0, 0, 0]
+                m = (ax @ np.array([[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]]) @ ax
+                     + m * float(np.sum(np.cross(ax, lk.get("com_m", [0, 0, 0])) ** 2)))
+            out.append(2 * math.pi * math.sqrt(max(m, 1e-15) / k))
+    return out
+
+
 def auto_dt(spec, duration_s) -> float:
     """A step fine enough for the fastest thing prescribed: 0.35 degree of the fastest
-    turning drive, 1/500 of the stiffest spring's period, 1/1000 of the run, at most 1 ms."""
+    turning drive, 1/500 of the stiffest spring's period, 1/1000 of the run, at most 1 ms,
+    and short enough to meet every row of a drive's table and every load."""
     dt = min(1e-3, duration_s / 1000)
     links = spec["links"]
     for dr in spec.get("drivers") or []:
@@ -605,23 +639,106 @@ def auto_dt(spec, duration_s) -> float:
             dt = min(dt, math.radians(0.35) / w)
         if isinstance(dr["law"], dict) and dr["law"].get("freq_hz"):
             dt = min(dt, 1 / (1000 * dr["law"]["freq_hz"]))
-    for s in spec.get("springs") or []:
-        m = min([links[i]["mass_kg"] for i in (s["link_a"], s["link_b"]) if i >= 0] or [1.0])
-        if s["stiffness_n_m"] > 0:
-            dt = min(dt, 2 * math.pi * math.sqrt(m / s["stiffness_n_m"]) / 500)
-    for lk in links:
-        jt, k = lk.get("joint_type", "revolute"), float(lk.get("stiffness", 0))
-        if k > 0 and jt in ("revolute", "prismatic"):
-            m = lk["mass_kg"]
-            if jt == "revolute":                               # its own inertia about the joint
-                ax = np.array(lk.get("joint_axis", [0, 0, 1]), float) / np.linalg.norm(lk.get("joint_axis", [0, 0, 1]))
-                xx, yy, zz, xy, xz, yz = lk.get("inertia_kg_m2") or [*_box_inertia(m, lk["half_extents_m"]), 0, 0, 0]
-                m = (ax @ np.array([[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]]) @ ax
-                     + m * float(np.sum(np.cross(ax, lk.get("com_m", [0, 0, 0])) ** 2)))
-            dt = min(dt, 2 * math.pi * math.sqrt(max(m, 1e-15) / k) / 500)
+    dt = min([dt, *(period / 500 for period in _periods(spec))])
     if spec.get("self_collision") or spec.get("obstacles"):
         dt = min(dt, 5e-4)
-    return max(dt, duration_s / _MAX_STEPS, 1e-7)
+    dt = max(dt, duration_s / _MAX_STEPS, 1e-7)
+    while duration_s / dt < _MAX_RETRY and overlooked(spec, dt, math.ceil(duration_s / dt), 0.1):
+        dt /= 2
+    return dt
+
+
+def doubts(spec: dict, gravity=(0.0, 0.0, -9.81)) -> list:
+    """What in ``spec`` no real mechanism has, or this kind of model does not describe: reasons to disown the
+    answer, most of them wrong units. Those the caller found with more in hand (a material's card) are in
+    ``spec["doubts"]`` and come first."""
+    links, out = spec["links"], list(spec.get("doubts") or [])
+    names = [lk.get("name") or f"link_{i}" for i, lk in enumerate(links)]
+    g = float(np.linalg.norm(gravity))
+    if g > _MAX_G:
+        out.append(f"gravity is {g:.4g} m/s2, {g / 9.81:.3g} times Earth's: it takes m/s2, and 9810 is Earth's in mm/s2. Give [0, 0, -9.81]; "
+                   "if so hard a shock is meant, the numbers are those of it held steady")
+    # how far each link reaches from its own joint: its centre, where that is a lever, and where other things hold it
+    reach = [float(np.linalg.norm(lk.get("com_m", [0, 0, 0]))) if lk.get("joint_type", "revolute") in ("revolute", "ball") else 0.0 for lk in links]
+    for i, lk in enumerate(links):
+        if int(lk.get("parent", -1)) >= 0:
+            p = int(lk["parent"])
+            reach[p] = max(reach[p], float(np.linalg.norm(lk.get("joint_pos_m", [0, 0, 0]))))
+    for key in ("loop_closures", "springs"):
+        for it in spec.get(key) or []:
+            for e in "ab":
+                if int(it[f"link_{e}"]) >= 0:
+                    reach[int(it[f"link_{e}"])] = max(reach[int(it[f"link_{e}"])], float(np.linalg.norm(it[f"at_{e}_m"])))
+    for ld in spec.get("loads") or []:
+        reach[int(ld["link"])] = max(reach[int(ld["link"])], float(np.linalg.norm(ld.get("at_m") or [0, 0, 0])))
+    sides = [sorted(2 * float(h) for h in lk["half_extents_m"]) if lk.get("half_extents_m")
+             else sorted(np.ptp(np.concatenate([np.asarray(h, float) for h in lk["hulls_m"]]), axis=0).tolist()) if lk.get("hulls_m") else None
+             for lk in links]
+    for i, lk in enumerate(links):
+        if not lk.get("half_extents_m") or lk.get("flex") or not reach[i] > 300 * sides[i][2]:
+            continue
+        # a small cube is how one writes a point mass or a bob on a string; a bar, or a speck with a solid's density, is a part
+        solid = sides[i][2] < _MIN_SIZE and 10 <= lk["mass_kg"] / max(math.prod(sides[i]), 1e-300) <= 23000
+        if solid or sides[i][2] >= 3 * sides[i][1]:
+            out.append(f"{names[i]} is a box {1000 * sides[i][2]:.3g} mm long, held or centred {1000 * reach[i]:.4g} mm from its joint: "
+                       "box_mm and the points must be in one unit, mm, not metres")
+    roots = [np.array(lk.get("joint_pos_m", [0, 0, 0]), float) for lk in links if int(lk.get("parent", -1)) < 0]
+    roots += [np.array(it[f"at_{e}_m"], float) for key in ("loop_closures", "springs") for it in spec.get(key) or [] for e in "ab"
+              if int(it[f"link_{e}"]) < 0]
+    span = max([*reach, *(s[2] for s in sides if s), *(float(np.linalg.norm(r - roots[0])) for r in roots)])
+    if 0 < span < _MIN_SIZE:
+        out.append(f"the whole mechanism is {1000 * span:.3g} mm across: lengths are in mm, so check they were not typed in metres. In a real one "
+                   "under 1 mm, air and adhesion, which are not in this model, outweigh weight and inertia")
+    mass, bar = sum(float(lk["mass_kg"]) for lk in links), any(s and s[2] >= 3 * s[0] for s in sides)
+    if (bar or max(reach) > 0) and span > 0 and mass / span ** 3 > _MAX_PACKED:
+        out.append(f"the links weigh {1000 * mass:.3g} g together in a mechanism {1000 * span:.3g} mm across: denser than any solid. "
+                   "Check that the lengths are in mm, not metres, and the masses in g")
+    boxes = [math.prod(s) for s in sides if s]
+    if len(boxes) == len(links) and mass < 1.2 * sum(boxes):
+        out.append(f"the links together are lighter than the air they displace ({1000 * mass:.3g} g in {1e6 * sum(boxes):.3g} cm3): "
+                   "mass_g is in g and density_g_cm3 in g/cm3 (steel is 7.85)")
+    if spec.get("obstacles") or spec.get("self_collision"):
+        mu, tau = float(spec.get("friction", 0.3)), float(spec.get("contact_time_s", 0.002))
+        if mu > _MAX_FRICTION:
+            out.append(f"friction is {mu:.3g}: it is a coefficient, force over load, not a percentage or an angle. Steel on steel is 0.2 to 0.6, rubber about 1")
+        if tau > _MAX_CONTACT_S:
+            out.append(f"contact_time_s is {tau:.3g}: it is in seconds, and parts sink into each other for that long. Hard parts touch for 0.002 or less")
+    return out
+
+
+def overstretched(name: str, lengths, free_m: float, tension_only=False) -> str | None:
+    """Why a spring cannot have the ``lengths`` (shortest, longest, m) a run gives it, or None. One of no
+    free length, which pulls in proportion to its length, may have any."""
+    low, high = (float(v) for v in lengths)
+    if not free_m > 0:
+        return None
+    if high > _MAX_STRETCH * free_m:
+        return (f"{name}, a spring, is drawn out to {high / free_m:.3g} times its free length of {1000 * free_m:.4g} mm; even rubber breaks near {_MAX_STRETCH:g}. "
+                "Check free_length_mm, stiffness_n_mm and where it is hung")
+    if low < free_m / _MAX_STRETCH and not tension_only:
+        return (f"{name}, a spring, is squashed to {low / free_m:.2g} times its free length of {1000 * free_m:.4g} mm, where its coils have long met. "
+                "Check free_length_mm and stiffness_n_mm (N/mm)")
+    return None
+
+
+def too_fast(name: str, speed_m_s: float) -> str | None:
+    """Why no part moves at this speed, or None."""
+    if not speed_m_s > _MAX_SPEED:
+        return None
+    return (f"{name} reaches {speed_m_s:.3g} m/s: the strongest rotors burst near {_MAX_SPEED:g} m/s and air drag, not in this model, would hold it far below. "
+            "Check the units of what drives it: torque_nm is N.m, force_n N, rate_dps degrees per second, rate_mm_s mm/s, mass_g g")
+
+
+def _corners(lk) -> np.ndarray:
+    """The corners of a link's box from its centre of mass, or of the box round its hulls. A turning wheel's box
+    reaches 1.4 times too far."""
+    if lk.get("hulls_m"):
+        pts = np.concatenate([np.asarray(h, float) for h in lk["hulls_m"]]) - np.asarray(lk.get("com_m", [0, 0, 0]), float)
+        low, high = pts.min(axis=0), pts.max(axis=0)
+    else:
+        high = np.asarray(lk.get("half_extents_m") or [0, 0, 0], float)
+        low = -high
+    return np.array([[(low, high)[(k >> j) & 1][j] for j in range(3)] for k in range(8)])
 
 
 def _integrate(spec, duration_s, dt, gravity, samples):
@@ -656,6 +773,11 @@ def _integrate(spec, duration_s, dt, gravity, samples):
     contact_seen = False
     names = [lk.get("name") or f"link_{i}" for i, lk in enumerate(sim.links)]
     spring_pk = [0.0] * len(sim.springs)
+    spring_len = [(math.inf, 0.0)] * len(sim.springs)
+    corners = np.array([_corners(lk) for lk in sim.links])          # from each link's centre, in its own axes
+    tip = np.linalg.norm(corners, axis=2).max(axis=1)
+    speed, turn = np.zeros(nl), 0.0
+    roots = m.body_rootid[sim.body]
     gear_miss = 0.0
     owner = {f"G{i}": nm for i, nm in enumerate(names)}
     owner.update({f"O{j}": ob.get("name") or "obstacle" for j, ob in enumerate(spec.get("obstacles") or [])})
@@ -696,14 +818,24 @@ def _integrate(spec, duration_s, dt, gravity, samples):
         creact = np.maximum(creact, np.linalg.norm(cl, axis=1)) if len(creact) else creact
         c = max([float(np.linalg.norm(sim._pt(a, pa) - sim._pt(b, pb))) for _, a, pa, b, pb, _k in sim.points] or [0.0])
         gap = max(gap, c)
-        for s, (_L, f) in enumerate(sim.spring_state):
+        for s, (length, f) in enumerate(sim.spring_state):
             spring_pk[s] = max(spring_pk[s], abs(f))
+            spring_len[s] = min(spring_len[s][0], length), max(spring_len[s][1], length)
         for g in spec.get("gears") or []:
             wb, wa = d.qvel[sim.va[g["link_b"]]], d.qvel[sim.va[g["link_a"]]]
             gear_miss = max(gear_miss, abs(wb + wa / float(g["ratio"])))
         # --- motion
         com = d.xipos[sim.body]
         lo, hi = np.minimum(lo, com), np.maximum(hi, com)
+        cv = d.cvel[sim.body]
+        spin = np.linalg.norm(cv[:, :3], axis=1)
+        v_com = cv[:, 3:] + np.cross(cv[:, :3], com - d.subtree_com[roots])
+        fast = np.linalg.norm(v_com, axis=1) + spin * tip
+        for i in np.flatnonzero(fast > _MAX_SPEED):              # a long shaft turning about itself is slow at its ends
+            at_corner = corners[i] @ d.xmat[sim.body[i]].reshape(3, 3).T
+            fast[i] = np.linalg.norm(v_com[i] + np.cross(cv[i, :3], at_corner), axis=1).max()
+        speed = np.maximum(speed, fast)
+        turn = max(turn, float(spin.max()))
         for i in range(nl):
             if sim.qa[i] is not None:
                 q = d.qpos[sim.qa[i]]
@@ -773,7 +905,7 @@ def _integrate(spec, duration_s, dt, gravity, samples):
             "tail": tail / max(ntail, 1), "gap": gap, "start_pose": start_pose,
             "hits": [h for v in hits.values() for h in v], "limits": limit_hit, "series": series,
             "traj": traj, "orn": orn, "energy_pct": 100 * abs(miss) / scale, "work": work, "loss": loss, "kinetic": escale[2],
-            "contact": contact_seen or bool(limit_hit), "spring_pk": spring_pk, "gear_miss": gear_miss,
+            "contact": contact_seen or bool(limit_hit), "spring_pk": spring_pk, "spring_len": spring_len, "speed": speed, "turn": math.degrees(turn) * dt, "gear_miss": gear_miss,
             "final": [float(d.qvel[v]) if v is not None else None for v in sim.va],
             "final_q": np.array([d.qpos[q] if q is not None else 0.0 for q in sim.qa]),
             "final_com": d.xipos[sim.body].copy()}
@@ -788,6 +920,8 @@ def validate(spec: dict) -> None:
     for i, lk in enumerate(links):
         if not float(lk.get("mass_kg", 0)) > 0:
             raise ValueError(f"link {i} ({lk.get('name') or 'unnamed'}): mass must be > 0")
+        if min(float(lk.get(k) or 0) for k in ("damping", "dry_friction")) < 0:
+            raise ValueError(f"link {i}: damping and dry_friction must be >= 0; below it a joint would drive itself")
         if not (lk.get("half_extents_m") or lk.get("inertia_kg_m2")):
             raise ValueError(f"link {i}: give box_mm, a CAD handle, or an inertia")
         if not -1 <= int(lk.get("parent", -1)) < n or int(lk.get("parent", -1)) == i:
@@ -830,13 +964,97 @@ def validate(spec: dict) -> None:
             raise ValueError(f"gears[{k}] joins two revolute or prismatic joints")
         if float(g["ratio"]) == 0:
             raise ValueError(f"gears[{k}].ratio is 0")
+    for k, s in enumerate(spec.get("springs") or []):
+        if min(float(s.get(f) or 0) for f in ("stiffness_n_m", "free_length_m", "damping_n_s_m")) < 0:
+            raise ValueError(f"springs[{k}]: stiffness, free length and damping must be >= 0")
+    for k, ld in enumerate(spec.get("loads") or []):
+        if not ld.get("t_end_s", math.inf) > max(ld.get("t_start_s", 0.0), 0.0):
+            raise ValueError(f"loads[{k}] is never on: t_end_s must be after t_start_s and after 0")
     for k, dr in enumerate(spec.get("drivers") or []):
         if dr.get("max_force") is not None and not dr["max_force"] > 0:
             raise ValueError(f"drivers[{k}]: max_force must be > 0")
+        if isinstance(dr["law"], dict) and float(dr["law"].get("freq_hz", 0)) < 0:
+            raise ValueError(f"drivers[{k}]: freq_hz must be >= 0; turn a sine round with phase_deg or a negative amplitude")
     if not float(spec.get("friction", 0.3)) >= 0 or not float(spec.get("contact_time_s", 0.002)) > 0:
         raise ValueError("friction must be >= 0 and contact_time_s > 0")
     if len(driven) != len(set(driven)):
         raise ValueError("two drivers on one link")
+
+
+def explain(e: Exception, why: list) -> Exception:
+    """The error ``e`` of a run that ``doubts`` had reasons against, which are likelier the cause."""
+    return ValueError(f"{'. '.join(why)}. It stopped with: {e}") if why else e
+
+
+def never_on(spec, duration_s: float) -> list:
+    """The loads that start after the run is over, which the answer therefore leaves out."""
+    return [f"loads[{k}] starts at t = {ld['t_start_s']:.4g} s and the run ends at {duration_s:.4g} s, so it does nothing: t_start_s is in seconds, "
+            "not ms, or give a longer duration_s" for k, ld in enumerate(spec.get("loads") or []) if ld.get("t_start_s", 0.0) >= duration_s > 0]
+
+
+def overlooked(spec, dt: float, steps: int, most: float) -> str | None:
+    """What a run of ``steps`` steps of ``dt`` jumps over, or None: a row of a drive's table or a crest of its sine further
+    than ``most`` of its range from its values at the steps on either side, or a load that is on for less than a step.
+    Halving the step need not show it: both runs may miss it."""
+    end, name = dt * steps, lambda i: spec["links"][int(i)].get("name") or f"link_{i}"
+    for dr in spec.get("drivers") or []:
+        law = dr["law"]
+        if not isinstance(law, dict):
+            continue
+        f = make_law(law)
+        if "table" not in law:                                   # the first hundred crests and troughs
+            if not float(law["freq_hz"]) > 0:
+                continue
+            half, phase = 0.5 / float(law["freq_hz"]), math.radians(float(law.get("phase_deg", 0.0))) / math.pi - 0.5
+            at, span = [(k - phase) * half for k in range(math.ceil(phase), math.ceil(phase) + 100)], 2 * abs(float(law["amplitude"]))
+        else:
+            at = [float(t) for t, _y in law["table"]]
+            seen = [f(t)[0] for t in at if 0 <= t <= end] or [0.0]
+            span = max(seen) - min(seen)
+        for t in at:
+            if not 0 <= t <= end:
+                continue
+            i, y = int(t / dt), f(t)[0]
+            near = [f(min(max(k * dt, 0.0), end))[0] for k in range(i - 1, i + 3)]
+            if max(y - max(near), min(near) - y) > most * span:
+                return (f"Steps of {1000 * dt:.3g} ms jump over what drives {name(dr['link'])} at t = {t:.4g} s: use a smaller dt_s, or a shorter run")
+    for ld in spec.get("loads") or []:
+        on, off = max(ld.get("t_start_s", 0.0), 0.0), min(ld.get("t_end_s", math.inf), end)
+        if 0 < off - on < dt:
+            return (f"Steps of {1000 * dt:.3g} ms jump over the load on {name(ld['link'])}, which lasts {1000 * (off - on):.3g} ms: use a smaller dt_s, "
+                    "or a shorter run")
+    return None
+
+
+def _slow_dt(spec) -> float:
+    """The longest step that follows what is given of the motion's pace, but for its turning: a sine drive, a
+    spring's or sprung joint's swing in 50 steps, a blow in 8."""
+    dt = math.inf
+    for dr in spec.get("drivers") or []:
+        if isinstance(dr["law"], dict) and dr["law"].get("freq_hz"):
+            dt = min(dt, 1 / (120 * dr["law"]["freq_hz"]))
+    for ld in spec.get("loads") or []:
+        dt = min(dt, max(ld.get("t_end_s", math.inf) - max(ld.get("t_start_s", 0.0), 0.0), 0.0) / 8 or math.inf)
+    return min([dt, *(period / 50 for period in _periods(spec))])
+
+
+def _judge_step(spec, r, checked: bool) -> str | None:
+    """Why the step of run ``r`` is too long, or None: from how far the fastest link turns in one. That is all there is to go
+    by without a second solve, and halving the step proves nothing when both runs see the same few angles of a turn."""
+    turn, most = r["turn"], _COARSE_DEG if checked else _FINE_DEG
+    if turn > most:
+        return (f"The fastest link turns {turn:.3g} degrees in one step of {1000 * r['dt']:.3g} ms, too far to see its peaks ({most:g} degrees at most"
+                + ("" if checked else " unless check_dt is on") + "): use a smaller dt_s, or leave it out")
+    if missed := overlooked(spec, r["dt"], r["n"], 0.1 if checked else 0.02):
+        return missed
+    if checked:
+        return None
+    if r["contact"]:
+        return "The step was not checked (check_dt is false), and through a contact or a stop only a second solve can judge it: leave check_dt on"
+    need = _slow_dt(spec)
+    if r["dt"] > need * (1 + 1e-9):
+        return f"A step of {1000 * r['dt']:.3g} ms is too long for a spring, a sine drive or a short load here, which needs {1000 * need:.3g} ms: use a smaller dt_s"
+    return None
 
 
 def _check_step(spec, duration_s, dt, gravity, r) -> dict:
@@ -891,7 +1109,7 @@ def run(spec: dict, duration_s: float = 1.0, dt_s: float | None = None,
     if dt_s is not None and not dt_s > 0:
         raise ValueError("dt_s must be > 0")
     names = [lk.get("name") or f"link_{i}" for i, lk in enumerate(spec["links"])]
-    stops = _drive_stops(spec, names, duration_s)
+    stops, why = _drive_stops(spec, names, duration_s), doubts(spec, gravity) + never_on(spec, duration_s)
     dt = float(dt_s) if dt_s else auto_dt(spec, duration_s)
     while True:
         dt = duration_s / max(1, math.ceil(duration_s / dt - 1e-9))      # end exactly on duration_s
@@ -899,18 +1117,21 @@ def run(spec: dict, duration_s: float = 1.0, dt_s: float | None = None,
         try:
             r = _integrate(spec, duration_s, dt, gravity, samples)
             dt_check = _check_step(spec, duration_s, dt, gravity, r) if check_dt else None
-        except RuntimeError:                                             # diverged
+        except ValueError as e:
+            raise explain(e, why) from None
+        except RuntimeError as e:                                        # diverged
             if not finer:
-                raise
+                raise explain(e, why) from None
             dt /= 4
             continue
-        good = r["energy_pct"] <= 1.0 and (dt_check is None or dt_check["pass"])
+        coarse = _judge_step(spec, r, check_dt)
+        good = r["energy_pct"] <= 1.0 and (dt_check is None or dt_check["pass"]) and not coarse
         # what sets the pace is not always visible beforehand: a spin that builds up, a light rod
         if good or not finer or r["contact"] or r["sim"].locked or stops:
             break
         dt /= 4
     links = spec["links"]
-    warnings = list(stops)
+    warnings = list(stops) + ([coarse] if coarse else [])
     if dt_check and not dt_check["pass"]:
         warnings.append("Halving the time step changes the answer by more than 2 %"
                         + (" (normal after an impact: read contact results as indicative)" if r["contact"]
@@ -955,7 +1176,7 @@ def run(spec: dict, duration_s: float = 1.0, dt_s: float | None = None,
         warnings.append(f"Energy balance is off by {r['energy_pct']:.2g} %"
                         + ("" if stops or sim.locked else ": use a smaller dt_s"))
     gates = {"loops_closed": bool(r["gap"] <= 1e-3 * loop), "energy_balance": energy_ok,
-             "time_step": None if dt_check is None else dt_check["pass"], "not_locked": not sim.locked}
+             "time_step": not coarse and (dt_check is None or dt_check["pass"]), "not_locked": not sim.locked}
     if not gates["loops_closed"]:
         warnings.append(f"A loop opened by {r['gap'] * 1000:.3g} mm: use a smaller dt_s")
     pts_lo, pts_hi = r["lo"].min(axis=0), r["hi"].max(axis=0)
@@ -1008,4 +1229,7 @@ def run(spec: dict, duration_s: float = 1.0, dt_s: float | None = None,
     }
     if poses:
         out["trajectories"], out["orientations"] = dict(zip(names, r["traj"])), dict(zip(names, r["orn"]))
-    return out
+    fast = int(np.argmax(r["speed"]))
+    return plausibility.disown(out, [
+        *why, too_fast(names[fast], r["speed"][fast]),
+        *(overstretched(f"springs[{k}]", r["spring_len"][k], s["free_length_m"], s.get("tension_only")) for k, s in enumerate(spec.get("springs") or []))])

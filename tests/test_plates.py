@@ -75,6 +75,34 @@ def test_clamping_stiffens_and_aspect_monotone():
     assert flip["sigma_max_mpa"] == same["sigma_max_mpa"], (flip, same)
 
 
+def _navier(ratio, nu, n=301):
+    """(sigma t^2 / q b^2 at the center, the same in a corner, w D / q b^4) of a hinged plate, by its double series."""
+    from math import pi
+    w = short = long_ = twist = 0.0
+    for i in range(1, n, 2):
+        for j in range(1, n, 2):
+            a, s = i / ratio, 1 if (i + j) // 2 % 2 else -1
+            c = 16 / pi ** 6 / (i * j * (a * a + j * j) ** 2)
+            w, short, long_, twist = w + s * c, short + s * c * j * j * pi ** 2, long_ + s * c * a * a * pi ** 2, twist + c * a * j * pi ** 2
+    return 6 * (short + nu * long_), 6 * (1 - nu) * twist, w
+
+
+def test_a_rectangular_plate_takes_its_own_poisson_ratio():
+    kw = dict(thickness_mm=10, pressure_kpa=5, a_mm=500, youngs_gpa=70)
+    for b in (500, 350, 250):
+        for nu in (0.0, 0.1, 0.17, 0.22, 0.33, 0.45):
+            r = pl.plate_check("rectangular", b_mm=b, poisson=nu, **kw)
+            center, corner, w = _navier(500 / b, nu)
+            assert r["valid_range_ok"] is True and r["warnings"] == [], r
+            assert abs(r["beta"] / max(center, corner) - 1) < 0.01, (b, nu, r["beta"], center, corner)
+            assert abs(r["alpha"] / (12 * (1 - nu ** 2) * w) - 1) < 0.01, (b, nu, r["alpha"], w)
+    # a clamped edge's moment does not depend on it, the deflection goes with 1 / D
+    steel, glass = (pl.plate_check("rectangular", b_mm=500, support="clamped", poisson=nu, **kw) for nu in (0.3, 0.22))
+    assert steel["beta"] == glass["beta"] == 0.3078 and abs(glass["alpha"] / steel["alpha"] - (1 - 0.22 ** 2) / 0.91) < 2e-3
+    # an infinite strip: 5/32 (1 - nu^2)
+    assert abs(pl.plate_check("rectangular", 2, 1, a_mm=5000, b_mm=100, youngs_gpa=200, poisson=0.45)["alpha"] - 5 / 32 * (1 - 0.45 ** 2)) < 1e-4
+
+
 def test_theory_limit_flags_two_sided():
     # comfortable thin plate, small load -> both flags ok
     ok = pl.plate_check("rectangular", thickness_mm=5, pressure_kpa=1,

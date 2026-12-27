@@ -68,9 +68,37 @@ def test_explicit_properties_and_thick_wall_flag():
                           alpha_mm2_s=0.09)
     assert abs(r["cooling_time_s"] - mo.molding_screen(2.0, material="ABS")
                ["cooling_time_s"]) < 1e-9
-    # a 6 mm wall is flagged as cycle-dominating, not silently accepted
+    # a 6 mm wall is flagged as cycle-dominating; that is advice, and its time holds
     thick = mo.molding_screen(6.0, material="ABS")
-    assert thick["valid_range_ok"] is False and thick["warnings"], thick
+    assert thick["valid_range_ok"] is True and "coring" in thick["warnings"][0], thick
+
+
+def test_a_short_shot_is_a_verdict_and_not_a_doubt():
+    r = mo.molding_screen(1.5, material="PA66", flow_length_mm=400)
+    assert r["fill_ok"] is False and r["valid_range_ok"] is True and "short shot" in r["warnings"][0], r
+
+
+def test_cooling_time_needs_a_melt_well_above_ejection():
+    any_resin = dict(wall_thickness_mm=2.0, t_melt_c=240, t_mold_c=60, alpha_mm2_s=0.09)
+    for kw, word in ((dict(wall_thickness_mm=2, material="ABS", t_melt_c=100), "not molten"),
+                     (dict(wall_thickness_mm=2, material="PA66", t_melt_c=200), "not molten"),
+                     (dict(wall_thickness_mm=2, material="ABS", t_eject_c=203), "Fahrenheit"),
+                     (dict(wall_thickness_mm=2, material="HDPE", t_eject_c=176), "Fahrenheit"),
+                     (dict(any_resin, t_eject_c=200), "one term"), (dict(any_resin, t_eject_c=230), "no cooling time")):
+        r = mo.molding_screen(**kw)
+        assert r["valid_range_ok"] is False and word in " ".join(r["warnings"]), (kw, r)
+        assert r["cooling_time_s"] is None or r["cooling_time_s"] > 0, r
+    assert mo.molding_screen(**any_resin, t_eject_c=230)["cooling_time_s"] is None
+    # every resin as its card has it, a cool melt, a hot mould, a hot ejection
+    for kw in (*(dict(material=k) for k in mo._POLYMERS), dict(material="ABS", t_melt_c=195), dict(material="PP", t_melt_c=190),
+               dict(material="PA66", t_mold_c=120, t_eject_c=200), dict(material="PC", t_eject_c=150)):
+        r = mo.molding_screen(wall_thickness_mm=2.0, **kw)
+        assert r["valid_range_ok"] is True and not r["warnings"], (kw, r)
+
+
+def test_cooling_time_of_a_film_keeps_its_digits():
+    whole, film = (mo.molding_screen(s, material="ABS")["cooling_time_s"] for s in (2.0, 0.06))
+    assert abs(whole / film / (2.0 / 0.06) ** 2 - 1) < 1e-4, (whole, film)
 
 
 def test_input_validation():
@@ -198,6 +226,45 @@ def test_moldability_input_validation():
             pass
         else:
             raise AssertionError("expected ValueError")
+
+
+def test_screen_disowns_unit_slips():
+    ok = dict(wall_thickness_mm=2.0, material="ABS")
+    for kw in (ok, dict(ok, t_melt_c=300.0), dict(ok, wall_thickness_mm=0.3), dict(ok, alpha_mm2_s=0.12), dict(ok, flow_length_mm=200.0)):
+        assert mo.molding_screen(**kw)["valid_range_ok"] is True, (kw, mo.molding_screen(**kw)["warnings"])
+    for kw, word in ((dict(ok, t_melt_c=513.0), "kelvin"), (dict(ok, wall_thickness_mm=0.002), "wall_thickness_mm"),
+                     (dict(ok, alpha_mm2_s=9e-8), "alpha_mm2_s"), (dict(ok, flow_length_mm=0.4), "flow_length_mm")):
+        out = mo.molding_screen(**kw)
+        assert out["valid_range_ok"] is False and word in " ".join(out["warnings"]), (kw, out)
+
+
+def test_moldability_refuses_and_disowns():
+    ok = dict(nominal_mm=2.0, material="ABS")
+    for kw in (ok, dict(ok, alpha_per_k=1.0e-4), dict(ok, t_solidify_c=120.0)):
+        out = mo.moldability_screen(**kw)
+        assert out["valid_range_ok"] is True and out["pass"] is True, (kw, out)
+    for kw, word in ((dict(ok, t_solidify_c=368.0), "t_solidify_c"), (dict(ok, alpha_per_k=9e-6), "alpha_per_k")):
+        out = mo.moldability_screen(**kw)
+        assert out["valid_range_ok"] is False and out["pass"] is False and word in " ".join(out["warnings"]), (kw, out)
+    try:
+        mo.moldability_screen(nominal_mm=2.0, material="ABS", alpha_per_k=90.0)
+    except ValueError as e:
+        assert "alpha_per_k" in str(e)
+    else:
+        raise AssertionError("90 per kelvin was let through")
+
+
+def test_screens_refuse_what_is_no_number():
+    nan = float("nan")
+    for bad in (dict(t_ambient_c=nan), dict(t_solidify_c=nan), dict(warn_ratio=nan), dict(fail_ratio=0.0), dict(sink_factor=-1.5), dict(t_ambient_c=-300.0)):
+        try:
+            mo.moldability_screen(**{"nominal_mm": 2.0, "material": "ABS", **bad})
+        except ValueError:
+            continue
+        raise AssertionError(f"{bad} was let through")
+    for mold, ok in ((-20.0, True), (-196.0, False)):                             # chilled glycol, liquid nitrogen
+        out = mo.molding_screen(wall_thickness_mm=2.0, material="ABS", t_mold_c=mold)
+        assert out["valid_range_ok"] is ok and ok != ("t_mold_c" in " ".join(out["warnings"])), out
 
 
 # --- runner -------------------------------------------------------------------

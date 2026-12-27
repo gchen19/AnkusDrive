@@ -5,6 +5,7 @@ point B rises as mu0*H, the slope every saturated iron ends up with.
 """
 from __future__ import annotations
 
+import functools
 import math
 
 MU_0 = 4.0e-7 * math.pi
@@ -97,6 +98,34 @@ def curve(spec):
                              "bh as [[H in A/m, B in T], ...] or a constant mu_r")
         return check(steel["points"]), steel["source"]
     return check(spec), "table given by the caller"
+
+
+# grain-oriented steel along its rolling direction: 1.85 T at 800 A/m (M100-23P5), and a mu_r of up to 6e4 below that
+ORIENTED_T, ORIENTED_MU = 1.85, (1840.0, 6e4)
+_FALLEN = 3.0        # a linear mu_r this many times what the best steel has left is no answer
+
+
+@functools.lru_cache(maxsize=256)
+def saturation_t(mu_r: float) -> float:
+    """The flux density (T) above which no steel here keeps a third of ``mu_r``: about 1.45 T for 5000,
+    1.65 for 1000, 2.1 for 100. inf when mu_r is one that saturated steel still has."""
+    curves = [check(s["points"]) for s in STEELS.values()]
+    for step in range(120, 231):
+        b = step / 100.0
+        if mu_r > _FALLEN * max(b / (MU_0 * h_of_b(c, b)) for c in curves):
+            return b
+    return math.inf
+
+
+def oriented(mu_r: float, b: float) -> bool:
+    """Whether grain-oriented steel, and no other, can have this ``mu_r`` at ``b`` tesla."""
+    return b <= ORIENTED_T and ORIENTED_MU[0] <= mu_r <= ORIENTED_MU[1]
+
+
+def steel_mu_r(b: float) -> tuple:
+    """(lowest, highest) relative permeability of the steels here at ``b`` tesla."""
+    mu = [b / (MU_0 * h_of_b(check(s["points"]), b)) for s in STEELS.values()]
+    return min(mu), max(mu)
 
 
 def h_of_b(points, b: float) -> float:

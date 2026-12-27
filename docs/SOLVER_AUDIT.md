@@ -57,6 +57,46 @@ of 700 identical runs on a busy machine gave a wrong stress field, with exit cod
 thread, 0 of 700 did. The new check that supports balance the load is what found it.
 AnkusDrive now runs the equation solver on one thread.
 
+## Questions no tool should answer
+
+Right answers to fair questions are half of it. The other half is a question the model cannot
+answer: turbulent flow in a laminar solve, stress past yield in a linear one, a viscosity in cP
+where Pa.s is asked. The tools used to return a confident number for most of these.
+
+The bench now asks each family such questions: a model outside its physics, a value in the wrong
+unit, a magnitude no part has. A tool must refuse, or return its number marked not trusted, for the
+right reason. Beside them stand controls, real work just inside each limit, which must stay
+trusted. Some slips make another sensible question (a 25 um pipe is a capillary). Those are listed
+as known gaps, with the reason.
+
+The limits come from three places: published ranges of the correlations, material strengths and
+properties, and one table of plausible magnitudes
+([`plausibility.py`](../packages/ankusdrive-analysis/src/ankusdrive_analysis/plausibility.py)).
+A few rest on engineering judgement, such as 500 times too strong for a gear.
+
+Most were first written from memory. A check of about 240 of them against published sources bore out
+93 and found 34 wrong or too tight, which have been changed: carbon steel's creep strength, weld length, stocky
+clamped beams, slow flat plates, forced flow with buoyancy, large chains and the ends of
+several bands. Page text was often out of reach, so many sources were read as search
+extracts. No source was found, or none was looked for, for these. Treat them as judgement until
+someone checks them against the standard:
+
+- **Creep and wear**: how fast aluminium, titanium, magnesium, copper and cast iron lose their
+  long-term strength in `creep_flag`, and quenched and tempered steel, which is held to carbon steel's curve;
+  the coating hardness and wear depth limits of `wear_estimate`; a fatigue limit of 0.4 of tensile strength.
+- **The table of magnitudes**: the ends of modulus, hardness, bulk density, bore, film coefficient,
+  permittivity, electric field, current density, sound speed and the moulding rows; the
+  strain at which rubber and plastics are taken to fail.
+- **Machine elements**: the constants of the chain galling formula and the 40 m/s of `chain_drive`;
+  the 10 m/s and the width limits of `gear_rating`; the pull and mass limits of `belt_drive`; press-fit
+  friction and length; the weld leg's 0.5 to 75 mm.
+- **Flow and heat**: the cylinder drag formula and most single drag coefficients of
+  `cfd_body_drag`; the range of the hot-side-down plate; the slip and entry-loss limits.
+- **Structures and FEM**: the coefficients for tipping beams in `plastic_collapse`; the 5 % of strain energy
+  that marks a locked mesh; the highest yields assumed for a metal named without a grade.
+- **Fields and making**: the highest permeability of drawn 304 and of AlNiCo; the smallest
+  waveguide, end mill and micro-milled wall; which GD&T controls take no bonus (read in a tutorial, not in Y14.5).
+
 ## Family by family
 
 | Family | Verdict on the solver | Main repairs | Still weak |

@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import math
 
-from . import tolerance
+from . import plausibility, tolerance
 
 # --- the IT-grade axis --------------------------------------------------------
 #
@@ -324,7 +324,8 @@ def tolerance_cost_check(chain: list, process: str = "cnc") -> dict:
     ratios are defensible; the absolute index is not a cost and not a currency.
 
     Returns ``{process, links, n_links, total_cost_index, mean_cost_index,
-    flagged, pass, fidelity, band_pct, basis, escalate_to}``. Raises ValueError on
+    flagged, pass, fidelity, band_pct, basis, escalate_to, warnings, valid_range_ok}``.
+    valid_range_ok and pass are false for a tolerance as large as its dimension. Raises ValueError on
     an empty chain, an unknown process, or a malformed dimension."""
     if not chain:
         raise ValueError("chain must contain at least one dimension")
@@ -337,7 +338,7 @@ def tolerance_cost_check(chain: list, process: str = "cnc") -> dict:
                 "verdict": r["verdict"], "note": r["note"]}
                for r in links if r["verdict"] == SECONDARY]
 
-    return {
+    return plausibility.disown({
         "process": str(process).lower(),
         "links": links,
         "n_links": len(links),
@@ -354,7 +355,7 @@ def tolerance_cost_check(chain: list, process: str = "cnc") -> dict:
                   "dimensionless and normalised to 1.0 at natural capability — "
                   "compare schemes, never read it as money"),
         "escalate_to": "suggest_loosening",
-    }
+    }, tolerance.misread_bands(chain))
 
 
 # --- the loosen-to-save loop --------------------------------------------------
@@ -385,8 +386,14 @@ def _cpk(chain, spec_min, spec_max, samples, seed):
     res = tolerance.stackup(chain, method="montecarlo", samples=samples,
                             spec_min=spec_min, spec_max=spec_max, seed=seed)
     cpk = res["montecarlo"]["cpk"]
-    # stackup returns None for an infinite cpk (a chain with no scatter at all).
-    return float("inf") if cpk is None else float(cpk)
+    if cpk is None:             # a chain with no scatter at all: every part is in, or none is
+        return math.inf if res["montecarlo"]["pct_in_spec"] == 100.0 else -math.inf
+    return float(cpk)
+
+
+def _shown(cpk: float) -> float | None:
+    """A cpk for a reply: None, as in stackup, for the infinite one of a chain with no scatter."""
+    return round(cpk, 4) if math.isfinite(cpk) else None
 
 
 def suggest_loosening(
@@ -428,12 +435,18 @@ def suggest_loosening(
     saving, saving_pct, cpk_before, cpk_after, target_cpk, spec, note, fidelity,
     band_pct, basis}``. ``stopped`` is ``no_further_move`` (the loop converged),
     ``max_steps`` (the cap bit — re-run on the returned chain to keep going), or
-    ``no_margin``. ``steps == []`` with ``saving == 0`` is the honest "already as
-    loose as it goes" answer — the loop never invents a saving. Raises ValueError
-    on an empty chain or an unknown process."""
+    ``no_margin``. A cpk is None for a chain with no scatter. ``steps == []`` with
+    ``saving == 0`` is the honest "already as loose as it goes" answer — the loop never
+    invents a saving. Raises ValueError
+    on an empty chain, an unknown process, limits out of order or fewer than 1000 samples."""
     if not chain:
         raise ValueError("chain must contain at least one dimension")
     _proc(process)
+    plausibility.positive(target_cpk=target_cpk, step_grades=step_grades, coarsest_it=coarsest_it)
+    if samples < 1000:
+        raise ValueError(f"samples = {samples} is too few to hold a cpk with: 1000 or more")
+    if why := tolerance.misread_bands(chain):
+        raise ValueError("; ".join(why))
 
     current = [dict(d) for d in chain]
     before = tolerance_cost_check(current, process)["total_cost_index"]
@@ -447,7 +460,7 @@ def suggest_loosening(
             "ok": False, "steps": [], "stopped": "no_margin", "chain": current,
             "cost_index_before": before, "cost_index_after": before,
             "saving": 0.0, "saving_pct": 0.0,
-            "cpk_before": round(cpk_before, 4), "cpk_after": round(cpk_before, 4),
+            "cpk_before": _shown(cpk_before), "cpk_after": _shown(cpk_before),
             "target_cpk": target_cpk, "spec": spec,
             "note": (f"the chain as given reaches cpk {cpk_before:.3f}, below the "
                      f"{target_cpk:g} target — there is no margin to give away; "
@@ -524,8 +537,8 @@ def suggest_loosening(
         "cost_index_after": after,
         "saving": saving,
         "saving_pct": round(100.0 * saving / before, 4) if before else 0.0,
-        "cpk_before": round(cpk_before, 4),
-        "cpk_after": round(cpk_now, 4),
+        "cpk_before": _shown(cpk_before),
+        "cpk_after": _shown(cpk_now),
         "target_cpk": target_cpk,
         "spec": spec,
         "note": note,

@@ -46,6 +46,8 @@ def gruebler_dof(n_links: int, joints, planar: bool = True) -> int:
 
     An unknown type is an error: guessing one gives a confident wrong count.
     Returns the integer DOF (may be ≤0 for a structure)."""
+    if n_links < 2:
+        raise ValueError(f"n_links = {n_links}: a mechanism has at least two links, ground among them")
     j1 = j2 = spatial = 0
     for j in joints:
         jtype = (j.get("type") if isinstance(j, dict) else j) or "revolute"
@@ -85,7 +87,7 @@ def grashof_classify(crank: float, coupler: float, rocker: float, ground: float)
     lengths = {"crank": float(crank), "coupler": float(coupler),
                "rocker": float(rocker), "ground": float(ground)}
     vals = list(lengths.values())
-    if any(v <= 0 for v in vals):
+    if not all(0 < v < math.inf for v in vals):
         raise ValueError(f"all link lengths must be > 0: {lengths}")
     longest = max(vals)
     if longest >= sum(vals) - longest:               # quadrilateral inequality
@@ -120,6 +122,18 @@ def grashof_classify(crank: float, coupler: float, rocker: float, ground: float)
     }
 
 
+def mixed_units(most: float, /, **lengths) -> str | None:
+    """Why these links cannot be in one unit, or None: the longest over ``most`` times the shortest. Metres for mm
+    shows as over 1000 in a slider-crank, whose rod is longer than its crank, and as over 500 in a four-bar unless the
+    link it befell was over twice as long as any other."""
+    short, long = min(lengths, key=lengths.get), max(lengths, key=lengths.get)
+    ratio = float(lengths[long]) / float(lengths[short])
+    if not ratio > most:
+        return None
+    return (f"{long} = {float(lengths[long]):g} is {ratio:.2g} times {short} = {float(lengths[short]):g}: no linkage is made so. "
+            "Give every length in the same unit, mm")
+
+
 def slider_crank(crank_mm: float, conrod_mm: float,
                  wrist_offset_mm: float = 0.0) -> dict:
     """In-line (or offset) slider-crank piston kinematics over a full crank turn.
@@ -135,8 +149,8 @@ def slider_crank(crank_mm: float, conrod_mm: float,
     R = float(crank_mm)
     L = float(conrod_mm)
     e = float(wrist_offset_mm)
-    if R <= 0 or L <= 0:
-        raise ValueError("crank and conrod lengths must be > 0")
+    if not (R > 0 and L > 0 and math.isfinite(R + L + e)):
+        raise ValueError("crank and conrod lengths must be > 0, and wrist_offset_mm a number")
     if L <= R + abs(e):
         raise ValueError(
             f"conrod {L} too short to assemble (needs > R+|e| = {R + abs(e)})"
@@ -228,6 +242,8 @@ def fourbar_sweep(ground: float, crank: float, coupler: float, rocker: float,
     Returns {reachable, n_reached, coupler_path [[x,y],...], reachable_bbox_mm
     [w,h]}."""
     frac, perp = coupler_point
+    if not math.isfinite(frac + perp):
+        raise ValueError("coupler_point is two numbers, [along, across], in coupler lengths")
     path = []
     reached = 0
     for k in range(n_steps):

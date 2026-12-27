@@ -1103,6 +1103,21 @@ def test_mass_properties_box():
         assert all(abs(c - 10.0) < 1e-3 for c in mp["center_of_mass_mm"])
         assert abs(mp["mass_kg"] - 0.0632) < 1e-4
         assert mp["bounding_box_mm"] == [0, 0, 0, 20, 20, 20]
+        assert mp["valid_range_ok"] is True and mp["warnings"] == []
+        assert "valid_range_ok" not in w.call("mass_properties", handle=box["handle"])
+        for slip in (7850, 7.85):                           # kg/m3, g/cm3
+            mp = w.call("mass_properties", handle=box["handle"], density=slip)
+            assert mp["valid_range_ok"] is False and "kg/mm3" in mp["warnings"][0], mp
+        for bad in (-1, 0, float("nan")):
+            assert "density must be > 0" in _refusal(w, "mass_properties", handle=box["handle"], density=bad)
+
+
+def _refusal(w, tool, **args):
+    try:
+        got = w.call(tool, **args)
+    except WorkerError as e:
+        return e.remote_message
+    raise AssertionError(f"{tool} answered {args}: {got}")
 
 
 def test_assembly_two_parts():
@@ -1128,6 +1143,7 @@ def test_assembly_two_parts():
         assert all(r["count"] == 1 for r in bom)
         assert all(abs(r["total_volume_mm3"] - 1000.0) < 1e-3 for r in bom)
         assert all(abs(r["total_mass_kg"] - 0.0079) < 1e-4 for r in bom)
+        assert "kg/mm3" in _refusal(w, "bom_extract", assembly=asm["handle"], density=7850)
 
 
 def test_assembly_interference_detected():
@@ -4707,9 +4723,11 @@ def test_topology_to_solid_refuses_inputs_it_would_not_use():
     with Worker() as w:
         w.call("new_document", name="topo_args")
         for bad, word in (({"threshold": 0.5, "keep_fraction": 0.3}, "not both"),
-                          ({"keep_fraction": 30}, "share"), ({"thickness_mm": 3}, "2-D")):
+                          ({"keep_fraction": 30}, "share"), ({"thickness_mm": 3}, "2-D"),
+                          ({"density": [[1, float("nan")], [1, 1]]}, "finite"),
+                          ({"density": [[100, 30], [100, 100]]}, "percent")):
             try:
-                w.call("topology_to_solid", density=field, **bad)
+                w.call("topology_to_solid", **{"density": field, **bad})
             except WorkerError as e:
                 assert word in e.remote_message, e.remote_message
             else:
@@ -4839,7 +4857,7 @@ def test_slice_gcode_cube_end_to_end_matches_analytic():
         res = w.call("job_result", job_id=sub["job_id"])["result"]
         assert res["ok"], res
         assert res["layer_count"] > 90, res["layer_count"]
-        assert res["print_time_s"] and res["filament_g"] > 0, res
+        assert res["print_time_s"] and res["filament_g"] > 0 and res["valid_range_ok"] is True, res
         # sliced volume vs the analytic estimate for the same body
         assert 0.95 < res["deposited_ratio"] < 1.10, res["deposited_ratio"]
         # a 40 mm bridge gets no support unless the slicer is told to, and that is said

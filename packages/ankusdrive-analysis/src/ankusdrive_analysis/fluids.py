@@ -26,6 +26,8 @@ Return conventions mirror the rest of the corpus (``fidelity``, ``valid_range_ok
 """
 from __future__ import annotations
 
+import math
+
 from . import _hints
 
 # The plain-venv form; _install_hint() rewrites it for pipx / uv / the Claude
@@ -127,6 +129,13 @@ def available() -> bool:
     return _HAVE_COOLPROP
 
 
+def _near_vacuum(viscosity: float, density: float, p_pa: float) -> str | None:
+    """Why properties at this pressure say little of a flow: an ideal gas so thin that it slips in any passage under 1 cm (air under 65 Pa)."""
+    free = viscosity / p_pa * math.sqrt(math.pi * p_pa / (2.0 * density))     # mean free path
+    return (f"P_Pa = {p_pa:g} is a near vacuum: molecules fly {free * 1000:.2g} mm between collisions, so these "
+            "hold only in a space 100 times wider. Check the unit: 1 bar is 1e5 Pa") if free > 1e-4 else None
+
+
 def fluid_props(name: str, T_K: float, P_Pa: float = 101325.0) -> dict:
     """Thermophysical properties of ``name`` at temperature ``T_K`` and pressure
     ``P_Pa`` from CoolProp's equation of state.
@@ -146,9 +155,9 @@ def fluid_props(name: str, T_K: float, P_Pa: float = 101325.0) -> dict:
 
     Raises ValueError on a non-positive temperature/pressure or an unknown fluid
     (when CoolProp is present)."""
-    if T_K <= 0:
+    if not 0 < T_K < float("inf"):
         raise ValueError("T_K must be > 0 (absolute temperature)")
-    if P_Pa <= 0:
+    if not 0 < P_Pa < float("inf"):
         raise ValueError("P_Pa must be > 0")
     cp_name = _canonical(name)
 
@@ -170,6 +179,7 @@ def fluid_props(name: str, T_K: float, P_Pa: float = 101325.0) -> dict:
                 "coolprop_available": False,
             }
         rho = fb["density"]
+        thin = fb["phase"] == "gas" and _near_vacuum(fb["viscosity"], rho * float(P_Pa) / 101325.0 * 293.15 / float(T_K), float(P_Pa))
         near = abs(float(T_K) - 293.15) <= 10.0 and 5e4 <= float(P_Pa) <= 2e5
         return {
             "ok": True,
@@ -192,7 +202,7 @@ def fluid_props(name: str, T_K: float, P_Pa: float = 101325.0) -> dict:
                 f"CoolProp absent: returning ≈20 °C constants for {cp_name}, "
                 "not f(T,P)" + ("" if near else f", and wrong at {T_K:g} K, {P_Pa:g} Pa")
                 + ". " + _install_hint()
-            ],
+            ] + [thin] * bool(thin),
             "coolprop_available": False,
         }
 
@@ -243,6 +253,9 @@ def fluid_props(name: str, T_K: float, P_Pa: float = 101325.0) -> dict:
                 "coolprop_available": True,
             }
 
+    if thin := _near_vacuum(mu, rho, float(P_Pa)):
+        valid_range_ok = False
+        warnings.append(thin)
     prandtl = mu * cp / k if k > 0 else float("inf")
     phase = expansion = None
     if valid_range_ok:

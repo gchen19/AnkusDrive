@@ -1267,8 +1267,9 @@ def write_pipe_rans_case(
     re_d = velocity_m_s * diameter_m / nu_m2_s
     if re_d < 4000:
         raise ValueError(
-            f"Re = {re_d:.0f} is not turbulent — use the laminar pipe case "
-            "(or raise the velocity)")
+            f"Re = {re_d:.0f} is not turbulent — " + (
+                "use the laminar pipe case (or raise the velocity)" if re_d < 2300 else
+                "it is transitional, where no model holds: take the larger drop of cfd_pipe_flow"))
     if length_m < 40 * diameter_m:
         raise ValueError("keep length_m >= 40*diameter_m so the second-half "
                          "gradient fit sits in developed flow")

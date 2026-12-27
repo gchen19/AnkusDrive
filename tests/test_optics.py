@@ -21,6 +21,7 @@ import os
 import sys
 import time
 import traceback
+import types
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -458,6 +459,41 @@ def test_kraken_prism_tir_gate():
     assert res.get("ok"), res
     assert res["n_valid"] == res["n_launched"] == 9, res
     assert abs(res["mean_turn_deg"] - 90.0) < 0.5, res  # TIR corner-turn oracle
+
+
+def test_slab_and_source_refuse_the_impossible():
+    optics.check_slab(1.0, 1.49, 0.0)
+    optics.check_slab(1.0, 4.0, 1.0)
+    optics.sample_source({"kind": "collimated", "angle_deg": 89.0}, 4)
+    for fn, word in ((lambda: optics.check_slab(1.0, 0.5, 0.0, "n_refractive"), "n_refractive"),
+                     (lambda: optics.check_slab(1.0, 6.0, 0.0), "n2"), (lambda: optics.check_slab(1.0, 1.5, 5.0), "fraction"),
+                     (lambda: optics.sample_source({"kind": "collimated", "angle_deg": 100.0}, 4), "90"),
+                     (lambda: optics.sample_source({"kind": "lambertian", "max_angle_deg": 120.0}, 4), "90")):
+        try:
+            fn()
+        except ValueError as e:
+            assert word in str(e), (word, str(e))
+        else:
+            raise AssertionError(f"{word} was let through")
+
+
+def test_lens_doubts():
+    from ankusdrive.analysis import optics_design as od
+    glass, index = [{"material": "N-BK7", "thickness": 4.0}, {}], [{"material": 1.5168, "thickness": 4.0}, {}]
+    white = [0.4861, 0.5876, 0.6563]
+
+    def doubts(surfaces, wls=white, fno=5.0, spot=True, epd=10.0):
+        paraxial = types.SimpleNamespace(FNO=lambda: fno, EPD=lambda: epd)
+        return od._doubts({"surfaces": surfaces}, wls, types.SimpleNamespace(paraxial=paraxial), spot)
+
+    assert doubts(glass) == doubts(index, white[:1], 0.6) == doubts(index, spot=False) == []
+    assert "dispersion" in doubts(index)[0] and "f/0.5" in doubts(glass, fno=-0.33)[0]
+    # a 50 um microlens and a spectacle lens of 30 m hold; the same lens typed in metres does not
+    assert doubts(glass, fno=4.0, epd=0.05) == doubts(glass, fno=7570.0, epd=4.0) == doubts(glass, epd=4e4) == []
+    assert "diffraction" in doubts(glass, epd=0.005)[0] and "over 100 m" in doubts(glass, epd=1e6)[0]
+    mirror = {"material": "mirror", "thickness": -20.0}
+    back = {"material": "N-BK7", "thickness": -4.0}
+    assert doubts([mirror, back, {}]) == [] and "faces cross" in doubts([back, {}])[0] and "faces cross" in doubts([mirror, *glass])[0]
 
 
 # --- runner (mirrors tests/test_cfd.py) ---------------------------------------

@@ -60,6 +60,26 @@ def test_thread_pitch_and_card():
     assert "M14" not in std.list_threads(preferred_only=True)  # ISO 262 non-preferred
 
 
+def test_the_pitch_a_designation_carries():
+    for name, pitch in (("M8", None), ("M8x1", 1.0), ("m8 x 1.0 - 6g", 1.0), ("M8x1.0x30", 1.0), ("M8*0.75", 0.75), ("M8x1,25", 1.25), ("M8x1LH", 1.0)):
+        assert std.named_pitch(name) == pitch, (name, std.named_pitch(name))
+        assert std.thread_pitch(name) == (pitch or 1.25), name
+    # a length behind the pitch does not turn a fine thread into a coarse one
+    assert abs(std.tensile_stress_area("M8x1.0x30") - 39.17) < 0.01
+    for bad in ("M8xfoo", "M8x", "M8x-1", "M8xnan", "M8x0", "M8x1.2.5", "M8x2.0", "M8x30", "M8x0.1"):
+        try:
+            std.tensile_stress_area(bad)
+        except std.StandardNotFound as e:
+            assert "pitch" in str(e), (bad, e)
+        else:
+            raise AssertionError(bad)
+
+
+def test_a_small_screw_keeps_its_torque():
+    # M1.6 class 8.8: 0.75 x 580 x 1.27 = 552.45 N, times 0.2 x 1.6 mm; two decimals said 0.18
+    assert abs(std.recommended_torque("M1.6")["torque_nm"] / (0.2 * 552.45 * 1.6e-3) - 1) < 1e-5
+
+
 def test_property_class_and_proof():
     """ISO 898-1 property classes: 8.8 proof 580 MPa, with the >M16 split raising
     it to 600 MPa; 10.9 proof 830 MPa."""

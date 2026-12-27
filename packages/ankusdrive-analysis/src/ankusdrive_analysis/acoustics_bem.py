@@ -36,6 +36,10 @@ from __future__ import annotations
 
 import math
 
+from . import plausibility
+from ._digits import sig
+from .acoustics import medium, medium_unsure, sound_dies_out
+
 # Air at 20 °C, 1 atm (defaults; both are arguments).
 RHO_AIR = 1.204          # kg/m³
 C_AIR = 343.0            # m/s
@@ -98,6 +102,21 @@ def _nmax_for(ka: float) -> int:
     return max(8, int(math.ceil(ka + 4.0 * ka ** (1.0 / 3.0) + 12)))
 
 
+def doubts(rho: float, c: float, u_amp: float, freq_hz: float, a_m: float) -> list:
+    """Why linear acoustics does not hold for a body of half-size ``a_m`` breathing at ``u_amp``: no
+    such fluid, a frequency it does not carry, or a skin that moves too fast or too far."""
+    why = medium(c, rho, "c", "rho")
+    why.append(sound_dies_out(freq_hz, c))
+    if abs(u_amp) > 0.03 * c:                        # a loudspeaker cone reaches 3 m/s, an ultrasonic horn 12
+        why.append(f"u_amp = {u_amp:g} m/s is {abs(u_amp) / c:.2g} of the speed of sound: past 0.03 the wave steepens into "
+                   "shocks and linear acoustics does not hold. Check the unit: u_amp is in m/s")
+    swing = abs(u_amp) / (2.0 * math.pi * freq_hz)
+    if swing > a_m:
+        why.append(f"at u_amp = {u_amp:g} m/s and {freq_hz:g} Hz the skin moves {1e3 * swing:.2g} mm to each side, more than the body's own "
+                   f"radius, {1e3 * a_m:.2g} mm. Give the real u_amp: pressure goes with it, power with its square. Sizes are in metres")
+    return [w for w in why if w]
+
+
 # --- pulsating (monopole) sphere ----------------------------------------------
 
 def monopole_sphere(
@@ -128,12 +147,9 @@ def monopole_sphere(
     radiated_power_w, surface_pressure_abs, r_m, farfield_pressure_abs,
     farfield_pressure_x_r, fidelity, band_pct, valid_range_ok, warnings,
     escalate_to}."""
-    if a_m <= 0:
-        raise ValueError("a_m must be > 0")
-    if freq_hz <= 0:
-        raise ValueError("freq_hz must be > 0")
-    if rho <= 0 or c <= 0:
-        raise ValueError("rho and c must be > 0")
+    plausibility.positive(a_m=a_m, freq_hz=freq_hz, rho=rho, c=c, r_m=r_m)
+    if not math.isfinite(u_amp):
+        raise ValueError(f"u_amp = {u_amp} is not a number")
     if r_m is not None and r_m < a_m:
         raise ValueError("r_m must be ≥ a_m (field point outside the sphere)")
 
@@ -147,19 +163,19 @@ def monopole_sphere(
     p_surf = rho * c * abs(u_amp) * ka / math.sqrt(1.0 + ka * ka)
 
     out = {
-        "a_m": round(a_m, 9),
-        "freq_hz": round(freq_hz, 6),
-        "k_per_m": round(k, 9),
-        "ka": round(ka, 9),
-        "u_amp": round(u_amp, 9),
-        "rho": round(rho, 6), "c": round(c, 6),
-        "radiation_efficiency": round(sigma, 9),
+        "a_m": sig(a_m, 9),
+        "freq_hz": sig(freq_hz, 6),
+        "k_per_m": sig(k, 9),
+        "ka": sig(ka, 9),
+        "u_amp": sig(u_amp, 9),
+        "rho": sig(rho, 6), "c": sig(c, 6),
+        "radiation_efficiency": sig(sigma, 9),
         "radiated_power_w": W,
         "surface_pressure_abs": p_surf,
         "r_m": None,
         "farfield_pressure_abs": None,
         # the range-independent product |p|·r — the BEM far field is matched on this
-        "farfield_pressure_x_r": round(p_surf * a_m, 9),
+        "farfield_pressure_x_r": sig(p_surf * a_m, 9),
         "fidelity": "exact",
         "band_pct": None,
         "valid_range_ok": True,
@@ -167,9 +183,13 @@ def monopole_sphere(
         "escalate_to": "acoustic_radiation_submit",
     }
     if r_m is not None:
-        out["r_m"] = round(r_m, 9)
+        out["r_m"] = sig(r_m, 9)
         out["farfield_pressure_abs"] = p_surf * (a_m / r_m)
-    return out
+    why = doubts(rho, c, u_amp, freq_hz, a_m)
+    if freq_hz * a_m > 3000.0:                       # its breathing resonance: c_solid / 2 pi a * sqrt(2 (1 + nu))
+        why.append(f"a_m = {a_m:g} m cannot breathe as one at {freq_hz:g} Hz: even a ceramic shell stops at about "
+                   f"{3000.0 / a_m:.3g} Hz and breaks into patches above. Check the unit: a_m is in metres")
+    return plausibility.undecided(plausibility.disown(out, why), None if why else medium_unsure(c, rho, "c", "rho"))
 
 
 # --- rigid-sphere plane-wave scattering (Mie series) --------------------------
@@ -203,8 +223,9 @@ def rigid_sphere_scattering(
     Returns {ka, theta_deg, a_m, form_function_abs, form_function_re,
     form_function_im, backscatter_abs, n_terms, fidelity, band_pct,
     valid_range_ok, warnings, escalate_to}."""
-    if ka <= 0:
-        raise ValueError("ka must be > 0")
+    if not 1e-6 <= ka <= 1e5:                        # rounding eats the sum below; above, a million terms and more
+        raise ValueError(f"ka = {ka:g} must be from 1e-6 to 1e5: it is 2 pi x frequency (Hz) x radius (m) / speed of sound (m/s). "
+                         "A larger sphere scatters |f| = 1 backwards")
     if not (0.0 <= theta_deg <= 360.0):
         raise ValueError("theta_deg must be in [0, 360]")
 
@@ -409,12 +430,15 @@ def scattering(a_m: float, ka: float, theta_deg, h_per_wl: float = 10.0) -> dict
     """Far-field form function |f| of a rigid sphere in a unit plane wave, by the boundary
     elements above: the check of the solver against :func:`rigid_sphere_scattering`."""
     import numpy as np
+    plausibility.positive(a_m=a_m, ka=ka)
+    if ka < 1e-3:                                    # |f| falls with ka^2, into the surface integrals' rounding
+        raise ValueError(f"ka = {ka:g} is too small for the boundary elements, which hold from 1e-3; rigid_sphere_scattering gives the exact answer")
     k = ka / a_m
     wl = 2 * math.pi / k
     edge = max(min(wl / h_per_wl, 0.3 * a_m), 1.1 * a_m / math.floor(math.sqrt(MAX_ELEMENTS / 20)))
     if edge > wl / 5:
         raise ValueError(f"ka = {ka:g} needs more than {MAX_ELEMENTS} surface elements; the limit is about ka = 16. "
-                         "rigid_sphere_scattering gives the exact answer at any ka")
+                         "rigid_sphere_scattering gives the exact answer up to 1e5")
     tri = geodesic_sphere(a_m, edge)
     c = tri.mean(axis=1)
     nz = c[:, 2] / np.linalg.norm(c, axis=1)

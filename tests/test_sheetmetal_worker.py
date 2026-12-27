@@ -141,6 +141,12 @@ def test_a_bad_pick_is_refused_at_the_pick():
             _check("a bend on an arc is refused", False)
         except Exception as e:
             _check("a bend on an arc is refused", "straight" in str(e), str(e))
+        for bad in ({"width_mm": float("nan")}, {"offset_mm": float("nan")}):
+            try:
+                w.call("sheet_flange", handle=base["handle"], edge=_edge(w, base["handle"], x=60.0, z=0.0), length_mm=20.0, **bad)
+                _check(f"a flange with {bad} is refused", False)
+            except Exception as e:
+                _check(f"a flange with {bad} is refused", "does not fit" in str(e), str(e))
         # A plain 2 mm plate that the sheet tools did not build has no feature
         # model, so it is developed from its SOLID (#497) and says so: a flat blank
         # congruent to itself, no bends. It is not mistaken for a modelled part.

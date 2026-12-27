@@ -97,6 +97,13 @@ def test_mass_without_density_is_loud():
                v and "density" in v[0].get("error", ""), True)
 
 
+def test_mass_with_a_density_no_material_has():
+    for rho, budget in ((7.85e-9, 200), (-7.85e-6, 200), (float("nan"), 200), (STEEL, float("nan"))):
+        with tempfile.TemporaryDirectory() as td:
+            rep = _merge(Path(td), {"density_kg_mm3": rho, "max_mass_g": budget})
+            _check(f"density {rho} against {budget} g -> NOT ok", rep["ok"], False)
+
+
 def test_unimplemented_requirement_is_skipped_not_ignored():
     with tempfile.TemporaryDirectory() as td:
         # the physics tier (FEM modal) is deferred — naming it must SURFACE as
@@ -129,6 +136,7 @@ def main():
     print("== requirements gates — mass / CG over the merged product (no API) ==")
     for t in (test_measures_mass_and_cg, test_mass_budget_caught,
               test_cg_window_caught, test_mass_without_density_is_loud,
+              test_mass_with_a_density_no_material_has,
               test_unimplemented_requirement_is_skipped_not_ignored,
               test_no_requirements_block_is_backcompat):
         try:

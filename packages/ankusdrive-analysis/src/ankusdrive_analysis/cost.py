@@ -29,7 +29,10 @@ mass kg, cost USD — matching the rest of ``analysis/``. See
 """
 from __future__ import annotations
 
-from . import materials, tolerance_cost
+import math
+
+from . import materials, plausibility, tolerance_cost
+from ._digits import sig
 
 
 # --- shared helper ------------------------------------------------------------
@@ -157,16 +160,22 @@ def cost_estimate(
     the absolute dollars. Supply ``machine_time_hr`` and the band tightens as above.
 
     Returns {material_cost, process_cost, tooling_amortized, unit_cost, mass_kg,
-    fidelity, band_pct, warnings, breakdown:{volume_mm3, stock_volume_mm3, mass_kg, density_kg_m3,
+    fidelity, band_pct, valid_range_ok (false: density_kg_m3 is not that of the material named; null: it is as light as a melamine foam),
+    warnings, breakdown:{volume_mm3, stock_volume_mm3, mass_kg, density_kg_m3,
     price_usd_kg, scrap_fraction, process, machine_time_hr, machine_time_basis,
     base_machine_time_hr, tolerance_class, tolerance_factor, tolerance_applied,
     tolerance_basis, machine_rate_usd_hr, setup_min, quantity, setup_amortized,
     machining_cost, tooling_usd, density_basis, price_basis}}. Raises ValueError on
     a non-positive volume/quantity/machine time, an unknown process or tolerance
     class, or a material with no usable density/price."""
-    if volume_mm3 <= 0:
-        raise ValueError("volume_mm3 must be > 0")
-    if quantity < 1:
+    plausibility.positive(volume_mm3=volume_mm3, stock_volume_mm3=stock_volume_mm3, machine_time_hr=machine_time_hr)
+    for name, given in (("tooling_usd", tooling_usd), ("machine_rate_usd_hr", machine_rate_usd_hr), ("setup_min", setup_min),
+                        ("price_usd_kg", price_usd_kg or 0.0), ("machine_time_band_pct", machine_time_band_pct or 0.0)):
+        if not 0.0 <= given < math.inf:
+            raise ValueError(f"{name} must be >= 0, not {given}")
+    if not 0.0 <= scrap_fraction <= 1.0:
+        raise ValueError(f"scrap_fraction = {scrap_fraction:g} is a fraction of the material bought, 0.1 for 10 %")
+    if not 1 <= quantity < math.inf:
         raise ValueError("quantity must be >= 1")
     if stock_volume_mm3 is not None and stock_volume_mm3 < volume_mm3:
         raise ValueError(f"stock_volume_mm3 ({stock_volume_mm3:g}) is smaller than the "
@@ -179,6 +188,10 @@ def cost_estimate(
         )
 
     if density_kg_m3 is not None:
+        plausibility.require("density_kg_m3", density_kg_m3, "density_kg_m3")
+        light = plausibility.feather(density_kg_m3)
+        if light and plausibility.far_from("density_kg_m3", density_kg_m3, _mat_value(material, "density_kg_m3"), material):
+            raise ValueError(light)
         density, density_basis = density_kg_m3, "explicit"
     else:
         density = _mat_value(material, "density_kg_m3")
@@ -206,10 +219,16 @@ def cost_estimate(
     mass_kg = volume_mm3 * 1e-9 * density
     bought = stock_volume_mm3 if stock_volume_mm3 is not None else volume_mm3
     material_cost = bought * 1e-9 * density * price * (1.0 + scrap_fraction)
-    warnings = []
+    known = _mat_value(material, "density_kg_m3")
+    doubt = plausibility.far_from("density_kg_m3", density, known, material, "kg/m3")
+    light = None if doubt or density_kg_m3 is None or known else plausibility.feather(density)
+    warnings = [w for w in (doubt, light) if w]
     if proc == "cnc" and stock_volume_mm3 is None:
         warnings.append("material_cost prices the net part, not the billet it is cut "
                         "from; pass stock_volume_mm3 (cnc_time_estimate returns it)")
+
+    if stock_volume_mm3 is not None and stock_volume_mm3 > 100.0 * volume_mm3:
+        warnings.append(f"the billet is {stock_volume_mm3 / volume_mm3:.3g} times the part: check that both volumes are in mm3")
 
     # --- process cost: machining time + amortized setup ---
     # The tolerance factor is computed either way so the breakdown always says what
@@ -218,8 +237,6 @@ def cost_estimate(
     volume_cm3 = volume_mm3 / 1000.0
     base_time_hr = volume_cm3 * _PROCESS_HR_PER_CM3[proc]
     if machine_time_hr is not None:
-        if machine_time_hr <= 0:
-            raise ValueError("machine_time_hr must be > 0 when supplied")
         # A supplied time already reflects its own tolerance class (see docstring):
         # applying the factor again would double-charge for the same precision.
         machine_time_hr = float(machine_time_hr)
@@ -253,30 +270,31 @@ def cost_estimate(
     unit_cost = material_cost + process_cost + tooling_amortized
 
     return {
-        "material_cost": round(material_cost, 4),
-        "process_cost": round(process_cost, 4),
-        "tooling_amortized": round(tooling_amortized, 4),
-        "unit_cost": round(unit_cost, 4),
-        "mass_kg": round(mass_kg, 6),
+        "material_cost": sig(material_cost, 4),
+        "process_cost": sig(process_cost, 4),
+        "tooling_amortized": sig(tooling_amortized, 4),
+        "unit_cost": sig(unit_cost, 4),
+        "mass_kg": sig(mass_kg, 6),
         # SIMULATION_NEXT.md fidelity contract: with the default table the
         # process-time model is an order-of-magnitude screen, so the rollup is a
         # focusing estimate, not a gate. material_cost alone is exact given its
         # inputs. A supplied machine_time_hr tightens the band (see docstring).
         "fidelity": "correlation",
         "band_pct": band_pct,
+        "valid_range_ok": None if light else doubt is None,
         "warnings": warnings,
         "breakdown": {
-            "volume_mm3": round(volume_mm3, 3),
-            "stock_volume_mm3": (round(stock_volume_mm3, 3)
+            "volume_mm3": sig(volume_mm3, 3),
+            "stock_volume_mm3": (sig(stock_volume_mm3, 3)
                                  if stock_volume_mm3 is not None else None),
-            "mass_kg": round(mass_kg, 6),
+            "mass_kg": sig(mass_kg, 6),
             "density_kg_m3": round(density, 2),
-            "price_usd_kg": round(price, 4),
+            "price_usd_kg": sig(price, 4),
             "scrap_fraction": scrap_fraction,
             "process": proc,
-            "machine_time_hr": round(machine_time_hr, 6),
+            "machine_time_hr": sig(machine_time_hr, 6),
             "machine_time_basis": time_basis,
-            "base_machine_time_hr": round(base_time_hr, 6),
+            "base_machine_time_hr": sig(base_time_hr, 6),
             "tolerance_class": tolerance_class,
             "tolerance_factor": tol["factor"],
             "tolerance_applied": tolerance_applied,
@@ -284,8 +302,8 @@ def cost_estimate(
             "machine_rate_usd_hr": machine_rate_usd_hr,
             "setup_min": setup_min,
             "quantity": quantity,
-            "setup_amortized": round(setup_amortized, 4),
-            "machining_cost": round(machining_cost, 4),
+            "setup_amortized": sig(setup_amortized, 4),
+            "machining_cost": sig(machining_cost, 4),
             "tooling_usd": tooling_usd,
             "density_basis": density_basis,
             "price_basis": price_basis,

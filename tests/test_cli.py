@@ -142,7 +142,7 @@ def test_run_script_error_surfaces():
 def test_fem_cantilever():
     r = dp("fem", "cantilever", "--mesh-size", "500")
     assert r.returncode == 0, r.stderr
-    for key in ("nodes=", "tets=", "max_disp_mm=", "max_vM_MPa="):
+    for key in ("nodes=", "tets=", "max_disp_mm=", "max_vM_MPa=", "answer=holds"):
         assert key in r.stdout, f"missing {key}: {r.stdout}"
 
 

@@ -25,6 +25,16 @@ from __future__ import annotations
 
 import math
 
+from . import plausibility
+
+
+def check_slab(n1: float, n2: float, absorption: float, name: str = "n2") -> None:
+    """Raise ``ValueError`` on an index no transparent material has, or an absorption over 1."""
+    plausibility.require("refractive_index", n1, "n1")
+    plausibility.require("refractive_index", n2, name)
+    if not 0.0 <= absorption <= 1.0:
+        raise ValueError(f"absorption = {absorption:g} is a fraction, from 0 to 1: 5 % is 0.05")
+
 
 def refract_angle(theta_i_deg: float, n1: float, n2: float):
     """Snell refraction angle (deg) for incidence ``theta_i_deg`` at an n1→n2
@@ -93,9 +103,13 @@ def sample_source(source_config: dict, n_rays: int):
     kind = source_config.get("kind", "collimated")
     if kind == "collimated":
         a = float(source_config.get("angle_deg", 0.0))
+        if not -90.0 < a < 90.0:
+            raise ValueError(f"angle_deg = {a:g}: light meets the face at under 90 degrees from its normal")
         return [a] * n_rays, [1.0 / n_rays] * n_rays
     a_max = float(source_config.get(
         "half_angle_deg", source_config.get("max_angle_deg", 90.0)))
+    if not 0.0 < a_max <= 90.0:
+        raise ValueError(f"the source's half angle, {a_max:g}, must be over 0 and at most 90 degrees from the normal")
     angles = [a_max * (k + 0.5) / n_rays for k in range(n_rays)]
     if kind == "cone":
         weights = [1.0 / n_rays] * n_rays
@@ -143,8 +157,7 @@ def trace_bundle(n1: float, n2: float, source_config: dict | None = None,
     leakage_fraction, absorbed_fraction, tir_fraction, energy_balance,
     exit_distribution:[{angle_deg, intensity}], hotspot_locations:[{angle_deg,
     intensity}]}."""
-    if not 0.0 <= absorption <= 1.0:
-        raise ValueError("absorption must be in [0, 1]")
+    check_slab(n1, n2, absorption)
     source_config = source_config or {"kind": "collimated", "angle_deg": 0.0}
     angles, weights = sample_source(source_config, n_rays)
     theta_c = critical_angle(n1, n2)

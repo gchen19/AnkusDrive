@@ -112,6 +112,21 @@ def test_balloon_covers_every_characteristic():
         _check("plan is inspectable", plan["ok"], plan["unmeasurable"])
 
 
+def test_a_callout_refuses_a_bonus_its_control_has_not():
+    print("test_a_callout_refuses_a_bonus_its_control_has_not")
+    with Worker() as w:
+        page, _hole, _part = _plate(w, "insp_bonus")
+        try:
+            w.call("add_gdt_callout", page=page, control="runout", zone=0.05, mmc_bonus=0.05)
+        except Exception as e:
+            _check("runout with a bonus is refused", "no mmc_bonus" in str(e), str(e))
+        else:
+            _check("runout with a bonus is refused", False)
+        for control, bonus in (("runout", 0.0), ("position", 0.05), ("flatness", 0.05)):
+            made = w.call("add_gdt_callout", page=page, control=control, zone=0.05, mmc_bonus=bonus)
+            _eq(f"{control} with {bonus:g} is placed", made["control"], control)
+
+
 def test_reballooning_an_unchanged_page_is_a_no_op():
     print("test_reballooning_an_unchanged_page_is_a_no_op")
     with Worker() as w:
@@ -417,6 +432,7 @@ def test_fai_report_writes_csv_and_pdf():
 def main():
     for fn in (
         test_balloon_covers_every_characteristic,
+        test_a_callout_refuses_a_bonus_its_control_has_not,
         test_reballooning_an_unchanged_page_is_a_no_op,
         test_added_dimension_appends_without_renumbering,
         test_renumber_is_explicit_and_starts_over,
