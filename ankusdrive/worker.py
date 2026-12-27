@@ -20605,8 +20605,9 @@ def _mbd_density(item, vol_mm3, what, doubts):
         return float(item["mass_g"]) / vol_mm3
     if item.get("density_g_cm3") is not None:
         rho = float(item["density_g_cm3"])
-        if light := plausibility.feather(1000 * rho, f"{what}: density_g_cm3 = {rho:.3g} g/cm3, that is"):
-            raise ValueError(light)
+        if plausibility.feather(1000 * rho):
+            raise ValueError(f"{what}: density_g_cm3 = {rho:.3g} g/cm3 is not physical for a link: only melamine foam and aerogel are so "
+                             "light. Check the unit: steel is 7.85 g/cm3, which is 7850 kg/m3")
         if plausibility.outside("density_kg_m3", 1000 * rho):
             low, high, _, ends, _ = plausibility.BANDS["density_kg_m3"]
             raise ValueError(f"{what}: density_g_cm3 = {rho:.3g} g/cm3 is not physical: real values run from {low / 1000:g} to {high / 1000:g} "
