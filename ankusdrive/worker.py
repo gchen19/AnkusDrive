@@ -21263,10 +21263,10 @@ def _resolve_thermal_props(p):
     from ankusdrive.analysis import materials as _materials
     from ankusdrive.analysis import thermal as _thermal
     card = _materials.get(p["material"]) if p.get("material") else {}
-    k = _thermal._thermal_property(p.get("k"), card, "thermal_conductivity")
-    rho = _thermal._thermal_property(p.get("rho"), card, "Density", "density")
+    k = _thermal._thermal_property(p.get("k"), card, "thermal_conductivity", name="k")
+    rho = _thermal._thermal_property(p.get("rho"), card, "Density", "density", name="rho")
     cp = _thermal._thermal_property(p.get("cp"), card, "specific_heat",
-                                    "specific_heat_j_kgk")
+                                    "specific_heat_j_kgk", name="cp")
     if not (k and rho and cp):
         raise ValueError(
             "provide k+rho+cp, or a material with thermal_conductivity/Density/"
@@ -21494,10 +21494,10 @@ def _field_material(spec, physics, transient):
     elif physics == "electrostatic":
         out = {"eps_r": spec.get("eps_r")}
     else:
-        out = {"k": _thermal._thermal_property(spec.get("k"), card, "thermal_conductivity"),
-               "rho": _thermal._thermal_property(spec.get("rho"), card, "Density", "density"),
+        out = {"k": _thermal._thermal_property(spec.get("k"), card, "thermal_conductivity", name="materials: k"),
+               "rho": _thermal._thermal_property(spec.get("rho"), card, "Density", "density", name="materials: rho"),
                "cp": _thermal._thermal_property(spec.get("cp"), card, "specific_heat",
-                                                "specific_heat_j_kgk")}
+                                                "specific_heat_j_kgk", name="materials: cp")}
         if not transient:
             out = {k: v for k, v in out.items() if k == "k" or v}
     if out.get("eps_r") is not None and not float(out["eps_r"]) >= 1.0:

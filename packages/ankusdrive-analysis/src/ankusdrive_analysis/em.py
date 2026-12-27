@@ -60,18 +60,19 @@ CONDUCTOR_NAMES = tuple(_FALLBACK_CONDUCTORS)
 
 def _db_conductivity(conductor: str) -> float | None:
     """σ (S/m) for a named conductor from the Materials DB electrical layer, or
-    None if the DB / card / electrical field is unavailable. Never raises."""
+    None if the DB / card / electrical field is unavailable. Raises ValueError when the
+    card has one that cannot be read, which a handbook value must not hide."""
     try:
         from . import materials
         card = materials.get(conductor)
-        return materials.numeric(card, "electrical_conductivity_s_m")
     except Exception:
         return None
+    return materials.numeric(card, "electrical_conductivity_s_m")
 
 
 def conductor_conductivity(conductor: str) -> float:
     """Public: resolve a conductor name to σ (S/m) — DB first, handbook fallback
-    otherwise. Raises ValueError for an unknown conductor."""
+    otherwise. Raises ValueError for an unknown conductor or a card whose value has a wrong unit."""
     sigma = _db_conductivity(conductor)
     if sigma is None:
         sigma = _FALLBACK_CONDUCTORS.get(conductor.strip().lower())
@@ -694,7 +695,7 @@ def write_induction_heating_case(
     for name, field in (("density_kg_m3", "Density"), ("cp_j_kgk", "specific_heat"),
                         ("k_thermal", "thermal_conductivity")):
         if props[name] is None and field in card:
-            props[name] = materials.quantity_value(card[field])
+            props[name] = materials.card_value(card, field)
         if props[name] is None:
             raise ValueError(f"give {name}: {conductor!r} does not carry it")
     density_kg_m3, cp_j_kgk, k_thermal = props.values()

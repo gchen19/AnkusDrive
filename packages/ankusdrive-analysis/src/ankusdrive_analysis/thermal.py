@@ -158,7 +158,7 @@ def _specific_heat(c_p, material: str | None) -> float:
     """Resolve c_p (J/kg/K) from an explicit value/quantity-string, else the
     Materials DB. Raises ValueError when neither yields a number."""
     if c_p is not None:
-        return materials.quantity_value(c_p)
+        return materials.quantity_value(c_p, "specific_heat", "c_p")
     if material:
         try:
             val = materials.numeric(materials.get(material), "specific_heat_j_kgk")
@@ -210,8 +210,8 @@ def thermal_lumped(
         card = materials.get(material) if material else {}
     except materials.MaterialNotFound:
         card = {}
-    k = _thermal_property(k_w_mk, card, "thermal_conductivity")
-    rho = _thermal_property(density_kg_m3, card, "Density")
+    k = _thermal_property(k_w_mk, card, "thermal_conductivity", name="k_w_mk")
+    rho = _thermal_property(density_kg_m3, card, "Density", name="density_kg_m3")
     _pl.positive(mass_g=mass_g, h_conv=h_conv, area_mm2=area_mm2, c_p=cp, k_w_mk=k, density_kg_m3=rho)
     area_m2 = area_mm2 * 1e-6
     ha = h_conv * area_m2
@@ -391,14 +391,16 @@ def gap_doubts(t1_c: float, t2_c: float, t_surround_c: float, gap_m: float, flux
     return why
 
 
-def _thermal_property(explicit, card, *keys):
+def _thermal_property(explicit, card, field, *keys, name=None):
     """Resolve a thermal property (SI) from an explicit value/quantity-string, else
-    the named Materials-DB card keys. Returns the number or None."""
+    from the Materials-DB card's ``field`` or the other ``keys`` it may be under. ``name`` is the
+    caller's own word for the explicit value. Returns the number or None. Raises ValueError on
+    a unit that is not the property's."""
     if explicit is not None:
-        return materials.quantity_value(explicit)
-    for key in keys:
+        return materials.quantity_value(explicit, field, name)
+    for key in (field, *keys):
         if key in card:
-            return materials.quantity_value(card[key])
+            return materials.card_value(card, key, field)
     return None
 
 
@@ -453,11 +455,11 @@ def thermal_transient_1d(
     rr = cc = None
     if alpha_m2_s is not None:
         alpha = float(alpha_m2_s)
-        kk = _thermal_property(k, card, "thermal_conductivity")
+        kk = _thermal_property(k, card, "thermal_conductivity", name="k")
     else:
-        kk = _thermal_property(k, card, "thermal_conductivity")
-        rr = _thermal_property(rho, card, "Density", "density")
-        cc = _thermal_property(cp, card, "specific_heat", "specific_heat_j_kgk")
+        kk = _thermal_property(k, card, "thermal_conductivity", name="k")
+        rr = _thermal_property(rho, card, "Density", "density", name="rho")
+        cc = _thermal_property(cp, card, "specific_heat", "specific_heat_j_kgk", name="cp")
         if not (kk and rr and cc):
             raise ValueError(
                 "provide alpha_m2_s, or k+rho+cp, or a material with "
