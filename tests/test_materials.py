@@ -127,11 +127,12 @@ _BAD = {"name": "Badalloy", "YoungsModulus": "200000 MPa", "Density": "490 lb/ft
 def test_unit_spellings():
     for field, want, texts in (
         ("Density", 7850.0, ("7.85 g/cm3", "7.85 g/cm^3", "7.85 g / cm^3", "7.85 g/cm³", "7.85 g cm^-3", "7850 kg/m3",
-                             "7850 kg/(m^3)", "7850 kg*m^-3", "7850 kg·m⁻³", "7850", 7850)),
+                             "7850 kg/(m^3)", "7.85 g/cc", "7.85 g/ml", "7.85 g/mL", "7850 kg*m^-3", "7850 kg.m^-3", "7850 kg·m⁻³", "7850", 7850)),
         ("specific_heat", 500.0, ("0.5 kJ/(kg*K)", "0.5 kJ/kg/K", "0.5 kJ/(kg·K)", "0.5 kJ/(K kg)", "0.5 kJ kg^-1 K^-1",
-                                  "500 J/(kg*degC)", "500 J/kg/°C", "500 J/kg K", "500")),
+                                  "500 J/(kg*degC)", "500 J/kg/°C", "500 J/kg K", "500 J/kgK", "500 J/(kg.K)", "500 J/kg-K", "0.5 kJ/kgK", "500 J/kg°C", "500")),
         ("YoungsModulus", 210000.0, ("210 kN/mm^2", "210 kN/mm2", "210 GPa", "210000 N/mm^2", "210000 N/mm²", "210000 MPa", "210000")),
-        ("thermal_conductivity", 50.0, ("50 W/m/K", "50 W/(m*K)", "50 W/(m·K)", "50 W/m⋅K", "50 W/(m °C)", "50 W m^-1 K^-1", "0.5 W/cm/K")),
+        ("thermal_conductivity", 50.0, ("50 W/m/K", "50 W/(m*K)", "50 W/(m·K)", "50 W/m⋅K", "50 W/(m °C)", "50 W m^-1 K^-1", "0.5 W/cm/K",
+                                         "50 W/mK", "50 W/(mK)", "50 W/(m.K)", "50 W/m-K", "50 W/m°C", "50 W.m^-1.K^-1")),
         ("cte", 1.2e-5, ("1.2e-5 1/K", "1.2e-5 K^-1", "1.2e-5 /K", "1.2e-5 1/degC", "1.2e-5 °C^-1", "1.2e-5 m/(m*K)", "12 µm/m/K",
                          "12 \u03bcm/(m·K)", "12 um/m/K", "12 ppm/K", "1.2e-5")),
         ("max_service_temp", 120.0, ("120 C", "120 degC", "120 °C", "120 deg C", "120")),
@@ -162,7 +163,7 @@ def test_unknown_unit_is_refused():
     said = _refused(lambda: materials.numeric(_BAD, "density_g_cc"), "Badalloy", "Density", "'490 lb/ft^3'", "expected kg/m^3")
     assert "another quantity" not in said, said
     for field, text in (("YoungsModulus", "210 GPA"), ("Density", "7850 kg/m^2"), ("Density", "7850 kg/m^-3"), ("Density", "7850 kg*m^3"),
-                        ("cte", "12 1"), ("max_service_temp", "393 K"), ("Density", "heavy"), ("Density", None)):
+                        ("cte", "12 1"), ("cte", "12 1/mK"), ("max_service_temp", "393 K"), ("Density", "heavy"), ("Density", None)):
         _refused(lambda f=field, t=text: materials.quantity_value(t, f), field, repr(text), "expected")
     _refused(lambda: materials.numeric({"name": "X", "recommended_wall_mm": "0.8 mm"}, "recommended_wall_min_mm"),
              "'X'", "recommended_wall_mm", "'0.8 mm'", "mm")
@@ -189,7 +190,8 @@ def test_one_bad_card_does_not_break_the_corpus_calls():
         assert top["candidates"][0]["name"] == "Badalloy" and top["candidates"][0]["density_g_cc"] is None, top["candidates"][0]
         assert len(top["warnings"]) == 1, top["warnings"]
         # a bad value the call does not need is not its business
-        assert materials.select({"min_yield_mpa": 99999}, "strength")["warnings"][1:] == []
+        spared = materials.select({"min_yield_mpa": 99999}, "strength")["warnings"]
+        assert len(spared) == 1 and "Badalloy" not in spared[0], spared
         after = materials.list_materials()
         assert after["count"] == listed["count"] + 1, after["count"]
         for field in ("Density", "electrical_conductivity", "thermal_conductivity", "specific_heat"):

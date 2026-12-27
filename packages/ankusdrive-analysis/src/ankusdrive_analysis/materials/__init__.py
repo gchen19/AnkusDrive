@@ -239,8 +239,8 @@ _UNIT_SCALE = {
     "MPa": {"GPa": 1e3, "kPa": 1e-3, "Pa": 1e-6, "N/mm^2": 1.0, "kN/mm^2": 1e3},
     "1/K": {"m/m/K": 1.0, "mm/mm/K": 1.0, "µm/m/K": 1e-6, "ppm/K": 1e-6},
     "J/kg/K": {"kJ/kg/K": 1e3},
-    "W/m/K": {"W/cm/K": 1e2},
-    "kg/m^3": {"g/cm^3": 1e3},
+    "W/m/K": {"W/cm/K": 1e2, "W/mK": 1.0, "W/m°C": 1.0},          # here mK is a metre kelvin, not a millikelvin
+    "kg/m^3": {"g/cm^3": 1e3, "g/cc": 1e3, "g/ml": 1e3, "g/mL": 1e3},
     "S/m": {"S/cm": 1e2, "MS/m": 1e6},
 }
 
@@ -253,6 +253,8 @@ def _spelling(unit: str) -> str:
     u = re.sub("[⁻⁰¹²³⁴⁵⁶⁷⁸⁹]+", lambda m: "^" + m[0].translate(_SUPERSCRIPT), unit)
     u = re.sub(r"(?:°|º|\bdeg)\s*C\b|℃", "C", u).replace("µ", "u").replace("μ", "u")
     u = re.sub(r"\s*\^\s*", "^", re.sub(r"[()]", " ", u))
+    u = re.sub(r"(?<=\w)[.-](?=[A-Za-z])", "*", u)                  # m.K, kg-K
+    u = re.sub(r"\b(kg|cm)(?=[KC]\b)", r"\1*", u)                  # kgK
     u = re.sub(r"([A-Za-z])(-?\d)", r"\1^\2", u)                   # cm3, K-1
     top, slash, bottom = u.partition("/")
     over, under = ([f for f in re.split(r"[\s*·⋅∙×/]+", part) if f] for part in (top, bottom))
