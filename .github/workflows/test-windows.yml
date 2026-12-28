@@ -87,27 +87,28 @@ jobs:
         # it and point ANKUSDRIVE_CALCULIX_PATH at it; worker.py prefers that over
         # FreeCAD's bundle (and solvers.ccx_bin resolves it for the preflight too).
         run: |
-          # micromamba prints a "executing package scripts" Security Warning to stderr;
-          # GitHub Actions runs powershell with $ErrorActionPreference='stop', which turns
-          # that stderr line into a terminating NativeCommandError. Drop to 'Continue' so a
-          # native command's stderr does not kill the step — real failures are caught by the
-          # explicit $LASTEXITCODE / path checks below.
+          # conda writes warnings to stderr; GitHub Actions runs powershell with
+          # $ErrorActionPreference='stop', which turns a native command's stderr line into
+          # a terminating NativeCommandError. Drop to 'Continue' - real failures are caught
+          # by the explicit $LASTEXITCODE / path checks below.
           $ErrorActionPreference = 'Continue'
-          $ProgressPreference = 'SilentlyContinue'
-          $mm = "$env:RUNNER_TEMP\micromamba.exe"
-          Invoke-WebRequest -Uri 'https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-win-64' -OutFile $mm
-          $root = "$env:RUNNER_TEMP\ccxenv"
-          # calculix is PINNED to 2.24 — the version the contact behaviour was validated on
+          # The hosted image's own Miniconda, not a downloaded launcher (#613): this step
+          # writes GITHUB_PATH / GITHUB_ENV, so whatever runs here controls later steps.
+          # The image sets CONDA but does not put conda on PATH.
+          if (-not $env:CONDA) { throw 'CONDA is not set - this runner image has no preinstalled Miniconda' }
+          $conda = "$env:CONDA\Scripts\conda.exe"
+          if (-not (Test-Path $conda)) { throw "conda.exe not found at $conda" }
+          $envdir = "$env:RUNNER_TEMP\ccxenv"
+          # calculix is PINNED to 2.24 - the version the contact behaviour was validated on
           # (the Linux lane's conda-forge build); an unpinned install could silently swap in
-          # a 2.23/2.25 build with different contact behaviour. micromamba is left at latest:
-          # it is only the launcher, the tested artifact (calculix) is pinned, and a bad
-          # launcher release would fail this step loudly rather than change results silently.
-          & $mm create -y -r $root -n ccx -c conda-forge "calculix=2.24"
-          if ($LASTEXITCODE -ne 0) { throw "micromamba create (conda-forge calculix=2.24) failed: $LASTEXITCODE" }
-          $ccx = Get-ChildItem "$root\envs\ccx" -Recurse -Filter ccx.exe | Select-Object -First 1
+          # a 2.23/2.25 build with different contact behaviour. --override-channels keeps
+          # Miniconda's `defaults` channel out, so every package comes from conda-forge.
+          & $conda create -y -p $envdir -c conda-forge --override-channels "calculix=2.24"
+          if ($LASTEXITCODE -ne 0) { throw "conda create (conda-forge calculix=2.24) failed: $LASTEXITCODE" }
+          $ccx = Get-ChildItem $envdir -Recurse -Filter ccx.exe | Select-Object -First 1
           if (-not $ccx) { throw 'conda-forge calculix ccx.exe not found in the env' }
           # ccx.exe's runtime DLLs live in the env's Library\bin — put it on PATH so ccx loads.
-          "$root\envs\ccx\Library\bin" | Add-Content $env:GITHUB_PATH
+          "$envdir\Library\bin" | Add-Content $env:GITHUB_PATH
           "ANKUSDRIVE_CALCULIX_PATH=$($ccx.FullName)" | Add-Content $env:GITHUB_ENV
           Write-Host "wired ANKUSDRIVE_CALCULIX_PATH -> $($ccx.FullName)"
 
