@@ -207,6 +207,7 @@ PS, 20 x 1 mm, 2 MPa, near-adiabatic walls, `-fillEnd 0.98`, then 0.3 s of cooli
 | 40x8 | 0.225 s | 1.45 % | 61.3 K |
 | 40x12 | 0.229 s | 1.38 % | 63.1 K |
 | 60x8 | 0.224 s | 1.46 % | 61.2 K |
+| 80x16 | 0.241 s | 1.37 % | 63.6 K |
 
 One physics caveat: keep `mold_temp_k` **above** the Cross-WLF singularity `D2 − A2`
 (~321 K / 48 °C for corpus PS) or near-wall cells cool through it. The default wall is
