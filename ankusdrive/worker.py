@@ -25655,7 +25655,7 @@ def _molding_openinjmoldsim_submit(p, of_bin):
     from ankusdrive.analysis import molding_fill as _mf0
     env_bashrc = solvers.openinjmoldsim_bashrc()
     mesh_nx = _mf0.flow_columns(case_dir)
-    nx, ny = int(p.get("nx") or mesh_nx or 60), int(p.get("ny", 8))
+    nx, ny = int(p.get("nx") or mesh_nx or 0) or None, int(p.get("ny", 8))
     if nx != (mesh_nx or nx):                        # the front's position is read by it
         raise ValueError(f"nx = {nx} is not the {mesh_nx} cells the case has along the flow: leave it out, it is read "
                          "from the case")
@@ -25682,6 +25682,9 @@ def _molding_openinjmoldsim_submit(p, of_bin):
             out["gate"] = _mf.fill_gate(
                 parsed, fill_fraction_pass=full,
                 machine_max_pressure_pa=float(p.get("machine_max_pressure_pa", 1.8e8)))
+            if nx is None:
+                out["gate"]["warnings"].append("where the front stands is not told: the cells along the flow cannot be read "
+                                               "from the case's blockMeshDict. Pass nx")
         else:
             _no_results(out, "openInjMoldSim")
         return _elmer.prepared_trust(case_dir, "", out) if out["ok"] else _solve_disown(out, [])

@@ -164,6 +164,7 @@ say why ([the audit](docs/SOLVER_AUDIT.md)). Some defaults, numbers and verdicts
 - **Moulding solve that diverges.** `molding_fill_submit` with openInjMoldSim ran on for hours once its fields
   were `nan`, as a 40x12 mesh does near the end of the fill. It now stops within moments, with `ok: false` and a
   `reason` that says when. An `nx` that contradicts a prepared case is refused: it moved the reported front.
+  Where the case does not tell its `nx`, it was taken to be 60; now the front's place is left out, with a warning.
 - **Solver images.** The heavy CI lanes ran an image from before MuJoCo, Exudyn and NGSolve, and installed them at
   run time. They now run `ankusdrive-heavy` and `ankusdrive-solvers:full` `sha-bcb3e18`, which have what they
   should, and install nothing. The agent panel is on the same image, with Exudyn and NGSolve in both arms. A new

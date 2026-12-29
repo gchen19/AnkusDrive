@@ -1185,7 +1185,7 @@ def _alpha_file(case_dir: str, time_dir: str) -> str | None:
 
 
 def parse_fill(
-    case_dir: str, *, nx: int, ny: int, length_m: float,
+    case_dir: str, *, nx: int | None, ny: int, length_m: float,
     melt_rho_kg_m3: float = 900.0, fill_threshold: float = 0.5,
     time_dir: str | None = None,
 ) -> dict | None:
@@ -1201,6 +1201,7 @@ def parse_fill(
 
     Cells are x-fastest within each y-row of the (possibly multi-band) block; we
     fold to ``nx`` axial columns by averaging over all cells sharing an x-column.
+    With ``nx`` None (not known) the four results by column are left out.
     Returns None when no converged alpha field is present (the solve failed)."""
     td = time_dir or _latest_time_dir(case_dir)
     if td is None:
@@ -1218,6 +1219,7 @@ def parse_fill(
 
     # fold to nx axial columns: cells are written row-major with x fastest, so
     # cell k has column (k % nx) for any number of stacked y-rows.
+    known, nx = nx is not None, nx or 1
     col_sum = [0.0] * nx
     col_cnt = [0] * nx
     for k, v in enumerate(a):
@@ -1243,6 +1245,9 @@ def parse_fill(
         "front_x_frac": round(front_x_frac, 4),
         "min_col_mean_alpha": round(min(col_mean), 6),
     }
+    if not known:
+        for k in ("last_to_fill_x_frac", "last_to_fill_alpha", "front_x_frac", "min_col_mean_alpha"):
+            del out[k]
     # pressure: prefer p (absolute) then p_rgh; both kinematic in interFoam? No —
     # interFoam p_rgh has dims [1 -1 -2] (already Pa). Read it directly.
     for pname, kinematic in (("p", False), ("p_rgh", False)):
@@ -1256,7 +1261,7 @@ def parse_fill(
     return out
 
 
-def solved_fill_time(case_dir: str, *, nx: int, ny: int, length_m: float, fraction: float = 0.97):
+def solved_fill_time(case_dir: str, *, nx: int | None, ny: int, length_m: float, fraction: float = 0.97):
     """When the solved cavity first reached ``fraction`` full, between the written times; None
     if it never did."""
     t0, f0 = 0.0, None
@@ -1788,10 +1793,11 @@ def fill_gate(
     pressure_ok = (pmax is None) or (pmax <= machine_max_pressure_pa)
     warnings: list[str] = []
     if short_shot:
+        last = parsed.get("last_to_fill_x_frac")
         warnings.append(
-            f"short shot — cavity only {ff*100:.1f}% filled; the last-to-fill band "
-            f"sits at x≈{parsed.get('last_to_fill_x_frac', 1.0)*100:.0f}% of the "
-            "flow length (add gates, thicken the wall, raise melt temp/pressure, "
+            f"short shot — cavity only {ff*100:.1f}% filled"
+            + ("" if last is None else f"; the last-to-fill band sits at x≈{last*100:.0f}% of the flow length")
+            + " (add gates, thicken the wall, raise melt temp/pressure, "
             "or shorten the flow path)")
     if not pressure_ok:
         warnings.append(

@@ -75,6 +75,20 @@ def test_parse_fill_returns_none_without_field():
     assert mf.parse_fill(d, nx=20, ny=4, length_m=0.05) is None   # only 0/ exists
 
 
+def test_a_fill_without_its_columns_tells_no_place():
+    """Half full from the gate, 80 x 24 cells. Folded by 60 columns the front stood at the far end."""
+    d = tempfile.mkdtemp(prefix="mf_cols_")
+    _write_scalar_field(os.path.join(d, "0.2", "alpha.poly"), "alpha.poly", [float(k % 80 < 40) for k in range(80 * 24)])
+    at = lambda nx: mf.parse_fill(d, nx=nx, ny=24, length_m=0.02)  # noqa: E731
+    assert at(80)["front_x_frac"] == 0.5 and at(60)["front_x_frac"] == 1.0
+    got = at(None)
+    assert got["filled_fraction"] == 0.5 and not [k for k in got if "x_frac" in k or "alpha" in k], got
+    gate = mf.fill_gate(got)
+    assert gate["pass"] is False and gate["front_x_frac"] is None and "%" in gate["warnings"][0], gate
+    assert "x≈" not in gate["warnings"][0] and "x≈1%" in mf.fill_gate(at(80) | {"last_to_fill_x_frac": 0.01})["warnings"][0]
+    assert mf.solved_fill_time(d, nx=None, ny=24, length_m=0.02, fraction=0.5) == 0.2
+
+
 def test_fill_gate_short_shot_and_full():
     # synthetic parse_fill dicts straight into the gate
     full = {"filled_fraction": 0.995, "last_to_fill_x_frac": 0.99,

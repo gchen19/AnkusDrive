@@ -251,7 +251,9 @@ def test_a_prepared_fill_is_read_by_its_own_mesh():
                 os.makedirs(os.path.join(d, where, "polyMesh"))
                 Path(d, where, "polyMesh", "owner").write_text(f'note "nPoints: 9 nCells: {cells} nFaces: 9";', encoding="utf-8")
             assert reply("molding_fill_submit", case_dir=d, nx=80)["ok"]
-        assert read == [40, 40, 80], read
+            r = reply("molding_fill_submit", case_dir=d)                   # and without one, 60 is not made up
+            assert r["ok"] and r["gate"]["pass"] is True and "Pass nx" in r["gate"]["warnings"][-1], r
+        assert read == [40, 40, 80, None], read
 
 
 def test_a_slicer_that_writes_nothing_is_no_answer():
