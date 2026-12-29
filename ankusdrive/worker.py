@@ -23992,6 +23992,24 @@ export WM_PROJECT_SITE="$site"
 """
 
 
+# Reads an app's output and ends the run once one equation's residual has been nan or inf 20 solves in
+# a row, so a value the solver recovers from does not count. Its exit breaks the pipe the solver writes to.
+# mawk, Ubuntu's awk, waits for a full block of input, minutes of a diverged solve, unless it is told not to.
+_FOAM_WATCH = (
+    "awk $([[ $(awk -W version </dev/null 2>&1) == mawk* ]] && echo -W interactive) "
+    "'{ print } /^Time = / { t = $3 } /Solving for .*Initial residual = / { f = $0; "
+    'sub(/.*Solving for /, "", f); sub(/,.*/, "", f); '
+    "if ($0 ~ /Initial residual = [-+]?(nan|inf)/) { if (n[f]++ == 0) at[f] = t; if (n[f] >= 20) { "
+    'print "ANKUSDRIVE: the solve diverged at t = " at[f] " s: the residual of " f " is not a finite number"; exit 3 } } '
+    "else n[f] = 0 }'")
+
+
+def _foam_diverged(tail):
+    """Why ``_run_foam`` stopped a solve that had diverged, read from its tail; None if it did not."""
+    found = re.search(r"^ANKUSDRIVE: (the solve diverged .*)$", tail or "", re.M)
+    return found and found[1]
+
+
 def _run_foam(case_dir, argv_list, env_bashrc, unset_sigfpe=False, timeout=None, untrusted=False):
     """Run a sequence of OpenFOAM apps (each an argv list) in ``case_dir``, sourcing
     ``env_bashrc`` first so WM_PROJECT_DIR/FOAM_ETC are exported — without that the
@@ -24001,7 +24019,9 @@ def _run_foam(case_dir, argv_list, env_bashrc, unset_sigfpe=False, timeout=None,
     ``unset_sigfpe`` unsets ``FOAM_SIGFPE`` after sourcing — the OF7-org bashrc
     *exports* it (even empty counts as "set"), turning on the FPE trap that aborts
     openInjMoldSim on the transient ``exp`` infinities thrown during the violent
-    fill startup; clamps (etaMax/pMin) recover the step once the trap is off.
+    fill startup; clamps (etaMax/pMin) recover the step once the trap is off. Nothing then ends a
+    solve that has diverged: every linear solve runs to its iteration limit on nan, for hours. So
+    ``_FOAM_WATCH`` reads along and stops it, and ``_foam_diverged(tail)`` says so.
 
     On Windows the script runs inside the WSL distro (``solvers.bash_argv`` —
     issue #193): ``case_dir`` stays a Windows path, auto-mapped to /mnt/<drive>
@@ -24037,7 +24057,7 @@ def _run_foam(case_dir, argv_list, env_bashrc, unset_sigfpe=False, timeout=None,
             app = f"{app}-{func}"
         seen[app] = seen.get(app, 0) + 1             # backstop for a repeated app
         suffix = "" if seen[app] == 1 else f"_{seen[app]}"
-        parts.append(f"{' '.join(args)} 2>&1 | tee log.{app}{suffix}")
+        parts.append(f"{' '.join(args)} 2>&1 | tee log.{app}{suffix}" + (f" | {_FOAM_WATCH}" if unset_sigfpe else ""))
     chain = " && ".join(parts)
     script = "set -o pipefail\n"
     script += (f"source '{env_bashrc}' >/dev/null 2>&1\n" if env_bashrc else "")
@@ -25634,7 +25654,11 @@ def _molding_openinjmoldsim_submit(p, of_bin):
     case_dir = p["case_dir"]
     from ankusdrive.analysis import molding_fill as _mf0
     env_bashrc = solvers.openinjmoldsim_bashrc()
-    nx, ny = int(p.get("nx") or _mf0.flow_columns(case_dir) or 60), int(p.get("ny", 8))
+    mesh_nx = _mf0.flow_columns(case_dir)
+    nx, ny = int(p.get("nx") or mesh_nx or 60), int(p.get("ny", 8))
+    if nx != (mesh_nx or nx):                        # the front's position is read by it
+        raise ValueError(f"nx = {nx} is not the {mesh_nx} cells the case has along the flow: leave it out, it is read "
+                         "from the case")
     length_m = float(p.get("length_mm", 20.0)) / 1000.0
     key = _solve_key(p, "molding_fill",
                            {"oims": os.path.abspath(case_dir), "bin": of_bin})
@@ -25647,7 +25671,10 @@ def _molding_openinjmoldsim_submit(p, of_bin):
         out = {"ok": rc == 0, "returncode": rc, "solver": "openInjMoldSim",
                "backend": "openInjMoldSim (GPL-3.0, OpenFOAM-7 .org)",
                "case_dir": case_dir, "stdout_tail": tail}
-        parsed = _mf.parse_fill(case_dir, nx=nx, ny=ny, length_m=length_m)
+        if why := _foam_diverged(tail):
+            out["reason"] = why
+        # cut off, not short: what it had filled by then says nothing of the part
+        parsed = None if why else _mf.parse_fill(case_dir, nx=nx, ny=ny, length_m=length_m)
         if parsed:
             full = float(p.get("fill_fraction_pass", 0.97))
             parsed["fill_time_s"] = _mf.solved_fill_time(case_dir, nx=nx, ny=ny, length_m=length_m, fraction=full)
@@ -25800,7 +25827,10 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
             "flow_length_ratio": round(built["flow_length_ratio"], 2),
             "stdout_tail": tail,
         }
-        parsed = _mf.parse_fill(cdir, nx=nx, ny=ny, length_m=length_m)
+        if why := _foam_diverged(tail):
+            out["reason"] = why if (nx, ny) == (60, 8) else (
+                f"{why}. The mesh is {nx} x {ny}: try the default 60 x 8, which the solver is tested on")
+        parsed = None if why else _mf.parse_fill(cdir, nx=nx, ny=ny, length_m=length_m)
         if parsed:
             parsed["fill_time_s"] = _mf.solved_fill_time(cdir, nx=nx, ny=ny, length_m=length_m, fraction=fill_pass)
             out["fill"] = parsed
@@ -25842,7 +25872,8 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
             out["pack_returncode"] = prc
             out["pack_stdout_tail"] = ptail
             out["backend"] += " + pack/cool"
-            ppar = _mf.parse_pack(
+            why = _foam_diverged(ptail)              # its fields are no state of the part, and break the readers
+            ppar = None if why else _mf.parse_pack(
                 cdir, fill_rho_mean=fill_rho_mean, fill_end_time_s=fe_t,
                 eject_temp_k=eject_k, t_noflow_k=t_noflow_k)
             if ppar:
@@ -25881,7 +25912,8 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
                                          else "wallHigh"),
                     }
             if prc or not ppar:
-                out.update(ok=False, reason=f"the packing and cooling run failed (returncode {prc}): see pack_stdout_tail")
+                out.update(ok=False, reason=f"the packing and cooling run failed ({why or f'returncode {prc}'}): "
+                                            "see pack_stdout_tail")
         return _solve_disown(out, [])
 
     # 3 us steps at some 15 ms each on one core

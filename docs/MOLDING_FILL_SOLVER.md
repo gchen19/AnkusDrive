@@ -171,6 +171,11 @@ sets the PIMPLE outer correctors oscillating (U → 100s of m/s within a single 
    default and aborts on the transient `exp` infinities the fill startup throws.
    Unsetting it lets the `etaMax`/`pMin` clamps recover the step. The worker's
    `_run_foam(..., unset_sigfpe=True)` and `tools/openinjmoldsim_toy.py` both do this.
+   With the trap off nothing ends a solve that has diverged, so `_run_foam` reads the
+   residuals along and stops the run once one equation's has been `nan` 20 solves in a
+   row. The job then has `ok: false` and a `reason` with the time it happened.
+
+The knobs hold on the default 60x8 mesh, not on every one: 40x12 diverges at 0.156 s.
 
 One physics caveat: keep `mold_temp_k` **above** the Cross-WLF singularity `D2 − A2`
 (~321 K / 48 °C for corpus PS) or near-wall cells cool through it. The default wall is

@@ -1118,9 +1118,19 @@ def _mesh_blocks(case_dir: str) -> list | None:
 
 
 def flow_columns(case_dir: str) -> int | None:
-    """Cells along the flow (x), from the case's own mesh; None unless it is one plain block."""
+    """Cells along the flow (x), from the case's own mesh; None unless it is one plain block, and the
+    mesh made from it, if there is one, still has its cells (refineMesh changes them)."""
     blocks = _mesh_blocks(case_dir) or []
-    return blocks[0][0] if len(blocks) == 1 else None
+    if len(blocks) != 1:
+        return None
+    made = None
+    for where in ("constant", *_time_dirs(case_dir)):        # the solve runs on the last one written
+        try:
+            with open(os.path.join(case_dir, where, "polyMesh", "owner"), encoding="utf-8", errors="replace") as f:
+                made = re.search(r"\bnCells:\s*(\d+)", f.read(4096)) or made
+        except OSError:
+            continue
+    return None if made and int(made[1]) != math.prod(blocks[0][:3]) else blocks[0][0]
 
 
 def cooling_grid(case_dir: str, n_cells: int, *, nx: int | None = None, ny: int | None = None,

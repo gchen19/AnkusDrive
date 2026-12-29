@@ -161,6 +161,9 @@ say why ([the audit](docs/SOLVER_AUDIT.md)). Some defaults, numbers and verdicts
   now reads the mesh from the case, and refuses counts that contradict it. A 3-D case, or one without a
   plain `blockMeshDict`, needs them; one of several blocks is refused. `molding_fill_submit` on a prepared
   case also takes the cells along the flow from it.
+- **Moulding solve that diverges.** `molding_fill_submit` with openInjMoldSim ran on for hours once its fields
+  were `nan`, as a 40x12 mesh does near the end of the fill. It now stops within moments, with `ok: false` and a
+  `reason` that says when. An `nx` that contradicts a prepared case is refused: it moved the reported front.
 - **Solver images.** The heavy CI lanes ran an image from before MuJoCo, Exudyn and NGSolve, and installed them at
   run time. They now run `ankusdrive-heavy` and `ankusdrive-solvers:full` `sha-bcb3e18`, which have what they
   should, and install nothing. The agent panel is on the same image, with Exudyn and NGSolve in both arms. A new
