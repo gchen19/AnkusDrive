@@ -24008,8 +24008,8 @@ _FOAM_LOGGED = f"""stop_if_nan() {{
 }}
 logged() {{ read -r pid; tee "$1" >(stop_if_nan "$pid" >/dev/null 2>&1); }}
 """
-_FOAM_NAN = re.compile(r"residual = -?nan")
-_FOAM_DIVERGED = "the solve diverged at simulated time "
+_FOAM_NAN = re.compile(r"residual = -?nan.*")                # to the end of the line: one match a line, as grep counts
+_FOAM_DIVERGED = "the solve diverged "
 
 
 def _foam_divergence(text):
@@ -24019,9 +24019,10 @@ def _foam_divergence(text):
         return None
     before = text[:first.start()]
     line = before[before.rfind("\n") + 1:]
-    at = re.match(r"[-+.\deE]*", before[before.rfind("\nTime = ") + 8:] if "\nTime = " in before else "0")[0]
+    step = ("\n" + before).rpartition("\nTime = ")
+    when = f"at simulated time {re.match(r'[-+.0-9eE]*', step[2])[0]} s" if step[1] else "before its first time step"
     field = re.search(r"Solving for (\S+),", line)
-    return f"{_FOAM_DIVERGED}{at} s: the {field[1] + ' ' if field else ''}residual became nan"
+    return f"{_FOAM_DIVERGED}{when}: the {field[1] + ' ' if field else ''}residual became nan"
 
 
 def _foam_diverged(tail):

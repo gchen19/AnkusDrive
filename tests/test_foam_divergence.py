@@ -113,6 +113,16 @@ def test_a_solver_that_ends_by_itself_after_nan_diverged_too():
     assert rc == 136 and "simulated time 0.1559 s: the U residual" in W._foam_diverged(tail), (rc, tail)
     rc, tail, *_ = run(nan + "seq 9 | sed 's/.*/T, Initial residual = nan/'\nexit 0\n")
     assert rc and W._foam_diverged(tail), (rc, tail)
+    rc, tail, *_ = run(nan + "exit 0\n")                         # one line, too few to stop it: left to the parsers
+    assert rc == 0 and W._foam_diverged(tail) is None, (rc, tail)
+
+
+def test_the_time_is_the_last_one_printed_and_none_is_made_up():
+    line = "GAMG:  Solving for p, Initial residual = nan, Final residual = nan, No Iterations 1000\n"
+    said = ": the p residual became nan"
+    assert W._foam_divergence("Time = 1e-05s\n" + line) == "the solve diverged at simulated time 1e-05 s" + said
+    assert W._foam_divergence("Create time\n" + line) == "the solve diverged before its first time step" + said
+    assert len(W._FOAM_NAN.findall(line * 3)) == 3             # lines, as the watch in the shell counts them
 
 
 def test_a_solver_that_fails_or_is_missing_still_says_so():
