@@ -21801,16 +21801,17 @@ def _warp_dT_from_cooling(p):
     """Auto-derive the antisymmetric through-thickness ``dT_through_k`` from a Part-A
     openInjMoldSim cooling case (the #116 coupled hand-off): read the pack/cool case's
     cell-centre ``T`` field and reduce its through-thickness profile to the bending
-    component. Driven by ``cooling_case_dir`` (+ ``cooling_nx``/``cooling_ny``/
-    ``cooling_nz``/``cooling_time``). Returns the ``cooling_field_dT_through_k`` dict or
-    None when the field is absent/degenerate."""
+    component. Driven by ``cooling_case_dir`` (+ ``cooling_time``). The mesh is read from the
+    case; ``cooling_nx``/``cooling_ny``/``cooling_nz`` are for a case that does not say, and are
+    refused when they contradict it. Returns the ``cooling_field_dT_through_k`` dict or None when
+    the field is absent/degenerate."""
     from ankusdrive.analysis import molding_fill as _mf
     cdir = p["cooling_case_dir"]
     if not os.path.isdir(cdir):
         raise ValueError(f"cooling_case_dir not found: {cdir}")
     return _mf.cooling_field_dT_through_k(
-        cdir, nx=int(p.get("cooling_nx", 60)), ny=int(p.get("cooling_ny", 8)),
-        nz=int(p.get("cooling_nz", 1)), time_dir=p.get("cooling_time"))
+        cdir, time_dir=p.get("cooling_time"),
+        **{k: int(p[f"cooling_{k}"]) for k in ("nx", "ny", "nz") if p.get(f"cooling_{k}") is not None})
 
 
 def _wall_temperatures(shape, nodes, axis, hot_faces, dT):
@@ -21914,7 +21915,7 @@ def _molding_warpage_submit(p, info):
         raise ValueError(
             "dT_through_k (the through-thickness temperature differential at ejection, "
             "K — the asymmetric frozen-in cooling that drives warp) is required, or "
-            "pass cooling_case_dir (+ cooling_nx/cooling_ny) to auto-derive it from a "
+            "pass cooling_case_dir to auto-derive it from a "
             "molding_fill_submit(stages='fill_pack') cooling solve")
     dT = float(dT)
     E, nu, cte, used_defaults = _resolve_warpage_props(p)
@@ -22022,8 +22023,7 @@ def _h_molding_warpage_submit(p):
     Hand it the part (`body` handle) and the frozen-in differential cooling as a
     temperature differential `dT_through_k` (K) across the local wall, hotter on the
     skins that face down the thickness axis, or on `hot_faces` (1-based). Or, for the
-    coupled hand-off (issue #116), omit `dT_through_k` and pass `cooling_case_dir`
-    (+ `cooling_nx`/`cooling_ny`) — a `molding_fill_submit(stages='fill_pack')` cooling
+    coupled hand-off (issue #116), omit `dT_through_k` and pass `cooling_case_dir` — a `molding_fill_submit(stages='fill_pack')` cooling
     case — and the worker auto-derives the antisymmetric differential from its cell-
     centre temperature field (`dT_source` reports which). Optional:
     `material` or explicit `youngs_mpa`/`poisson`/`cte_per_k` (solidified-resin
@@ -25632,8 +25632,9 @@ def _molding_openinjmoldsim_submit(p, of_bin):
     from ankusdrive import jobs, solvers
     from ankusdrive.analysis import elmer as _elmer
     case_dir = p["case_dir"]
+    from ankusdrive.analysis import molding_fill as _mf0
     env_bashrc = solvers.openinjmoldsim_bashrc()
-    nx, ny = int(p.get("nx", 60)), int(p.get("ny", 8))
+    nx, ny = int(p.get("nx") or _mf0.flow_columns(case_dir) or 60), int(p.get("ny", 8))
     length_m = float(p.get("length_mm", 20.0)) / 1000.0
     key = _solve_key(p, "molding_fill",
                            {"oims": os.path.abspath(case_dir), "bin": of_bin})

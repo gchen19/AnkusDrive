@@ -5443,8 +5443,9 @@ def molding_warpage_submit(
     `thickness_axis` 'x'|'y'|'z'); ribs behind the wall take the cold side's temperature.
     For a part that is not a plate (bracket, box) name the faces on the hotter mould half
     in `hot_faces` (1-based); it is refused otherwise. Instead of dT_through_k,
-    `cooling_case_dir` (the case_dir of molding_fill_submit(stages='fill_pack'), with its
-    `cooling_nx`/`cooling_ny`) takes the difference from that solve.
+    `cooling_case_dir` (the case_dir of molding_fill_submit(stages='fill_pack')) takes the
+    difference from that solve, at `cooling_time` or its last. Its mesh is read from the case;
+    `cooling_nx`/`cooling_ny`/`cooling_nz` are only for a 3-D one or one without a blockMeshDict.
 
     Material: `material` or `youngs_mpa`/`poisson`/`cte_per_k`; generic resin values are
     used with a warning otherwise. `ref_temp_c` only shifts the residual stress.

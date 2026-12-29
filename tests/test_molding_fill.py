@@ -149,7 +149,7 @@ def test_lubrication_fill():
 # installed, while the cheap no-solver half (case generation, field parsers,
 # gates, Tait EOS, shrinkage) still runs every push and catches most regressions.
 # The dedicated heavy-solves workflow sets the flag to run the real solves.
-from tests.heavy_solve import skip_heavy  # noqa: E402
+from tests.heavy_solve import scaled_timeout, skip_heavy  # noqa: E402
 
 
 def _skip_unless_molding_solve():
@@ -441,6 +441,71 @@ def test_cooling_field_dt_through_k_from_synthetic_case():
     assert got["n_layers"] == ny and got["time"] == "0.5"
 
 
+def _cooled_case(nx, ny, mesh, dT=24.0):
+    """A cooling case of nx x ny cells, dT hotter at y=0, whose blockMeshDict is ``mesh`` (none if None)."""
+    d = tempfile.mkdtemp(prefix="cool_grid_test_")
+    _write_scalar_field(os.path.join(d, "0.5", "T"), "T", [360.0 - dT * ((k // nx + 0.5) / ny - 0.5) for k in range(nx * ny)])
+    if mesh is not None:
+        os.makedirs(os.path.join(d, "system"))
+        with open(os.path.join(d, "system", "blockMeshDict"), "w", encoding="utf-8") as f:
+            f.write(mesh)
+    return d
+
+
+def _refusal(fn, *a, **kw):
+    try:
+        got = fn(*a, **kw)
+    except ValueError as e:
+        return str(e)
+    raise AssertionError(f"let through: {got}")
+
+
+def test_cooling_mesh_is_read_from_the_case():
+    """The layers of a 60x16 case read as 60x8 gave half its dT, and nothing said so."""
+    def plaque(nx, ny):
+        return mf._plaque_blockmeshdict(length_m=0.02, height_m=1e-3, depth_m=1e-3, nx=nx, ny=ny)
+
+    dT = lambda d, **kw: mf.cooling_field_dT_through_k(d, **kw)["dT_through_k"]  # noqa: E731
+    for nx, ny in ((60, 8), (60, 16), (120, 8), (40, 12)):
+        d = _cooled_case(nx, ny, plaque(nx, ny))
+        assert abs(dT(d) - 24.0) < 1e-6 and abs(dT(d, nx=nx, ny=ny, nz=1) - 24.0) < 1e-6, (nx, ny)
+        assert mf.flow_columns(d) == nx
+    # 40x12 has the 480 cells of 60x8, so the count alone does not tell them apart
+    assert "40 x 12 x 1" in _refusal(dT, d, nx=60, ny=8) and "40 x 12 x 1" in _refusal(dT, d, ny=8)
+
+    # a case that does not say: the caller must, and the cell count is held against it
+    text = plaque(40, 12)
+    for mesh in (None, text.replace("(40 12 1)", "($nx $ny 1)"), plaque(40, 10)):
+        d = _cooled_case(40, 12, mesh)
+        assert "cooling_ny" in _refusal(dT, d) and "480 cells" in _refusal(dT, d, nx=60, ny=16)
+        assert abs(dT(d, nx=40, ny=12) - 24.0) < 1e-6
+    # comments and a named zone are read past; layers of unequal thickness are not fitted as equal
+    noted = text.replace("blocks\n(", "blocks\n( // hex (0 1 2 3 4 5 6 7) (9 9 9)\n").replace("(40 12 1)", "melt (40 12 1)")
+    assert abs(dT(_cooled_case(40, 12, noted)) - 24.0) < 1e-6
+    graded = _cooled_case(40, 12, text.replace("simpleGrading (1 1 1)", "simpleGrading (1 4 1)"))
+    assert "thickness" in _refusal(dT, graded) and "thickness" in _refusal(dT, graded, nx=40, ny=12)
+
+    # several blocks are numbered one after the other: side by side, 60 x 8 folded two of 30 x 8 to
+    # half the dT; stacked, their layers may differ in thickness
+    d = _cooled_case(120, 8, mf.cavity_blockmeshdict(length_m=0.1, height_m=2e-3, depth_m=1e-3, gate_height_m=1e-3,
+                                                     vent_height_m=5e-4, nx=120, ny=8))
+    assert mf.flow_columns(d) is None and "3 blocks" in _refusal(dT, d) and "3 blocks" in _refusal(dT, d, nx=120, ny=8)
+
+    # a 3-D block does not say which way the wall lies. Here it is along z: layers of 60 x 20 cells
+    solid = plaque(60, 20).replace("(60 20 1)", "(60 20 8)")
+    d = _cooled_case(1200, 8, solid)
+    assert "which way the wall" in _refusal(dT, d) and abs(dT(d, nx=1200, ny=8) - 24.0) < 1e-6
+    d = _cooled_case(60, 20, solid)                          # and here along y, in 8 slices
+    T = mf._read_internal_scalar_field(os.path.join(d, "0.5", "T"))
+    _write_scalar_field(os.path.join(d, "0.5", "T"), "T", T * 8)
+    assert abs(dT(d, nx=60, ny=20, nz=8) - 24.0) < 1e-6 and "9600 cells" in _refusal(dT, d, nx=60, ny=20)
+    graded = os.path.join(d, "system", "blockMeshDict")
+    with open(graded, "w", encoding="utf-8") as f:
+        f.write(solid.replace("simpleGrading (1 1 1)", "simpleGrading (1 4 1)"))
+    assert "thickness" in _refusal(dT, d, nx=60, ny=20, nz=8)
+    assert mf.flow_columns(tempfile.mkdtemp(prefix="cool_grid_test_")) is None
+
+
 # --- openInjMoldSim solver-backed fill (skips when the OF7 build is absent) ---
 
 def test_openinjmoldsim_generated_case_fills():
@@ -600,7 +665,8 @@ def test_openinjmoldsim_asymmetric_cooling_warps():
     cooled) freezes a real through-thickness gradient → a NONZERO antisymmetric
     dT_through_k pointing toward the hotter (slower-cooled, low-h) face. The symmetric
     twin (test_openinjmoldsim_fill_pack_cools_and_densifies) gives ≈0 → the two-sided
-    check. Skips unless the OF7 build is present. Slow (~5-6 min)."""
+    check. Then the same case goes to molding_warpage_submit, for CalculiX to bend a part by.
+    Skips unless the OF7 build is present. Slow (~5-6 min)."""
     if _skip_unless_molding_solve():
         return
     binp = solvers.openinjmoldsim_bin()
@@ -638,12 +704,37 @@ def test_openinjmoldsim_asymmetric_cooling_warps():
     with open(os.path.join(d, "log.pack"), encoding="utf-8") as f:
         assert "nan" not in f.read().lower(), "asymmetric pack diverged (nan)"
 
-    cdt = mf.cooling_field_dT_through_k(d, nx=60, ny=8)
-    assert cdt is not None, "no cooling T field"
+    cdt = mf.cooling_field_dT_through_k(d)
+    assert cdt is not None and len(cdt["layer_temps"]) == 8, cdt
     # wallLow (y=0) cooled far less ⇒ y=0 face hotter ⇒ dT_through_k > 0 (toward wallLow)
     assert cdt["dT_through_k"] > 0.5, cdt
     print(f"    asymmetric dT_through_k = {cdt['dT_through_k']:.2f} K (warps toward "
           "wallLow / the h=50 face)")
+    _warps_by(d, cdt["dT_through_k"])
+
+
+def _warps_by(case_dir, dT):
+    """molding_warpage_submit on that case: a plate that takes its dT and bends to alpha dT r^2 / 2t."""
+    import time
+
+    from ankusdrive import client
+    if solvers.ccx_bin() is None:
+        print("    SKIP the warpage step — no ccx")
+        return
+    with client.Worker() as w:
+        w.call("new_document", name="warp")
+        body = w.call("add_primitive", kind="box", w=20, d=20, h=1)["handle"]
+        r = w.call("molding_warpage_submit", body=body, cte_per_k=8e-5, youngs_mpa=3200, poisson=0.34,
+                   cooling_case_dir=case_dir, _timeout=300)
+        end = time.time() + scaled_timeout(300)
+        while r.get("status") == "running" and time.time() < end:
+            time.sleep(0.2)
+            r = w.call("job_result", job_id=r["job_id"])
+    got = r["result"]
+    assert got["ok"] and got["dT_source"].startswith("cooling_field@") and abs(got["dT_through_k"] - dT) < 1e-5, r
+    bow = 8e-5 * dT / 1.0 * (10.0 ** 2 + 10.0 ** 2) / 2          # middle to corner
+    assert abs(got["gate"]["max_warp_mm"] / bow - 1.0) < 0.03, (got["gate"], bow)
+    print(f"    CalculiX: {got['gate']['max_warp_mm']:.3f} mm of warp, {bow:.3f} by hand")
 
 
 def test_fill_limits():
