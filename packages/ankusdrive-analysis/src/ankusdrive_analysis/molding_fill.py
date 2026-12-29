@@ -1097,6 +1097,73 @@ def _read_internal_scalar_field(path: str):
     return None
 
 
+def _mesh_blocks(case_dir: str) -> list | None:
+    """``(nx, ny, nz, even)`` of every block in the case's blockMeshDict; ``even`` when its cells
+    are of one size. None when there is no such file, or not every count in it is a
+    plain number."""
+    for where in ("system", os.path.join("constant", "polyMesh")):
+        try:
+            with open(os.path.join(case_dir, where, "blockMeshDict"), encoding="utf-8", errors="replace") as f:
+                txt = f.read()
+        except OSError:
+            continue
+        txt = re.sub(r"/\*.*?\*/|//[^\n]*", " ", txt, flags=re.S)
+        found = re.findall(r"\bhex\s*\([^()]*\)\s*(?:\w+\s*)?\(\s*(\d+)\s+(\d+)\s+(\d+)\s*\)"
+                           r"\s*(?:simpleGrading\s*\(\s*([^\s()]+)\s+([^\s()]+)\s+([^\s()]+)\s*\))?", txt)
+        if not found or len(found) != len(re.findall(r"\bhex\s*\(", txt)):
+            return None
+        return [(*(int(n) for n in b[:3]), all(re.fullmatch(r"1(\.0*)?", g) or (g and int(n) == 1)
+                                               for n, g in zip(b[:3], b[3:]))) for b in found]
+    return None
+
+
+def flow_columns(case_dir: str) -> int | None:
+    """Cells along the flow (x), from the case's own mesh; None unless it is one plain block."""
+    blocks = _mesh_blocks(case_dir) or []
+    return blocks[0][0] if len(blocks) == 1 else None
+
+
+def cooling_grid(case_dir: str, n_cells: int, *, nx: int | None = None, ny: int | None = None,
+                 nz: int | None = None) -> tuple:
+    """``(nx, ny, nz)`` to fold a cooling field of ``n_cells`` by: cells in one layer before the next
+    begins, layers through the wall, and how often that repeats.
+
+    Read from the case's blockMeshDict when it is a plain 2-D plaque, and what the caller gives must
+    then agree. Folding a field by another mesh's counts mixes its layers and still returns a number:
+    a 60x16 case read as 60x8 gave half the temperature difference. A 3-D block does not say which
+    way the wall lies, so there the caller's counts are used; several blocks are numbered one after
+    the other, which no counts can fold."""
+    given = (nx, ny, nz)
+    blocks = _mesh_blocks(case_dir) or []
+    if sum(math.prod(b[:3]) for b in blocks) != n_cells:
+        blocks = []                                          # not the mesh this field was solved on
+    if len(blocks) > 1:
+        raise ValueError(f"the cooling case is meshed in {len(blocks)} blocks, which cooling_case_dir cannot read "
+                         "layers through the wall from: mesh the plaque as one block, or give dT_through_k")
+    *mesh, even = blocks[0] if blocks else (0, 0, 0, True)
+    if mesh[2] == 1 and any(g is not None and g != m for g, m in zip(given, mesh)):
+        raise ValueError(f"cooling_nx, cooling_ny, cooling_nz = {', '.join('-' if g is None else str(g) for g in given)} "
+                         f"is not the mesh of the cooling case, {mesh[0]} x {mesh[1]} x 1: leave them out, "
+                         "they are read from the case")
+    if not even:
+        raise ValueError("the fit of dT_through_k takes the cells to be of one size, and the cooling case's "
+                         "blockMeshDict grades them, or grades the block in a way not read here: "
+                         "mesh it with simpleGrading (1 1 1), or give dT_through_k")
+    if mesh[2] == 1:
+        return tuple(mesh)
+    if nx is None or ny is None:
+        why = (f"is 3-D, {mesh[0]} x {mesh[1]} x {mesh[2]}, and does not say which way the wall lies" if blocks
+               else f"({n_cells} cells) cannot be read from its blockMeshDict")
+        raise ValueError(f"the mesh of the cooling case {why}: pass cooling_nx (cells in one layer before the next "
+                         "begins; those along the flow, if the wall is along y), cooling_ny (layers through the wall) "
+                         "and cooling_nz (how often that repeats, 1 by default)")
+    grid = (nx, ny, 1 if nz is None else nz)
+    if min(grid) < 1 or math.prod(grid) != n_cells:
+        raise ValueError(f"cooling_nx x cooling_ny x cooling_nz = {grid[0]} x {grid[1]} x {grid[2]} is not the "
+                         f"{n_cells} cells of the cooling case's temperature field")
+    return grid
+
+
 def _alpha_file(case_dir: str, time_dir: str) -> str | None:
     """Path to the melt phase-fraction field in ``time_dir`` (alpha.melt, or the
     tutorial's alpha.water), or None."""
@@ -1445,8 +1512,8 @@ def antisymmetric_dT_through(layer_temps: list) -> float:
 
 
 def cooling_field_dT_through_k(
-    case_dir: str, *, nx: int, ny: int, nz: int = 1, time_dir: str | None = None,
-    alpha_melt_min: float = 0.5,
+    case_dir: str, *, nx: int | None = None, ny: int | None = None, nz: int | None = None,
+    time_dir: str | None = None, alpha_melt_min: float = 0.5,
 ) -> dict | None:
     """Read the pack/cool case's ``T`` field and reduce it to an effective
     antisymmetric ``dT_through_k`` for the warpage hand-off (#116) — so a
@@ -1455,15 +1522,17 @@ def cooling_field_dT_through_k(
 
     Averages the cell-centre temperatures into ``ny`` through-thickness layers
     (melt-masked at ``alpha.poly >= alpha_melt_min``), then extracts the bending
-    component via :func:`antisymmetric_dT_through`. Returns ``{dT_through_k,
-    layer_temps, n_layers, mean_temp_k, time}`` (temperatures in K, matching the
+    component via :func:`antisymmetric_dT_through`. The mesh is the case's own
+    (:func:`cooling_grid`, which raises when ``nx``/``ny``/``nz`` contradict it). Returns
+    ``{dT_through_k, layer_temps, n_layers, mean_temp_k, time}`` (temperatures in K, matching the
     field), or None when the field is missing/degenerate."""
     td = time_dir or _latest_time_dir(case_dir)
     if td is None:
         return None
     T = _read_internal_scalar_field(os.path.join(case_dir, td, "T"))
-    if not T or len(T) < ny:
+    if not T or len(T) < 2:
         return None
+    nx, ny, nz = cooling_grid(case_dir, len(T), nx=nx, ny=ny, nz=nz)
     af = _alpha_file(case_dir, td)
     mask = _read_internal_scalar_field(af) if af else None
     layers = through_thickness_layer_temps(T, nx=nx, ny=ny, nz=nz, mask=mask)

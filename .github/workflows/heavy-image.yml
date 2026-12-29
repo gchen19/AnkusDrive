@@ -35,7 +35,14 @@ on:
       - "scripts/install-renderers.sh"
       - "scripts/ci-linux-preflight.sh"
       - "scripts/ci-container-preflight.sh"
+      - "scripts/add-openfoam-repo.sh"
       - "tools/build_openinjmoldsim.sh"
+      - "tools/select_runtime_deps.sh"
+      - "tools/container_runtime_deps.sh"
+      - "tools/write_solver_manifest.sh"
+      # the extras, which name every pip solver and its version
+      - "pyproject.toml"
+      - "packages/ankusdrive-analysis/pyproject.toml"
       - "ankusdrive/solvers.py"
       - ".github/workflows/heavy-image.yml"
   pull_request:
@@ -47,7 +54,14 @@ on:
       - "scripts/install-renderers.sh"
       - "scripts/ci-linux-preflight.sh"
       - "scripts/ci-container-preflight.sh"
+      - "scripts/add-openfoam-repo.sh"
       - "tools/build_openinjmoldsim.sh"
+      - "tools/select_runtime_deps.sh"
+      - "tools/container_runtime_deps.sh"
+      - "tools/write_solver_manifest.sh"
+      # the extras, which name every pip solver and its version
+      - "pyproject.toml"
+      - "packages/ankusdrive-analysis/pyproject.toml"
       - "ankusdrive/solvers.py"
       - ".github/workflows/heavy-image.yml"
   workflow_dispatch: {}
