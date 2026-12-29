@@ -491,6 +491,10 @@ echo "== How a verdict travels (failed or unsure solve -> reply -> verify/study/
 python3 tests/test_trust_plumbing.py
 
 echo
+echo "== A diverged OpenFOAM solve is stopped and says when (stand-in solver, container and VM; no FreeCAD) =="
+python3 tests/test_foam_divergence.py
+
+echo
 echo "== Optimize-to-spec (bounded Nelder-Mead; closed-form binding-constraint oracle) =="
 python3 tests/test_optimize.py
 

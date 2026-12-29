@@ -158,6 +158,11 @@ jobs:
         # freecad-weekly.yml downloads whatever scripts/freecad_build.py picks; offline.
         run: python tests/test_freecad_build.py
 
+      - name: A diverged OpenFOAM solve is stopped, and its job says when
+        # A stand-in solver that prints nan residuals without end, run by the worker natively and
+        # through stand-ins for the container engine and the VM launcher. No FreeCAD, no solver.
+        run: python tests/test_foam_divergence.py
+
       - name: run_script gate — agent code only where the install allows it (#378)
         # Static tier here (switch parsing, origin tag, worker checks before exec, the
         # bundle toggle defaults off); the server and worker tiers SKIP without mcp /
