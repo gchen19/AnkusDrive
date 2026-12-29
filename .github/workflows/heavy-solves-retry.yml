@@ -9,13 +9,17 @@ name: Heavy solver regressions — runner-capacity retry
 # This runs after every failed heavy-solves run and, via scripts/ci_runner_capacity.py:
 #   * writes a per-lane table to its summary: passed / never got a runner / failed;
 #   * when the ONLY problem is jobs that never got a runner, re-runs the failed
-#     jobs once (`gh run rerun --failed`), so the run's latest attempt shows what the
+#     jobs (`gh run rerun --failed`), so the run's latest attempt shows what the
 #     lanes actually did. Lanes that passed are not repeated; a lane D re-run reuses
-#     heavy-vmdisk's cached disk.
+#     heavy-vmdisk's cached disk. Up to three retries: at once, then after 45 and
+#     120 minutes, because an immediate second retry lands in the same shortage
+#     (2026-12-28). The wait is a sleep on a free Linux runner.
+#   * after the wait, leaves the run alone if a newer heavy-solves run exists on the
+#     branch: heavy-solves.yml cancels in progress per ref, so the re-run would kill it.
 # A run with any real failure (a FAIL, a timeout, a step error) is never re-run: a
 # retry would spend hours of macOS minutes repeating it and a green second attempt
-# could hide a flaky regression. If the retry also gets no runner, the run stays red
-# and this summary says it was capacity.
+# could hide a flaky regression. If the last retry also gets no runner, the run stays
+# red and this summary says it was capacity.
 #
 # Its own workflow, not a job in heavy-solves.yml, because a run cannot re-run
 # itself while it is still in progress.
@@ -37,7 +41,7 @@ jobs:
       github.event.workflow_run.conclusion == 'failure' &&
       github.event.workflow_run.repository.full_name == github.repository
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 130   # outlasts the longest RETRY_DELAYS_MIN (120)
     permissions:
       contents: read
       actions: write   # gh run rerun
@@ -59,11 +63,25 @@ jobs:
         run: >-
           python3 scripts/ci_runner_capacity.py
           --repo "$GITHUB_REPOSITORY" --run-id "$RUN_ID" --attempt "$RUN_ATTEMPT"
-          --max-attempts 2 --run-url "$RUN_URL"
+          --run-url "$RUN_URL"
           --summary "$GITHUB_STEP_SUMMARY" --output "$GITHUB_OUTPUT"
 
-      - name: Re-run the jobs that never got a runner
+      - name: Wait for the shortage to pass
+        if: steps.classify.outputs.rerun == 'true' && steps.classify.outputs.delay_minutes != '0'
+        env:
+          DELAY_MINUTES: ${{ steps.classify.outputs.delay_minutes }}
+        run: sleep "${DELAY_MINUTES}m"
+
+      - name: Is this still the run to re-run?
+        id: current
         if: steps.classify.outputs.rerun == 'true'
+        run: >-
+          python3 scripts/ci_runner_capacity.py
+          --repo "$GITHUB_REPOSITORY" --run-id "$RUN_ID" --attempt "$RUN_ATTEMPT"
+          --still-current --output "$GITHUB_OUTPUT"
+
+      - name: Re-run the jobs that never got a runner
+        if: steps.current.outputs.current == 'true'
         run: |
           echo "::notice::run $RUN_ID attempt $RUN_ATTEMPT failed only on runner capacity; re-running its failed jobs"
           gh run rerun "$RUN_ID" --failed -R "$GITHUB_REPOSITORY"

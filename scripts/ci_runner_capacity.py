@@ -6,7 +6,18 @@ no solver test failing: the macOS lanes sat queued until GitHub gave up with
 "The job was not acquired by Runner of type hosted even after multiple attempts".
 A nightly that goes red on runner capacity stops being read as a regression
 signal, so .github/workflows/heavy-solves-retry.yml calls this on every failed
-run and re-runs it once when capacity is the only thing that went wrong.
+run and re-runs it when capacity is the only thing that went wrong.
+
+One immediate retry was not enough: on 2026-12-28 attempt 1's macOS lanes gave up
+after 15 minutes, attempt 2 went into the same shortage and gave up after 15 more,
+and nothing tried again. So the retries are spaced (``RETRY_DELAYS_MIN``): the
+first is immediate, because the Linux lanes have usually put an hour between it
+and the first give-up, and the later ones wait.
+
+Waiting opens a second hazard. heavy-solves.yml cancels in progress per ref, so
+re-running an old run while a newer one is going would cancel the newer one.
+``--still-current``, asked after the wait, answers no when the branch has a newer
+run or somebody already re-ran this one.
 
 A job that never reached a runner has a recognisable shape in the jobs API: it
 ended ``cancelled`` (or ``timed_out``) with no ``runner_name`` and no steps,
@@ -29,13 +40,16 @@ Verdict for the run:
 
 Usage:
   GH_TOKEN=... python3 scripts/ci_runner_capacity.py --repo OWNER/NAME \\
-      --run-id RUN_ID --attempt N [--max-attempts 2] [--summary FILE] [--output FILE]
+      --run-id RUN_ID --attempt N [--summary FILE] [--output FILE]
+  GH_TOKEN=... python3 scripts/ci_runner_capacity.py --repo OWNER/NAME \\
+      --run-id RUN_ID --attempt N --still-current [--output FILE]
   python3 scripts/ci_runner_capacity.py --jobs-json jobs.json   # offline, for tests
 
-``--output`` (GitHub's $GITHUB_OUTPUT) receives ``verdict=`` and ``rerun=true|false``;
+``--output`` (GitHub's $GITHUB_OUTPUT) receives ``verdict=``, ``rerun=true|false`` and
+``delay_minutes=``, or just ``current=true|false`` with ``--still-current``;
 ``--summary`` ($GITHUB_STEP_SUMMARY) receives a markdown table, one row per lane.
-``rerun`` is true only for a ``no-runner`` verdict on an attempt below
-``--max-attempts``, so the retry is bounded however long capacity stays short.
+``rerun`` is true only for a ``no-runner`` verdict while a retry delay is left, so
+the retries are bounded however long capacity stays short.
 
 Exit status: 0 whatever the verdict (the caller acts on ``rerun``); 2 on usage
 or fetch errors.
@@ -45,6 +59,7 @@ import argparse
 import json
 import subprocess
 import sys
+import urllib.parse
 
 OK = "ok"
 NO_RUNNER = "no-runner"
@@ -55,6 +70,10 @@ _OK_CONCLUSIONS = {"success", "skipped", "neutral"}
 # "failure" with no runner failed before one was ever requested (a broken `if:`,
 # `runs-on:` or `uses:` after an edit to heavy-solves.yml): retrying repeats it.
 _QUEUE_CONCLUSIONS = {"cancelled", "timed_out"}
+
+# Minutes to wait before attempt 2, 3 and 4. heavy-solves-retry.yml's timeout-minutes
+# must outlast the longest.
+RETRY_DELAYS_MIN = (0, 45, 120)
 
 _LABEL = {
     OK: "passed",
@@ -84,11 +103,26 @@ def verdict(jobs):
     return "green", classes
 
 
-def should_rerun(run_verdict, attempt, max_attempts):
-    return run_verdict == NO_RUNNER and attempt < max_attempts
+def retry_delay(run_verdict, attempt):
+    """Minutes to wait before re-running, or None when the run must not be re-run."""
+    if run_verdict != NO_RUNNER or not 1 <= attempt <= len(RETRY_DELAYS_MIN):
+        return None
+    return RETRY_DELAYS_MIN[attempt - 1]
 
 
-def summary_markdown(run_verdict, classes, attempt, rerun, run_url=None):
+def not_current_reason(run, branch_runs, attempt):
+    """Why re-running ``run`` is now wrong, or None if it is still the one to re-run."""
+    if run["run_attempt"] != attempt:
+        return f"attempt {run['run_attempt']} of this run already exists"
+    newer = [r for r in branch_runs if r["run_number"] > run["run_number"]]
+    if newer:
+        latest = max(newer, key=lambda r: r["run_number"])
+        return (f"run {latest['id']} is newer on {run['head_branch']}, "
+                "and a re-run of this one would cancel or repeat it")
+    return None
+
+
+def summary_markdown(run_verdict, classes, attempt, delay, run_url=None):
     head = {
         "green": "Every lane passed.",
         NO_RUNNER: "No lane failed a test. The red is runner capacity: "
@@ -110,25 +144,47 @@ def summary_markdown(run_verdict, classes, attempt, rerun, run_url=None):
             label = f"{label} ({conclusion})"
         lines.append(f"| {name} | {label} |")
     lines.append("")
-    if rerun:
-        lines.append(f"Re-running the jobs that never got a runner (attempt {attempt + 1}).")
+    if delay is not None:
+        when = f"in {delay} minutes" if delay else "now"
+        lines.append(f"Re-running the jobs that never got a runner {when} (attempt {attempt + 1}), "
+                     "unless a newer run supersedes this one.")
     elif run_verdict == NO_RUNNER:
         lines.append(f"Not re-run again: attempt {attempt} is the last automatic retry.")
     return "\n".join(lines) + "\n"
 
 
-def fetch_jobs(repo, run_id, attempt):
-    """Every job of one run attempt, via ``gh api`` (paginated)."""
-    cmd = ["gh", "api", "--paginate",
-           f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
-           "--jq", ".jobs[]"]
+def _gh_api(path, jq, *flags):
+    """The JSON values ``gh api`` prints for ``path``, one per line of ``jq`` output."""
+    cmd = ["gh", "api", *flags, path, "--jq", jq]
     try:
         out = subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
     except (OSError, subprocess.CalledProcessError) as exc:
         detail = getattr(exc, "stderr", "") or str(exc)
-        print(f"ci_runner_capacity: could not list jobs: {detail.strip()}", file=sys.stderr)
+        print(f"ci_runner_capacity: could not read {path}: {detail.strip()}", file=sys.stderr)
         raise SystemExit(2) from None
     return [json.loads(line) for line in out.splitlines() if line.strip()]
+
+
+def fetch_jobs(repo, run_id, attempt):
+    """Every job of one run attempt."""
+    return _gh_api(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
+                   ".jobs[]", "--paginate")
+
+
+def fetch_run_and_branch_runs(repo, run_id):
+    """The run, and the latest runs of its workflow on its branch (newest first)."""
+    fields = "{id, run_number, run_attempt, head_branch, workflow_id}"
+    run = _gh_api(f"repos/{repo}/actions/runs/{run_id}", fields)[0]
+    branch = urllib.parse.quote(run["head_branch"], safe="")
+    runs = _gh_api(f"repos/{repo}/actions/workflows/{run['workflow_id']}/runs"
+                   f"?branch={branch}&per_page=20", f".workflow_runs[] | {fields}")
+    return run, runs
+
+
+def _write_output(path, text):
+    if path:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(text)
 
 
 def main(argv=None):
@@ -138,15 +194,25 @@ def main(argv=None):
     src.add_argument("--jobs-json", help="a file holding a jobs API response, or a list of jobs")
     ap.add_argument("--repo", help="OWNER/NAME, required with --run-id")
     ap.add_argument("--attempt", type=int, default=1)
-    ap.add_argument("--max-attempts", type=int, default=2)
+    ap.add_argument("--still-current", action="store_true",
+                    help="only say whether this run is still the one to re-run (with --run-id)")
     ap.add_argument("--run-url")
     ap.add_argument("--summary", help="append the markdown table here ($GITHUB_STEP_SUMMARY)")
-    ap.add_argument("--output", help="append verdict= and rerun= here ($GITHUB_OUTPUT)")
+    ap.add_argument("--output", help="append the results here ($GITHUB_OUTPUT)")
     args = ap.parse_args(argv)
 
+    if args.run_id and not args.repo:
+        ap.error("--repo is required with --run-id")
+    if args.still_current:
+        if not args.run_id:
+            ap.error("--still-current needs --run-id")
+        reason = not_current_reason(*fetch_run_and_branch_runs(args.repo, args.run_id), args.attempt)
+        print(f"::notice::not re-running {args.run_id}: {reason}" if reason
+              else f"run {args.run_id} is still the one to re-run")
+        _write_output(args.output, f"current={'false' if reason else 'true'}\n")
+        return 0
+
     if args.run_id:
-        if not args.repo:
-            ap.error("--repo is required with --run-id")
         jobs = fetch_jobs(args.repo, args.run_id, args.attempt)
     else:
         with open(args.jobs_json, encoding="utf-8") as fh:
@@ -157,15 +223,14 @@ def main(argv=None):
         return 2
 
     run_verdict, classes = verdict(jobs)
-    rerun = should_rerun(run_verdict, args.attempt, args.max_attempts)
-    md = summary_markdown(run_verdict, classes, args.attempt, rerun, args.run_url)
+    delay = retry_delay(run_verdict, args.attempt)
+    md = summary_markdown(run_verdict, classes, args.attempt, delay, args.run_url)
     print(md, end="")
     if args.summary:
         with open(args.summary, "a", encoding="utf-8") as fh:
             fh.write(md)
-    if args.output:
-        with open(args.output, "a", encoding="utf-8") as fh:
-            fh.write(f"verdict={run_verdict}\nrerun={'true' if rerun else 'false'}\n")
+    _write_output(args.output, f"verdict={run_verdict}\nrerun={'false' if delay is None else 'true'}\n"
+                               f"delay_minutes={delay or 0}\n")
     return 0
 
 

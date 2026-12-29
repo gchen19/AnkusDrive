@@ -6,7 +6,8 @@ red nightly. Getting it wrong either way is costly: calling a real failure
 behind a green retry; calling capacity a failure leaves the nightly red on
 nothing. So the fixtures are the jobs API's shapes from the actual runs: the
 Nov 17 and Nov 18 nightlies (#515, macOS lanes never acquired) and the Sept 19
-nightly (both Linux lanes failed on a runner).
+nightly (both Linux lanes failed on a runner). The retries are also spaced and
+bounded, and never re-run a run that a newer one on its branch has superseded.
 
 Imports only the script and the stdlib. No FreeCAD, no network.
 
@@ -17,6 +18,7 @@ import contextlib
 import io
 import json
 import pathlib
+import re
 import sys
 import tempfile
 import time
@@ -99,22 +101,64 @@ def test_green_and_skipped_are_ok():
     assert rc.classify_job({"name": LANE_D, "conclusion": "skipped", "runner_name": "", "steps": []}) == rc.OK
 
 
-def test_rerun_only_capacity_and_only_once():
-    assert rc.should_rerun(rc.NO_RUNNER, attempt=1, max_attempts=2)
-    assert not rc.should_rerun(rc.NO_RUNNER, attempt=2, max_attempts=2), "the retry must be bounded"
-    assert not rc.should_rerun(rc.FAILED, attempt=1, max_attempts=2)
-    assert not rc.should_rerun("green", attempt=1, max_attempts=2)
+def test_rerun_only_capacity_spaced_and_bounded():
+    # 52323007163, Dec 28: attempt 2 followed attempt 1 straight into the same shortage.
+    delays = [rc.retry_delay(rc.NO_RUNNER, a) for a in (1, 2, 3)]
+    assert delays == [0, 45, 120], delays
+    assert rc.retry_delay(rc.NO_RUNNER, 4) is None, "the retries must be bounded"
+    for attempt in (1, 2, 3, 4):
+        assert rc.retry_delay(rc.FAILED, attempt) is None
+        assert rc.retry_delay("green", attempt) is None
+
+
+def test_the_workflow_outlasts_the_longest_wait():
+    text = (REPO / ".github/workflows/heavy-solves-retry.yml").read_text(encoding="utf-8")
+    timeout = int(re.search(r"timeout-minutes: (\d+)", text).group(1))
+    assert timeout >= max(rc.RETRY_DELAYS_MIN) + 5, timeout
+
+
+def test_a_superseded_run_is_not_rerun():
+    # heavy-solves.yml cancels in progress per ref: re-running run 335 while 336 is
+    # going would cancel 336.
+    def run(number, attempt=2):
+        return {"id": 1000 + number, "run_number": number, "run_attempt": attempt,
+                "head_branch": "main", "workflow_id": 1}
+    assert rc.not_current_reason(run(335), [run(335), run(334)], attempt=2) is None
+    reason = rc.not_current_reason(run(335), [run(337), run(336), run(335)], attempt=2)
+    assert reason and "1337" in reason, reason
+    # Somebody re-ran it by hand during the wait.
+    assert "attempt 3" in rc.not_current_reason(run(335, attempt=3), [run(335, attempt=3)], attempt=2)
+
+
+def test_still_current_cli_writes_only_current():
+    old = {"id": 1, "run_number": 335, "run_attempt": 2, "head_branch": "main", "workflow_id": 9}
+    new = dict(old, id=2, run_number=336, run_attempt=1)
+    real = rc.fetch_run_and_branch_runs
+    try:
+        for runs, want in (([old], "current=true\n"), ([new, old], "current=false\n")):
+            rc.fetch_run_and_branch_runs = lambda repo, run_id, runs=runs: (old, runs)
+            with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+                out = pathlib.Path(d) / "out"
+                assert rc.main(["--repo", "o/r", "--run-id", "1", "--attempt", "2",
+                                "--still-current", "--output", str(out)]) == 0
+                assert out.read_text(encoding="utf-8") == want
+    finally:
+        rc.fetch_run_and_branch_runs = real
 
 
 def test_summary_names_each_lane_and_the_cause():
     v, classes = rc.verdict(NOV_18)
-    md = rc.summary_markdown(v, classes, attempt=1, rerun=True)
+    md = rc.summary_markdown(v, classes, attempt=1, delay=0)
     assert "runner capacity" in md, md
     assert f"| {LANE_C} | never got a runner" in md, md
     assert f"| {LANE_A_AMD} | passed |" in md, md
-    assert "attempt 2" in md, md
+    assert "runner now (attempt 2)" in md, md
+    md = rc.summary_markdown(v, classes, attempt=2, delay=45)
+    assert "in 45 minutes (attempt 3)" in md, md
+    md = rc.summary_markdown(v, classes, attempt=4, delay=None)
+    assert "attempt 4 is the last automatic retry" in md, md
     v, classes = rc.verdict(SEPT_19)
-    md = rc.summary_markdown(v, classes, attempt=1, rerun=False)
+    md = rc.summary_markdown(v, classes, attempt=1, delay=None)
     assert "not re-run" in md and f"| {LANE_A_AMD} | failed (failure) |" in md, md
 
 
@@ -127,14 +171,16 @@ def test_cli_writes_outputs_from_a_jobs_response():
             rc_ = rc.main(["--jobs-json", str(d / "jobs.json"), "--attempt", "1",
                            "--output", str(out), "--summary", str(summary)])
         assert rc_ == 0
-        assert out.read_text(encoding="utf-8") == "verdict=no-runner\nrerun=true\n", out.read_text(encoding="utf-8")
+        assert out.read_text(encoding="utf-8") == "verdict=no-runner\nrerun=true\ndelay_minutes=0\n", \
+            out.read_text(encoding="utf-8")
         assert LANE_D in summary.read_text(encoding="utf-8")
 
         (d / "jobs.json").write_text(json.dumps(NOV_17), encoding="utf-8")  # a bare list works too
         out.unlink()
         with contextlib.redirect_stdout(io.StringIO()):
-            rc.main(["--jobs-json", str(d / "jobs.json"), "--attempt", "2", "--output", str(out)])
-        assert out.read_text(encoding="utf-8") == "verdict=no-runner\nrerun=false\n", out.read_text(encoding="utf-8")
+            rc.main(["--jobs-json", str(d / "jobs.json"), "--attempt", "4", "--output", str(out)])
+        assert out.read_text(encoding="utf-8") == "verdict=no-runner\nrerun=false\ndelay_minutes=0\n", \
+            out.read_text(encoding="utf-8")
 
 
 def test_an_empty_run_is_an_error_not_green():
