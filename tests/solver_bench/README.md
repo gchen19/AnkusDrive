@@ -48,6 +48,15 @@ input is a fault too, so each has a unit test just inside its limit.
 out, so every pull request checks them. The rest need the solvers and run on the heavy lanes: on
 Linux, and on macOS for the few that need SU2, which the Linux image does not have (`--needs su2`).
 
+## Chains of solvers
+
+Every other family asks one solver. `tandem.py` uses several on one problem. Most cases pass one solver's
+answer to the next, as an agent does, and check the end of the chain: MuJoCo's joint force, Elmer's
+temperatures, OpenFOAM's drag and NGSolve's pull into CalculiX, and an optimised layout solved again as a
+solid. Others put one question to several solvers, run one study over two, or hold seven solves running at
+once in one server to what each says alone. The moulding solve takes minutes, so its hand-off to CalculiX
+is in `tests/test_molding_fill.py`.
+
 ## Add a case
 
 Each `FAMILY.py` holds `CASES`, a list of dicts: `id`, `family`, `problem` (one sentence an engineer

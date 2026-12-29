@@ -10,7 +10,7 @@ Here the control arm has every solver AnkusDrive drives, installed and working.
 [solver_bench](../solver_bench/README.md) asks whether the tools' answers are right; this asks
 whether they help.
 
-| Arm | Shell, FreeCAD, gmsh, CalculiX, Elmer, OpenFOAM, openEMS, YADE, MuJoCo, scipy, CadQuery | AnkusDrive |
+| Arm | Shell, FreeCAD, gmsh, CalculiX, Elmer, OpenFOAM, openEMS, YADE, MuJoCo, Exudyn, NGSolve, scipy, CadQuery | AnkusDrive |
 |---|---|---|
 | `solvers` | yes | no |
 | `solvers+ankusdrive` | yes | every tool family |
@@ -60,7 +60,7 @@ land in `results/solver_panel/NAME/` (gitignored).
 - Every reference is computed here without AnkusDrive: exact mechanics where there is any, otherwise a
   solve refined until it stopped moving, and a second method wherever one exists (`references.py`,
   `ref_duct.sh`, `ref_pod.py`). The hard set's are in `references_hard.py`, two methods each. It needs
-  `pip install ngsolve shapely` in the control image; the graders do not.
+  `pip install shapely` in the control image; the graders do not.
 - Designs (H2, H5, H6, H9, H12) are graded by analysing them again (`designs.py`), in a container the
   agent never sees. `selftest.py designs` there shows a design that passes and tempting ones that fail.
 - A design that hangs or crashes the grader fails its trial. A grader that breaks by itself marks nothing:

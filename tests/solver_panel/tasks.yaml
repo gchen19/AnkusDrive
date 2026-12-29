@@ -28,7 +28,8 @@ limits: |
 shell: |
   Installed: FreeCAD (freecadcmd), gmsh, CalculiX (ccx), Elmer (ElmerGrid, ElmerSolver), OpenFOAM v2512
   (. /usr/lib/openfoam/openfoam2512/etc/bashrc), openEMS (/opt/venv-openems/bin/python), YADE
-  (/opt/yade/bin/yade), and for python3: CadQuery, gmsh, mujoco, scipy, CoolProp, meshio, matplotlib.
+  (/opt/yade/bin/yade), and for python3: CadQuery, gmsh, mujoco, exudyn, ngsolve, scipy, CoolProp,
+  meshio, matplotlib.
   There is no internet access.
 
 tasks:

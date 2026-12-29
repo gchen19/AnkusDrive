@@ -37,6 +37,10 @@ say why ([the audit](docs/SOLVER_AUDIT.md)). Some defaults, numbers and verdicts
   the hand calculations without FreeCAD or any solver, and does so on every pull request.
 - One table of plausible magnitudes (`plausibility.py`) for the solver tools: moduli, densities,
   viscosities, conductivities and so on, each from the least to the greatest any material has.
+- The solver bench has a family for several solvers on one problem, `tandem`: the answer of MuJoCo, Elmer,
+  OpenFOAM, NGSolve or the topology optimiser passed on to CalculiX, or one question put to several. One case runs
+  seven solves at once and compares each with its answer alone. The heavy lanes now also take a moulding
+  solve through to CalculiX's warpage.
 - FEM results carry `trust: {trusted, reasons, not_checked?}`. A linear stress is not trusted once
   a whole wall is past the material's yield, a buckling factor once its critical stress is over
   half of yield, a deflection once the part turns by over 0.15 rad, a temperature past melting. A
@@ -159,6 +163,15 @@ say why ([the audit](docs/SOLVER_AUDIT.md)). Some defaults, numbers and verdicts
   packing run on most meshes but the default one. The case cooled the outlet like a mould wall, and the air
   there overheated, by hundreds of kelvin on the default mesh as well. The outlet no longer cools. On the
   default mesh the shrinkage and the temperature difference through the wall move by about 1 %.
+- **Warpage from a cooling solve.** `molding_warpage_submit` with a `cooling_case_dir` took the case's mesh as
+  60x8 cells unless `cooling_nx` and `cooling_ny` said otherwise, and gave half the warp for a 60x16 case. It
+  now reads the mesh from the case, and refuses counts that contradict it. A 3-D case, or one without a
+  plain `blockMeshDict`, needs them; one of several blocks is refused. `molding_fill_submit` on a prepared
+  case also takes the cells along the flow from it.
+- **Solver images.** The heavy CI lanes ran an image from before MuJoCo, Exudyn and NGSolve, and installed them at
+  run time. They now run `ankusdrive-heavy` and `ankusdrive-solvers:full` `sha-bcb3e18`, which have what they
+  should, and install nothing. The agent panel is on the same image, with Exudyn and NGSolve in both arms. A new
+  solver version in `pyproject.toml` now rebuilds the images.
 - **Cooling in a channel.** `cht_graetz_submit` gave no Nusselt number when the wall was colder than
   the fluid.
 - **Tolerances.** `suggest_loosening` reported success, with an infinite Cpk, for a chain that

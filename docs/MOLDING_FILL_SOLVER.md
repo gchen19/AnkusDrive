@@ -354,7 +354,7 @@ magnitude miss flags a bad mesh/field. Validated `artifacts/molding/molding_warp
 
 **Coupled cooling → warpage hand-off (issue #116).** Instead of hand-passing
 `dT_through_k`, give `molding_warpage_submit` the Part-A cooling case
-(`cooling_case_dir` + `cooling_nx`/`cooling_ny`): the worker reads that solve's
+(`cooling_case_dir`): the worker reads that solve's mesh from its `blockMeshDict` and its
 cell-centre `T` field, averages it into through-thickness (y) layers, and reduces the
 profile to its **antisymmetric (bending) component** via
 `molding_fill.cooling_field_dT_through_k` — a least-squares fit `T(ξ) ≈ a + b·ξ` over the

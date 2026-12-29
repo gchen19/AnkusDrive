@@ -117,6 +117,15 @@ def test_a_solver_that_ends_by_itself_after_nan_diverged_too():
     assert rc == 0 and W._foam_diverged(tail) is None, (rc, tail)
 
 
+def test_a_later_app_that_fails_is_not_called_diverged():
+    nan = "echo 'T, Initial residual = nan'\n"
+    with installed(nan) as env, tempfile.TemporaryDirectory() as case:
+        solver, bashrc = env["ANKUSDRIVE_OPENINJMOLDSIM"], env["ANKUSDRIVE_OPENINJMOLDSIM_BASHRC"]
+        rc, tail = W._run_foam(case, [[solver], ["noSuchFoam"]], bashrc)
+        assert rc == 127 and "residual = nan" in tail and W._foam_diverged(tail) is None, (rc, tail)
+        assert "\036" not in tail and "\036" not in Path(case, "log.openInjMoldSim").read_text(encoding="utf-8"), tail
+
+
 def test_the_time_is_the_last_one_printed_and_none_is_made_up():
     line = "GAMG:  Solving for p, Initial residual = nan, Final residual = nan, No Iterations 1000\n"
     said = ": the p residual became nan"
