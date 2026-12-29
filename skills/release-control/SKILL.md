@@ -14,6 +14,11 @@ description: >-
 
 # release-control
 
+> **Tools missing?** This skill uses the `plm` and `assembly` toolsets on top of
+> the core tools. An install that starts lean (the Claude Code and Codex plugin, the
+> Claude Desktop extension) leaves them off. `setup_status` lists what is off and how
+> to turn it on.
+
 The design-modularly skill helps you *cut* the design. This one helps you
 *release and revise* it. Identity and revision are not bookkeeping — they are the
 mechanical analog of semantic versioning, and getting them right is what lets a
@@ -40,7 +45,7 @@ revisions. Allocate a part number from the registry; prefer **non-significant**
 (meaningless) numbers — intelligent part numbers rot as the taxonomy changes
 (Arena; Beyond PLM, *Why Intelligent Part Numbers Must Die*). The item is the
 namespace that stops "two components both named *Box*" from colliding
-(`MULTI_AGENT.md` §5).
+([`MULTI_AGENT.md`](https://github.com/gchen19/AnkusDrive/blob/main/docs/MULTI_AGENT.md) §5).
 
 - **Leans on:** the item model (#140, `ankusdrive/items.py`) —
   `allocate_part_number`, `new_item`, `resolve_item_ref`, `validate_manifest_refs`.
@@ -104,5 +109,5 @@ A change does not stop at one part. Drive it through:
 
 semver.org; buyPLM *Form, Fit, Function* (revise vs. new part number); Arena and
 Beyond PLM on non-significant part numbering; PTC Windchill *About Effectivity*.
-Full citations and the item/revision/ECO scoping: `docs/DESIGN_HIERARCHY.md`
+Full citations and the item/revision/ECO scoping: [`docs/DESIGN_HIERARCHY.md`](https://github.com/gchen19/AnkusDrive/blob/main/docs/DESIGN_HIERARCHY.md)
 Theme C (§2) and §9.

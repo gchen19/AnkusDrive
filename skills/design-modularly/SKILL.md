@@ -15,6 +15,11 @@ description: >-
 
 # design-modularly
 
+> **Tools missing?** This skill uses the `assembly`, `components`, `hand_calcs` and `plm` toolsets on top of
+> the core tools. An install that starts lean (the Claude Code and Codex plugin, the
+> Claude Desktop extension) leaves them off. `setup_status` lists what is off and how
+> to turn it on.
+
 Primitives gate *correctness*; they do not teach *judgment*. You can be handed
 recipes, items, tables and an interface registry and still cut the design in the
 wrong place — make one giant recipe, publish a bloated interface, double-drive a
@@ -85,7 +90,7 @@ decoupled interfaces.
 > a coupled constraint — merge them, resolve the value once, and hand each side
 > the *resolved* slice, never the derivation.
 
-- **Leans on:** the resolve step (`MULTI_AGENT.md` §11.1) — shared parameters
+- **Leans on:** the resolve step ([`MULTI_AGENT.md`](https://github.com/gchen19/AnkusDrive/blob/main/docs/MULTI_AGENT.md) §11.1) — shared parameters
   become resolved slices before fan-out. Relations (#137) are how a derived value
   is computed once, coordinator-side.
 - **Why it bites:** the multi-agent evals proved it — `tchain`'s *shared
@@ -248,4 +253,4 @@ sectional); Eppinger & Browning, *DSM Methods and Applications* (clustering for
 module identification); semver.org; Fowler on Dependency Injection; GoF
 composition-over-inheritance; Creo "table OR relation, never both"; NX WAVE link
 fragility; DriveWorks rules-as-data; buyPLM Form/Fit/Function. Full citations:
-`docs/DESIGN_HIERARCHY.md` §6–§9.
+[`docs/DESIGN_HIERARCHY.md`](https://github.com/gchen19/AnkusDrive/blob/main/docs/DESIGN_HIERARCHY.md) §6–§9.

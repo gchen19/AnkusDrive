@@ -298,6 +298,13 @@ For the maintainer, recorded here so it is not folklore:
    with the release, and the site follows. The job needs the `SITE_DISPATCH_TOKEN`
    secret (a fine-grained token for `gchen19/ankusdrive.com` with Contents: Read
    and write); without it the job only warns and the site catches up within the hour.
+5. Once PyPI has the release, run `scripts/update_plugin.py X.Y.Z` and merge the result.
+   That moves `plugins/ankusdrive/` (the Claude Code and Codex plugin) to the new
+   version. It cannot go in the release PR, because the plugin's `uv.lock` records the
+   hash of the wheel on PyPI. Users get plugin changes, skill edits included, when this
+   version moves. `tests/test_plugin.py` fails the next release PR if this step was
+   skipped. After editing `skills/`, run the script with no version to refresh the
+   plugin's copy.
 
 ## Code of conduct
 

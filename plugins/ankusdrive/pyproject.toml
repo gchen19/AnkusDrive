@@ -1,0 +1,11 @@
+# The plugin's Python environment: one exact ankusdrive release, locked in uv.lock.
+# Written by scripts/update_plugin.py. Claude's plugin directory refuses a [tool] or
+# [build-system] table here, so keep it to [project].
+[project]
+name = "ankusdrive-plugin"
+version = "0.8.0"
+description = "Environment for the AnkusDrive plugin's MCP server"
+requires-python = ">=3.10"
+dependencies = [
+    "ankusdrive==0.8.0",
+]

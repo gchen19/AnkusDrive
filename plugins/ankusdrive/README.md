@@ -1,0 +1,59 @@
+# AnkusDrive plugin
+
+Lets your coding agent design mechanical parts in [FreeCAD](https://www.freecad.org/):
+model parts, make drawings, and check strength with FEM. It works in Claude Code and Codex
+and includes the AnkusDrive MCP server plus three skills:
+
+- `design-modularly`: decide where to split a design before you split it.
+- `parallel-build`: have several agents build one assembly.
+- `release-control`: decide between a new revision and a new part number.
+
+## Before you install
+
+You need these on your computer:
+
+- [FreeCAD](https://www.freecad.org/) 1.1 or 26.3
+- [uv](https://docs.astral.sh/uv/getting-started/installation/)
+- Python 3.10 or newer
+
+## Install
+
+Claude Code:
+
+```bash
+claude plugin marketplace add gchen19/AnkusDrive
+claude plugin install ankusdrive@ankusdrive
+```
+
+Codex: run this, then install AnkusDrive from the plugin list.
+
+```bash
+codex plugin marketplace add gchen19/AnkusDrive
+```
+
+If you added AnkusDrive by hand before (`claude mcp add ankusdrive ...`), remove that
+entry, or every tool shows up twice.
+
+The first start downloads the server's Python packages, so it needs a network connection
+and takes longer. If the server times out on that start, restart your agent.
+
+## Turn on more tools
+
+The plugin starts with modeling, drawings and FEM. To add more, put a `toolsets` line in
+`~/.config/ankusdrive/config.toml` (`%APPDATA%\ankusdrive\config.toml` on Windows) and
+restart your agent:
+
+```toml
+toolsets = "core,drawings,fem,assembly,plm"
+```
+
+Use `"all"` for everything. The
+[main README](https://github.com/gchen19/AnkusDrive#wiring-it-into-an-mcp-host) lists the
+toolsets.
+
+## If something is wrong
+
+Ask your agent to run `setup_status`. It reports whether FreeCAD was found and how to fix
+what is missing. Report problems at
+[github.com/gchen19/AnkusDrive/issues](https://github.com/gchen19/AnkusDrive/issues), and
+see the [privacy policy](https://github.com/gchen19/AnkusDrive/blob/main/PRIVACY.md).

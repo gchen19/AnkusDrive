@@ -1,0 +1,20 @@
+{
+  "name": "ankusdrive",
+  "interface": {
+    "displayName": "AnkusDrive"
+  },
+  "plugins": [
+    {
+      "name": "ankusdrive",
+      "source": {
+        "source": "local",
+        "path": "./plugins/ankusdrive"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Engineering"
+    }
+  ]
+}

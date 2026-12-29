@@ -1,0 +1,14 @@
+{
+  "name": "ankusdrive",
+  "description": "AnkusDrive: mechanical design and simulation in FreeCAD",
+  "owner": {
+    "name": "George Chen"
+  },
+  "plugins": [
+    {
+      "name": "ankusdrive",
+      "source": "./plugins/ankusdrive",
+      "description": "Design mechanical parts in FreeCAD: parametric CAD, drawings, FEM and other engineering simulation. Needs FreeCAD 1.1 or 26.3 and uv."
+    }
+  ]
+}

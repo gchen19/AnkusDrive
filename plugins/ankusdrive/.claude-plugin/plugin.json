@@ -1,0 +1,24 @@
+{
+  "name": "ankusdrive",
+  "version": "0.8.0",
+  "description": "Design mechanical parts in FreeCAD: parametric CAD, drawings, FEM and other engineering simulation. Needs FreeCAD 1.1 or 26.3 and uv.",
+  "author": {
+    "name": "George Chen",
+    "url": "https://github.com/gchen19"
+  },
+  "homepage": "https://www.ankusdrive.com",
+  "repository": "https://github.com/gchen19/AnkusDrive",
+  "license": "Apache-2.0",
+  "keywords": [
+    "freecad",
+    "cad",
+    "fem",
+    "simulation",
+    "mechanical-engineering",
+    "mcp"
+  ],
+  "icon": "./assets/icon.png",
+  "documentationUrl": "https://github.com/gchen19/AnkusDrive#readme",
+  "supportUrl": "https://github.com/gchen19/AnkusDrive/issues",
+  "privacyPolicyUrl": "https://github.com/gchen19/AnkusDrive/blob/main/PRIVACY.md"
+}
