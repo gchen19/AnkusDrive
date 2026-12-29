@@ -51,6 +51,23 @@ Use `"all"` for everything. The
 [main README](https://github.com/gchen19/AnkusDrive#wiring-it-into-an-mcp-host) lists the
 toolsets.
 
+A few tools need an extra Python package, such as MuJoCo for mechanism simulation. The
+plugin's environment is locked, so it cannot take them. For those, remove the plugin,
+install AnkusDrive with the extra you need, and register that server instead:
+
+```bash
+uv tool install 'ankusdrive[mbd]'
+claude mcp add ankusdrive -- ankusdrive mcp
+```
+
+`setup_status` names the extra a missing tool needs.
+
+## File paths
+
+In Claude Code, a relative path such as `bracket.FCStd` is read from and saved to your
+project folder. In Codex, give full paths: a relative one lands in the plugin's own folder,
+which the next update replaces.
+
 ## If something is wrong
 
 Ask your agent to run `setup_status`. It reports whether FreeCAD was found and how to fix

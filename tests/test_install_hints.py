@@ -140,7 +140,8 @@ def test_rewrites_per_kind():
         "pipx runpip ankusdrive install 'ankusdrive[mbd]'  (pulls mujoco on macOS), or: pipx runpip ankusdrive install mujoco"
     for k, must in (("uv_tool", "uv tool install --reinstall 'ankusdrive[mbd]'"),
                     ("uvx", "uvx --from 'ankusdrive[mbd]' ankusdrive mcp"),
-                    ("mcpb", "pipx install 'ankusdrive[mbd]'")):
+                    ("mcpb", "pipx install 'ankusdrive[mbd]'"),
+                    ("plugin", "uv tool install 'ankusdrive[mbd]'")):
         out = ik.adapt(mbd, env(k))
         assert must in out, (k, out)
         assert "(pulls mujoco on macOS)" in out, f"{k} dropped the registry note: {out}"
@@ -153,6 +154,7 @@ def test_non_extra_pip_hints_become_reinstalls():
     pin = 'pip install "mcp>=1.10,<3"'
     assert ik.adapt(pin, {"ANKUSDRIVE_INSTALL_KIND": "pipx"}) == 'pipx runpip ankusdrive install "mcp>=1.10,<3"'
     assert "reinstall" in ik.adapt(pin, {"ANKUSDRIVE_INSTALL_KIND": "mcpb"})
+    assert "reinstall the AnkusDrive plugin" in ik.adapt(pin, {"ANKUSDRIVE_INSTALL_KIND": "plugin"})
     assert "--refresh" in ik.adapt(pin, {"ANKUSDRIVE_INSTALL_KIND": "uvx"})
     assert ik.adapt(pin, {"ANKUSDRIVE_INSTALL_KIND": "uv_tool"}) == "uv tool install --reinstall ankusdrive"
 

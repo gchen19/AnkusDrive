@@ -2,7 +2,7 @@
 
 The plugin ships no AnkusDrive code: ``uv run --frozen`` builds the environment in
 uv.lock next to this file, and this starts the server ``ankusdrive mcp`` starts,
-with two defaults a plugin needs.
+with the defaults a plugin needs.
 """
 import os
 
@@ -10,10 +10,18 @@ import os
 def main() -> None:
     # `uv run --isolated` gives a throwaway environment, which prefix detection reads
     # as an ordinary venv and answers with `pip install` hints that cannot work here.
-    # "uvx" is the install kind with the right advice.
-    os.environ.setdefault("ANKUSDRIVE_INSTALL_KIND", "uvx")
+    # Releases up to 0.8.0 do not know "plugin"; "uvx" is their nearest kind.
+    from ankusdrive import config, install_kind, toolsets
+    os.environ.setdefault("ANKUSDRIVE_INSTALL_KIND",
+                          "plugin" if "plugin" in install_kind.KINDS else "uvx")
 
-    from ankusdrive import config, toolsets
+    # uv starts this in the plugin's folder, which the next update replaces. Claude Code
+    # names the user's project, so relative paths in tool calls resolve there instead.
+    # Codex names none; the README tells its users to give absolute paths.
+    project = os.environ.get("CLAUDE_PROJECT_DIR", "")
+    if os.path.isdir(project):
+        os.chdir(project)
+
     # The lean default the Claude Desktop extension uses, unless the user chose their
     # own in the environment or config.toml. Set before mcp_server registers tools.
     if not (config.get(toolsets.ENV) or "").strip():

@@ -111,7 +111,9 @@ def test_lock_installs_from_pypi_wheels_only():
                 continue
             assert 'source = { registry = "https://pypi.org/simple" }' in b, f"{name} is not from PyPI"
             wheels = b.partition("wheels = [")[2]
-            assert "https://files.pythonhosted.org/" in wheels and "sha256:" in wheels, \
+            urls = re.findall(r'url = "([^"]*)"', wheels)
+            assert urls and all(u.startswith("https://files.pythonhosted.org/") for u in urls) \
+                and wheels.count('hash = "sha256:') == len(urls), \
                 f"{name} has no hashed PyPI wheel, so `uv run --no-build` cannot install it"
     toml = (PLUGIN / "pyproject.toml").read_text(encoding="utf-8")
     assert re.findall(r"^\[.*\]$", toml, re.M) == ["[project]"], \
@@ -150,25 +152,29 @@ def test_manifests_and_marketplaces_agree():
         assert (REPO / source(entry)).resolve() == PLUGIN, f"{rel} does not point at the plugin"
 
 
-def _run_server(env, configured):
-    """Run server.py's main() against stand-ins; return the environment run() saw."""
+def _run_server(env, configured, kinds=None):
+    """Run server.py's main() against stand-ins; return the environment run() saw,
+    with its working directory under "cwd". ``kinds`` stands in for the installed release's."""
     real = _load("_real_toolsets", REPO / "ankusdrive" / "toolsets.py")
     seen = {}
     pkg = types.ModuleType("ankusdrive")
     pkg.toolsets = types.SimpleNamespace(ENV=real.ENV, BUNDLE_DEFAULT=real.BUNDLE_DEFAULT)
+    real_kinds = _load("_real_install_kind", REPO / "ankusdrive" / "install_kind.py").KINDS
+    pkg.install_kind = types.SimpleNamespace(KINDS=kinds or real_kinds)
     pkg.config = types.SimpleNamespace(get=lambda k: os.environ.get(k) or configured)
     server = types.ModuleType("ankusdrive.mcp_server")
-    server.run = lambda: seen.update(os.environ)
+    server.run = lambda: seen.update(os.environ, cwd=os.getcwd())
     fakes = {"ankusdrive": pkg, "ankusdrive.mcp_server": server}
-    saved_env = dict(os.environ)
+    saved_env, saved_cwd = dict(os.environ), os.getcwd()
     saved_mods = {k: sys.modules.get(k) for k in fakes}
     try:
-        for k in ("ANKUSDRIVE_TOOLSETS", "ANKUSDRIVE_INSTALL_KIND"):
+        for k in ("ANKUSDRIVE_TOOLSETS", "ANKUSDRIVE_INSTALL_KIND", "CLAUDE_PROJECT_DIR"):
             os.environ.pop(k, None)
         os.environ.update(env)
         sys.modules.update(fakes)
         _load("_plugin_server", PLUGIN / "server.py").main()
     finally:
+        os.chdir(saved_cwd)
         os.environ.clear()
         os.environ.update(saved_env)
         for k, v in saved_mods.items():
@@ -182,11 +188,20 @@ def _run_server(env, configured):
 def test_server_defaults_give_way_to_the_user():
     seen = _run_server({}, None)
     assert seen["ANKUSDRIVE_TOOLSETS"] == "core,drawings,fem"
-    kinds = _load("_real_install_kind", REPO / "ankusdrive" / "install_kind.py").KINDS
-    assert seen["ANKUSDRIVE_INSTALL_KIND"] == "uvx" and "uvx" in kinds
+    assert seen["ANKUSDRIVE_INSTALL_KIND"] == "plugin"
+    old = _run_server({}, None, kinds=("mcpb", "uvx", "uv_tool", "pipx", "venv"))   # 0.8.0
+    assert old["ANKUSDRIVE_INSTALL_KIND"] == "uvx"
     assert _run_server({"ANKUSDRIVE_TOOLSETS": "all"}, None)["ANKUSDRIVE_TOOLSETS"] == "all"
     # From config.toml: left out of the environment, so ankusdrive reads it from the file.
     assert "ANKUSDRIVE_TOOLSETS" not in _run_server({}, "core,assembly")
+
+
+def test_relative_paths_resolve_in_the_users_project():
+    with tempfile.TemporaryDirectory() as d:
+        assert os.path.samefile(_run_server({"CLAUDE_PROJECT_DIR": d}, None)["cwd"], d)
+    # Codex sets no such variable, and a folder that is gone must not stop the server.
+    for env in ({}, {"CLAUDE_PROJECT_DIR": d}):
+        assert _run_server(env, None)["cwd"] == os.getcwd()
 
 
 def test_skills_are_the_repo_skills():
