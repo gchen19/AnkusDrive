@@ -163,6 +163,9 @@ say why ([the audit](docs/SOLVER_AUDIT.md)). Some defaults, numbers and verdicts
   packing run on most meshes but the default one. The case cooled the outlet like a mould wall, and the air
   there overheated, by hundreds of kelvin on the default mesh as well. The outlet no longer cools. On the
   default mesh the shrinkage and the temperature difference through the wall move by about 1 %.
+- **Front of a prepared fill.** `molding_fill_submit` on a prepared openInjMoldSim case took any `nx`, and 60 where
+  the case did not tell its own, and put the reported front in the wrong place. A contradicting `nx` is now
+  refused, and where none is known the front's place is left out, with a warning. The gate never depended on it.
 - **Warpage from a cooling solve.** `molding_warpage_submit` with a `cooling_case_dir` took the case's mesh as
   60x8 cells unless `cooling_nx` and `cooling_ny` said otherwise, and gave half the warp for a 60x16 case. It
   now reads the mesh from the case, and refuses counts that contradict it. A 3-D case, or one without a

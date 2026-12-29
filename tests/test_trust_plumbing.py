@@ -155,6 +155,29 @@ def test_a_prepared_fill_that_writes_nothing_is_no_answer():
         assert r["ok"] and r["fill"]["filled_fraction"] == 0.98 and r["valid_range_ok"] is None, r
 
 
+def test_a_prepared_fill_is_read_by_its_own_mesh():
+    with tempfile.TemporaryDirectory() as d, patched((solvers, "openinjmoldsim_bin", lambda: "/bin/openInjMoldSim"),
+                                                     (solvers, "openinjmoldsim_bashrc", lambda: "/bashrc")):
+        molding_fill.write_openinjmoldsim_case(d, resin="PS", length_m=0.02, height_m=1e-3, depth_m=1e-3, nx=40, ny=12)
+        read = []
+        with patched((molding_fill, "parse_fill", lambda *a, nx, **k: read.append(nx) or dict(FULL)),
+                     (molding_fill, "solved_fill_time", lambda *a, **k: 0.2)):
+            assert reply("molding_fill_submit", case_dir=d)["ok"] and reply("molding_fill_submit", case_dir=d, nx=40)["ok"]
+            try:
+                r = reply("molding_fill_submit", case_dir=d, nx=60)
+                raise AssertionError(f"let through: {r}")
+            except ValueError as e:
+                assert "nx = 60" in str(e) and "40 cells" in str(e), e
+            # refined after blockMesh: the dictionary no longer says what the mesh is, so the caller's count is taken
+            for where, cells in (("constant", 480), ("3e-06", 1920)):      # refineMesh writes to a time directory
+                os.makedirs(os.path.join(d, where, "polyMesh"))
+                Path(d, where, "polyMesh", "owner").write_text(f'note "nPoints: 9 nCells: {cells} nFaces: 9";', encoding="utf-8")
+            assert reply("molding_fill_submit", case_dir=d, nx=80)["ok"]
+            r = reply("molding_fill_submit", case_dir=d)                   # and without one, 60 is not made up
+            assert r["ok"] and r["gate"]["pass"] is True and "Pass nx" in r["gate"]["warnings"][-1], r
+        assert read == [40, 40, 80, None], read
+
+
 def test_a_slicer_that_writes_nothing_is_no_answer():
     done = SimpleNamespace(returncode=0, stdout="", stderr="")
     with tempfile.TemporaryDirectory() as d, patched((subprocess, "run", lambda *a, **k: done)):
