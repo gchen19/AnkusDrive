@@ -79,7 +79,7 @@ def run(solver, substrate="native", timeout=None):
                                env["ANKUSDRIVE_OPENINJMOLDSIM_BASHRC"], unset_sigfpe=True, timeout=timeout)
         took = time.monotonic() - t0
         try:
-            os.kill(int(Path(case, "pid").read_text()), 0)
+            os.kill(int(Path(case, "pid").read_text(encoding="utf-8")), 0)
             alive = True
         except ProcessLookupError:
             alive = False
