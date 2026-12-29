@@ -187,7 +187,7 @@ def _melt(d, **env):
     took = time.monotonic() - t
     time.sleep(0.1)
     try:
-        os.kill(int(Path(d, "pid").read_text()), 0)
+        os.kill(int(Path(d, "pid").read_text(encoding="utf-8")), 0)
     except ProcessLookupError:
         return rc, tail, took, False
     return rc, tail, took, True
@@ -201,7 +201,7 @@ def test_a_melt_solve_that_diverges_is_stopped():
         for bad in ("nan", "-nan", "inf"):
             rc, tail, took, alive = _melt(d, BAD=bad, BAD_FOR=10 ** 9)
             # 20 bad solves are 3 steps. mawk held its input back by the block, 100 steps of this and minutes of a real one
-            assert rc and not alive and int(Path(d, "step").read_text()) < 20, (bad, rc, took, alive, Path(d, "step").read_text())
+            assert rc and not alive and int(Path(d, "step").read_text(encoding="utf-8")) < 20, (bad, rc, took, alive, Path(d, "step").read_text(encoding="utf-8"))
             assert W._foam_diverged(tail) == "the solve diverged at t = 0.003 s: the residual of T is not a finite number", tail[-300:]
             assert "Time = 0.003" in Path(d, "log.openInjMoldSim").read_text(encoding="utf-8")
         for env, code in (({}, 0), ({"BAD_FOR": 15}, 0), ({"CODE": 7}, 7)):         # well, recovered, crashed by itself
