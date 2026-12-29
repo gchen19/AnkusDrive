@@ -33,7 +33,7 @@ say why ([the audit](docs/SOLVER_AUDIT.md)). Some defaults, numbers and verdicts
 - **A plugin for Claude Code and Codex** (`plugins/ankusdrive/`): the MCP server and the three
   design skills, installed from this repo with `claude plugin marketplace add gchen19/AnkusDrive` or
   `codex plugin marketplace add gchen19/AnkusDrive`. It needs `uv` and FreeCAD, and starts with the
-  core, drawings and FEM tools. The README also covers OpenCode.
+  core, drawings and FEM tools. The README also covers OpenCode. (#624)
 - The solver bench asks questions no tool should answer: a model used outside its physics, a
   value in the wrong unit, a magnitude no part has. A case passes when the tool refuses, or
   returns its number marked not trusted with a warning that names the reason. Slips that also
