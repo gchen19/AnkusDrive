@@ -1098,8 +1098,8 @@ def _read_internal_scalar_field(path: str):
 
 
 def _mesh_blocks(case_dir: str) -> list | None:
-    """``(nx, ny, nz, even)`` of every block in the case's blockMeshDict; ``even`` when its layers
-    across y are of one thickness. None when there is no such file, or not every count in it is a
+    """``(nx, ny, nz, even)`` of every block in the case's blockMeshDict; ``even`` when its cells
+    are of one size. None when there is no such file, or not every count in it is a
     plain number."""
     for where in ("system", os.path.join("constant", "polyMesh")):
         try:
@@ -1109,10 +1109,11 @@ def _mesh_blocks(case_dir: str) -> list | None:
             continue
         txt = re.sub(r"/\*.*?\*/|//[^\n]*", " ", txt, flags=re.S)
         found = re.findall(r"\bhex\s*\([^()]*\)\s*(?:\w+\s*)?\(\s*(\d+)\s+(\d+)\s+(\d+)\s*\)"
-                           r"\s*(?:simpleGrading\s*\(\s*[^\s()]+\s+([^\s()]+)\s+[^\s()]+\s*\))?", txt)
+                           r"\s*(?:simpleGrading\s*\(\s*([^\s()]+)\s+([^\s()]+)\s+([^\s()]+)\s*\))?", txt)
         if not found or len(found) != len(re.findall(r"\bhex\s*\(", txt)):
             return None
-        return [(int(x), int(y), int(z), re.fullmatch(r"1(\.0*)?", g) is not None) for x, y, z, g in found]
+        return [(*(int(n) for n in b[:3]), all(re.fullmatch(r"1(\.0*)?", g) or (g and int(n) == 1)
+                                               for n, g in zip(b[:3], b[3:]))) for b in found]
     return None
 
 
@@ -1144,9 +1145,9 @@ def cooling_grid(case_dir: str, n_cells: int, *, nx: int | None = None, ny: int 
         raise ValueError(f"cooling_nx, cooling_ny, cooling_nz = {', '.join('-' if g is None else str(g) for g in given)} "
                          f"is not the mesh of the cooling case, {mesh[0]} x {mesh[1]} x 1: leave them out, "
                          "they are read from the case")
-    if not even and (mesh[2] == 1 or [nx, ny, nz] == mesh):
-        raise ValueError("the fit of dT_through_k takes the layers through the wall to be of one thickness, and the "
-                         "cooling case's blockMeshDict grades them, or grades the block in a way not read here: "
+    if not even:
+        raise ValueError("the fit of dT_through_k takes the cells to be of one size, and the cooling case's "
+                         "blockMeshDict grades them, or grades the block in a way not read here: "
                          "mesh it with simpleGrading (1 1 1), or give dT_through_k")
     if mesh[2] == 1:
         return tuple(mesh)

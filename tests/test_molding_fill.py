@@ -483,7 +483,7 @@ def test_cooling_mesh_is_read_from_the_case():
     noted = text.replace("blocks\n(", "blocks\n( // hex (0 1 2 3 4 5 6 7) (9 9 9)\n").replace("(40 12 1)", "melt (40 12 1)")
     assert abs(dT(_cooled_case(40, 12, noted)) - 24.0) < 1e-6
     graded = _cooled_case(40, 12, text.replace("simpleGrading (1 1 1)", "simpleGrading (1 4 1)"))
-    assert "thickness" in _refusal(dT, graded) and "thickness" in _refusal(dT, graded, nx=40, ny=12)
+    assert "of one size" in _refusal(dT, graded) and "of one size" in _refusal(dT, graded, nx=40, ny=12)
 
     # several blocks are numbered one after the other: side by side, 60 x 8 folded two of 30 x 8 to
     # half the dT; stacked, their layers may differ in thickness
@@ -502,9 +502,15 @@ def test_cooling_mesh_is_read_from_the_case():
     graded = os.path.join(d, "system", "blockMeshDict")
     with open(graded, "w", encoding="utf-8") as f:
         f.write(solid.replace("simpleGrading (1 1 1)", "simpleGrading (1 4 1)"))
-    assert "thickness" in _refusal(dT, d, nx=60, ny=20, nz=8)
+    assert "of one size" in _refusal(dT, d, nx=60, ny=20, nz=8)
+    # graded along a z wall, or along the flow, where a mean over cells is not one over the layer
+    d = _cooled_case(1200, 8, solid.replace("simpleGrading (1 1 1)", "simpleGrading (1 1 4)"))
+    assert "of one size" in _refusal(dT, d, nx=1200, ny=8)
+    along = lambda g: _cooled_case(60, 16, plaque(60, 16).replace("simpleGrading (1 1 1)", g))  # noqa: E731
+    assert "of one size" in _refusal(dT, along("simpleGrading (4 1 1)"))
+    assert abs(dT(along("simpleGrading (1 1.0 4)")) - 24.0) < 1e-6          # one cell deep: nothing to grade
     for unread in ("simpleGrading (1 ((0.5 0.5 2) (0.5 0.5 0.5)) 1)", "edgeGrading (1 1 1 1 1 1 1 1 1 1 1 1)"):
-        assert "not read here" in _refusal(dT, _cooled_case(60, 16, plaque(60, 16).replace("simpleGrading (1 1 1)", unread)))
+        assert "not read here" in _refusal(dT, along(unread))
     assert mf.flow_columns(tempfile.mkdtemp(prefix="cool_grid_test_")) is None
 
 
