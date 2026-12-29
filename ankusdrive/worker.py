@@ -25874,16 +25874,14 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
             plan = _mf.pack_phase_plan(fe_t, n_phases=n_pack,
                                        cool_window_s=cool_window_s)
             # once: ease the restart step, switch the walls to cooling (the fill ran
-            # ~isothermal), then seal the gate/outlet (which cools through the now-cooled
-            # walls); then per phase: extend the time controls + re-run (no -fillEnd).
+            # ~isothermal), then seal the outlet; then per phase: extend the time
+            # controls + re-run (no -fillEnd).
             if asym_cool:
-                # split wallLow/wallHigh patches: cool each face at its own h, and let
-                # the sealed outlet cool through wallHigh's coefficient (#134).
+                # split wallLow/wallHigh patches: cool each face at its own h (#134).
                 cmds = ([_mf.reset_restart_deltaT_cmd(fe_td),
                          _mf.set_wall_h_cmd(fe_td, "wallLow", pack_wall_h_low),
                          _mf.set_wall_h_cmd(fe_td, "wallHigh", pack_wall_h_high)]
-                        + _mf.close_outlet_cmds(
-                            fe_td, walls_h_entry="boundaryField.wallHigh.h"))
+                        + _mf.close_outlet_cmds(fe_td))
             else:
                 cmds = ([_mf.reset_restart_deltaT_cmd(fe_td),
                          _mf.set_walls_h_cmd(fe_td, pack_wall_h)]
@@ -25896,7 +25894,8 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
             out["pack_returncode"] = prc
             out["pack_stdout_tail"] = ptail
             out["backend"] += " + pack/cool"
-            ppar = _mf.parse_pack(
+            diverged = _foam_diverged(ptail)
+            ppar = None if diverged else _mf.parse_pack(
                 cdir, fill_rho_mean=fill_rho_mean, fill_end_time_s=fe_t,
                 eject_temp_k=eject_k, t_noflow_k=t_noflow_k)
             if ppar:
@@ -25936,7 +25935,7 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
                     }
             if prc or not ppar:
                 out.update(ok=False, reason=f"the packing and cooling run failed (returncode {prc}): "
-                                            + (_foam_diverged(ptail) or "see pack_stdout_tail"))
+                                            + (diverged or "see pack_stdout_tail"))
         return _solve_disown(out, [])
 
     # 3 us steps at some 15 ms each on one core
