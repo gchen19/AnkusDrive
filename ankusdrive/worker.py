@@ -23992,22 +23992,43 @@ export WM_PROJECT_SITE="$site"
 """
 
 
-# Reads an app's output and ends the run once one equation's residual has been nan or inf 20 solves in
-# a row, so a value the solver recovers from does not count. Its exit breaks the pipe the solver writes to.
-# mawk, Ubuntu's awk, waits for a full block of input, minutes of a diverged solve, unless it is told not to.
-_FOAM_WATCH = (
-    "awk $([[ $(awk -W version </dev/null 2>&1) == mawk* ]] && echo -W interactive) "
-    "'{ print } /^Time = / { t = $3 } /Solving for .*Initial residual = / { f = $0; "
-    'sub(/.*Solving for /, "", f); sub(/,.*/, "", f); '
-    "if ($0 ~ /Initial residual = [-+]?(nan|inf)/) { if (n[f]++ == 0) at[f] = t; if (n[f] >= 20) { "
-    'print "ANKUSDRIVE: the solve diverged at t = " at[f] " s: the residual of " f " is not a finite number"; exit 3 } } '
-    "else n[f] = 0 }'")
+# A field that is nan stays nan, and every linear solve after it runs to its iteration limit: with the
+# FPE trap off, nothing ends such a run. This ends it from the inside, beside the solver, because behind
+# a relay (WSL, a VM, a container) the host holds only the launcher. `logged` reads the app's pid, then
+# its output. grep and not awk: Ubuntu's awk (mawk) holds a pipe's input back. The last cat keeps tee
+# from dying of a closed pipe.
+_NAN_LINES = 10
+_FOAM_LOGGED = f"""stop_if_nan() {{
+  if [ "$(grep -a -m {_NAN_LINES} -E 'residual = -?nan' | wc -l)" -ge {_NAN_LINES} ]; then
+    kill "$1"
+    for _ in $(seq 25); do sleep 0.2; kill -0 "$1" || break; done
+    ! kill -0 "$1" || kill -KILL "$1"
+  fi
+  cat
+}}
+logged() {{ read -r pid; tee "$1" >(stop_if_nan "$pid" >/dev/null 2>&1); }}
+"""
+_FOAM_NAN = re.compile(r"residual = -?nan.*")                # to the end of the line: one match a line, as grep counts
+_FOAM_DIVERGED = "the solve diverged "
+
+
+def _foam_divergence(text):
+    """Where the residuals in an OpenFOAM app's output became nan, in a sentence, or None."""
+    first = _FOAM_NAN.search(text)
+    if not first:
+        return None
+    before = text[:first.start()]
+    line = before[before.rfind("\n") + 1:]
+    step = ("\n" + before).rpartition("\nTime = ")
+    when = f"at simulated time {re.match(r'[-+.0-9eE]*', step[2])[0]} s" if step[1] else "before its first time step"
+    field = re.search(r"Solving for (\S+),", line)
+    return f"{_FOAM_DIVERGED}{when}: the {field[1] + ' ' if field else ''}residual became nan"
 
 
 def _foam_diverged(tail):
-    """Why ``_run_foam`` stopped a solve that had diverged, read from its tail; None if it did not."""
-    found = re.search(r"^ANKUSDRIVE: (the solve diverged .*)$", tail or "", re.M)
-    return found and found[1]
+    """That sentence, from the tail `_run_foam` returned, or None if the solve did not diverge."""
+    last = tail.rstrip().rpartition("\n")[2]
+    return last if last.startswith(_FOAM_DIVERGED) else None
 
 
 def _run_foam(case_dir, argv_list, env_bashrc, unset_sigfpe=False, timeout=None, untrusted=False):
@@ -24019,9 +24040,7 @@ def _run_foam(case_dir, argv_list, env_bashrc, unset_sigfpe=False, timeout=None,
     ``unset_sigfpe`` unsets ``FOAM_SIGFPE`` after sourcing — the OF7-org bashrc
     *exports* it (even empty counts as "set"), turning on the FPE trap that aborts
     openInjMoldSim on the transient ``exp`` infinities thrown during the violent
-    fill startup; clamps (etaMax/pMin) recover the step once the trap is off. Nothing then ends a
-    solve that has diverged: every linear solve runs to its iteration limit on nan, for hours. So
-    ``_FOAM_WATCH`` reads along and stops it, and ``_foam_diverged(tail)`` says so.
+    fill startup; clamps (etaMax/pMin) recover the step once the trap is off.
 
     On Windows the script runs inside the WSL distro (``solvers.bash_argv`` —
     issue #193): ``case_dir`` stays a Windows path, auto-mapped to /mnt/<drive>
@@ -24036,6 +24055,9 @@ def _run_foam(case_dir, argv_list, env_bashrc, unset_sigfpe=False, timeout=None,
     asks for. ``set -o pipefail`` keeps the tee from masking a solver failure: without
     it the pipeline's status is tee's, so a crashed app would report success and the
     chain would keep going.
+
+    An app whose residuals turn nan is stopped (``_FOAM_LOGGED``). The return code is then not 0 and
+    the tail ends in a line that says when it diverged, which ``_foam_diverged`` reads.
 
     ``timeout`` seconds stop the whole chain and raise ``subprocess.TimeoutExpired``."""
     _cases.snapshot(case_dir)              # the deck, before the first app writes into it
@@ -24057,8 +24079,10 @@ def _run_foam(case_dir, argv_list, env_bashrc, unset_sigfpe=False, timeout=None,
             app = f"{app}-{func}"
         seen[app] = seen.get(app, 0) + 1             # backstop for a repeated app
         suffix = "" if seen[app] == 1 else f"_{seen[app]}"
-        parts.append(f"{' '.join(args)} 2>&1 | tee log.{app}{suffix}" + (f" | {_FOAM_WATCH}" if unset_sigfpe else ""))
-    chain = " && ".join(parts)
+        # sh's parent is this subshell, which the app then replaces: the pid to stop. The mark in front
+        # tells below which output is whose
+        parts.append(f"printf '\\036' && ( sh -c 'echo $PPID'; exec {' '.join(args)} ) 2>&1 | logged log.{app}{suffix}")
+    chain = _FOAM_LOGGED + " && ".join(parts)
     script = "set -o pipefail\n"
     script += (f"source '{env_bashrc}' >/dev/null 2>&1\n" if env_bashrc else "")
     if unset_sigfpe:
@@ -24092,8 +24116,15 @@ def _run_foam(case_dir, argv_list, env_bashrc, unset_sigfpe=False, timeout=None,
                           capture_output=True, text=True, timeout=None if timeout is None else timeout + 60)
     if timeout is not None and proc.returncode in (124, 137) and time.monotonic() - t0 >= timeout:
         raise subprocess.TimeoutExpired(chain, timeout)
-    tail = solvers.clean_wsl_text((proc.stdout or "") + (proc.stderr or ""))
-    return proc.returncode, tail[-2000:]
+    apps = solvers.clean_wsl_text((proc.stdout or "") + (proc.stderr or "")).split("\036")
+    text = "".join(apps)
+    # the app that failed, by its own output; or any that held nan and ended by itself, even with 0
+    diverged = _foam_divergence(apps[-1]) if proc.returncode else None
+    if not diverged and len(_FOAM_NAN.findall(text)) >= _NAN_LINES:
+        diverged = _foam_divergence(text)
+    if diverged:
+        return proc.returncode or 1, f"{text[-2000:]}\n{diverged}"
+    return proc.returncode, text[-2000:]
 
 
 def _foam_mesh_then_solve(case_dir, cmds, env_bashrc, check):
@@ -24112,6 +24143,8 @@ def _solve_disown(out, why):
     (``why``), the solve failed or its own audit distrusts it: ``gated`` alone lets a design requirement
     pass. A gate on the part then gives no verdict: its ``pass`` is None."""
     from ankusdrive.analysis import performance, plausibility
+    if out.get("ok") is False and "reason" not in out and (diverged := _foam_diverged(out.get("stdout_tail") or "")):
+        out["reason"] = diverged
     why = [w for w in (*why, performance.failed(out)) if w]
     plausibility.disown(out, why)
     if why or (out.get("trust") or {}).get("trusted") is False:
@@ -24281,8 +24314,10 @@ def _openfoam_submit(p, kind):
                     argv.append(cfg)
             _cases.snapshot(case_dir)
             rc, tail = solvers.run_argvs(case_dir, [argv])
+        diverged = _foam_diverged(tail)
         return {
             "ok": rc == 0,
+            **({"reason": diverged} if diverged else {}),
             "returncode": rc,
             "solver": info["name"],
             "application": app,
@@ -24739,7 +24774,7 @@ def _cfd_body_submit(p):
             "stdout_tail": tail,
         }
         if rc or problem:
-            out["reason"] = problem or "meshing or the solve failed: see stdout_tail"
+            out["reason"] = problem or _foam_diverged(tail) or "meshing or the solve failed: see stdout_tail"
             return _solve_disown(out, _cfd.pipe_doubts(      # the question may be why
                 1000.0 * port_dh[inlet_i], velocity, mu, rho, fluid, name="the inlet's hydraulic diameter"))
         ports = _of.parse_ports(case_dir, rho_kg_m3=rho, inlet="inlet",
@@ -25671,11 +25706,11 @@ def _molding_openinjmoldsim_submit(p, of_bin):
         out = {"ok": rc == 0, "returncode": rc, "solver": "openInjMoldSim",
                "backend": "openInjMoldSim (GPL-3.0, OpenFOAM-7 .org)",
                "case_dir": case_dir, "stdout_tail": tail}
-        if why := _foam_diverged(tail):
-            out["reason"] = why
-        # cut off, not short: what it had filled by then says nothing of the part
-        parsed = None if why else _mf.parse_fill(case_dir, nx=nx, ny=ny, length_m=length_m)
-        if parsed:
+        diverged = _foam_diverged(tail)
+        parsed = None if diverged else _mf.parse_fill(case_dir, nx=nx, ny=ny, length_m=length_m)
+        if diverged:
+            out["reason"] = diverged
+        elif parsed:
             full = float(p.get("fill_fraction_pass", 0.97))
             parsed["fill_time_s"] = _mf.solved_fill_time(case_dir, nx=nx, ny=ny, length_m=length_m, fraction=full)
             out["fill"] = parsed
@@ -25830,11 +25865,11 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
             "flow_length_ratio": round(built["flow_length_ratio"], 2),
             "stdout_tail": tail,
         }
-        if why := _foam_diverged(tail):
-            out["reason"] = why if (nx, ny) == (60, 8) else (
-                f"{why}. The mesh is {nx} x {ny}: try the default 60 x 8, which the solver is tested on")
-        parsed = None if why else _mf.parse_fill(cdir, nx=nx, ny=ny, length_m=length_m)
-        if parsed:
+        diverged = _foam_diverged(tail)
+        parsed = None if diverged else _mf.parse_fill(cdir, nx=nx, ny=ny, length_m=length_m)
+        if diverged:                                         # half a front is no short shot
+            out["reason"] = diverged
+        elif parsed:
             parsed["fill_time_s"] = _mf.solved_fill_time(cdir, nx=nx, ny=ny, length_m=length_m, fraction=fill_pass)
             out["fill"] = parsed
             out["gate"] = _mf.fill_gate(
@@ -25853,16 +25888,14 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
             plan = _mf.pack_phase_plan(fe_t, n_phases=n_pack,
                                        cool_window_s=cool_window_s)
             # once: ease the restart step, switch the walls to cooling (the fill ran
-            # ~isothermal), then seal the gate/outlet (which cools through the now-cooled
-            # walls); then per phase: extend the time controls + re-run (no -fillEnd).
+            # ~isothermal), then seal the outlet; then per phase: extend the time
+            # controls + re-run (no -fillEnd).
             if asym_cool:
-                # split wallLow/wallHigh patches: cool each face at its own h, and let
-                # the sealed outlet cool through wallHigh's coefficient (#134).
+                # split wallLow/wallHigh patches: cool each face at its own h (#134).
                 cmds = ([_mf.reset_restart_deltaT_cmd(fe_td),
                          _mf.set_wall_h_cmd(fe_td, "wallLow", pack_wall_h_low),
                          _mf.set_wall_h_cmd(fe_td, "wallHigh", pack_wall_h_high)]
-                        + _mf.close_outlet_cmds(
-                            fe_td, walls_h_entry="boundaryField.wallHigh.h"))
+                        + _mf.close_outlet_cmds(fe_td))
             else:
                 cmds = ([_mf.reset_restart_deltaT_cmd(fe_td),
                          _mf.set_walls_h_cmd(fe_td, pack_wall_h)]
@@ -25875,8 +25908,8 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
             out["pack_returncode"] = prc
             out["pack_stdout_tail"] = ptail
             out["backend"] += " + pack/cool"
-            why = _foam_diverged(ptail)              # its fields are no state of the part, and break the readers
-            ppar = None if why else _mf.parse_pack(
+            diverged = _foam_diverged(ptail)
+            ppar = None if diverged else _mf.parse_pack(
                 cdir, fill_rho_mean=fill_rho_mean, fill_end_time_s=fe_t,
                 eject_temp_k=eject_k, t_noflow_k=t_noflow_k)
             if ppar:
@@ -25915,8 +25948,8 @@ def _molding_openinjmoldsim_build_and_run(p, of_bin):
                                          else "wallHigh"),
                     }
             if prc or not ppar:
-                out.update(ok=False, reason=f"the packing and cooling run failed ({why or f'returncode {prc}'}): "
-                                            "see pack_stdout_tail")
+                out.update(ok=False, reason=f"the packing and cooling run failed (returncode {prc}): "
+                                            + (diverged or "see pack_stdout_tail"))
         return _solve_disown(out, [])
 
     # 3 us steps at some 15 ms each on one core
@@ -26056,8 +26089,9 @@ def _h_molding_fill_submit(p):
 
         def _work_prepared():
             rc, tail = _run_foam(case_dir, steps, env_bashrc, untrusted=True)
+            diverged = _foam_diverged(tail)
             return _elmer.prepared_trust(case_dir, "", {
-                "ok": rc == 0, "returncode": rc, "solver": "openfoam",
+                "ok": rc == 0, **({"reason": diverged} if diverged else {}), "returncode": rc, "solver": "openfoam",
                 "backend": f"interFoam VOF (prepared case, {app})",
                 "application": app, "case_dir": case_dir, "stdout_tail": tail})
 

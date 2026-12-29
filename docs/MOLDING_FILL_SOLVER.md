@@ -171,11 +171,43 @@ sets the PIMPLE outer correctors oscillating (U → 100s of m/s within a single 
    default and aborts on the transient `exp` infinities the fill startup throws.
    Unsetting it lets the `etaMax`/`pMin` clamps recover the step. The worker's
    `_run_foam(..., unset_sigfpe=True)` and `tools/openinjmoldsim_toy.py` both do this.
-   With the trap off nothing ends a solve that has diverged, so `_run_foam` reads the
-   residuals along and stops the run once one equation's has been `nan` 20 solves in a
-   row. The job then has `ok: false` and a `reason` with the time it happened.
 
-The knobs hold on the default 60x8 mesh, not on every one: 40x12 diverges at 0.156 s.
+### A diverged solve is stopped
+
+With the trap off, nothing in OpenFOAM ends a run whose fields are nan: every linear solve runs to its
+1000 iterations and the time hardly advances, for hours. So the script `_run_foam` hands to bash watches
+the output beside the solver, on every substrate (native, WSL, VM, container), and stops it after ten
+nan residuals. The job then returns `ok: false` with a `reason` such as *"the solve diverged at simulated
+time 0.15599 s: the T residual became nan"*, and no `fill` or `gate`. `tests/test_foam_divergence.py`
+checks this with a stand-in solver.
+
+### The outlet is a vent, not a mould wall
+
+The generator used to give the outlet the walls' temperature condition, with `h = 1`. Air hardly conducts
+(k is about 1e-4 W/mK here), so the outlet face sat far below the temperature of the air leaving through
+it, and the heat that did not leave stayed in the last column of cells. The face's share of the mould
+temperature is `1 / (1 + 2k / (h dx))`, so it is `nx` that matters, not `ny`: at `nx=60` those cells
+settled at some 1100 K beside a 493 K melt, and at `nx=40` they ran away past 40 000 K from t = 0.027 s,
+with a pressure that alternates from cell to cell and jets of 7 to 20 m/s where the front moves at 0.2.
+That ended a 40x12 mesh in nan at t = 0.156 s and a 40x8 one at 0.036 s. The outlet now has `h = 1e-6`
+(0 would divide by zero).
+
+The pack stage had the same fault. The tutorial's `close_outlet` cools the outlet like the walls, but at
+98 % full the cells next to it still hold air, so the face fell to the mould's temperature at once: 40x12,
+40x8, 20x12 and 60x12 all ended in nan within microseconds of the restart, 60x8 did not. Sealing the outlet
+without cooling it holds on all of them, and on 60x8 it changes the shrinkage from 1.48 to 1.46 % and
+`cooling_dT_through_k` from 60.6 to 61.2 K.
+
+PS, 20 x 1 mm, 2 MPa, near-adiabatic walls, `-fillEnd 0.98`, then 0.3 s of cooling at 300 and 2500 W/m2K:
+
+| mesh | filled at | shrinkage | `dT_through_k` |
+|---|---|---|---|
+| 20x12 | 0.242 s | 1.37 % | 63.2 K |
+| 30x6 | 0.236 s | 1.45 % | 58.4 K |
+| 40x8 | 0.225 s | 1.45 % | 61.3 K |
+| 40x12 | 0.229 s | 1.38 % | 63.1 K |
+| 60x8 | 0.224 s | 1.46 % | 61.2 K |
+| 80x16 | 0.241 s | 1.37 % | 63.6 K |
 
 One physics caveat: keep `mold_temp_k` **above** the Cross-WLF singularity `D2 − A2`
 (~321 K / 48 °C for corpus PS) or near-wall cells cool through it. The default wall is
@@ -194,8 +226,8 @@ mirroring the tutorial's `close_outlet` + pack phases but serial. Per the tutori
 mechanics (`molding_fill.py` helpers): reset the restart `deltaT`, `set_walls_h_cmd`
 (switch on cooling — the fill runs ~isothermal/near-adiabatic so it completes hot/fast,
 then heat is extracted during the hold), `close_outlet_cmds` (seal: `p_rgh`→
-`fixedFluxPressure`, `U`→`fixedValue (0 0 0)`, `T` outlet `h`←walls), then per phase
-`time_extend_cmds` + re-run. Demo:
+`fixedFluxPressure`, `U`→`fixedValue (0 0 0)`; unlike the tutorial it does not cool the
+outlet, see above), then per phase `time_extend_cmds` + re-run. Demo:
 
 ```bash
 python3 tools/openinjmoldsim_toy.py --pack --cool-window-s 1.2   # → pack_cool.gif

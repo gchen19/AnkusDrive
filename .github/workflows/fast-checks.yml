@@ -342,6 +342,12 @@ jobs:
       - name: Solver bench --fast
         run: python tests/solver_bench/run.py --fast
 
+      - name: A diverged OpenFOAM solve is stopped, and its job says when
+        # A stand-in solver that prints nan residuals without end, run by the worker natively and
+        # through stand-ins for the container engine and the VM launcher. No FreeCAD, no solver;
+        # here and not in the first job because the worker imports numpy.
+        run: python tests/test_foam_divergence.py
+
   introspection-image:
     # Glama builds the root Dockerfile and reads the tool list over stdio; a failed
     # build drops the listing from search, and awesome-mcp-servers needs it passing

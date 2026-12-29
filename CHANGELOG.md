@@ -156,15 +156,21 @@ say why ([the audit](docs/SOLVER_AUDIT.md)). Some defaults, numbers and verdicts
 
 ### Fixed
 
+- **Diverged OpenFOAM solves.** A solve whose residuals turned nan went on for hours as "running",
+  and one that then ended by itself could come back `ok: true`. It is now stopped at once, natively, in WSL,
+  in the VM and in the container, and the job is `ok: false` with a `reason` that says at what simulated time.
+- **Injection fill on other meshes.** `molding_fill_submit` with openInjMoldSim diverged at `nx=40`, and its
+  packing run on most meshes but the default one. The case cooled the outlet like a mould wall, and the air
+  there overheated, by hundreds of kelvin on the default mesh as well. The outlet no longer cools. On the
+  default mesh the shrinkage and the temperature difference through the wall move by about 1 %.
+- **Front of a prepared fill.** `molding_fill_submit` on a prepared openInjMoldSim case took any `nx`, and 60 where
+  the case did not tell its own, and put the reported front in the wrong place. A contradicting `nx` is now
+  refused, and where none is known the front's place is left out, with a warning. The gate never depended on it.
 - **Warpage from a cooling solve.** `molding_warpage_submit` with a `cooling_case_dir` took the case's mesh as
   60x8 cells unless `cooling_nx` and `cooling_ny` said otherwise, and gave half the warp for a 60x16 case. It
   now reads the mesh from the case, and refuses counts that contradict it. A 3-D case, or one without a
   plain `blockMeshDict`, needs them; one of several blocks is refused. `molding_fill_submit` on a prepared
   case also takes the cells along the flow from it.
-- **Moulding solve that diverges.** `molding_fill_submit` with openInjMoldSim ran on for hours once its fields
-  were `nan`, as a 40x12 mesh does near the end of the fill. It now stops within moments, with `ok: false` and a
-  `reason` that says when. An `nx` that contradicts a prepared case is refused: it moved the reported front.
-  Where the case does not tell its `nx`, it was taken to be 60; now the front's place is left out, with a warning.
 - **Solver images.** The heavy CI lanes ran an image from before MuJoCo, Exudyn and NGSolve, and installed them at
   run time. They now run `ankusdrive-heavy` and `ankusdrive-solvers:full` `sha-bcb3e18`, which have what they
   should, and install nothing. The agent panel is on the same image, with Exudyn and NGSolve in both arms. A new

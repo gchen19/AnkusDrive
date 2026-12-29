@@ -7,7 +7,6 @@ Run:  python3 tests/test_trust_plumbing.py
 import io
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -37,7 +36,6 @@ RC = {"code": 0}                                      # what the stand-in solver
 W._solve_key = lambda *a: None                        # nothing is served from an earlier run
 W._require_solver = lambda name, *a, **k: {"ok": True, "path": f"/bin/{name}", "name": name}
 W._run_solver = lambda *a, **k: SimpleNamespace(returncode=RC["code"], stdout="", stderr="")
-RUN_FOAM = W._run_foam
 W._run_foam = lambda *a, **k: (RC["code"], "FOAM FATAL ERROR" if RC["code"] else "")
 solvers.openinjmoldsim_bin = lambda: None
 solvers.openfoam_bashrc = lambda: "/bashrc"
@@ -155,82 +153,6 @@ def test_a_prepared_fill_that_writes_nothing_is_no_answer():
         with patched((molding_fill, "parse_fill", lambda *a, **k: dict(FULL)), (molding_fill, "solved_fill_time", lambda *a, **k: 0.2)):
             r = reply("molding_fill_submit", case_dir=d, fill_end=0.99)
         assert r["ok"] and r["fill"]["filled_fraction"] == 0.98 and r["valid_range_ok"] is None, r
-
-
-# openInjMoldSim's log, step by step. From step 3 on T's residual is $BAD, for $BAD_FOR solves
-MELT = r"""#!/bin/bash
-echo $$ > pid
-solves=0
-for step in $(seq 1 ${STEPS:-1500}); do
-  echo "Time = 0.00$step"; echo $step > step
-  for i in $(seq 1 7); do
-    r=0.01
-    if [ $step -ge 3 ]; then solves=$((solves + 1)); [ $solves -le ${BAD_FOR:-0} ] && r=${BAD:-nan}; fi
-    echo "diagonal:  Solving for rho, Initial residual = 0, Final residual = 0, No Iterations 0"
-    echo "smoothSolver:  Solving for T, Initial residual = $r, Final residual = $r, No Iterations 1000"
-  done
-  sleep 0.02
-done
-exit ${CODE:-0}
-"""
-
-
-def _melt(d, **env):
-    """The stand-in run by the real _run_foam with the trap off: (returncode, tail, seconds, still alive)."""
-    exe = Path(d, "openInjMoldSim")
-    exe.write_text(MELT, encoding="utf-8", newline="\n")
-    exe.chmod(0o755)
-    Path(d, "env").write_text("".join(f"export {k}={v}\n" for k, v in env.items()), encoding="utf-8")
-    t = time.monotonic()
-    rc, tail = RUN_FOAM(d, [[str(exe), "-fillEnd", "0.98"]], str(Path(d, "env")), unset_sigfpe=True,
-                        timeout=30 if shutil.which("timeout") else None)      # macOS has none
-    took = time.monotonic() - t
-    time.sleep(0.1)
-    try:
-        os.kill(int(Path(d, "pid").read_text(encoding="utf-8")), 0)
-    except ProcessLookupError:
-        return rc, tail, took, False
-    return rc, tail, took, True
-
-
-def test_a_melt_solve_that_diverges_is_stopped():
-    """Nothing ended it: with OpenFOAM's trap off, it went on over nan for hours."""
-    if os.name == "nt":
-        return print("    SKIP — the stand-in solver is a bash script")
-    with patched((solvers, "substrate", lambda: "native")), tempfile.TemporaryDirectory() as d:
-        for bad in ("nan", "-nan", "inf"):
-            rc, tail, took, alive = _melt(d, BAD=bad, BAD_FOR=10 ** 9)
-            # 20 bad solves are 3 steps. mawk held its input back by the block, 100 steps of this and minutes of a real one
-            assert rc and not alive and int(Path(d, "step").read_text(encoding="utf-8")) < 20, (bad, rc, took, alive, Path(d, "step").read_text(encoding="utf-8"))
-            assert W._foam_diverged(tail) == "the solve diverged at t = 0.003 s: the residual of T is not a finite number", tail[-300:]
-            assert "Time = 0.003" in Path(d, "log.openInjMoldSim").read_text(encoding="utf-8")
-        for env, code in (({}, 0), ({"BAD_FOR": 15}, 0), ({"CODE": 7}, 7)):         # well, recovered, crashed by itself
-            rc, tail, _, alive = _melt(d, STEPS=12, **env)
-            assert rc == code and W._foam_diverged(tail) is None and "Time = 0.0012" in tail and not alive, (env, rc, tail[-300:])
-
-
-def test_a_melt_solve_that_diverged_says_so():
-    said = "x\nANKUSDRIVE: the solve diverged at t = 0.156 s: the residual of T is not a finite number\n"
-    runs = []
-
-    def foam(*a, **k):                                # stopped in run number `last`
-        runs.append(a)
-        return (3, said) if len(runs) == last else (0, "")
-    with patched((solvers, "openinjmoldsim_bin", lambda: "/bin/openInjMoldSim"), (W, "_run_foam", foam),
-                 (solvers, "openinjmoldsim_bashrc", lambda: "/bashrc"), (molding_fill, "parse_fill", lambda *a, **k: dict(FULL)),
-                 (molding_fill, "solved_fill_time", lambda *a, **k: 0.2), (molding_fill, "_latest_time_dir", lambda *a: "0.2"),
-                 (molding_fill, "_melt_stats", lambda *a, **k: None),
-                 (molding_fill, "parse_pack", lambda *a, **k: 1 / 0)), tempfile.TemporaryDirectory() as d:
-        for last, p, hint in ((1, dict(resin="PS", wall_h_w_m2k=1, nx=40, ny=12), "40 x 12"), (1, dict(resin="PS", wall_h_w_m2k=1), None),
-                              (2, dict(resin="PS", stages="fill_pack"), "packing and cooling"), (1, dict(case_dir=d), None)):
-            runs.clear()
-            r = reply("molding_fill_submit", **p)
-            assert r["ok"] is False and "diverged at t = 0.156 s" in r["reason"] and (hint or "") in r["reason"], r
-            assert ("60 x 8" in r["reason"]) is (hint == "40 x 12") and not stands(r), r
-            if last == 1:                             # cut off, not a short shot
-                assert "gate" not in r and "fill" not in r and "short" not in json.dumps(r["warnings"]), r
-            else:                                     # the fill before it was sound, and is still told
-                assert r["fill"]["filled_fraction"] == 0.98 and "pack" not in r and r["gate"]["pass"] is None, r
 
 
 def test_a_prepared_fill_is_read_by_its_own_mesh():
