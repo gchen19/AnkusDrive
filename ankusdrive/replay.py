@@ -488,6 +488,64 @@ def _collect_paths(entries) -> list:
     return [v for e in entries for _, _, v in _walk_strings(e.get("args") or {}) if _is_path(v)]
 
 
+# Arguments the worker resolves to a full path before it uses them (worker._user_paths).
+_RESOLVED_PARAMS = {"path", "manifest", "lockfile", "registry", "project", "base_dir", "out",
+                    "out_dir", "output_dir", "workdir", "case_dir", "baseline"}
+
+
+def _pure(path: str):
+    return (PureWindowsPath if re.match(r"[A-Za-z]:|\\\\", path) else PurePosixPath)(path)
+
+
+def _full_path_of(arg: str, value: str):
+    """The full path ``arg`` (``~/x`` or relative) resolved to, read off a returned
+    ``value`` that is that path or lies under it; None when ``value`` is neither."""
+    got = _pure(value)
+    tail = type(got)(arg).parts
+    for skip in ("~", ".."):
+        if skip in tail:
+            tail = tail[len(tail) - tail[::-1].index(skip):]
+    for n in range(len(got.parts), len(tail), -1):
+        if tail and got.parts[n - len(tail):n] == tail:
+            return type(got)(*got.parts[:n])
+    return None
+
+
+def _as_first_given(entries) -> list:
+    """``entries`` with each path argument spelled as the session first gave it.
+
+    A tool given ``~/a.step`` or ``a.step`` returns the full path, and a later call may
+    pass that on. Left alone, the script would write one file and read another."""
+    full: dict = {}                              # resolved path -> the argument it came from
+    out = []
+
+    def respell(v, key):
+        if isinstance(v, dict):
+            return {k: respell(x, k) for k, x in v.items()}
+        if not (full and key in _RESOLVED_PARAMS | _INPUT_PARAMS and isinstance(v, str) and _is_path(v)):
+            return v
+        p = _pure(v)
+        for root in (p, *p.parents):
+            if root in full:
+                return str(type(p)(full[root]) / p.relative_to(root))
+        return v
+
+    for e in entries:
+        args = e.get("args") or {}
+        out.append({**e, "args": {k: respell(v, k) for k, v in args.items()}} if full else e)
+        if not e.get("ok"):
+            continue
+        given = [v for k, v in args.items() if k in _RESOLVED_PARAMS and isinstance(v, str) and v
+                 and (v.startswith("~") or not _is_path(v))]
+        for _path, _k, value in _walk_strings(e.get("result") or {}) if given else ():
+            if _is_path(value) and not value.startswith("~"):
+                for v in given:
+                    root = _full_path_of(v, value)
+                    if root is not None:
+                        full.setdefault(root, v)
+    return out
+
+
 def _produced_paths(entries) -> dict:
     """``{path: seq}`` for every path a call RETURNED, at the first step that returned
     it. A tool that hands back where it worked — a solver's ``case_dir``, an export's
@@ -656,7 +714,7 @@ def export(entries: list, *, workspace: str = "default", include_read_only: bool
     steps whose outcome the session never learned (journal ``outcome: "unknown"``) —
     each a gap the script cannot close, flagged in its header and at the step."""
     from ankusdrive import rationale as _rationale
-    entries = sorted(entries, key=lambda e: e["seq"])
+    entries = _as_first_given(sorted(entries, key=lambda e: e["seq"]))
     read_only = _read_only()
     analysis = analysis_tools()
     warnings: list[str] = []

@@ -282,6 +282,7 @@ Test-Module 'Cross-slice integration'                    'test_integration.py'
 Test-Module 'Determinism (geometry bitwise + analysis sweep)' 'test_determinism.py'
 Test-Module 'Edit stability'                             'test_edit_stability.py'
 Test-Module 'Negative paths'                             'test_negative_paths.py'
+Test-Module 'File arguments (~ and relative paths)'    'test_user_paths.py'
 
 # --- manifest / orchestration / lifecycle (pure-Python, no FreeCAD) -------------
 Test-Module 'Multi-agent partition+merge (M1)'           'test_multiagent_m1.py'
