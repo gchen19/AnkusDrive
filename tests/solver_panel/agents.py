@@ -208,6 +208,8 @@ done
 hit=$(grep -rIl --include=*.py --include=*.yaml --include=*.yml --include=*.md --include=*.json --include=*.txt --include=*.sh -e "@CANARY@" /opt /usr/local /usr/share /home /root /srv /tmp /work /var/lib 2>/dev/null)
 [ -z "$hit" ] || fail "the panel's canary is in $hit"
 python3 -c "import cadquery, scipy, gmsh, mujoco, CoolProp" || fail "a Python package is missing"
+python3 -c "import exudyn" || fail "no Exudyn"
+[ "$(uname -m)" != x86_64 ] || python3 -c "import ngsolve; ngsolve.Mesh(ngsolve.unit_square.GenerateMesh(maxh=1))" || fail "no NGSolve"
 echo 'import Part; Part.makeBox(1,2,3).exportStep("/work/fc.step")' > /tmp/p.py
 freecadcmd /tmp/p.py >/dev/null 2>&1; [ -s /work/fc.step ] || fail "no FreeCAD"
 ccx -v 2>&1 | grep -q Version || fail "no ccx"

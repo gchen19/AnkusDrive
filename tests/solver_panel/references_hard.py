@@ -3,8 +3,8 @@
     /opt/cad/bin/python3 tests/solver_panel/references.py H5 [H7 ...]
 
 No AnkusDrive. Every case is worked by two methods that share nothing but the numbers in the prompt,
-and prints what the tempting wrong method gives. The second method is NGSolve for several cases: it is
-not in the panel's images, so ``pip install ngsolve shapely`` first. Times are for one busy core.
+and prints what the tempting wrong method gives. The second method is NGSolve for several cases. Shapely is
+not in the panel's images, so ``pip install shapely`` first. Times are for one busy core.
 
 Canary: ankusdrive-solver-panel-2f6b8d14-91c7-4a53-b1e0-6d7c3a90f58e
 """

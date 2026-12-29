@@ -681,6 +681,37 @@ def test_lane_b_runs_on_the_image_users_pull():
     assert "--tmpfs /tmp" in lane, "lane B must start the container as the docs do"
 
 
+def test_every_heavy_lane_and_the_agent_panel_pin_one_image():
+    """The lanes ran an image from before MuJoCo, Exudyn and NGSolve for days, green, because
+    ci-heavy-docker.sh fetched them at run time; the agent panel, on the same pin, lacked two."""
+    lanes = (REPO / ".github" / "workflows" / "heavy-solves.yml").read_text(encoding="utf-8")
+    panel = (REPO / "tests" / "solver_panel" / "Dockerfile").read_text(encoding="utf-8")
+    pins = re.findall(r"ankusdrive-heavy@sha256:([0-9a-f]{64})", lanes + panel)
+    assert len(pins) == 3 and len(set(pins)) == 1, f"heavy-solves.yml and solver_panel/Dockerfile must pin one image: {pins}"
+    run = (REPO / "scripts" / "ci-heavy-docker.sh").read_text(encoding="utf-8")
+    installs = [line.strip() for line in run.splitlines() if re.search(r"\b(pip|apt-get|conda) install", line)]
+    assert installs == ["pip install -q --no-deps -e /work/packages/ankusdrive-analysis -e /work"], \
+        f"a solver the image lacks must fail the preflight, not be fetched: {installs}"
+
+
+def test_what_the_image_copies_in_rebuilds_it():
+    """A new solver version in an extra changed no path the build watched, so no image had it."""
+    wf = WORKFLOW.read_text(encoding="utf-8")
+    push, pr = (re.findall(r'^      - "([^"]+)"$', part, re.M) for part in
+                re.search(r"  push:\n(.*?)  pull_request:\n(.*?)  workflow_dispatch", wf, re.S).groups())
+    assert push == pr, "a PR must build what the push to main will"
+    # Copied whole but watched in part: the image keeps nothing of them that these do not decide.
+    parts = {"ankusdrive": "ankusdrive/solvers.py", "scripts": "scripts/install-solvers.sh",
+             "packages/ankusdrive-analysis": "packages/ankusdrive-analysis/pyproject.toml"}
+    text = _text().replace("\\\n", " ")
+    copied = {src for line in re.findall(r"^COPY (?!--from)(.+)$", text, re.M) for src in line.split()[:-1]}
+    used = set(re.findall(r"\bscripts/[\w-]+\.sh", re.sub(r"^\s*#.*$", "", text, flags=re.M)))
+    for src in sorted((copied | used) - {"README.md", "LICENSE", "NOTICE"}):
+        want = parts.get(src, src)
+        assert any(want == p or p.endswith("/**") and want.startswith(p[:-2]) for p in push), \
+            f"heavy-solvers/Dockerfile takes {src}, but heavy-image.yml does not watch {want}"
+
+
 def _discover():
     g = globals()
     return [(n, g[n]) for n in sorted(g) if n.startswith("test_") and callable(g[n])]
