@@ -68,23 +68,28 @@ def _installer_scripts_location() -> str:
 
 
 def _freecad_fix_hint() -> str:
-    """OS-specific guidance when FreeCAD does not resolve."""
+    """OS-specific guidance when FreeCAD does not resolve. Names the config file first:
+    some MCP hosts (Codex) do not pass ANKUSDRIVE_FREECADCMD on to the server."""
+    from . import config as _config
     system = platform.system()
+    pin = (f"put the line freecadcmd = '<full path>' at the top of {_config.config_path()} "
+           "and restart the MCP host (ANKUSDRIVE_FREECADCMD also works, but some hosts, "
+           "such as Codex, do not pass it to the server)")
     if system == "Windows":
         return (
             "install FreeCAD 1.1.x from https://www.freecad.org/ (default lands in "
             r"'C:\Program Files\FreeCAD 1.1\bin\freecadcmd.exe'); if installed to a "
-            "non-standard location set ANKUSDRIVE_FREECADCMD to the freecadcmd.exe path."
+            f"non-standard location, {pin}. The path ends in freecadcmd.exe."
         )
     if system == "Darwin":
         return (
             "install FreeCAD 1.1.x from https://www.freecad.org/ (drag to "
-            "/Applications); for a non-standard location set ANKUSDRIVE_FREECADCMD to the "
-            "freecadcmd path inside the .app (Contents/Resources/bin/freecadcmd)."
+            f"/Applications); for a non-standard location, {pin}. The path is inside the "
+            ".app: Contents/Resources/bin/freecadcmd."
         )
     return (
         "install FreeCAD 1.1.x (distro package, AppImage, or https://www.freecad.org/) "
-        "and ensure `freecadcmd` is on PATH, or set ANKUSDRIVE_FREECADCMD to its path."
+        f"and ensure `freecadcmd` is on PATH, or {pin}."
     )
 
 

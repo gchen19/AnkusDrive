@@ -35,7 +35,15 @@ If you added AnkusDrive by hand before (`claude mcp add ankusdrive ...`), remove
 entry, or every tool shows up twice.
 
 The first start downloads the server's Python packages, so it needs a network connection
-and takes longer. If the server times out on that start, restart your agent.
+and takes longer. On a slow connection it can time out, and restarting may not help. Then
+download the packages first, and start your agent again when this finishes (macOS and Linux;
+for Codex, replace `~/.claude` with `~/.codex`):
+
+```bash
+for p in ~/.claude/plugins/cache/ankusdrive/ankusdrive/*/; do
+  uv run --project "$p" --frozen --isolated --no-dev --no-build --no-config python -c ""
+done
+```
 
 ## Turn on more tools
 
@@ -69,6 +77,16 @@ project folder. In Codex, give full paths: a relative one lands in the plugin's 
 which the next update replaces.
 
 ## If something is wrong
+
+**FreeCAD is not found:** if it is installed in an unusual place, put its path at the top of
+the same `config.toml`, above any `[section]`, and restart your agent:
+
+```toml
+freecadcmd = '/path/to/freecadcmd'
+```
+
+Use the file rather than the `ANKUSDRIVE_FREECADCMD` variable: Codex does not pass it
+from your shell to the server.
 
 Ask your agent to run `setup_status`. It reports whether FreeCAD was found and how to fix
 what is missing. Report problems at

@@ -20,6 +20,7 @@ import shutil
 import threading
 
 from . import client as _client
+from . import config as _config
 
 
 class FreeCADBackend:
@@ -46,8 +47,8 @@ class FreeCADBackend:
         if exe is None:
             return {"ok": False,
                     "reason": "FreeCAD's freecadcmd was not found; install FreeCAD 1.1 "
-                              "or set ANKUSDRIVE_FREECADCMD to its path "
-                              "(`ankusdrive doctor` checks the setup)"}
+                              "or set freecadcmd = '<full path>' in "
+                              f"{_config.config_path()} (`ankusdrive doctor` checks the setup)"}
         return {"ok": True}
 
     def _call(self, method: str, **params):

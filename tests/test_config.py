@@ -181,6 +181,25 @@ def test_write_merges_and_persists():
 
 # --- runner -------------------------------------------------------------------
 
+def test_freecad_not_found_advice_works_where_the_variable_does_not_arrive():
+    """Codex hands an MCP server a short list of variables, ANKUSDRIVE_FREECADCMD not
+    among them (#624), so every not-found message has to give the config-file line."""
+    import re
+    from ankusdrive import backend, doctor
+    saved = doctor.platform.system
+    try:
+        for system in ("Windows", "Darwin", "Linux"):
+            doctor.platform.system = lambda s=system: s
+            hint = doctor._freecad_fix_hint()
+            line = re.search(r"freecadcmd = '[^']*'", hint)
+            assert line and config.config_path() in hint, (system, hint)
+            assert list(config._parse_minimal(line.group())) == ["freecadcmd"], hint
+    finally:
+        doctor.platform.system = saved
+    reason = backend.FreeCADBackend("/no/such/freecadcmd").status()["reason"]
+    assert "freecadcmd = '" in reason and config.config_path() in reason, reason
+
+
 def _discover():
     return [
         (name, fn) for name, fn in sorted(globals().items())
