@@ -41,7 +41,8 @@ for Codex, replace `~/.claude` with `~/.codex`):
 
 ```bash
 for p in ~/.claude/plugins/cache/ankusdrive/ankusdrive/*/; do
-  uv run --project "$p" --frozen --isolated --no-dev --no-build --no-config python -c ""
+  uv run --project "$p" --frozen --isolated --no-dev --no-build --no-config \
+    --no-python-downloads python -c ""
 done
 ```
 
