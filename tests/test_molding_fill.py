@@ -503,6 +503,8 @@ def test_cooling_mesh_is_read_from_the_case():
     with open(graded, "w", encoding="utf-8") as f:
         f.write(solid.replace("simpleGrading (1 1 1)", "simpleGrading (1 4 1)"))
     assert "thickness" in _refusal(dT, d, nx=60, ny=20, nz=8)
+    for unread in ("simpleGrading (1 ((0.5 0.5 2) (0.5 0.5 0.5)) 1)", "edgeGrading (1 1 1 1 1 1 1 1 1 1 1 1)"):
+        assert "not read here" in _refusal(dT, _cooled_case(60, 16, plaque(60, 16).replace("simpleGrading (1 1 1)", unread)))
     assert mf.flow_columns(tempfile.mkdtemp(prefix="cool_grid_test_")) is None
 
 

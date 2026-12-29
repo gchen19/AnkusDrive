@@ -1145,8 +1145,9 @@ def cooling_grid(case_dir: str, n_cells: int, *, nx: int | None = None, ny: int 
                          f"is not the mesh of the cooling case, {mesh[0]} x {mesh[1]} x 1: leave them out, "
                          "they are read from the case")
     if not even and (mesh[2] == 1 or [nx, ny, nz] == mesh):
-        raise ValueError("the cooling case's layers through the wall are not of one thickness, which the fit of "
-                         "dT_through_k takes them to be: mesh it with simpleGrading (1 1 1), or give dT_through_k")
+        raise ValueError("the fit of dT_through_k takes the layers through the wall to be of one thickness, and the "
+                         "cooling case's blockMeshDict grades them, or grades the block in a way not read here: "
+                         "mesh it with simpleGrading (1 1 1), or give dT_through_k")
     if mesh[2] == 1:
         return tuple(mesh)
     if nx is None or ny is None:
