@@ -897,6 +897,10 @@ def openinjmoldsim_case_files(
                 f"mode coefficient; Ta uniform {mold_temp_k:.10g}; h uniform {h:.10g}; "
                 f"value uniform {melt_temp_k:.10g}; kappa mojKappaOut; Qr none; "
                 "relaxation 1;")
+    # The outlet is a vent, not a mould wall: h is next to nothing there (0 would divide by zero). With
+    # h = 1 the air, which hardly conducts, left through a face far colder than itself and its heat stayed
+    # behind: the last cells rose to 1100 K at nx = 60 and past 40 000 K at nx = 40, where jets of 20 m/s
+    # ended the solve in nan.
     files["0/T"] = (
         _header("volScalarField", "T", "0")
         + "\ndimensions      [0 0 0 1 0 0 0];\n"
@@ -904,7 +908,7 @@ def openinjmoldsim_case_files(
         "boundaryField\n{\n"
         f"    inlet  {{ type fixedValue; value uniform {melt_temp_k:.10g}; }}\n"
         "    outlet { type externalWallHeatFluxTemperature; kappaMethod lookup; "
-        f"mode coefficient; Ta uniform {mold_temp_k:.10g}; h uniform 1; "
+        f"mode coefficient; Ta uniform {mold_temp_k:.10g}; h uniform 1e-06; "
         f"value uniform {melt_temp_k:.10g}; kappa mojKappaOut; Qr none; relaxation 1; }}\n"
         + _walls(_t_wall(h_low if split else wall_h_w_m2k), _t_wall(h_high))
         + empty + "}\n")
@@ -927,10 +931,10 @@ def openinjmoldsim_case_files(
 #
 # The mechanics mirror the tutorial's AllRun (translated to SERIAL — ankusdrive runs no
 # decomposePar/reconstructPar): per pack phase, reset the restart deltaT so the
-# continuation eases in, switch the outlet BCs to "closed + cooling", rewrite
+# continuation eases in, switch the outlet BCs to "closed", rewrite
 # controlDict's time controls, and re-run the solver (NO -fillEnd). The BC switches
 # are emitted as `foamDictionary ... -set ...` argv lists (the env is sourced in
-# `_run_foam`), exactly as the tutorial's close_outlet does.
+# `_run_foam`), as the tutorial's close_outlet does.
 
 
 def foamdict_set(target: str, entry: str, value: str) -> list:
@@ -939,28 +943,20 @@ def foamdict_set(target: str, entry: str, value: str) -> list:
     return ["foamDictionary", target, "-entry", entry, "-set", value]
 
 
-def close_outlet_cmds(time_dir: str, *, walls_h_entry: str = "boundaryField.walls.h"
-                      ) -> list:
-    """The argv lists that **seal the gate and let the part cool through the former
-    outlet** on time directory ``time_dir`` — the serial equivalent of the tutorial's
-    ``close_outlet``:
+def close_outlet_cmds(time_dir: str) -> list:
+    """The argv lists that **seal the outlet** on time directory ``time_dir``: ``p_rgh``
+    outlet ``type`` → ``fixedFluxPressure`` (no more driving pressure), ``U`` outlet
+    ``type`` → ``fixedValue``, ``value`` → ``uniform (0 0 0)``.
 
-    - ``p_rgh`` outlet ``type`` → ``fixedFluxPressure`` (no more driving pressure),
-    - ``U``     outlet ``type`` → ``fixedValue``, ``value`` → ``uniform (0 0 0)`` (sealed),
-    - ``T``     outlet ``h``    → the walls' coefficient (cool through it like a wall).
-
-    The walls' ``h`` is read at run time with ``$(foamDictionary ... -value)`` and
-    substituted, so this returns a list where the ``T`` command embeds that shell
-    substitution. Run inside the sourced-env bash script `_run_foam` builds."""
-    p_rgh = f"{time_dir}/p_rgh"
-    u = f"{time_dir}/U"
-    t = f"{time_dir}/T"
-    h_sub = f"$(foamDictionary {t} -entry {walls_h_entry} -value)"
+    The tutorial's ``close_outlet`` also cools the outlet like the walls. Not here: the
+    cells next to it still hold air, which hardly conducts, so the face fell to the mould's
+    temperature at once and the solve ended in nan within microseconds on 40x12, 40x8,
+    20x12 and 60x12 cells (60x8 held). The part cools through its two faces; the end is a
+    fortieth of their area."""
     return [
-        foamdict_set(p_rgh, "boundaryField.outlet.type", "fixedFluxPressure"),
-        foamdict_set(u, "boundaryField.outlet.type", "fixedValue"),
-        foamdict_set(u, "boundaryField.outlet.value", '"uniform (0 0 0)"'),
-        foamdict_set(t, "boundaryField.outlet.h", f'"{h_sub}"'),
+        foamdict_set(f"{time_dir}/p_rgh", "boundaryField.outlet.type", "fixedFluxPressure"),
+        foamdict_set(f"{time_dir}/U", "boundaryField.outlet.type", "fixedValue"),
+        foamdict_set(f"{time_dir}/U", "boundaryField.outlet.value", '"uniform (0 0 0)"'),
     ]
 
 
@@ -968,8 +964,7 @@ def set_walls_h_cmd(time_dir: str, h_w_m2k: float) -> list:
     """Set the mold-wall heat-transfer coefficient on ``<time_dir>/T`` — used at the
     pack transition to **switch on cooling** when the fill ran near-adiabatic
     (``wall_h_w_m2k≈1``). Real fill is fast enough to be ~isothermal, so we fill hot
-    (clean, completes) then extract heat during the pack/hold — and `close_outlet`
-    (run after this) copies this same ``h`` onto the sealed outlet."""
+    (clean, completes) then extract heat during the pack/hold."""
     return set_wall_h_cmd(time_dir, "walls", h_w_m2k)
 
 

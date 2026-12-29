@@ -285,17 +285,23 @@ def test_controldict_starts_from_latest_time():
     assert "startFrom       latestTime" in cd
 
 
-def test_close_outlet_cmds_seal_and_cool():
-    """close_outlet emits the three BC switches that seal the gate and cool through the
-    former outlet: p_rgh→fixedFluxPressure, U→fixedValue (0 0 0), T outlet h←walls h."""
+def test_the_outlet_does_not_cool_the_fill():
+    """The air leaves through the outlet. Cooled there like at a mould wall, its heat piles up in the
+    last cells, past 40 000 K on a 40-cell mesh, and the solve ends in nan."""
+    for kw in ({}, {"wall_h_w_m2k": 1250.0}, {"split_walls": True}):
+        outlet = mf.openinjmoldsim_case_files(resin="PS", **kw)["0/T"].split("outlet {")[1].split("}")[0]
+        assert float(outlet.split("h uniform ")[1].split(";")[0]) <= 1e-6, outlet
+
+
+def test_close_outlet_cmds_seal_and_do_not_cool():
+    """close_outlet emits the BC switches that seal the outlet: p_rgh→fixedFluxPressure,
+    U→fixedValue (0 0 0). Cooling it too ends the solve in nan: air is left in the cells there."""
     cmds = mf.close_outlet_cmds("0.22")
     flat = [" ".join(c) for c in cmds]
     assert any("0.22/p_rgh" in c and "fixedFluxPressure" in c for c in flat)
     assert any("0.22/U" in c and "fixedValue" in c for c in flat)
     assert any("0.22/U" in c and "(0 0 0)" in c for c in flat)
-    # T outlet h is set from the walls' h via a runtime foamDictionary substitution
-    assert any("0.22/T" in c and "boundaryField.outlet.h" in c
-               and "boundaryField.walls.h" in c for c in flat)
+    assert not any("0.22/T" in c for c in flat), flat
 
 
 def test_time_extend_and_plan_and_walls_h():
@@ -704,7 +710,7 @@ def test_openinjmoldsim_asymmetric_cooling_warps():
     cmds = ([mf.reset_restart_deltaT_cmd(fe),
              mf.set_wall_h_cmd(fe, "wallLow", h_low),
              mf.set_wall_h_cmd(fe, "wallHigh", h_high)]
-            + mf.close_outlet_cmds(fe, walls_h_entry="boundaryField.wallHigh.h"))
+            + mf.close_outlet_cmds(fe))
     for (e, w, m) in mf.pack_phase_plan(float(fe), n_phases=1, cool_window_s=0.6):
         cmds += mf.time_extend_cmds(end_time_s=e, write_interval_s=w, max_deltaT_s=m)
         cmds += [[binp]]

@@ -156,6 +156,13 @@ say why ([the audit](docs/SOLVER_AUDIT.md)). Some defaults, numbers and verdicts
 
 ### Fixed
 
+- **Diverged OpenFOAM solves.** A solve whose residuals turned nan went on for hours as "running",
+  and one that then ended by itself could come back `ok: true`. It is now stopped at once, natively, in WSL,
+  in the VM and in the container, and the job is `ok: false` with a `reason` that says at what simulated time.
+- **Injection fill on other meshes.** `molding_fill_submit` with openInjMoldSim diverged at `nx=40`, and its
+  packing run on most meshes but the default one. The case cooled the outlet like a mould wall, and the air
+  there overheated, by hundreds of kelvin on the default mesh as well. The outlet no longer cools. On the
+  default mesh the shrinkage and the temperature difference through the wall move by about 1 %.
 - **Warpage from a cooling solve.** `molding_warpage_submit` with a `cooling_case_dir` took the case's mesh as
   60x8 cells unless `cooling_nx` and `cooling_ny` said otherwise, and gave half the warp for a 60x16 case. It
   now reads the mesh from the case, and refuses counts that contradict it. A 3-D case, or one without a
