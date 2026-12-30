@@ -155,6 +155,22 @@ def test_replay_links_a_returned_full_path_to_the_argument_it_came_from():
         assert wrote == read, (given, wrote, read)
 
 
+def test_replay_knows_every_argument_the_worker_resolves():
+    from ankusdrive import replay
+    declared = {a for n in FUNCS.values() for a in _decorator_args(n, "_user_paths")}
+    assert replay._RESOLVED_PARAMS == declared, replay._RESOLVED_PARAMS ^ declared
+
+    for name in sorted(declared):
+        def args(path, name=name):
+            head, _, rest = name.partition(".")
+            return {head: {rest: path} if rest else path}
+        full = "/Users/you/job/part"
+        got = replay._as_first_given([
+            {"ok": True, "args": args("~/job/part"), "result": {"used": full}},
+            {"ok": True, "args": args(full), "result": {}}])
+        assert got[1]["args"] == args("~/job/part"), (name, got[1]["args"])
+
+
 def _live(body):
     """Run ``body(worker, home, cwd)`` with HOME and the working directory temporary."""
     from ankusdrive import Worker

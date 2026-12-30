@@ -488,9 +488,18 @@ def _collect_paths(entries) -> list:
     return [v for e in entries for _, _, v in _walk_strings(e.get("args") or {}) if _is_path(v)]
 
 
-# Arguments the worker resolves to a full path before it uses them (worker._user_paths).
+# Arguments the worker resolves to a full path before it uses them: every name given to
+# worker._user_paths, spelled the same way (tests/test_user_paths.py compares the two).
 _RESOLVED_PARAMS = {"path", "manifest", "lockfile", "registry", "project", "base_dir", "out",
-                    "out_dir", "output_dir", "workdir", "case_dir", "baseline"}
+                    "out_dir", "output_dir", "workdir", "case_dir", "cooling_case_dir", "stl_path",
+                    "baseline", "source.path"}
+
+
+def _arg(args, name: str):
+    """The argument ``name``, where ``"source.path"`` is ``path`` inside ``source``."""
+    for key in name.split("."):
+        args = args.get(key) if isinstance(args, dict) else None
+    return args
 
 
 def _pure(path: str):
@@ -535,8 +544,8 @@ def _as_first_given(entries) -> list:
         out.append({**e, "args": {k: respell(v, k) for k, v in args.items()}} if full else e)
         if not e.get("ok"):
             continue
-        given = [v for k, v in args.items() if k in _RESOLVED_PARAMS and isinstance(v, str) and v
-                 and (v.startswith("~") or not _is_path(v))]
+        given = [v for v in (_arg(args, name) for name in sorted(_RESOLVED_PARAMS))
+                 if isinstance(v, str) and v and (v.startswith("~") or not _is_path(v))]
         for _path, _k, value in _walk_strings(e.get("result") or {}) if given else ():
             if _is_path(value) and not value.startswith("~"):
                 for v in given:
