@@ -10247,9 +10247,9 @@ def _h_make_drawing_page(p):
     template_path = p.get("template")
     if template_path is None:
         template_path = _builtin_drawing_template()
-    elif isinstance(template_path, str):
-        # not abspath: FreeCAD also looks a bare name up among its own templates
-        template_path = os.path.expanduser(template_path)
+    elif isinstance(template_path, str) and template_path.startswith("~"):
+        # only "~": FreeCAD also looks a bare name up among its own templates
+        template_path = _user_path(template_path)
     template.Template = template_path
     page.Template = template
     doc.recompute()
