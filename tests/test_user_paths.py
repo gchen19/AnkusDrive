@@ -112,6 +112,24 @@ def test_helper():
     assert seen({}) == {}
 
 
+def test_a_swapped_in_variant_is_resolved():
+    """Its file is nested and may be relative to the manifest, so the handler expands only ``~``."""
+    from ankusdrive.gates import substitutability
+    ns = {"os": os, "HANDLERS": {}}
+    exec(ast.get_source_segment(SRC, FUNCS["_h_substitutability_check"]), ns)
+    real, seen = substitutability.substitutability_report, []
+    substitutability.substitutability_report = lambda _m, _s, variant, *_a, **_k: seen.append(variant)
+    try:
+        for variant in ({"file": "~/b.FCStd", "library": "~x"}, {"manifest": "~/b.json"},
+                        {"file": "parts/b.FCStd"}):
+            ns["_h_substitutability_check"]({"manifest": "m.json", "slot": "peg", "variant": variant})
+    finally:
+        substitutability.substitutability_report = real
+    home = os.path.expanduser("~")
+    assert seen == [{"file": home + "/b.FCStd", "library": "~x"}, {"manifest": home + "/b.json"},
+                    {"file": "parts/b.FCStd"}], seen
+
+
 def test_replay_links_a_returned_full_path_to_the_argument_it_came_from():
     from ankusdrive import replay
 
@@ -125,14 +143,14 @@ def test_replay_links_a_returned_full_path_to_the_argument_it_came_from():
             step(3, "open_document", {"path": later}, {"doc": "b", "objects": []})])
         assert not out["prerequisites"], out["prerequisites"]
         assert not [w for w in out["warnings"] if "produced" in w], out["warnings"]
-        assert "alice" not in out["script"], out["script"]
+        assert "Users" not in out["script"], out["script"]
         return [re.search(r"path=(.*?)[,)]", ln).group(1) for ln in out["script"].splitlines()
                 if re.search(r"s\.(export_shape|open_document)\(", ln)]
 
-    for given, full in (("~/job/box.step", "/Users/alice/job/box.step"),
-                        ("job/box.step", "/Users/alice/job/box.step"),
-                        ("../box.step", "/Users/alice/box.step"),
-                        ("~\\job\\box.step", "C:\\Users\\alice\\job\\box.step")):
+    for given, full in (("~/job/box.step", "/Users/you/job/box.step"),
+                        ("job/box.step", "/Users/you/job/box.step"),
+                        ("../box.step", "/Users/you/box.step"),
+                        ("~\\job\\box.step", "C:\\Users\\you\\job\\box.step")):
         wrote, read = script(given, full, full)
         assert wrote == read, (given, wrote, read)
 
