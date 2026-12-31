@@ -21,12 +21,13 @@ Only the latest release is patched; there are no maintenance branches. See
 GitHub release notes are generated from the sections below rather than written
 separately, so this file is the source and the release page is the copy.
 
-## [Unreleased]
+## [0.9.0] — 2026-12-30
 
 The solver tools are asked what they cannot answer: a model outside its physics, a value in the
 wrong unit, a magnitude no part has. They now refuse, or mark the answer as not to be trusted and
 say why ([the audit](docs/SOLVER_AUDIT.md)). Some defaults, numbers and verdicts changed; read the
-"Changed" list before upgrading.
+"Changed" list before upgrading. AnkusDrive is also a plugin for Claude Code and Codex now, and a file
+path that starts with `~` goes to the home folder.
 
 ### Added
 
@@ -1767,7 +1768,8 @@ Before the first tag, in April 2026: the initial CLI and MCP scaffold over FreeC
 1.1.1, and Phase 2 — the full core mechanical-design surface, roughly 72 MCP tools.
 Those commits are in the git history rather than in this file.
 
-[Unreleased]: https://github.com/gchen19/AnkusDrive/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/gchen19/AnkusDrive/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/gchen19/AnkusDrive/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/gchen19/AnkusDrive/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/gchen19/AnkusDrive/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/gchen19/AnkusDrive/compare/v0.5.7...v0.6.0
