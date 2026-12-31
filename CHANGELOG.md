@@ -29,6 +29,10 @@ say why ([the audit](docs/SOLVER_AUDIT.md)). Some defaults, numbers and verdicts
 "Changed" list before upgrading. AnkusDrive is also a plugin for Claude Code and Codex now, and a file
 path that starts with `~` goes to the home folder.
 
+This is a patch number although behaviour changes, because the changes correct answers that were wrong or
+could not be relied on. A script that worked with 0.8.0 can still get a refusal, a different number or
+`valid_range_ok: false`, and `~=0.8.0` installs this release: pin `==0.8.0` to upgrade when you choose.
+
 ### Added
 
 - **A plugin for Claude Code and Codex** (`plugins/ankusdrive/`): the MCP server and the three
