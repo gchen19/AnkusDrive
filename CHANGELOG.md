@@ -21,7 +21,11 @@ Only the latest release is patched; there are no maintenance branches. See
 GitHub release notes are generated from the sections below rather than written
 separately, so this file is the source and the release page is the copy.
 
-## [Unreleased]
+## [0.9.1] — 2026-12-31
+
+Fixes for structural and thermal analysis on FreeCAD 26.3. Several FEM tools raised an error there, and
+a mesh made without a size could be far too coarse, with wrong results and no warning. If you use
+FreeCAD 26.3, upgrade, and solve again what the second entry names. Nothing changes on FreeCAD 1.1.
 
 ### Fixed
 
@@ -1781,7 +1785,8 @@ Before the first tag, in April 2026: the initial CLI and MCP scaffold over FreeC
 1.1.1, and Phase 2 — the full core mechanical-design surface, roughly 72 MCP tools.
 Those commits are in the git history rather than in this file.
 
-[Unreleased]: https://github.com/gchen19/AnkusDrive/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/gchen19/AnkusDrive/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/gchen19/AnkusDrive/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/gchen19/AnkusDrive/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/gchen19/AnkusDrive/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/gchen19/AnkusDrive/compare/v0.6.0...v0.7.0
