@@ -101,6 +101,12 @@ jobs:
         # unexpanded only shows up on a user's machine — so catch it here.
         run: python tests/test_mcpb_bundle.py
 
+      - name: Plugin — Claude Code and Codex install one consistent release
+        # plugins/ankusdrive/ is installed straight from main. Holds both manifests,
+        # both marketplaces, the locked environment and the copied skills together,
+        # and fails once the plugin is two releases behind.
+        run: python tests/test_plugin.py
+
       - name: Install hints — every fix command reaches the install it is for (#347)
         # `pip install 'ankusdrive[X]'` lands in another Python under pipx, uv tool,
         # uvx and the Claude Desktop extension. Hints route through install_kind;

@@ -365,11 +365,55 @@ Claude Desktop sets up its Python environment with `uv`, so no `pipx` step is ne
 — FreeCAD 1.1 still is. The install dialog has one optional field, the FreeCAD
 command path, for a FreeCAD that auto-discovery cannot find.
 
-**Claude Code** — register once:
+**Claude Code, as a plugin** — the server plus three design skills, updated with each
+release. Needs FreeCAD, [`uv`](https://docs.astral.sh/uv/getting-started/installation/)
+and Python 3.10 or newer; no `pipx` step:
+
+```bash
+claude plugin marketplace add gchen19/AnkusDrive
+claude plugin install ankusdrive@ankusdrive
+```
+
+It starts with the `core`, `drawings` and `fem` tool families; see
+[the plugin's README](plugins/ankusdrive/README.md) to turn on more. Or register only the
+server you installed above, with every tool. Do one or the other, not both:
 
 ```bash
 claude mcp add ankusdrive -- ankusdrive mcp
 ```
+
+**Codex, as a plugin** — the same plugin and requirements. Add the marketplace, then
+install AnkusDrive from the plugin list:
+
+```bash
+codex plugin marketplace add gchen19/AnkusDrive
+```
+
+**OpenCode** — add this to `~/.config/opencode/opencode.jsonc` (every project) or to a
+project's `opencode.jsonc`:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "ankusdrive": {
+        "type": "local",
+        "command": ["ankusdrive", "mcp"],
+        "protocol": "legacy",
+        "environment": { "ANKUSDRIVE_TOOLSETS": "core,drawings,fem" }
+      }
+    }
+  }
+}
+```
+
+This is the OpenCode 2 format. Leave out `environment` to get every tool. To run without
+installing AnkusDrive first, use `["uvx", "ankusdrive", "mcp"]` as the command. Keep
+`"protocol": "legacy"` then: with OpenCode's default (`auto`), the first start, while
+`uvx` is still downloading, can fail to connect. `opencode mcp list` shows whether it
+connected. For the design skills too, clone this repo and add
+`"skills": ["/path/to/AnkusDrive/skills"]` at the top level.
 
 **Other hosts (Cursor, Continue, custom MCP clients)** — same shape: stdio
 transport, command = `ankusdrive`, args = `["mcp"]`.

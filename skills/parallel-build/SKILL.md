@@ -16,8 +16,13 @@ description: >-
 
 # parallel-build
 
+> **Tools missing?** This skill uses the `assembly` toolset on top of
+> the core tools. An install that starts lean (the Claude Code and Codex plugin, the
+> Claude Desktop extension) leaves them off. `setup_status` lists what is off and how
+> to turn it on.
+
 AnkusDrive builds an assembly by **partition and merge**, never by co-editing one
-file (docs/MULTI_AGENT.md §1). Each component is one `.FCStd` with exactly one
+file ([docs/MULTI_AGENT.md](https://github.com/gchen19/AnkusDrive/blob/main/docs/MULTI_AGENT.md) §1). Each component is one `.FCStd` with exactly one
 writer; the agents never share process state — their only shared truth is data on
 the filesystem: the per-component **builder brief** and the assembly **manifest**.
 Because that boundary is pure data, *any* MCP host can play the orchestrator, and
@@ -25,10 +30,10 @@ each builder is *any* MCP-connected agent with the full tool surface — not a
 special bundled loop.
 
 This skill is the runnable recipe. Its falsifiable proof is
-[`examples/design/host_agnostic_builder_demo.py`](../../examples/design/host_agnostic_builder_demo.py):
+[`examples/design/host_agnostic_builder_demo.py`](https://github.com/gchen19/AnkusDrive/blob/main/examples/design/host_agnostic_builder_demo.py):
 a plain-code orchestrator that decomposes a 3-part stacked bracket into three
 briefs, builds each in its own worker, self-gates each, then merges and passes
-every integration gate. Run it: `.venv/bin/python3 examples/design/host_agnostic_builder_demo.py`.
+every integration gate. Run it from a clone of the repo: `.venv/bin/python3 examples/design/host_agnostic_builder_demo.py`.
 
 ## The loop
 
