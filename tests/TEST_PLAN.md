@@ -27,6 +27,7 @@ section is independently shippable.
 | 4: visual feedback | 8 in `test_render.py` | renders Slice 2 PartDesign artifact in `test_integration.py`; bit-equal PNG bytes across workers (`test_determinism.py`) |
 | 5: assembly + drawings | 5 in `test_worker.py` | assembly of PartDesign body in `test_integration.py`; drawing survives geometry edit (`test_edit_stability.py`) |
 | Negative paths | — | one per slice + unknown method (`test_negative_paths.py`) |
+| File arguments | — | `~` and relative paths on every tool that takes a file; live save/open/export in a temporary home (`test_user_paths.py`) |
 | Performance | — | 7 budgets across all slices (`test_perf.py`, gated `RUN_PERF=1`) |
 | Reliability A (classification) | paid only; its judge is checked free (`test_reliability_judge.py`) | 10 shapes, judge-graded; weekly in `paid-evals.yml` |
 | Reliability B (diff detection) | paid only | 7 paired shapes; weekly in `paid-evals.yml` |

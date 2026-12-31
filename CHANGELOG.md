@@ -156,6 +156,11 @@ say why ([the audit](docs/SOLVER_AUDIT.md)). Some defaults, numbers and verdicts
 
 ### Fixed
 
+- **File paths that start with `~`.** `save_document`, `export_shape` and the other tools that take a file or
+  folder wrote `~/box.step` into a folder named `~` under the server's working directory, and reported success.
+  `~` is now the home folder, and results give the full path, for a relative path too. A session transcript
+  still links that full path to the file an earlier step wrote. Files saved before are in that `~` folder.
+  Reported by hendryyeh. (#624)
 - **Diverged OpenFOAM solves.** A solve whose residuals turned nan went on for hours as "running",
   and one that then ended by itself could come back `ok: true`. It is now stopped at once, natively, in WSL,
   in the VM and in the container, and the job is `ok: false` with a `reason` that says at what simulated time.

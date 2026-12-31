@@ -687,6 +687,10 @@ echo "== Negative paths =="
 $VENV_PY tests/test_negative_paths.py
 
 echo
+echo "== File arguments: ~ is the home folder, results report the full path =="
+$VENV_PY tests/test_user_paths.py
+
+echo
 echo "== Degenerate subtractions (issue #282 — cut that ate the base / cut that missed; warnings + strict) =="
 python3 tests/test_boolean_degenerate.py
 

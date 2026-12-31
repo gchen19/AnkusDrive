@@ -222,6 +222,37 @@ def handler(name):
     return deco
 
 
+def _user_path(path):
+    """The full path a caller's file or folder argument names: ``~`` is the home folder,
+    and a relative path starts at the worker's working directory. FreeCAD and ``open``
+    take ``~/x`` literally and write to a folder named ``~``. An empty or missing value
+    comes back as it is, for the handler to default or refuse."""
+    if not isinstance(path, str) or not path:
+        return path
+    return os.path.abspath(os.path.expanduser(path))
+
+
+def _user_paths(*names):
+    """Resolve these arguments (:func:`_user_path`) before the handler reads them, so it
+    works with, and reports, full paths. ``"source.path"`` is ``path`` inside the dict
+    ``source``. The caller's dict is left alone. Goes under ``@handler``; every tool
+    argument that names a file needs it (tests/test_user_paths.py)."""
+    def resolve(p, name):
+        head, _, rest = name.partition(".")
+        if not isinstance(p, dict) or head not in p:
+            return p
+        return {**p, head: resolve(p[head], rest) if rest else _user_path(p[head])}
+
+    def deco(fn):
+        @functools.wraps(fn)
+        def run(p):
+            for name in names:
+                p = resolve(p, name)
+            return fn(p)
+        return run
+    return deco
+
+
 @handler("ping")
 def _h_ping(p):
     return "pong"
@@ -3462,6 +3493,7 @@ def _export_doc_shape(doc, path, ext):
 
 
 @handler("save_document")
+@_user_paths("path")
 def _h_save_document(p):
     doc = App.ActiveDocument
     if doc is None:
@@ -3632,6 +3664,7 @@ def _import_interchange(path, ext, p):
 
 
 @handler("open_document")
+@_user_paths("path")
 def _h_open_document(p):
     """Open a FreeCAD document, or IMPORT a STEP / IGES / BREP file into a new one.
 
@@ -3713,7 +3746,7 @@ def _h_step_open(p):
     faces and solids bind by their geometric fingerprint alone."""
     from ankusdrive.analysis import sidecar as _sc
 
-    path = os.path.abspath(os.path.expanduser(p["sidecar"]))
+    path = _user_path(p["sidecar"])
     refused = {"ok": False, "stage": "sidecar", "sidecar": path, "hint": _NO_SIDECAR_HINT}
     if os.path.splitext(path)[1].lower() in _IMPORT_EXT:
         return {**refused, "problems": [{"path": "", "message":
@@ -3878,7 +3911,7 @@ def _h_step_read(p):
 
     Returns {model, solids:[{index "Solid<i>", volume, centroid}], faces:[{index
     "Solid<i>/Face<j>", solid, tag, kind, area, centroid, normal?, axis?, radius?}]}."""
-    path = os.path.abspath(os.path.expanduser(p["path"]))
+    path = _user_path(p["path"])
     if not os.path.isfile(path):
         raise FileNotFoundError(f"step_read: no file at {path}")
     solids = list(Part.read(path).Solids)
@@ -4084,6 +4117,7 @@ def _assert_export_wrote_geometry(path, ext, shape, name):
 
 
 @handler("export_shape")
+@_user_paths("path")
 def _h_export_shape(p):
     """Export a Part-based object to STEP/IGES/BREP/STL. Format detected from path extension."""
     doc = App.ActiveDocument
@@ -7853,6 +7887,7 @@ def _validate_manifest(man):
 
 
 @handler("validate_manifest")
+@_user_paths("manifest")
 def _h_validate_manifest(p):
     """Validate a manifest WITHOUT building it (the cheap front door, RFC §11.7):
     structural + cross-reference checks plus the schema-version stamp. Returns
@@ -7868,6 +7903,7 @@ def _h_validate_manifest(p):
 
 
 @handler("assembly_lock")
+@_user_paths("manifest", "lockfile")
 def _h_assembly_lock(p):
     """Write a lockfile recording each component's content hash, interface hash,
     and mate dependencies — the provenance baseline for change detection. Call
@@ -7896,6 +7932,7 @@ def _h_assembly_lock(p):
 
 
 @handler("assembly_lock_check")
+@_user_paths("manifest", "lockfile")
 def _h_assembly_lock_check(p):
     """Compare current component files to a lockfile and classify drift (RFC §9):
       modified          — file changed since lock
@@ -7951,6 +7988,7 @@ def _h_assembly_lock_check(p):
 
 
 @handler("add_part")
+@_user_paths("source.path")
 def _h_add_part(p):
     """Add a part to an assembly. Source can be:
       - {"handle": "<existing-handle>"} — links a body already in the doc
@@ -9930,6 +9968,7 @@ def _merge_undecided(rep):
 
 
 @handler("merge_assembly")
+@_user_paths("manifest")
 def _h_merge_assembly(p):
     """Construct-up an assembly from a manifest (the coordinator's one call).
 
@@ -10208,6 +10247,9 @@ def _h_make_drawing_page(p):
     template_path = p.get("template")
     if template_path is None:
         template_path = _builtin_drawing_template()
+    elif isinstance(template_path, str) and template_path.startswith("~"):
+        # only "~": FreeCAD also looks a bare name up among its own templates
+        template_path = _user_path(template_path)
     template.Template = template_path
     page.Template = template
     doc.recompute()
@@ -11166,6 +11208,7 @@ def _svg_to_pdf(svg, path, invariant=False):
 
 
 @handler("export_drawing")
+@_user_paths("path")
 def _h_export_drawing(p):
     """Export a TechDraw page to PDF, SVG, or DXF (format from path extension),
     headless. DXF goes through FreeCAD's own writeDXFPage; SVG/PDF are composed
@@ -12697,6 +12740,7 @@ def _fai_table_svg(report, title, subtitle):
 
 
 @handler("fai_report")
+@_user_paths("path")
 def _h_fai_report(p):
     """First-article inspection report for a drawing page (issue #232), shaped like
     AS9102 Rev B Form 3.
@@ -13680,6 +13724,7 @@ def _flatten_for_addon(p):
 
 
 @handler("render_photoreal")
+@_user_paths("output_dir")
 def _h_render_photoreal(p):
     """Photorealistic render. renderer="auto" (default) uses Blender (Cycles, studio
     scene, per-part appearance, saved .blend) when it resolves, else POV-Ray (or any
@@ -13931,6 +13976,7 @@ def _refresh_blender_job(job):
 
 
 @handler("render_photoreal_submit")
+@_user_paths("output_dir")
 def _h_render_photoreal_submit(p):
     """Start a photoreal render asynchronously and return immediately, so a long
     external render does not block the worker. Same params and renderer selection as
@@ -15934,6 +15980,7 @@ def _unique_result_steps():
 
 
 @handler("fem_run")
+@_user_paths("workdir")
 def _h_fem_run(p):
     """Run the CalculiX solver attached to an analysis, blocking until it finishes.
     Raises when ccx exits non-zero. Returns {workdir, status, returncode,
@@ -15943,6 +15990,7 @@ def _h_fem_run(p):
 
 
 @handler("fem_run_submit")
+@_user_paths("workdir")
 def _h_fem_run_submit(p):
     """fem_run off the MCP channel (#308). The .inp is written here, on the request
     thread, so a missing solver/material/mesh fails at the door exactly as fem_run
@@ -17335,6 +17383,7 @@ def _h_recompute_stress(p):
 
 
 @handler("fem_cantilever_demo")
+@_user_paths("workdir")
 def _h_fem_cantilever(p):
     """Full FEM pipeline in one call. Proves the FEM stack is reachable through IPC."""
 
@@ -18488,6 +18537,7 @@ def _h_slice_estimate(p):
 
 
 @handler("slice_gcode_submit")
+@_user_paths("stl_path")
 def _h_slice_gcode_submit(p):
     """Slice a real body with the PrusaSlicer CLI, OFF the MCP channel — the
     Sprint 4 external-CLI upgrade of the analytic slice_estimate (real perimeters,
@@ -19760,6 +19810,7 @@ def _refractive_index(p):
 
 
 @handler("optics_solid_trace")
+@_user_paths("stl_path")
 def _h_optics_solid_trace(p):
     """Rays through a solid of one refractive index in air, in the model's own coordinates
     (mm): Snell and total internal reflection on the part's exact faces (`model`), or on an
@@ -22015,6 +22066,7 @@ def _molding_warpage_submit(p, info):
 
 
 @handler("molding_warpage_submit")
+@_user_paths("cooling_case_dir")
 def _h_molding_warpage_submit(p):
     """Injection-molding **warpage / residual distortion** via a CalculiX thermo-
     elastic post-step (issue #113 Part B), OFF the MCP channel. Degrades to
@@ -22354,6 +22406,7 @@ def _h_impact_dynamics_submit(p):
 
 
 @handler("thermal_transient_submit")
+@_user_paths("case_dir")
 def _h_thermal_transient_submit(p):
     """Transient thermal FEM via Elmer, OFF the MCP channel. Degrades to
     {ok:false, reason, install} when ElmerSolver is absent (never raises on a miss).
@@ -22469,6 +22522,7 @@ def _h_thermal_transient_submit(p):
 
 
 @handler("thermal_radiation_submit")
+@_user_paths("case_dir")
 def _h_thermal_radiation_submit(p):
     """Diffuse-gray radiation FEM via Elmer, OFF the MCP channel — the radiation
     sibling of thermal_transient_submit. Degrades to {ok:false, reason, install} when
@@ -22619,6 +22673,7 @@ def _h_thermal_composite_wall(p):
 
 
 @handler("cht_channel_submit")
+@_user_paths("case_dir")
 def _h_cht_channel_submit(p):
     """Conjugate heat transfer via Elmer, OFF the MCP channel — one solve spanning a fluid
     channel AND a conducting solid wall, coupled at their shared interface. Degrades to
@@ -22725,6 +22780,7 @@ def _h_cht_channel_submit(p):
 
 
 @handler("cht_graetz_submit")
+@_user_paths("case_dir")
 def _h_cht_graetz_submit(p):
     """Flow-coupled Graetz channel via Elmer (SIMULATION_NEXT B4), OFF the MCP
     channel — FlowSolve computes the real laminar profile and HeatSolver rides on
@@ -22904,6 +22960,7 @@ def _acoustic_body_modes_submit(p):
 
 
 @handler("acoustic_fem_submit")
+@_user_paths("case_dir")
 def _h_acoustic_fem_submit(p):
     """Acoustic FEM via Elmer HelmholtzSolve, OFF the MCP channel (SIMULATION_NEXT
     Tier B1) — the higher-order twin of the acoustic_screen closed forms, gated
@@ -23065,6 +23122,7 @@ def _h_harmonic_response(p):
 
 
 @handler("harmonic_response_submit")
+@_user_paths("case_dir")
 def _h_harmonic_response_submit(p):
     """Harmonic forced response via Elmer StressSolve (Harmonic Analysis), OFF the
     MCP channel (SIMULATION_NEXT Tier B2). A plane-stress cantilever driven by a
@@ -23208,6 +23266,7 @@ def _h_em_field(p):
 
 
 @handler("em_induction_heating_submit")
+@_user_paths("case_dir")
 def _h_em_induction_heating_submit(p):
     """Coupled induction heating via Elmer (SIMULATION_NEXT B5), OFF the MCP
     channel — completes em_induction_submit into a THERMAL answer: the harmonic
@@ -24352,6 +24411,7 @@ def _deck_foam_steps(case_dir, commands):
 
 
 @handler("solve_deck_submit")
+@_user_paths("case_dir")
 def _h_solve_deck_submit(p):
     """Run a solver deck the caller wrote, off the MCP channel. See mcp_server."""
     from ankusdrive import jobs, solvers
@@ -24827,6 +24887,7 @@ def _cfd_body_submit(p):
 
 
 @handler("cfd_internal_flow_submit")
+@_user_paths("case_dir")
 def _h_cfd_internal_flow_submit(p):
     """Internal-flow CFD (pressure drop) via OpenFOAM or SU2, OFF the MCP channel.
     Degrades to {ok:false, reason, install} when no CFD solver resolves (never raises).
@@ -25617,6 +25678,7 @@ def _h_cfd_mesh_independence_submit(p):
 
 
 @handler("cfd_external_flow_submit")
+@_user_paths("case_dir")
 def _h_cfd_external_flow_submit(p):
     """External-flow CFD (drag/lift) via OpenFOAM or SU2, OFF the MCP channel. Degrades
     to {ok:false, reason, install} when no CFD solver resolves (never raises).
@@ -25995,6 +26057,7 @@ def _refuse_melt(p):
 
 
 @handler("molding_fill_submit")
+@_user_paths("case_dir")
 def _h_molding_fill_submit(p):
     """Injection-molding FILL solve via VOF (interFoam) — the higher-fidelity twin
     molding_screen escalates to, OFF the MCP channel. Answers *can this be molded*:
@@ -26273,6 +26336,7 @@ def _h_recipe(p):
 # thin wrappers, exactly like the manifest handlers wrap _validate_manifest.
 
 @handler("items_validate")
+@_user_paths("registry")
 def _h_items_validate(p):
     """Validate an items.json registry (the cheap front door, issue #140 / C1):
     schema stamp, item-record shape, unique part numbers, held reserved rev/
@@ -26285,6 +26349,7 @@ def _h_items_validate(p):
 
 
 @handler("items_resolve")
+@_user_paths("registry")
 def _h_items_resolve(p):
     """Resolve an item-reference (an item id) to its artifact file(s) against an
     items.json registry. Returns {ok, files} or {ok:false, problems} on a dangling
@@ -26298,6 +26363,7 @@ def _h_items_resolve(p):
 
 
 @handler("items_new")
+@_user_paths("registry")
 def _h_items_new(p):
     """Allocate a non-significant sequential part number and register a new item in
     an items.json sidecar (created if absent), writing it back. params: registry
@@ -26319,6 +26385,7 @@ def _h_items_new(p):
 
 
 @handler("items_check_manifest")
+@_user_paths("manifest", "registry")
 def _h_items_check_manifest(p):
     """Reference-integrity guard: check every item-reference in a manifest resolves
     against an items.json registry. params: manifest (path), registry (path).
@@ -26341,6 +26408,7 @@ def _h_items_check_manifest(p):
 # a reference-integrity guard that catches a broken cross-file ref before a merge.
 
 @handler("scaffold_project")
+@_user_paths("base_dir")
 def _h_scaffold_project(p):
     """Lay out a well-formed project under `base_dir` in one call (issue #143 / D1):
     the convention directories (components/, .dp_lib/), an item registry (items.json,
@@ -26358,6 +26426,7 @@ def _h_scaffold_project(p):
 
 
 @handler("project_validate")
+@_user_paths("project")
 def _h_project_validate(p):
     """Validate a project.json container (issue #143 / D1): the schema stamp, the
     naming convention on the project name, the conventional path fields, and — when
@@ -26374,6 +26443,7 @@ def _h_project_validate(p):
 
 
 @handler("project_check_references")
+@_user_paths("project")
 def _h_project_check_references(p):
     """Reference-integrity guard (issue #143 / D1): load a project's assembly
     manifest + item registry and check every cross-file reference resolves *before* a
@@ -26390,6 +26460,7 @@ def _h_project_check_references(p):
 
 
 @handler("project_resolve_manifest")
+@_user_paths("project", "out")
 def _h_project_resolve_manifest(p):
     """Resolve a project's item-ref components to file components and write a merge-
     ready manifest (issue #143 / D1, the deferred #140 seam): each component naming an
@@ -26435,6 +26506,7 @@ def _h_family_validate(p):
 
 
 @handler("family_materialize")
+@_user_paths("registry")
 def _h_family_materialize(p):
     """Materialize a whole variant family from one design table (issue #138): for
     each row, in table order, build the part with its recipe and allocate one item +
@@ -26471,6 +26543,7 @@ def _h_family_materialize(p):
 # into its body. Callable by #138 (B1 families) and #146 (the interface registry).
 
 @handler("substitutability_check")
+@_user_paths("manifest")
 def _h_substitutability_check(p):
     """Liskov-substitutability gate (§7.1): take an assembly that gates green with
     variant A in a slot, swap in variant B (a different family row / any part
@@ -26494,8 +26567,12 @@ def _h_substitutability_check(p):
     def _call(_method, **kw):
         return HANDLERS[_method](kw)
 
+    variant = p["variant"]
+    if isinstance(variant, dict):       # a relative one belongs to the manifest's folder
+        variant = {k: os.path.expanduser(v) if k in ("file", "manifest") and isinstance(v, str) else v
+                   for k, v in variant.items()}
     return _subst.substitutability_report(
-        p["manifest"], p["slot"], p["variant"], _call,
+        p["manifest"], p["slot"], variant, _call,
         verify_baseline=p.get("verify_baseline", True))
 # Append-only registration of the revision + lifecycle state machine (issue #141 /
 # C2). All logic lives in the owned, pure-Python module ankusdrive/lifecycle.py (no
@@ -26529,6 +26606,7 @@ def _registry_change(path, change, refusals):
 
 
 @handler("lifecycle_editable")
+@_user_paths("registry")
 def _h_lifecycle_editable(p):
     """The cheap "is this editable?" check a builder runs before writing (issue
     #141 / C2): an item is editable only in lifecycle state in_work; in_review,
@@ -26542,6 +26620,7 @@ def _h_lifecycle_editable(p):
 
 
 @handler("lifecycle_transition")
+@_user_paths("registry")
 def _h_lifecycle_transition(p):
     """Move an item to a new lifecycle state, guarded by the transition table
     (issue #141 / C2): an illegal edge (e.g. skip review in_work->released) is
@@ -26574,6 +26653,7 @@ def _h_lifecycle_classify_change(p):
 
 
 @handler("lifecycle_apply_change")
+@_user_paths("registry")
 def _h_lifecycle_apply_change(p):
     """Apply a change to a RELEASED item, dispatching on the F3 predicate (issue
     #141 / C2): F3-preserving -> open a new revision on the same part number;
@@ -26695,6 +26775,7 @@ def _h_feature_instantiate(p):
 # into that handler's body.
 
 @handler("where_used")
+@_user_paths("lockfile")
 def _h_where_used(p):
     """Where-used / blast-radius of an item over the lockfile dependency graph
     (issue #142 / C3, MULTI_AGENT.md §9): every parent that consumes the item,
@@ -26712,6 +26793,7 @@ def _h_where_used(p):
 
 
 @handler("change_impact")
+@_user_paths("lockfile")
 def _h_change_impact(p):
     """The where-used impact report for a set of changed items over a lockfile
     (issue #142 / C3): the §9 immediate `stale` re-dispatch set and the full
@@ -26735,6 +26817,7 @@ def _h_eco_validate(p):
 
 
 @handler("eco_create")
+@_user_paths("lockfile", "out")
 def _h_eco_create(p):
     """Build an ECO change-order record and compute its where-used impact over a
     lockfile in one call (issue #142 / C3): the affected items, the disposition, the
@@ -26760,6 +26843,7 @@ def _h_eco_create(p):
 
 
 @handler("baseline_create")
+@_user_paths("registry", "base_dir", "out")
 def _h_baseline_create(p):
     """Pin a labeled, immutable baseline — a {item: rev + content fingerprint}
     snapshot over an items.json registry for reproducible rebuilds (issue #142 /
@@ -26782,6 +26866,7 @@ def _h_baseline_create(p):
 
 
 @handler("baseline_verify")
+@_user_paths("baseline", "registry", "base_dir")
 def _h_baseline_verify(p):
     """Verify a rebuild against a pinned baseline (issue #142 / C3): re-resolve every
     pinned item from the current registry + artifacts and check it still matches the
@@ -26903,6 +26988,7 @@ def _release_gate_report(page_handle, process, require_ballooned):
 
 
 @handler("release_package")
+@_user_paths("registry", "out_dir")
 def _h_release_package(p):
     """Produce the vendor/RFQ deliverable bundle for one item at one revision
     (issue #233): STEP + drawings + BOM + inspection package + a checksummed
@@ -27724,6 +27810,7 @@ def _h_sheet_refold(p):
 
 
 @handler("sheet_flat_export")
+@_user_paths("path")
 def _h_sheet_flat_export(p):
     """Write the flat pattern as a LAYERED DXF — the file a laser/punch/press-brake
     shop actually quotes and cuts from.
