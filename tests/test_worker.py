@@ -1547,8 +1547,9 @@ def test_fem_mesh_local_refinement():
             "fem_mesh_refinement", mesh=mesh["handle"], char_length=1.0,
             refs=[{"handle": box["handle"], "tag": plus_x["tag"]}],
         )
-        # So must a second refinement of a face that already has one.
-        assert finer["nodes"] > 2 * region["nodes"], (finer, region)
+        # So must a second refinement of a face that already has one. The face gets four times the
+        # triangles; how many nodes that makes behind it differs by FreeCAD (2.4 times in 1.1, 1.6 in 26.3).
+        assert finer["nodes"] > 1.4 * region["nodes"], (finer, region)
         coarser = w.call(
             "fem_mesh_refinement", mesh=mesh["handle"], char_length=4.0,
             refs=[{"handle": box["handle"], "tag": f["tag"]}
@@ -1563,6 +1564,25 @@ def test_fem_mesh_local_refinement():
         print(f"    nodes: {baseline_nodes} -> {region['nodes']} -> {finer['nodes']}")
 
 
+def test_fem_mesh_is_never_coarser_than_a_tenth_of_the_diagonal():
+    """Gmsh's own limit, which FreeCAD 26.3 turned off: with no size given a thin sheet came
+    out as 12 tets there, and the answers on it were wrong without a word."""
+    with Worker() as w:
+        w.call("new_document", name="cap")
+        an = w.call("fem_new_analysis", name="A")["handle"]
+        sheet = w.call("add_primitive", kind="box", w=30, d=30, h=2)["handle"]
+        tets = w.call("fem_mesh", analysis=an, body=sheet)["tets"]
+        assert tets > 300, tets
+        cube = w.call("add_primitive", kind="box", w=100, d=100, h=100, placement=[200, 0, 0])["handle"]
+        nodes = [w.call("fem_mesh", analysis=an, body=cube, char_length=h)["nodes"] for h in (100, 40, 12)]
+        assert nodes[0] == nodes[1] > 1500 and nodes[2] > 2 * nodes[0], nodes
+        kept = w.call("run_script", code=(
+            "__result__ = [o.CharacteristicLengthMax.Value for o in App.ActiveDocument.Objects"
+            " if hasattr(o, 'CharacteristicLengthMax')]"))["result"]
+        assert kept == [12.0], kept                # the size asked for stays on the mesh
+        print(f"    sheet: {tets} tets; cube: {nodes} nodes")
+
+
 # Hands Gmsh a file it can't read, so that Gmsh itself fails: FAIL to start, else restore.
 _BREAK_GMSH = """
 from femmesh.gmshtools import GmshTools
@@ -1570,7 +1590,8 @@ if FAIL:
     GmshTools._real_prepare = GmshTools.prepare
     def prepare(self):
         self._real_prepare()
-        with open(self.temp_file_geo, "w", encoding="utf-8") as f:
+        geo = getattr(self, "temp_file_geo", None) or self.model_file      # from FreeCAD 26.3
+        with open(geo, "w", encoding="utf-8") as f:
             f.write("this is not a geo file;\\n")
     GmshTools.prepare = prepare
 else:
@@ -1594,10 +1615,11 @@ def test_failed_meshing_is_an_error():
             r = w.call("run_script", auto_register=False, code=(
                 "import FreeCAD as App\n"
                 "objs = App.ActiveDocument.Objects\n"
-                "m = [o for o in objs if hasattr(o, 'MeshRegionList')]\n"
+                "regions = lambda o: getattr(o, 'MeshRegionList', getattr(o, 'MeshRefinementList', None))\n"
+                "m = [o for o in objs if regions(o) is not None]\n"
                 "__result__ = [[o.Name for o in objs], [[o.FemMesh.NodeCount, o.FemMesh.TetraCount,"
                 " o.CharacteristicLengthMin.Value, [[r.Name, r.CharacteristicLength.Value,"
-                " str([(x.Name, s) for x, s in r.References])] for r in o.MeshRegionList]] for o in m]]"))
+                " str([(x.Name, s) for x, s in r.References])] for r in regions(o)]] for o in m]]"))
             return r.get("result", r) if isinstance(r, dict) else r
 
         before = state()

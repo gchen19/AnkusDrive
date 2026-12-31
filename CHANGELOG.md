@@ -21,6 +21,19 @@ Only the latest release is patched; there are no maintenance branches. See
 GitHub release notes are generated from the sections below rather than written
 separately, so this file is the source and the release page is the copy.
 
+## [Unreleased]
+
+### Fixed
+
+- **FEM on FreeCAD 26.3.** 26.3 renamed properties that AnkusDrive sets, so `fem_mesh_refinement`,
+  `fem_set_nonlinear_material`, and `fem_add_constraint` with `initial_temperature` or a `DFlux` heat
+  flux raised an error there. They work on 1.1 and 26.3 now, and `flux_type` stays `DFlux` on both.
+- **Meshes on FreeCAD 26.3 are as fine as on 1.1 when no size is given.** 26.3 turned off Gmsh's own
+  limit of a tenth of the part's diagonal, without an error: `impact_dynamics_submit` ran a 30 x 30 x 2 mm
+  sheet on 12 elements, where 1.1 makes 666. If you solved on 26.3 without a `char_length`, or with
+  one above a tenth of the diagonal, solve again.
+- The weekly lane for FreeCAD 26.3 and the development builds now runs the FEM suites too.
+
 ## [0.9.0] — 2026-12-30
 
 The solver tools are asked what they cannot answer: a model outside its physics, a value in the

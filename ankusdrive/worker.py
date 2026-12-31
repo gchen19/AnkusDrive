@@ -14373,6 +14373,32 @@ def _set_solver_prop(solver, prop, value):
     setattr(solver, prop, value)
 
 
+# FEM properties FreeCAD 26.3 renamed, under the name they had through 1.1. The type of
+# a flux was renamed with them: ConstraintType "DFlux" is "Flux" from 26.3.
+_FEM_RENAMED = {
+    "MeshRegionList": "MeshRefinementList",
+    "initialTemperature": "InitialTemperature",
+    "DFlux": "DistributedHeatFlux",
+}
+_FEM_FLUX_TYPES = ("DFlux", "Flux")
+
+
+def _fem_prop(obj, name):
+    """The name this FreeCAD gives the FEM property that 1.1 calls `name`."""
+    new = _FEM_RENAMED[name]
+    return new if new in obj.PropertiesList else name
+
+
+def _fem_curves(analysis):
+    """[(yield curve, the material it is on)] of an analysis. The curve names its material through
+    FreeCAD 1.1; from 26.3 the material names its curve, which need not be in the analysis itself."""
+    from femtools.femutils import type_of_obj
+    pairs = [(o, o.LinearBaseMaterial) for o in analysis.Group
+             if type_of_obj(o) == "Fem::MaterialMechanicalNonlinear" and hasattr(o, "LinearBaseMaterial")]
+    return pairs + [(o.Nonlinear, o) for o in analysis.Group
+                    if type_of_obj(o) == "Fem::MaterialCommon" and getattr(o, "Nonlinear", None) is not None]
+
+
 @handler("fem_set_solver")
 def _h_fem_set_solver(p):
     """Give an analysis its CalculiX solver, or set the one it has back to defaults plus
@@ -14639,10 +14665,9 @@ def _fem_joints(analysis, kind=None):
     return [o for o in analysis.Group if _prop_has(o, "AnkusKind") and kind in (None, o.AnkusKind)]
 
 
-def _fem_curve_doubts(curve):
-    """Why this yield curve cannot be that of the material it is on."""
+def _fem_curve_doubts(curve, base):
+    """Why this yield curve cannot be that of `base`, the material it is on."""
     from ankusdrive.analysis import fem_trust
-    base = curve.LinearBaseMaterial
     return fem_trust.curve_doubts([[float(v) for v in q.split(",")] for q in curve.YieldPoints],
                                   _fem_card_numbers(base.Material), base.Material.get("Name") or base.Label)
 
@@ -14658,8 +14683,8 @@ def _fem_load_doubts(c):
         return [w for w in [fem_trust.pressure_doubt(c.Pressure.getValueAs("MPa").Value, "pressure")] if w]
     plain = lambda v: float(getattr(v, "Value", v))  # noqa: E731 - a quantity in one FreeCAD, a number in another
     if kind in ("Temperature", "InitialTemperature"):
-        return fem_trust.heat_doubts([plain(getattr(c, "Temperature" if kind == "Temperature" else "initialTemperature"))])
-    if kind == "Heatflux" and c.ConstraintType != "DFlux":
+        return fem_trust.heat_doubts([plain(getattr(c, "Temperature" if kind == "Temperature" else _fem_prop(c, "initialTemperature")))])
+    if kind == "Heatflux" and c.ConstraintType not in _FEM_FLUX_TYPES:
         film = plausibility.outside("film_coefficient_w_m2k", plain(c.FilmCoef), "film_coef")
         return fem_trust.heat_doubts([plain(c.AmbientTemp)]) + ([film] if film and c.ConstraintType == "Convection" else [])
     if kind == "SelfWeight":
@@ -14746,9 +14771,10 @@ def _h_fem_add_constraint(p):
         c = ObjectsFem.makeConstraintHeatflux(doc, p.get("name", "HeatFlux"))
         c.References = refs
         sub = p.get("flux_type", "DFlux")
-        c.ConstraintType = sub
+        c.ConstraintType = sub if sub != "DFlux" else next(
+            t for t in c.getEnumerationsOfProperty("ConstraintType") if t in _FEM_FLUX_TYPES)
         if sub == "DFlux":
-            c.DFlux = float(p["flux"])
+            setattr(c, _fem_prop(c, "DFlux"), float(p["flux"]))
         elif sub == "Convection":
             c.AmbientTemp = units.kelvin(p["ambient_temp"])
             plausibility.positive(film_coef=p["film_coef"])
@@ -14767,7 +14793,7 @@ def _h_fem_add_constraint(p):
             doc, p.get("name", "InitialTemperature"),
         )
         c.References = refs
-        c.initialTemperature = units.kelvin(p["temperature"])
+        setattr(c, _fem_prop(c, "initialTemperature"), units.kelvin(p["temperature"]))
     elif kind == "gravity":
         g = App.Vector(*map(float, p.get("direction") or (0, 0, -1)))
         if refs or g.Length == 0:
@@ -14865,6 +14891,20 @@ def _fem_line(doc, point, vector):
     return (line, ["Edge1"])
 
 
+def _cap_mesh_size(mesh_obj):
+    """Hold the elements to a tenth of the part's diagonal, and return the size asked for.
+
+    Gmsh does so itself through FreeCAD 1.1, and the sizes, warnings and checks here count on it.
+    FreeCAD 26.3 turns that off (Mesh.MeshSizeFromPoints = 0): with no size given, a 30 x 30 x 2 mm
+    sheet was 12 tets where 1.1 makes 666, and nothing said so."""
+    asked = mesh_obj.CharacteristicLengthMax.Value
+    if _fem_prop(mesh_obj, "MeshRegionList") != "MeshRegionList" and mesh_obj.Shape is not None:
+        cap = mesh_obj.Shape.Shape.BoundBox.DiagonalLength / 10.0
+        if cap > 0 and not 0 < asked <= cap:
+            mesh_obj.CharacteristicLengthMax = cap
+    return asked
+
+
 def _create_fem_mesh(mesh_obj):
     """Mesh a FreeCAD Gmsh object, or raise with what Gmsh said and leave it as it was.
 
@@ -14881,6 +14921,7 @@ def _create_fem_mesh(mesh_obj):
     old = mesh_obj.FemMesh.copy()  # the property hands out the live mesh
     mesh_obj.FemMesh = Fem.FemMesh()
     said = ""
+    asked = _cap_mesh_size(mesh_obj)
     try:
         # Serial: threaded Gmsh gave a different mesh (and a ~3% different solve) run to run.
         with _gmsh_serial_meshing():
@@ -14900,6 +14941,9 @@ def _create_fem_mesh(mesh_obj):
     except Exception:
         mesh_obj.FemMesh = old
         raise
+    finally:
+        if mesh_obj.CharacteristicLengthMax.Value != asked:
+            mesh_obj.CharacteristicLengthMax = asked
 
 
 def _fem_parts(doc, bodies, bonded):
@@ -14969,11 +15013,13 @@ def _h_fem_mesh(p):
     mesh.CoherenceMesh = bool(bonded)
     # refinements of the mesh this replaces hold on, where they are on the same parts
     names = {_shape_handle_to_obj(b).Name for b in parts}
-    regions = [r for o in old for r in getattr(o, "MeshRegionList", None) or []]
-    kept = [r for r in regions if all(o.Name in names for o, _s in r.References)]
+    regions = [r for o in old for r in getattr(o, _fem_prop(o, "MeshRegionList"), None) or []]
+    # from FreeCAD 26.3 the list also holds other refinements (boundary layers, distance fields):
+    # one may have no faces or no size of its own
+    kept = [r for r in regions if all(o.Name in names for o, _s in getattr(r, "References", None) or [])]
     if kept:
-        mesh.MeshRegionList = kept
-        finest = min(r.CharacteristicLength.Value for r in kept)
+        setattr(mesh, _fem_prop(mesh, "MeshRegionList"), kept)
+        finest = min((r.CharacteristicLength.Value for r in kept if hasattr(r, "CharacteristicLength")), default=0.0)
         if p.get("min_length") is None and min_length > finest > 0:
             min_length = mesh.CharacteristicLengthMin = finest
     doc.recompute()
@@ -15400,8 +15446,7 @@ def _fem_prepare(p):
         raise RuntimeError(f"a buckling analysis cannot carry bolt_preload ({', '.join(o.Name for o in bolts)}): "
                            "use a separate analysis without it, with the parts bonded")
     thermo = solver.ThermoMechType
-    if solver.MaterialNonlinearity in ("linear", False) and any(
-            type_of_obj(o) == "Fem::MaterialMechanicalNonlinear" for o in analysis.Group):
+    if solver.MaterialNonlinearity in ("linear", False) and _fem_curves(analysis):
         raise RuntimeError("the analysis has a yield curve but its solver is linear: call "
                            "fem_set_nonlinear_material after fem_set_solver")
     prestress = kind == "frequency" and bool(loads) and _fem_record(analysis).get("prestress", True)
@@ -15440,8 +15485,8 @@ def _fem_prepare(p):
     if not fea.inp_file_name:
         raise RuntimeError("CalculiX input file was not written")
     joints, force_scale_skipped = _fem_edit_deck(fea, analysis, kind, loads_deck, supports)
-    curved = {o.LinearBaseMaterial: float(o.YieldPoints[-1].split(",")[1]) for o in analysis.Group
-              if type_of_obj(o) == "Fem::MaterialMechanicalNonlinear"}
+    curves = _fem_curves(analysis)
+    curved = {base: float(curve.YieldPoints[-1].split(",")[1]) for curve, base in curves}
     with open(fea.inp_file_name, encoding="utf-8") as f:
         deck = f.read()
     return {
@@ -15450,7 +15495,7 @@ def _fem_prepare(p):
                                    "plastic": curved.get(o)}
                   for o in analysis.Group if type_of_obj(o) == "Fem::MaterialCommon"},
         "load_doubts": [w for o in analysis.Group if "Constraint" in type_of_obj(o) for w in _fem_load_doubts(o)]
-                       + [w for o in analysis.Group if type_of_obj(o) == "Fem::MaterialMechanicalNonlinear" for w in _fem_curve_doubts(o)],
+                       + [w for curve, base in curves for w in _fem_curve_doubts(curve, base)],
         "load_unsure": next((w for o in analysis.Group if "Constraint" in type_of_obj(o) and (w := _fem_load_unsure(o))), None),
         "linear": solver.GeometricalNonlinearity in ("linear", False),
         "inertia": "*DENSITY" in deck,
@@ -16590,7 +16635,7 @@ def _h_fem_set_nonlinear_material(p):
         "solver_geometric_nonlinear": geo_nl,
         "ramp_increments": ramp,
     }
-    doubts = _fem_curve_doubts(nlmat)
+    doubts = _fem_curve_doubts(nlmat, base)
     return plausibility.disown(out, doubts) if doubts else out
 
 
@@ -17226,8 +17271,9 @@ def _h_fem_mesh_refinement(p):
     # FreeCAD keeps the first size it meets for a face, so refining one again would do
     # nothing: take the face out of the earlier regions, or resize one that has no other.
     new = {(o.Name, s) for o, subs in region.References for s in subs}
+    earlier = getattr(mesh_obj, _fem_prop(mesh_obj, "MeshRegionList"))
     for old in doc.Objects:
-        if old is region or old not in mesh_obj.MeshRegionList:
+        if old is region or old not in earlier or not hasattr(old, "CharacteristicLength"):
             continue
         undo += [(old, "References", old.References),
                  (old, "CharacteristicLength", old.CharacteristicLength)]
@@ -21575,6 +21621,7 @@ def _mesh_to_unv(obj, char_length, element_order, case_dir):
             raise ValueError("element_order must be '1st' or '2nd'")
         mesh.ElementOrder = element_order
     doc.recompute()
+    _cap_mesh_size(mesh)
     with _gmsh_serial_meshing():
         try:
             err = GmshTools(mesh).create_mesh()
@@ -21992,6 +22039,7 @@ def _molding_warpage_submit(p, info):
     case_dir = _cases.new("warpage_ccx")
     # Serial meshing for reproducibility (the parallel-Gmsh nondeterminism the thermal
     # bridge documents — a degenerate coarse mesh would mis-state the bending stiffness).
+    _cap_mesh_size(mesh)
     with _gmsh_serial_meshing():
         try:
             err = GmshTools(mesh).create_mesh()
@@ -22239,6 +22287,7 @@ def _impact_dynamics_submit(p):
     mesh.ElementOrder = "1st" if method == "explicit" else "2nd"
     doc.recompute()
     case_dir = _cases.new("impact_ccx")
+    _cap_mesh_size(mesh)
     with _gmsh_serial_meshing():
         try:
             err = GmshTools(mesh).create_mesh()
