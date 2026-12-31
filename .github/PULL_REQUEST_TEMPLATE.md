@@ -1,7 +1,7 @@
 <!--
 Thanks for the PR. CONTRIBUTING.md has the parts that are hard to guess: the
 two-interpreter split, which CI lanes a fork PR does and does not get and why,
-and the seven places a new tool has to be registered.
+and the nine places a new tool has to be registered.
 -->
 
 ## What was wrong
@@ -13,6 +13,7 @@ and the seven places a new tool has to be registered.
 
 <!-- And anything you decided against, if the road not taken is interesting. -->
 
+<!-- "Fixes" closes the issue on merge. Use "Part of #" for one item of a larger issue. -->
 Fixes #
 
 ## Checks
@@ -21,7 +22,7 @@ Fixes #
 - [ ] A test covers this — and fails without the change
 - [ ] `CHANGELOG.md` has an entry under `## [Unreleased]`, or this changes nothing a user would notice
 
-If you added a tool, the seven registration points are listed in
+If you added a tool, the nine registration points are listed in
 [CONTRIBUTING.md](https://github.com/gchen19/AnkusDrive/blob/main/CONTRIBUTING.md#adding-a-tool). The one people miss
 is `tests/run_all.ps1` — add only `run_all.sh` and the Windows lane silently skips
 your suite.

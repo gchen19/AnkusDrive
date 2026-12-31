@@ -20,6 +20,19 @@ section 5 of [`LICENSE`](LICENSE). There is no CLA and no DCO sign-off. The
 AnkusDrive word mark is separate from the code licence — see
 [`TRADEMARKS.md`](TRADEMARKS.md) if you plan to fork and rename.
 
+## Finding something to work on
+
+- Open issues labelled
+  [`help wanted`](https://github.com/gchen19/AnkusDrive/labels/help%20wanted) or
+  [`good first issue`](https://github.com/gchen19/AnkusDrive/labels/good%20first%20issue)
+  are ready for anyone to pick up.
+  [#574](https://github.com/gchen19/AnkusDrive/issues/574) lists small starter tasks
+  that need neither a paid API key nor a heavy solver.
+- A bug fix, a missing test or a docs correction can go straight to a PR.
+- Open an issue first for a new tool family, a new dependency, a renamed or removed
+  tool, or a change to what an existing tool returns. Those may be declined on design
+  grounds, and it is better to learn that before writing the code.
+
 ## Setting up a machine that can run the suite
 
 Install FreeCAD 1.1.x and AnkusDrive as the [README's Setup
@@ -117,9 +130,10 @@ deliberately does **not** exercise, and what covers each gap instead, is listed 
 
 Two separate mechanisms, and it is worth knowing which is which:
 
-- **Workflows that need approval.** GitHub holds workflow runs on a first-time
-  contributor's PR until a maintainer approves them. If your checks sit at
-  "waiting", that is what is happening.
+- **Workflows that need approval.** GitHub holds the workflow runs on every outside
+  contributor's PR, not only the first one, until a maintainer approves them. A new
+  push needs a new approval. If your PR shows no checks, or they sit at "waiting",
+  that is what is happening.
 - **`Heavy solver regressions` is not on `pull_request` for anyone**, fork or not.
   Those solves take minutes and a couple are flaky under load, so gating merges on
   them would re-introduce exactly the flakiness the split removed. They run on
@@ -216,7 +230,9 @@ arithmetic and which part is convention. `ankusdrive/inspection.py` with
 
 ## Pull requests
 
-- **One issue per PR.** Reference it: `Fixes #123`.
+- **One issue per PR.** Reference it: `Fixes #123`. If the PR does one item of a
+  larger issue, write `Part of #123` and name the item, so merging does not close the
+  rest.
 - **Subject line style** follows what is already in the log:
   `scope: what changed (#123)`. It is not Conventional Commits and does not need to
   be. Write the *effect*, not the mechanism — `boolean_op: name the two degenerate
@@ -233,12 +249,43 @@ arithmetic and which part is convention. `ankusdrive/inspection.py` with
 - **Explain the failure, not just the fix.** The commit log here is written on the
   assumption that the next person needs to know what was actually wrong. A PR body
   that names the failure mode is worth more than one that lists the diff.
+- **Report only the checks you ran**, and name the ones you could not run (no
+  FreeCAD, no API key, one OS). A gap you state is easy for a maintainer to fill.
+- **AI-assisted PRs are welcome.** Much of this repo is written that way. Say which
+  tool you used, read every line before you submit it, and be ready to answer review
+  questions about it yourself.
 
 Before pushing, the fast lane takes seconds and catches most of what CI would:
 
 ```bash
 ruff check ankusdrive tests && python3 tests/test_contracts.py
 ```
+
+### How a PR is reviewed
+
+The same steps apply to every outside PR, so you can check your own against them first.
+For the maintainer, this is the checklist:
+
+1. **Read the whole diff before approving the workflow runs.** Approving runs the
+   PR's code. Look hardest at `.github/`, `scripts/`, `tests/run_all.*`, dependency
+   changes and anything that reaches the network. Repeat this after each new push.
+2. **Confirm the problem on `main`.** Reproduce the bug, or show that the gap exists.
+   A PR whose problem cannot be reproduced gets a question, not a merge.
+3. **Confirm the change fixes it.** Run the PR in a separate worktree with no API keys
+   in the environment. A new test must fail without the change. If the PR claims a
+   number, check the number.
+4. **Check the scope and the registries**: one issue, no unrelated edits, and every
+   place in [Adding a tool](#adding-a-tool) if it adds one.
+5. **Run what the contributor could not**: the heavy lanes (`heavy-solves.yml`), or
+   the paid evals for a change to tool descriptions or an eval corpus. The free checks
+   show that an eval case is well formed, not that a model answers it.
+6. **Reply with a decision**: merge, changes requested, or closed with the reason. Say
+   what was verified, and mark each comment as **blocking** or **optional**. Optional
+   comments never hold up a merge.
+
+If only a small fix is left and the PR allows maintainer edits, the maintainer may push
+it to your branch instead of asking for another round. The squash commit keeps you as
+its author.
 
 ## Releasing
 
