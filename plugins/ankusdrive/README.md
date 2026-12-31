@@ -77,8 +77,7 @@ In Claude Code, a relative path such as `bracket.FCStd` is read from and saved t
 project folder. In Codex, give full paths: a relative one lands in the plugin's own folder,
 which the next update replaces.
 
-Don't start a path with `~` in either one. AnkusDrive 0.8.0 does not read it as your home
-folder: it saves into a folder named `~`, which in Codex is inside the plugin's folder.
+In both, a path starting with `~/` is in your home folder.
 
 ## If something is wrong
 
