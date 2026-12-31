@@ -77,7 +77,12 @@ CLUSTERS = {
     "drawing_checks": {
         "members": ["add_dimension", "drawing_gate", "drawing_legibility", "fit_page",
                     "export_drawing"],
-        "why": "add dims vs completeness gate vs layout-readability gate vs auto-fit",
+        "why": "add dims vs completeness gate vs layout-readability gate vs auto-fit vs export",
+    },
+    "dxf": {
+        "members": ["export_drawing", "sheet_flat_export"],
+        "why": "same file extension, but the dimensioned sheet and the blank for the laser "
+               "are different deliverables",
     },
     "tolerance": {
         "members": ["tolerance_stackup", "fit_check", "fit_class", "tolerance_cost_check",
@@ -253,6 +258,23 @@ CASES = [
     {"id": "drw_legible", "cluster": "drawing_checks", "accept": ["drawing_legibility"],
      "request": "Some dimension text on 'Page' looks like it's colliding. Check the sheet for "
                 "overlapping labels or anything hanging off the border."},
+    {"id": "drw_dimension", "cluster": "drawing_checks", "accept": ["add_dimension"],
+     "request": "On 'Page', put the overall width and height on the front view only. "
+                "Leave the other views alone."},
+    {"id": "drw_fit", "cluster": "drawing_checks", "accept": ["fit_page"],
+     "request": "The dimensions on the right of 'Page' are getting clipped. There's room on "
+                "the left. Move the views and their dimensions back inside the frame."},
+    {"id": "drw_pdf", "cluster": "drawing_checks", "accept": ["export_drawing"],
+     "request": "The shop has signed off on 'Page'. Save it as bracket.pdf for the job folder."},
+
+    # --- DXF ---------------------------------------------------------------
+    {"id": "dxf_page", "cluster": "dxf", "accept": ["export_drawing"],
+     "request": "Save the front, top and side views together as bracket.dxf for review, "
+                "just as they are arranged on 'Page'."},
+    {"id": "dxf_blank", "cluster": "dxf", "accept": ["sheet_flat_export"],
+     "request": "The laser shop needs bracket.dxf for the bent sheet metal part 'bracket_1'. "
+                "Lay it out before folding, with the bend line separate from the cuts "
+                "and no drawing border. Use a K-factor of 0.4."},
 
     # --- tolerance ---------------------------------------------------------
     {"id": "tol_stack", "cluster": "tolerance", "accept": ["tolerance_stackup"],
