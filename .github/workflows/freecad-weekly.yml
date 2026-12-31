@@ -33,6 +33,16 @@ name: FreeCAD weekly
 #   tests/test_worker.py               the worker suite (the 1.1 / py3.11 pin is
 #                                      skipped via ANKUSDRIVE_EXPECT_FREECAD=any on
 #                                      weekly and stable, kept on the control)
+#   the FEM suites                     test_fem_answers, test_fem_joints,
+#                                      test_fem_nonlinear, test_body_conduction and
+#                                      test_impact_elastic, through the bundled Gmsh
+#                                      and ccx: FreeCAD 26.3 renamed FEM properties the
+#                                      worker suite alone does not reach. A SKIP for want
+#                                      of FreeCAD, ccx or scipy fails the step; the cases
+#                                      that need Elmer do skip here. The control leaves
+#                                      out test_fem_joints: the ccx 2.23 in the 1.1 AppImage
+#                                      gets face-to-face contact wrong (see _fem_ccx_solve
+#                                      in worker.py), and the per-PR lanes run it on 1.1
 #   tests/test_mating_dims.py          golden mating dimensions
 #   tests/test_fillet_validation.py    the silent-corrupt-fillet repros (#283); if a
 #                                      new FreeCAD fixes the OCC defect, the
@@ -87,7 +97,7 @@ jobs:
 
       - name: Install AnkusDrive
         run: |
-          python -m pip install -e packages/ankusdrive-analysis -e .
+          python -m pip install -e packages/ankusdrive-analysis -e . scipy
           mkdir -p "$LOGS"
 
       - name: Resolve the FreeCAD build
@@ -144,6 +154,25 @@ jobs:
           set -o pipefail
           python tests/test_worker.py 2>&1 | tee "$LOGS/test_worker.log"
 
+      - name: FEM suites (Gmsh + CalculiX)
+        id: fem
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        env:
+          # not on the control: its bundled ccx gets face-to-face contact wrong
+          JOINTS: ${{ matrix.build != '1.1.3' && 'test_fem_joints' || '' }}
+        run: |
+          set -o pipefail
+          bad=0
+          for t in test_fem_answers $JOINTS test_fem_nonlinear test_body_conduction test_impact_elastic; do
+            echo "== $t"
+            python "tests/$t.py" 2>&1 | tee "$LOGS/$t.log" || { bad=1; echo "::error::$t failed"; }
+            if grep -E "SKIP.*(freecadcmd|CalculiX|scipy)" "$LOGS/$t.log"; then
+              echo "::error::$t skipped its FreeCAD, CalculiX or scipy cases, so it proved nothing"
+              bad=1
+            fi
+          done
+          exit "$bad"
+
       - name: Mating-dimension golden table
         id: mating
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
@@ -180,6 +209,7 @@ jobs:
           R_INSTALL: ${{ steps.install.outcome }}
           R_VERIFY: ${{ steps.verify.outcome }}
           R_WORKER: ${{ steps.worker.outcome }}
+          R_FEM: ${{ steps.fem.outcome }}
           R_MATING: ${{ steps.mating.outcome }}
           R_FILLET: ${{ steps.fillet.outcome }}
           R_SCENARIOS: ${{ steps.scenarios.outcome }}
@@ -195,6 +225,7 @@ jobs:
             echo "| Download + install | ${R_INSTALL:-not run} |"
             echo "| Live verify (ping, CalculiX cantilever) | ${R_VERIFY:-not run} |"
             echo "| Worker suite | ${R_WORKER:-not run} |"
+            echo "| FEM suites (Gmsh + CalculiX) | ${R_FEM:-not run} |"
             echo "| Mating-dimension golden table | ${R_MATING:-not run} |"
             echo "| Fillet / chamfer validation | ${R_FILLET:-not run} |"
             echo "| Eval scenario replays | ${R_SCENARIOS:-not run} |"

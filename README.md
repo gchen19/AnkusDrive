@@ -54,7 +54,7 @@ FreeCAD exposes almost everything it does through a Python API — create docume
 | FreeCAD | Status | What CI runs against it |
 |---|---|---|
 | **1.1.x** (1.1.3 tested) | Supported, the reference version | The full test suite on every push and PR: Linux (conda FreeCAD 1.1) and Windows (1.1.3 portable). Plus the 1.1.3 AppImage control cell in the weekly lane below. |
-| **26.3** (current stable) | Supported, Linux tested | Weekly (Thursdays) and on demand in `.github/workflows/freecad-weekly.yml`, from the official Linux AppImage: the worker suite (150 tests), mating dimensions, fillet validation and the 12 eval scenario replays. Not run per PR, so a 26.3-only break can land and show up in the next weekly run. Windows and macOS on 26.3 are not tested. |
+| **26.3** (current stable) | Supported, Linux tested | Weekly (Thursdays) and on demand in `.github/workflows/freecad-weekly.yml`, from the official Linux AppImage: the worker suite (161 tests), the FEM suites, mating dimensions, fillet validation and the 12 eval scenario replays. Not run per PR, so a 26.3-only break can land and show up in the next weekly run. Windows and macOS on 26.3 are not tested. |
 | **Weekly development builds** (27.1 dev) | Tested, not supported | Same weekly lane as 26.3. A failure there is an early warning, not a bug in a supported setup, and can happen any week. |
 | **1.0 and older** | Not supported | Not tested. |
 

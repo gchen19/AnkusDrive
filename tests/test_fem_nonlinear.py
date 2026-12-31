@@ -325,7 +325,7 @@ def test_fem_contact_setup_wiring():
             "__result__={'n_contacts':len(cons),'geo':sol.GeometricalNonlinearity,"
             "'outfreq':int(sol.OutputFrequency)}\n" % an["handle"]))["result"]
         assert probe["n_contacts"] == 1, probe
-        assert probe["geo"] == "nonlinear", probe
+        assert probe["geo"] in ("nonlinear", True), probe     # a switch from FreeCAD 26.3
         assert probe["outfreq"] >= 1000000, probe
         print(f"    contact: {probe['n_contacts']} *CONTACT PAIR built, "
               f"solver → {probe['geo']} (final-frame output)")
