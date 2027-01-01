@@ -602,7 +602,7 @@ def test_what_a_spring_leaves_free_and_a_keyway_beside_the_load():
                 return s.solve(part, [K("fixed", F(part, 1)), K("bearing", s.face(part, r=10), force=5000,
                                                                 direction=d)], 8)["result"]
             if ok:
-                _near(run()["reaction_force_n"][0], -5000, 1e-3)
+                np.testing.assert_allclose(run()["reaction_force_n"], [-5000, 0, 0], atol=5)
             else:
                 _raises("keyway", run)
 
