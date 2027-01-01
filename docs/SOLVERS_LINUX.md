@@ -180,7 +180,7 @@ The fix is the documented layout:
 
 ```bash
 python3 -m venv .venv-bempp
-.venv-bempp/bin/pip install bempp-cl gmsh "meshio>=5"
+.venv-bempp/bin/pip install bempp-cl "gmsh<5" "meshio>=5"
 .venv/bin/pip uninstall -y bempp-cl        # get it out of the shared venv
 ```
 

@@ -302,7 +302,7 @@ _SOLVERS: dict = {
                         "Bempp needs meshio>=4 (cells_dict), which clashes with the "
                         "shared venv's meshio==3 (solidspy). Install it in a DEDICATED "
                         "venv and run out-of-process: python3 -m venv .venv-bempp && "
-                        ".venv-bempp/bin/pip install bempp-cl gmsh 'meshio>=5'  "
+                        ".venv-bempp/bin/pip install bempp-cl 'gmsh<5' 'meshio>=5'  "
                         "(scripts/install-solvers.sh acoustics_bem); then point "
                         "ANKUSDRIVE_BEMPP_PYTHON at that venv's python.",
         "interpreter": {"env": "ANKUSDRIVE_BEMPP_PYTHON", "venv": ".venv-bempp",
