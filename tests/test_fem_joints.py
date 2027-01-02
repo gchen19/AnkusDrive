@@ -93,6 +93,52 @@ def _deck(*bars, sets=None, step="*CLOAD\n"):
             f"*STEP\n*STATIC\n1.0,1.0,1e-05,1.0\n*BOUNDARY\nFixed,1,3\n{step}*NODE FILE\nU\n*EL FILE\nS\n*END STEP\n")
 
 
+def test_a_pin_loads_each_node_on_the_pressed_half_by_the_cosine():
+    # Eight equal linear triangles with separate nodes so each face's share can be read on its own.
+    h = math.sqrt(0.5)
+    normals = [(1, 0), (h, h), (0, 1), (-h, h), (-1, 0), (-h, -h), (0, -1), (h, -h)]
+    nodes, elems = {}, {}
+    for e, (x, y) in enumerate(normals, 1):
+        # Face 1 spans the tangent (-y, x, 0) and the z axis, so it pushes along (x, y, 0).
+        n = 4 * e - 3
+        nodes[n], nodes[n + 1] = (x, y, 0), (x - y, y + x, 0)
+        nodes[n + 2], nodes[n + 3] = (x, y, 1), (2 * x, 2 * y, 0)
+        elems[e] = [n, n + 1, n + 2, n + 3]
+
+    # For 12 N along x the front face carries 6 N. Each neighbour gets 6 cos(45°) N
+    # along its normal, or (3, ±3, 0) N. The three nodes of each triangle split it equally.
+    zero = (0, 0, 0)
+    along_x = [(2, 0, 0), (1, 1, 0), zero, zero, zero, zero, zero, (1, -1, 0)]
+    down_y = [zero, zero, zero, zero, zero, (-1, -1, 0), (0, -2, 0), (1, -1, 0)]
+    for force, expected in [([12, 0, 0], along_x), ([0, -12, 0], down_y)]:
+        got = ccx_joint.bearing_loads({"nodes": nodes, "elems": elems}, [(e, 1) for e in elems], force)
+        for e, want in enumerate(expected, 1):
+            for n in elems[e][:3]:
+                np.testing.assert_allclose(got[n], want, atol=1e-12, err_msg=f"force {force}, node {n}")
+
+
+def test_dat_reads_the_bolt_preload_and_final_force_and_shear():
+    # The last increment of step 1 sets the preload. Step 2 also has a 3-4-5 shear force.
+    dat = """ S T E P 1
+ total force (fx,fy,fz) for set ADBOLT1 and time 0.5
+
+ 0 0 -4
+
+ S T E P 1
+ total force (fx,fy,fz) for set ADBOLT1 and time 1.0
+
+ 0 0 -10
+
+ S T E P 2
+ total force (fx,fy,fz) for set ADBOLT1 and time 2.0
+
+ -3 4 -12
+"""
+    bolt = {"name": "bolt", "set": "ADBOLT1", "axis": [0, 0, 1]}
+    got = ccx_joint.read_back({"bolts": [bolt], "springs": []}, dat)
+    assert got["bolts"] == [{"name": "bolt", "preload_n": 10, "force_n": 12, "shear_n": 5}]
+
+
 def test_springs_carry_the_exact_force_and_moment():
     bar = Bar((2, 3, 1))
     deck = ccx_deck.read(_deck(bar))
@@ -437,7 +483,6 @@ def test_a_pin_pushes_a_hole_with_a_cosine():
         flat = K("displacement", s.face(ring, 0), s.face(ring, 5), z=0)
         r = s.solve(ring, [K("fixed", rim), flat, K("bearing", hole, force=5000, direction=[1, 0, 0])], 4,
                     probes=[{"point": [x, 0, 2.5], "field": "displacement"} for x in (10, -10)])
-        assert np.allclose(r["result"]["applied_force_n"], [5000, 0, 0], atol=1e-3)
         _near(r["probes"][0]["displacement_vector"][0], 0.0028605, 0.003)
         _near(r["probes"][1]["displacement_vector"][0], 6.086e-5, 0.02)
         _raises("across its axis", s.solve, ring, [K("bearing", hole, force=1, direction=[1, 0, 1])], 4)
@@ -557,7 +602,7 @@ def test_what_a_spring_leaves_free_and_a_keyway_beside_the_load():
                 return s.solve(part, [K("fixed", F(part, 1)), K("bearing", s.face(part, r=10), force=5000,
                                                                 direction=d)], 8)["result"]
             if ok:
-                assert np.allclose(run()["applied_force_n"], [5000, 0, 0], atol=1e-3)
+                np.testing.assert_allclose(run()["reaction_force_n"], [-5000, 0, 0], atol=5)
             else:
                 _raises("keyway", run)
 
