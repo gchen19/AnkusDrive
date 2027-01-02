@@ -28,7 +28,7 @@ separately, so this file is the source and the release page is the copy.
 - **Contact now states which CalculiX it needs.** The `ccx` inside FreeCAD 1.1 does not balance
   face-to-face contact, so those runs came back without contact forces or slip and did not say so. The
   warning and the error now say what is missing, which `ccx` ran and how to install 2.24. Nothing else
-  about the solve changes.
+  about the solve changes. (#637)
 
 ## [0.9.1] — 2026-12-31
 
