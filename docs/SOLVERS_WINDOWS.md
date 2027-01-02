@@ -96,8 +96,9 @@ var** — which matters because MCP hosts launch the server with a minimal envir
 (On a checkout made before the 0.5 rename these sit under the old package name's
 directory instead. Both resolve; the glob follows the package name of the checkout.)
 
-CalculiX needs nothing at all: FreeCAD 1.1 bundles `ccx.exe` (verified 2.22) in its `bin`,
-and `solvers.py` globs FreeCAD's bundled bin on every OS.
+CalculiX needs nothing for analysis without contact: FreeCAD 1.1 bundles `ccx.exe` (verified 2.22)
+in its `bin`, and `solvers.py` globs FreeCAD's bundled bin on every OS. Contact needs 2.24: see
+[Target environment](../README.md#target-environment).
 
 Use `-Persist` to write resolved paths through to the config layer rather than relying on
 the current shell.

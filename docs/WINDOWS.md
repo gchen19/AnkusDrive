@@ -393,7 +393,7 @@ the `wsl -d Ubuntu -e docker exec` relay:
 
 | Family | Solver | Windows status |
 |---|---|---|
-| Core FEM / warpage | CalculiX `ccx` | ✅ **bundled** in FreeCAD's `bin\ccx.exe` (v2.22 in FreeCAD 1.1) — **nothing to install**. `ankusdrive/solvers.py` auto-discovers it in FreeCAD's bin, so the `warpage` family and the live-ccx tests resolve it with no PATH entry or env var |
+| Core FEM / warpage | CalculiX `ccx` | ✅ **bundled** in FreeCAD's `bin\ccx.exe` (v2.22 in FreeCAD 1.1) — **nothing to install**, except for contact, which [needs 2.24](../README.md#target-environment). `ankusdrive/solvers.py` auto-discovers it in FreeCAD's bin, so the `warpage` family and the live-ccx tests resolve it with no PATH entry or env var |
 | MBD | MuJoCo | ✅ `pip install 'ankusdrive[mbd]'` |
 | MBD, flexible links | Exudyn | `pip install 'ankusdrive[mbd_flex]'` (wheels exist; not run on Windows yet) |
 | EM on CAD | NGSolve | `pip install 'ankusdrive[em]'` (x64 wheel, not yet tested) |

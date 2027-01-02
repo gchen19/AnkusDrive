@@ -15771,11 +15771,19 @@ def _fem_ccx_exec(state, inp):
     return run
 
 
+# What contact needs of CalculiX. By behaviour, not by version: of two 2.23 builds one balances
+# face-to-face contact (FreeCAD 26.3's AppImage) and one does not (FreeCAD 1.1's).
+_FEM_CONTACT_CCX = ("Contact needs a CalculiX build that balances face-to-face contact: install 2.24 "
+                    "(conda create -n calculix -c conda-forge calculix=2.24) and set "
+                    "ANKUSDRIVE_CALCULIX_PATH to its ccx")
+
+
 def _fem_check_balance(state, b):
     """Refuse a solve whose forces do not add up. ccx reports success on those too: the
     2.23 that FreeCAD 1.1 bundles pushed one contact face with 37 kN and the other with 128."""
-    advice = (" No results were kept. If the model has contact, use another CalculiX build (2.21 "
-              "is right; set ANKUSDRIVE_CALCULIX_PATH)" if state["contact"] else " No results were kept")
+    advice = " No results were kept"
+    if state["contact"]:
+        advice += f". {_FEM_CONTACT_CCX} (this run used {state['ccx']})"
     if not _ccx_deck.in_equilibrium(b):
         raise RuntimeError(
             f"the solve is not in equilibrium: internal forces are off by {b['unbalanced_n']:.4g} N "
@@ -15882,7 +15890,8 @@ def _fem_finish(state, run):
     if run.get("node_contact"):
         said.append(
             "Face-to-face contact did not balance in this CalculiX build, so the contact was solved node to "
-            "surface. Forces balance; stress within an element of the contact is rough")
+            "surface. Forces balance; stress within an element of the contact is rough, and the contact forces "
+            f"and any slip are not reported. {_FEM_CONTACT_CCX} (this run used {state['ccx']})")
     if (state["joints"] or {}).get("loose"):
         said.append(
             f"Contact without friction leaves {state['joints']['loose']} sliding or turning motions of the parts "

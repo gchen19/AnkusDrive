@@ -20,7 +20,7 @@ unwired:   openems
 
 | Family | Status | Backend | How it got there |
 |---|---|---|---|
-| `warpage` | ✅ | CalculiX 2.21 | `apt install calculix-ccx` |
+| `warpage` | ✅ | CalculiX 2.21 | `apt install calculix-ccx` (for contact, see [what `ccx` contact needs](../README.md#target-environment)) |
 | `thermal_transient` | ✅ | Elmer 9.0 | `apt install elmerfem-csc` (CSC PPA) |
 | `slicing` | ✅ | prusa-slicer | `apt install prusa-slicer` |
 | `cfd` | ✅ | OpenFOAM v2512 + v2606 | apt, openfoam.com repo |
