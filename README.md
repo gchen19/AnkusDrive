@@ -46,6 +46,12 @@ FreeCAD exposes almost everything it does through a Python API — create docume
 
 - FreeCAD 1.1.x or 26.3 (see [Supported FreeCAD versions](#supported-freecad-versions)). The `freecadcmd` binary is auto-discovered per-OS (macOS `.app` bundle, Linux `/usr/bin` etc., **Windows** `C:\Program Files\FreeCAD 1.1\bin\freecadcmd.exe` — version-globbed); override via `$ANKUSDRIVE_FREECADCMD` or rely on PATH. Run `ankusdrive doctor` to see exactly what resolved.
 - Bundled Python, `ccx` (CalculiX), and `gmsh` already ship **inside every FreeCAD install** — the macOS `.app`, the Linux package, and the Windows `bin\` — so core CAD + structural FEM work on all three with no extra install.
+- **Contact analysis needs a newer CalculiX than FreeCAD 1.1 bundles.** The `ccx` in FreeCAD 1.1 (2.23 in the Linux AppImage, 2.22 on Windows) does not balance face-to-face contact. AnkusDrive notices, and either solves the contact a rougher way, without contact forces or slip, or refuses the result. For `contact_setup` and the `contacts` of `fem_solve`, install CalculiX 2.24 and point AnkusDrive at it:
+  ```bash
+  conda create -n calculix -c conda-forge calculix=2.24
+  export ANKUSDRIVE_CALCULIX_PATH="$(conda run -n calculix which ccx)"   # or calculix_path under [solvers] in config.toml
+  ```
+  On Windows the file is `Library\bin\ccx.exe` in that environment. Having another `ccx` on PATH is not enough with an AppImage: FreeCAD puts its own `bin` first.
 - Host-side rendering needs `Pillow` and `numpy`; both are installed by AnkusDrive as regular pip deps.
 - **One optional exception:** drawing **PDF/SVG** export (`export_drawing`) renders inside FreeCAD's *bundled* Python, so it needs `reportlab` + `svglib` installed **there** — see [Drawing export (PDF/SVG)](#drawing-export-pdfsvg). DXF export and everything else leave FreeCAD's Python untouched.
 
@@ -271,7 +277,8 @@ writable `/opt` it installs to `~/.local/opt/freecad` instead; `--prefix` /
 The symlink step is optional: AnkusDrive also probes
 `/opt/freecad/squashfs-root/usr/bin` (and `~/.local/opt/freecad*/…`) directly, so
 a hand-extracted AppImage in either prefix is auto-discovered. `ccx` and `gmsh`
-ride along inside the AppImage, so structural FEM works off this one download.
+ride along inside the AppImage, so structural FEM works off this one download. Contact
+needs [a newer `ccx`](#target-environment).
 
 ### Telling AnkusDrive where FreeCAD lives
 

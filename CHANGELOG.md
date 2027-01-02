@@ -21,6 +21,15 @@ Only the latest release is patched; there are no maintenance branches. See
 GitHub release notes are generated from the sections below rather than written
 separately, so this file is the source and the release page is the copy.
 
+## [Unreleased]
+
+### Changed
+
+- **Contact now states which CalculiX it needs.** The `ccx` inside FreeCAD 1.1 does not balance
+  face-to-face contact, so those runs came back without contact forces or slip and did not say so. The
+  warning and the error now say what is missing, which `ccx` ran and how to install 2.24. Nothing else
+  about the solve changes.
+
 ## [0.9.1] — 2026-12-31
 
 Fixes for structural and thermal analysis on FreeCAD 26.3. Several FEM tools raised an error there, and

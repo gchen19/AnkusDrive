@@ -3,7 +3,8 @@ Bolt preload, bearing loads, springs and ties: ankusdrive/ccx_joint.py and the f
 
 Pure (always run): the loads and equations on a hand-made mesh, and the .dat reading.
 Live (skip when freecadcmd or ccx is absent): joints against hand calculations and, for the bolted
-plates and the loaded hole, against models of other solvers whose numbers are written here.
+plates and the loaded hole, against models of other solvers whose numbers are written here. They need a
+CalculiX that balances face-to-face contact (2.24; the ccx inside FreeCAD 1.1 does not) and say so if not.
 
 Run:  python3 tests/test_fem_joints.py
 """
@@ -315,7 +316,10 @@ class Study:
     def solve(self, bodies, conditions, size=None, material=STEEL, **a):
         if size:
             a["char_length"] = [size]
-        return self.c("fem_solve", bodies=bodies, materials=material, conditions=conditions, **a)
+        r = self.c("fem_solve", bodies=bodies, materials=material, conditions=conditions, **a)
+        for said in r.get("warnings", ()):        # else the tests stop at a contact force that is not there
+            assert "did not balance in this CalculiX build" not in said, said
+        return r
 
 
 def K(kind, *refs, **a):

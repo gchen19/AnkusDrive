@@ -53,6 +53,10 @@ AppImage you already have (or `$FREECAD_HOME` / `$ANKUSDRIVE_APPIMAGE` if you po
 it at one), symlinks `freecadcmd` onto `PATH`, and points `.venv/bin/python3` at
 FreeCAD's *bundled* Python — which already ships numpy and Pillow.
 
+`tests/test_fem_joints.py` needs a CalculiX that balances face-to-face contact, which the `ccx`
+inside FreeCAD 1.1 does not. Install 2.24 and set `ANKUSDRIVE_CALCULIX_PATH` as the README's
+[Target environment](README.md#target-environment) says, or its contact tests fail.
+
 ### Repository layout: two packages, one repo
 
 The repo is a [uv workspace](https://docs.astral.sh/uv/concepts/projects/workspaces/)
