@@ -240,7 +240,7 @@ Use **Python 3.11**, not 3.14: bempp pulls numba, which has no 3.14 wheels yet.
 
 ```bash
 /Library/Frameworks/Python.framework/Versions/3.11/bin/python3 -m venv .venv-bempp
-.venv-bempp/bin/pip install bempp-cl gmsh "meshio>=5"
+.venv-bempp/bin/pip install bempp-cl "gmsh<5" "meshio>=5"
 ```
 
 Then set `bempp_python` in config.toml (above).

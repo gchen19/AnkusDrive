@@ -163,7 +163,7 @@ def test_non_pip_hints_pass_through_every_kind():
     ik = _ik()
     for hint in ("'apt install elmerfem-csc' (Linux)",
                  "source-build openEMS (GPL-3.0): scripts/install-solvers.sh em_gpl",
-                 "python3 -m venv .venv-bempp && .venv-bempp/bin/pip install bempp-cl gmsh 'meshio>=5'",
+                 "python3 -m venv .venv-bempp && .venv-bempp/bin/pip install bempp-cl 'gmsh<5' 'meshio>=5'",
                  ""):
         for k in ik.KINDS:
             assert ik.adapt(hint, {"ANKUSDRIVE_INSTALL_KIND": k}) == hint, (k, hint)
